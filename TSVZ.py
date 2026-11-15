@@ -743,9 +743,10 @@ def _writeLines(file, header, lines, chunk=1 << 20, codec=None):
 
 
 def _closeUnflushed(f):
-	"""Close the open file ``f`` without writing what its buffer still holds (after a write that failed). A wrapper with no
-	``raw`` (a text or codec writer) is closed as it is: its close writes what it holds."""
-	inner = getattr(f, 'raw', None)  # the descriptor under a buffered file: closing it closes both
+	"""Close the open file ``f`` without writing what its buffers still hold (after a write that failed, or one a Ctrl-C
+	cut); a text file through the buffered file under it. A codec's writer, which has no ``raw``, is closed as it is:
+	its close writes what it holds."""
+	inner = getattr(getattr(f, 'buffer', f), 'raw', None)  # the descriptor under a buffered file: closing it closes all
 	(inner if inner is not None else f).close()
 
 
@@ -5758,13 +5759,14 @@ elif hasattr(threading, '_after_fork'):
 	# A program that has started no thread yet is reached too (5.18: a served TSVZClient in such a program shared its
 	# parent's connection in the child; a TSVZed starts its writer thread, a client with no handler its engine's): start
 	# one that does nothing, and wait for it.
-	_firstThread36 = threading.Thread(target=lambda: None)
+	_firstThread36 = threading.Thread(target=lambda: None, name='tsvz-fork-hook-36')  # (named: a program's own first
+	# thread keeps the name Thread-1)
 	try:
 		_firstThread36.start()
 		_firstThread36.join()
 	except RuntimeError:
-		# (no thread can start here, at a thread or memory limit: the import goes on, and the hook runs once the program
-		# starts a thread, as before 5.18)
+		# (no thread can start here, at a thread or memory limit: the import goes on; 3.6 sets its threads up at the
+		# attempt, so the hook runs all the same)
 		pass
 
 
@@ -8583,7 +8585,11 @@ memoryOnly:{self.memoryOnly}
 		'a' modes take the append lock, so on Linux other processes' readers go on while it is held (with flock,
 		elsewhere, they wait); other modes take the rewrite lock, which readers wait for (_lockFile). The calling thread reads the file (readTabularFile) without
 		waiting for its own lock, but must not wait on another store of the same file (its reload(), close() or a
-		write) while it holds it: that store's thread waits for this lock, for ever."""
+		write) while it holds it: that store's thread waits for this lock, for ever.
+
+		When it fails, or (from Python 3.11) a Ctrl-C is caught inside it, it unlocks the file with nothing more written to
+		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock. Left: a Ctrl-C just as it takes writeLock
+		(docs/limitations.md)."""
 		self.writeLock.acquire()
 		self._fileObjHeld = True  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
 		file = locked = None
@@ -8615,20 +8621,20 @@ memoryOnly:{self.memoryOnly}
 			return file
 		except BaseException as e:
 			# Each step in the finally of the one before, writeLock let go of last: a Ctrl-C that cuts one still lets go of
-			# the rest (5.18). (Two if blocks, not a loop: a loop adds a back jump, one more step a signal lands at.)
+			# the rest. (Two if blocks, not a loop: a loop adds a back jump, one more step a signal lands at.)
 			try:
 				if locked is not None:
 					_unlockFile(locked)  # (else _HELD keeps its descriptor, and a later file with the same number looks locked)
 			finally:
 				try:
-					if file is not None:
+					if locked is not None:
 						try:
-							file.close()  # an unlocked file is never handed out
+							_closeUnflushed(locked)  # closed first, unflushed: nothing is written after the unlock (no rows yet)
 						except Exception:
 							pass
-					if locked is not None and locked is not file:
+					if file is not None and file is not locked:
 						try:
-							locked.close()  # (a codec's writer leaves the file it writes into open)
+							file.close()  # an unlocked file, or the codec's writer or text wrapper over the closed one
 						except Exception:
 							pass
 				finally:
@@ -8643,13 +8649,10 @@ memoryOnly:{self.memoryOnly}
 		"""Flush, sync, unlock and close ``file`` from get_file_obj(), note the file's time as this object's own (what was
 		written through it is not known: _known), and let go of writeLock.
 
-		Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that cuts
-		one still lets go of the rest (5.18); a cut unlock leaves the lock only until the close drops it. The guard reads
-		an attribute, where writeLock.locked() was a call a signal could land at, and which the writer thread's own hold
-		also answered: a second release of a file already let go of then let go of that hold. The file that holds the lock
-		(``file``, or its ``_tsvzRaw`` under a codec's writer) is read before the clean-up with no call, so from Python 3.11
-		no Ctrl-C lands between this function's entry and its first step, and the clean-up always unlocks and closes that
-		file. Left: a Ctrl-C at this function's entry, and just after get_file_obj() takes writeLock (docs/limitations.md)."""
+		From Python 3.11 a Ctrl-C caught inside it still writes what was written through the file, under the lock (but
+		not a compressed member whose codec writer it cut as it closed), and lets go of the file lock and writeLock; the
+		file is closed unless a Ctrl-C cuts the close. Left: a Ctrl-C at this function's entry, and just after
+		get_file_obj() takes writeLock (docs/limitations.md)."""
 		if file is None or not self._fileObjHeld:  # (outside the try: a guard cut inside it would let go of a lock it refused)
 			return
 		try:  # (attribute reads, no call: from Python 3.11 no signal lands between the entry and the first step below)
@@ -8659,17 +8662,36 @@ memoryOnly:{self.memoryOnly}
 		if raw is None:
 			raw = file
 		try:
-			if raw is file:
-				raw.flush()  # (the first step, with no jump taken before it: on Python 3.10 a taken jump is a step a signal lands at)
-			else:
+			if raw is not file:
 				file.close()  # the codec's writer writes all it holds, and its trailer, into the file
-				raw.flush()
+				file = raw  # (closed whole: from here the hold is the locked file alone)
+			raw.flush()
 			_fsync(raw.fileno())
+			file = None  # (written and synced: the clean-up has nothing left to write)
 		except Exception as e:
+			file = None  # (a write that failed is not tried again)
 			self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
+			if isinstance(raw, io.TextIOBase):
+				raise  # (a text file's failed write raises, as its close did before 5.19)
 		finally:
+			# Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that
+			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first
+			# step writes it then, under the lock, and nothing is written after the unlock.
 			try:
 				self._known = None  # (first: a cut look at the time then leaves a change to read whole, as another's)
+				if file is not None:
+					try:
+						if raw is not file and not file.closed:
+							try:
+								file.close()  # (a Ctrl-C before the codec's writer began its close: it closes whole here)
+							except Exception:
+								pass  # (or one that cut only the close's last step, which marks it closed: its writes ended)
+							file = raw
+						if raw is file:  # (else a Ctrl-C cut that close: its member, cut short, is dropped with the buffer)
+							raw.flush()
+							_fsync(raw.fileno())
+					except Exception as e:
+						self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
 				self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)  # noted before the unlock
 			finally:
 				try:

@@ -12027,6 +12027,7 @@ def test_get_file_obj_gives_a_file_that_release_file_obj_closes_and_unlocks(tmp_
 	f.write(line.encode() if 'b' in modes else line)
 	t.release_file_obj(f)
 	assert not t.writeLock.locked()
+	assert f.closed and (f._tsvzRaw or f).closed  # (the file handed out, and the locked file under a codec's writer)
 	body = _text(p)
 	assert body.endswith(b'a\t1\n') and (body == b'a\t1\n') == ('w' in modes)
 	t.close()
@@ -21174,7 +21175,7 @@ def test_a_ctrl_c_at_release_file_objs_entry_or_get_file_objs_acquire_still_leav
 #: ARGV: TSVZ's directory, the file (.tsv or .tsv.gz), MODE. A running store holding a; the program holds the file
 #: (get_file_obj(MODE)) and writes k, and lets go of it (release_file_obj) under a profile of the calls that function
 #: itself makes: a Python call (the codec writer's close) or a C call (flush, getattr), in order. Printed, as JSON: those
-#: names, and the keys a fresh read finds.
+#: names, the keys a fresh read finds, and whether the locked file (the file handed out, or its _tsvzRaw) has _tsvzRaw None.
 _RELEASE_FILE_OBJS_OWN_CALLS = r"""
 import contextlib, io, json, os, sys
 sys.path.insert(0, sys.argv[1])
@@ -21191,13 +21192,14 @@ def profile(frame, event, arg):
 	elif event == 'call' and frame.f_back is not None and frame.f_back.f_code.co_name == 'release_file_obj':
 		calls.append(frame.f_code.co_name)
 f = t.get_file_obj(mode)
+marked = vars(getattr(f, '_tsvzRaw', None) or f).get('_tsvzRaw', 'missing') is None  # (the locked file says it holds the lock)
 f.write('k\t1\n' if 'b' not in mode else b'id\tv\na\t1\nk\t1\n' if 'w' in mode else b'k\t1\n')
 sys.setprofile(profile)
 t.release_file_obj(f)
 sys.setprofile(None)
 with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
 	keys = sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
-sys.__stdout__.write(json.dumps([calls, keys]) + '\n')
+sys.__stdout__.write(json.dumps([calls, keys, marked]) + '\n')
 sys.__stdout__.flush()
 os._exit(0)
 """
@@ -21220,31 +21222,37 @@ def test_release_file_obj_makes_no_call_before_its_first_step(tmp_path, suffix, 
 						  universal_newlines=True, timeout=60)
 	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
 	assert done.returncode == 0 and lines, done.stdout + done.stderr
-	calls, keys = json.loads(lines[0])
+	calls, keys, marked = json.loads(lines[0])
 	log = done.stdout + done.stderr
 	assert calls[:1] == ['close' if suffix else 'flush'], log
 	assert 'getattr' not in calls, log
 	assert keys == ['a', 'k'], log
+	assert marked, log  # (get_file_obj() marks the file that holds the lock: _tsvzRaw None, read with no call)
 
 
-#: ARGV: TSVZ's directory, the file (.tsv or .tsv.gz), MODE ('wb' rewrites it: the header, a and rows that fill the codec's
-#: buffers; 'r+' (text) goes to the end and writes 20 rows there), HOW (in or after), SIZE (big: 100 rows of 4,000 hex
+#: ARGV: TSVZ's directory, the file (.tsv, .tsv.gz, .tsv.bz2 or .tsv.xz), MODE ('wb' rewrites it: the header, a and rows
+#: that fill the codec's buffers; 'r+' (text) goes to the end and writes 20 rows there; 'a' (text, a codec's new member)
+#: writes 20 rows), HOW (in or after), SIZE (big: 100 rows of 4,000 hex
 #: digits, about 200 KB compressed, past every buffer (128 KiB on Python 3.14); mid: 2,000 rows that compress to about 16 KB,
 #: of which nothing is in the file at the cut on Python 3.6 to 3.13). A running store holding a; the program holds the file
 #: and writes, and another process's appendTabularFile of o is started, which waits for the store's lock. A KeyboardInterrupt
 #: is raised at release_file_obj()'s read of the file's _tsvzRaw (TSVZ.getattr, patched; HOW in, as the call begins; after,
 #: just after it returned), once: the 5.18 re-review's round 2 cut, which release_file_obj() no longer makes. The program
 #: catches it. _unlockFile is wrapped: once the real unlock returned, it waits for the other process to end (so its row
-#: is in the file before the clean-up's next step, whatever the machine's speed) and notes the file's size. Printed, as
+#: is in the file before the clean-up's next step, whatever the machine's speed) and notes the file's bytes. Printed, as
 #: JSON: whether the cut was made, the other process ('returned', 'failed N', 'hung' or 'waiting': the lock was never let
-#: go of), the file's size when the other process had ended, after the release, and after the held file was dropped and
-#: collected, whether the store's next commit returned (5 s), and how many of the hold's own rows and of a, o a fresh
-#: read finds.
+#: go of), the file's [size, hash] when the other process had ended, after the release, and after the held file was
+#: dropped and collected, whether the store's next commit returned (5 s), how many of the hold's own rows and of a, o and z
+#: a fresh read finds, and the other process's stderr.
 _ANOTHER_PROCESSS_WRITE_AS_A_HOLD_IS_LET_GO_OF = r"""
-import binascii, builtins, contextlib, gc, io, json, os, signal, subprocess, sys
+import binascii, builtins, contextlib, gc, hashlib, io, json, os, signal, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 p, mode, how, size = sys.argv[2:6]
+def look():
+	with open(p, 'rb') as f:
+		data = f.read()
+	return [len(data), hashlib.sha256(data).hexdigest()[:16]]
 with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
 	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60)  # (no tick writes)
 	t['a'] = ['a', '1']
@@ -21268,12 +21276,13 @@ if mode == 'wb':
 	f.write(b''.join(rows))
 else:
 	rows = [b'n%d\t1\n' % i for i in range(20)]
-	f.seek(0, 2)
+	if 'a' not in mode:
+		f.seek(0, 2)  # (an 'a' hold writes at the end; a codec's writer cannot seek)
 	f.write(b''.join(rows).decode())
 mine = set(row.split(b'\t')[0].decode() for row in rows)
 code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], header="id\\tv", verbose=False)\n' % (
 	sys.argv[1], p)
-other = subprocess.Popen([sys.executable, '-W', 'ignore', '-c', code], stderr=subprocess.DEVNULL)
+other = subprocess.Popen([sys.executable, '-W', 'ignore', '-c', code], stderr=open(p + '.err', 'w'))
 realUnlock = TSVZ._unlockFile
 def unlock(fobj):
 	realUnlock(fobj)
@@ -21283,7 +21292,7 @@ def unlock(fobj):
 			state['other'] = 'returned' if other.returncode == 0 else 'failed %s' % other.returncode
 		except subprocess.TimeoutExpired:
 			state['other'] = 'hung'
-		state['sizeOther'] = os.path.getsize(p)
+		state['sizeOther'] = look()
 TSVZ._unlockFile = unlock
 TSVZ.getattr = cutting
 state['armed'] = True
@@ -21291,13 +21300,13 @@ try:
 	t.release_file_obj(f)
 except KeyboardInterrupt:
 	pass
-sizeRelease = os.path.getsize(p)
+sizeRelease = look()
 state['armed'] = False
 del TSVZ.getattr
 TSVZ._unlockFile = realUnlock
 del f
 gc.collect()
-sizeDrop = os.path.getsize(p)
+sizeDrop = look()
 if state['other'] == 'waiting':  # (the lock was kept: dropping the hold lets the other process go on)
 	try:
 		other.wait(20)
@@ -21310,7 +21319,7 @@ def alarm(sig, frame):
 signal.signal(signal.SIGALRM, alarm)
 with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
 	t['z'] = ['z', '1']
-	signal.alarm(5)
+	signal.alarm(5)  # (5 s: the commit takes milliseconds; only a lock left held (5.17's) takes this long)
 	try:
 		t.commitAppendToFile()
 		commit = 'returned'
@@ -21318,8 +21327,9 @@ with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.St
 		commit = 'hung'
 	signal.alarm(0)
 	keys = set(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
+err = open(p + '.err').read() if os.path.exists(p + '.err') else ''
 sys.__stdout__.write(json.dumps([state['cut'], state['other'], state['sizeOther'], sizeRelease, sizeDrop, commit,
-								 len(mine & keys), len(mine), sorted(keys & {'a', 'o'})]) + '\n')
+								 len(mine & keys), len(mine), sorted(keys & {'a', 'o', 'z'}), err[-300:]]) + '\n')
 sys.__stdout__.flush()
 os._exit(0)  # (a store whose writeLock is left held would wait for it at exit)
 """
@@ -21327,8 +21337,9 @@ os._exit(0)  # (a store whose writeLock is left held would wait for it at exit)
 
 @pytest.mark.skipif(os.name != 'posix', reason='fcntl locks')
 @pytest.mark.parametrize('how', ['in', 'after'])
-@pytest.mark.parametrize('suffix, mode, size', [('.gz', 'wb', 'big'), ('.gz', 'wb', 'mid'), ('', 'r+', 'big')],
-						 ids=['gz-wb-big', 'gz-wb-mid', 'tsv-r+'])
+@pytest.mark.parametrize('suffix, mode, size', [('.gz', 'wb', 'big'), ('.gz', 'wb', 'mid'), ('', 'r+', 'big'),
+										  ('.gz', 'a', 'big'), ('.bz2', 'wb', 'mid'), ('.xz', 'wb', 'mid')],
+						 ids=['gz-wb-big', 'gz-wb-mid', 'tsv-r+', 'gz-a', 'bz2-wb-mid', 'xz-wb-mid'])
 def test_another_processs_write_made_as_a_hold_is_let_go_of_is_never_written_over(tmp_path, suffix, mode, size, how):
 	# A program holds the store's file (a compressed rewrite, or a plain file in text mode 'r+'); another process waits for
 	# the lock, and writes its row (appendTabularFile) the moment the release lets go of it. Nothing of the hold's may be
@@ -21337,7 +21348,7 @@ def test_another_processs_write_made_as_a_hold_is_let_go_of_is_never_written_ove
 	# _tsvzRaw left the clean-up the codec's writer to close after the unlock: the store read back empty with a warning
 	# (found by the 5.18 re-review's round 2, with real processes). release_file_obj() makes no call there now, so the cut
 	# is not made; the wrapped _unlockFile makes the other process's write land before every later step, whatever the speed.
-	p = str(tmp_path / ('s.tsv' + suffix))
+	p = str(tmp_path / ('s' + _suffix_or_skip('.tsv' + suffix)))
 	script = tmp_path / 'other.py'
 	script.write_text(_ANOTHER_PROCESSS_WRITE_AS_A_HOLD_IS_LET_GO_OF)
 	# 120 s: the run takes about 0.3 s (2026-11-14); only a hang takes this long (the script's waits and alarm end it
@@ -21346,12 +21357,12 @@ def test_another_processs_write_made_as_a_hold_is_let_go_of_is_never_written_ove
 						  stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
 	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
 	assert done.returncode == 0 and lines, done.stdout + done.stderr
-	cut, other, sizeOther, sizeRelease, sizeDrop, commit, found, total, keys = json.loads(lines[0])
+	cut, other, sizeOther, sizeRelease, sizeDrop, commit, found, total, keys, err = json.loads(lines[0])
 	log = done.stdout + done.stderr
 	assert not cut, log
 	assert (other, commit) == ('returned', 'returned'), log
-	assert sizeOther == sizeRelease == sizeDrop, log
-	assert (found, keys) == (total, ['a', 'o']), log
+	assert sizeOther == sizeRelease == sizeDrop, log  # (the bytes, not only the size: no byte after the unlock)
+	assert (found, keys) == (total, ['a', 'o', 'z']), log
 
 
 def test_a_second_release_file_obj_of_a_file_let_go_of_leaves_another_threads_writelock(tmp_path):
@@ -21602,8 +21613,9 @@ def alarm(sig, frame):
 	raise Hung()
 signal.signal(signal.SIGALRM, alarm)
 handle = server = None
-# (the child that fork() makes inherits server and the finally below, and leaves by sys.exit(0): there, on Python 3.6, a kill
-# stopped the handler, which the parent's check after the wait catches)
+# (the child that fork() makes inherits server and the finally below, and leaves by sys.exit(0): there server.poll() is not
+# None (its wait finds no such child), which keeps it from killing the handler; the pid guard keeps the child's exit alarm,
+# which the finally's alarm(0) would cancel)
 main = os.getpid()
 # (30 s over the setup, which takes about 0.1 s and waits 20 s at most for the handler to start: a request has no limit of its
 # own, and the test's 60 s would end this script and leave the handler running)
@@ -21755,30 +21767,321 @@ def test_a_tsvzclient_made_before_a_fork_connects_anew_in_the_child(tmp_path, ex
 		assert sorted(out['file']) == sorted(['a', 'b', 'x', 'y'] + (['q'] if case == 'queued' else [])), log
 
 
+#: ARGV: TSVZ's directory, a .tsvz file. A thread-start failure as a memory limit makes it (RLIMIT_AS 1 GiB and a 2 GiB thread
+#: stack, so pthread_create fails), set before the import. Printed, as JSON: a TSVZedLite's set and get, the version, whether
+#: TSVZ's fork hook (_storesAfterFork, seen at its first step) ran in a child that os.fork() made, and whether a thread can
+#: start (it must not).
 _AN_IMPORT_WHERE_NO_THREAD_CAN_START = r"""
-import json, sys, threading
-def refuse(*args, **kwargs):
-	raise RuntimeError("can't start new thread")
-threading._start_new_thread = refuse
+import json, os, resource, sys, threading
+resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+threading.stack_size(1 << 31)
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 t = TSVZ.TSVZedLite(sys.argv[2], header='id\tv', verbose=False)
 t['a'] = ['a', 'A']
-print(json.dumps([t['a'], TSVZ.version]))
+r, w = os.pipe()
+real = TSVZ._locksAfterFork  # (the hook's first step, looked up as it runs: os.register_at_fork holds the hook itself)
+def mark():
+	os.write(w, b'h')
+	real()
+TSVZ._locksAfterFork = mark
+pid = os.fork()
+if pid == 0:
+	os._exit(0)
+os.waitpid(pid, 0)
+os.close(w)
+hooked = os.read(r, 1) == b'h'
+try:
+	threading.Thread(target=lambda: None).start()
+	started = True
+except RuntimeError:
+	started = False
+print(json.dumps([t['a'], TSVZ.version, hooked, started]))
 t.close()
 """
 
 
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='RLIMIT_AS limits a thread stack on Linux')
 def test_an_import_goes_on_where_no_thread_can_start(tmp_path):
 	# On Python 3.6, TSVZ starts one thread at import (so that 3.6 runs the fork hook in a program that has started none).
-	# Where no thread can start (a thread or memory limit), the import goes on without it, as before 5.18: a TSVZedLite, the
-	# one-shot calls and the command line need no thread. This means something only on 3.6, which uses that branch; on 3.7 and
-	# later it passes either way.
+	# Where no thread can start (here a memory limit: a real pthread_create failure), the import goes on without it, as
+	# before 5.18, and a TSVZedLite works; the fork hook still runs in a child, since 3.6 sets its threads up at the attempt.
+	# The first 5.18 build raised RuntimeError at the import there. On 3.7 and later the hook is os.register_at_fork's.
 	script = tmp_path / 'nothread.py'
 	script.write_text(_AN_IMPORT_WHERE_NO_THREAD_CAN_START)
 	# 60 s: the run takes about 0.1 s (3.6 to 3.14, in Docker); only a hang takes this long.
 	done = subprocess.run([sys.executable, str(script), HERE, str(tmp_path / 'n.tsvz')], stdout=subprocess.PIPE,
 						  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
 	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
-	assert done.returncode == 0 and [json.loads(line) for line in lines] == [[['a', 'A'], TSVZ.version]], \
+	assert done.returncode == 0 and [json.loads(line) for line in lines] == [[['a', 'A'], TSVZ.version, True, False]], \
 		done.stdout + done.stderr
+
+
+# --------------------------------------------------------------------------
+# 5.19: a Ctrl-C in get_file_obj()'s failure path or in release_file_obj() writes nothing after the unlock, and a cut
+# release still writes what was written through the file
+# --------------------------------------------------------------------------
+#: ARGV: TSVZ's directory, the file (.tsv.gz, .tsv.bz2 or .tsv.xz), MODE ('wb', 'ab' or 'a'), CUT, OTHER. A running store
+#: holding a; get_file_obj(MODE) with a KeyboardInterrupt raised once the take has locked the file and made the codec's
+#: writer, which the program catches. CUT writer: just after TSVZ._compressedWriter made it (patched; the end of that call is
+#: where a real signal lands from Python 3.11); wrapper: for 'a', at the line that marks the text wrapper made over it (a
+#: settrace line event). OTHER none, or append: another process's appendTabularFile of o, started at the cut, which waits for
+#: the lock. _unlockFile is wrapped: once the real unlock returned, it waits for the other process to end (so its row is in
+#: the file before the failure path's next step) and notes the file's size and a hash of its bytes. Printed, as JSON: whether
+#: the cut was made, how the call ended, whether writeLock stayed held (not free within 5 s) and _fileObjHeld after, the
+#: other process ('returned', 'failed N', 'hung' or 'not started'), the file's size before the take, [size, hash] at the
+#: unlock and after the writer was dropped and collected, the keys a fresh read finds, and the other process's stderr.
+_A_CTRL_C_AS_GET_FILE_OBJ_MAKES_A_CODEC_WRITER = r"""
+import contextlib, gc, hashlib, inspect, io, json, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p, mode, cut, other = sys.argv[2:6]
+with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60)  # (no tick writes)
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+def look():
+	with open(p, 'rb') as f:
+		data = f.read()
+	return [len(data), hashlib.sha256(data).hexdigest()[:16]]
+before = look()[0]
+code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], header="id\\tv", verbose=False)\n' % (
+	sys.argv[1], p)
+state = {'cut': False, 'other': 'not started', 'atUnlock': None, 'proc': None}
+def cutHere():
+	state['cut'] = True
+	if other == 'append':
+		state['proc'] = subprocess.Popen([sys.executable, '-W', 'ignore', '-c', code], stderr=open(p + '.err', 'w'))
+	raise KeyboardInterrupt
+realWriter, realUnlock = TSVZ._compressedWriter, TSVZ._unlockFile
+def writer(*args, **kwargs):
+	made = realWriter(*args, **kwargs)
+	if cut == 'writer' and not state['cut']:
+		cutHere()
+	return made
+source, start = inspect.getsourcelines(TSVZ.TSVZed.get_file_obj)
+marked = start + [line.strip() for line in source].index('file._tsvzRaw = raw')
+def local(frame, event, arg):
+	if event == 'line' and frame.f_lineno == marked and not state['cut']:
+		cutHere()  # (the line runs next: the text wrapper is made and named file, not marked yet)
+	return local
+def trace(frame, event, arg):
+	if event == 'call' and frame.f_code is TSVZ.TSVZed.get_file_obj.__code__:
+		return local
+	return None
+def unlock(f):
+	realUnlock(f)
+	if state['proc'] is not None:
+		try:
+			state['proc'].wait(20)  # (20 s: its append takes milliseconds once the lock is let go of; only a hang takes this long)
+			state['other'] = 'returned' if state['proc'].returncode == 0 else 'failed %s' % state['proc'].returncode
+		except subprocess.TimeoutExpired:
+			state['other'] = 'hung'
+	state['atUnlock'] = look()
+TSVZ._compressedWriter, TSVZ._unlockFile = writer, unlock
+how = 'returned'
+if cut == 'wrapper':
+	sys.settrace(trace)
+try:
+	t.get_file_obj(mode)
+except KeyboardInterrupt:
+	how = 'KeyboardInterrupt'
+finally:
+	sys.settrace(None)
+TSVZ._compressedWriter, TSVZ._unlockFile = realWriter, realUnlock
+held = t._fileObjHeld
+writeLock = not t.writeLock.acquire(timeout=5)  # (5 s: the writer thread holds it for milliseconds; a lock a cut left, for ever)
+if not writeLock:
+	t.writeLock.release()
+with contextlib.redirect_stderr(io.StringIO()):
+	gc.collect()  # (a writer the cut left to the traceback is collected: its close must not write either)
+end = look()
+with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+	keys = sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
+err = open(p + '.err').read() if os.path.exists(p + '.err') else ''
+sys.__stdout__.write(json.dumps([state['cut'], how, writeLock, held, state['other'], before, state['atUnlock'], end, keys,
+								 err[-300:]]) + '\n')
+sys.__stdout__.flush()
+os._exit(0)
+"""
+
+
+_WRITER_CUTS = [('.tsv.gz', 'wb', 'writer', 'none'), ('.tsv.gz', 'ab', 'writer', 'none'), ('.tsv.gz', 'a', 'writer', 'none'),
+				('.tsv.gz', 'a', 'wrapper', 'none'), ('.tsv.bz2', 'a', 'wrapper', 'none'), ('.tsv.xz', 'a', 'wrapper', 'none'),
+				('.tsv.gz', 'wb', 'writer', 'append')]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='fcntl locks')
+@pytest.mark.parametrize('suffix, mode, cut, other', _WRITER_CUTS, ids=['-'.join(case).lstrip('.') for case in _WRITER_CUTS])
+def test_a_ctrl_c_as_get_file_obj_makes_a_codec_writer_writes_nothing_after_the_unlock(tmp_path, suffix, mode, cut, other):
+	# A Ctrl-C caught while get_file_obj() makes a compressed file's codec writer (or the text wrapper over it): the failure
+	# path closes the locked file without a flush before it closes the writer, so nothing is written after the unlock. 5.18
+	# closed the writer and then the locked file with a flush: what the codec had put in its buffer (gzip's header, or an
+	# empty member) was written after the unlock, at the start of a 'wb' take's emptied file, where a one-shot append that
+	# was waiting for the lock had just written its row (the append then fails, or its row is lost).
+	p = str(tmp_path / ('s' + _suffix_or_skip(suffix)))
+	script = tmp_path / 'writer.py'
+	script.write_text(_A_CTRL_C_AS_GET_FILE_OBJ_MAKES_A_CODEC_WRITER)
+	# 60 s: the run takes about 0.3 s (2026-11-14); only a hang takes this long (the script's wait ends it sooner).
+	done = subprocess.run([sys.executable, str(script), HERE, p, mode, cut, other], stdout=subprocess.PIPE,
+						  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
+	assert done.returncode == 0 and lines, done.stdout + done.stderr
+	made, how, writeLock, held, otherEnded, before, atUnlock, end, keys, err = json.loads(lines[0])
+	log = done.stdout + done.stderr
+	assert made and how == 'KeyboardInterrupt', log
+	assert (writeLock, held) == (False, False), log
+	assert atUnlock == end, log  # (no byte after the unlock)
+	if other == 'append':
+		assert otherEnded == 'returned' and keys == ['o'], log
+	elif mode == 'wb':
+		assert end[0] == 0 and keys == [], log  # (the take emptied the file; nothing of the writer's is in it)
+	else:
+		assert end[0] == before and keys == ['a'], log
+
+
+#: ARGV: TSVZ's directory, the file (.tsv or .tsv.gz), MODE ('ab', 'wb', 'a' or 'r+'), CUT. A running store holding a; the
+#: program holds the file (get_file_obj(MODE)), writes 30 rows (for 'wb' after the header and a; for 'r+' at the end), and
+#: lets go of it (release_file_obj) with a KeyboardInterrupt raised once (a settrace event), which it catches. CUT try: at
+#: the first line inside release_file_obj()'s try (where a signal lands on Python 3.6 to 3.10, between two steps before the
+#: write); closeentry: at the entry of the codec writer's close it calls (nothing of the close done); markclose: at the entry
+#: of the step that marks a gzip writer closed, its writes done (Python 3.12 and later); closein: at the line of that close
+#: that flushes its compressor (the close cut part way). _unlockFile is wrapped to note the file's size and a hash of its
+#: bytes. Printed, as JSON: whether the cut was made, how the release ended, [size, hash] at the unlock and after the held
+#: file was dropped and collected, how many of the 30 rows a fresh read finds, whether it warned, whether writeLock stayed
+#: held (not free within 5 s) and _fileObjHeld after, and the keys of a and z (the store's next commit) read back.
+_A_CTRL_C_BEFORE_RELEASE_FILE_OBJS_WRITE_ENDED = r"""
+import contextlib, gc, hashlib, inspect, io, json, linecache, os, sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p, mode, cut = sys.argv[2:5]
+with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60)  # (no tick writes)
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+def look():
+	with open(p, 'rb') as f:
+		data = f.read()
+	return [len(data), hashlib.sha256(data).hexdigest()[:16]]
+f = t.get_file_obj(mode)
+rows = ''.join('n%d\t1\n' % i for i in range(30))
+if mode == 'wb':
+	f.write(b'id\tv\na\t1\n' + rows.encode())
+elif mode == 'r+':
+	f.seek(0, 2)
+	f.write(rows)
+else:
+	f.write(rows.encode() if 'b' in mode else rows)
+state = {'cut': False, 'atUnlock': None}
+realUnlock = TSVZ._unlockFile
+def unlock(fobj):
+	state['atUnlock'] = look()
+	realUnlock(fobj)
+TSVZ._unlockFile = unlock
+release = TSVZ.TSVZed.release_file_obj.__code__
+source, start = inspect.getsourcelines(TSVZ.TSVZed.release_file_obj)
+stripped = [line.strip() for line in source]
+firstStep = start + stripped.index('try:', stripped.index('raw = file')) + 1
+def cutHere():
+	state['cut'] = True
+	raise KeyboardInterrupt
+def local(frame, event, arg):
+	if state['cut']:
+		return None
+	if event == 'line':
+		if cut == 'try' and frame.f_code is release and frame.f_lineno == firstStep:
+			cutHere()
+		if cut == 'closein' and frame.f_code.co_name == 'close' and 'compress' in linecache.getline(
+				frame.f_code.co_filename, frame.f_lineno) and '.flush()' in linecache.getline(frame.f_code.co_filename, frame.f_lineno):
+			cutHere()
+	return local
+def trace(frame, event, arg):
+	if event != 'call' or state['cut']:
+		return None
+	if frame.f_code is release:
+		return local
+	caller = frame.f_back.f_code if frame.f_back is not None else None
+	if frame.f_code.co_name == 'close' and caller is release:
+		if cut == 'closeentry':
+			cutHere()
+		return local if cut == 'closein' else None
+	if cut == 'markclose' and frame.f_code.co_name == '_close' and caller is not None and caller.co_name == 'close':
+		cutHere()
+	return None
+how = 'returned'
+sys.settrace(trace)
+try:
+	t.release_file_obj(f)
+except KeyboardInterrupt:
+	how = 'KeyboardInterrupt'
+finally:
+	sys.settrace(None)
+TSVZ._unlockFile = realUnlock
+held = t._fileObjHeld
+writeLock = not t.writeLock.acquire(timeout=5)  # (5 s: the writer thread holds it for milliseconds; a lock a cut left, for ever)
+if not writeLock:
+	t.writeLock.release()
+del f
+with contextlib.redirect_stderr(io.StringIO()):
+	gc.collect()
+end = look()
+said = io.StringIO()
+with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+	found = set(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
+with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+	if not writeLock:  # (else the commit would wait for ever)
+		t['z'] = ['z', '1']
+		t.commitAppendToFile()
+	keys = set(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
+sys.__stdout__.write(json.dumps([state['cut'], how, state['atUnlock'], end, sum('n%d' % i in found for i in range(30)),
+								 'warning' in said.getvalue(), writeLock, held, sorted(keys & {'a', 'z'})]) + '\n')
+sys.__stdout__.flush()
+os._exit(0)
+"""
+
+
+_RELEASE_CUTS = [('.tsv', 'ab', 'try'), ('.tsv', 'wb', 'try'), ('.tsv', 'a', 'try'), ('.tsv', 'r+', 'try'),
+				 ('.tsv.gz', 'ab', 'closeentry'), ('.tsv.gz', 'wb', 'closeentry'), ('.tsv.gz', 'a', 'closeentry'),
+				 ('.tsv.gz', 'ab', 'markclose'), ('.tsv.gz', 'wb', 'markclose'),
+				 ('.tsv.gz', 'ab', 'closein'), ('.tsv.gz', 'wb', 'closein')]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='fcntl locks')
+@pytest.mark.parametrize('suffix, mode, cut', _RELEASE_CUTS, ids=['-'.join(case).lstrip('.') for case in _RELEASE_CUTS])
+def test_a_ctrl_c_before_release_file_objs_write_ended_writes_the_rows_under_the_lock(tmp_path, suffix, mode, cut):
+	# A Ctrl-C caught inside release_file_obj() before its write ended: the clean-up's first step writes what was written
+	# through the file, under the lock, and nothing is written after the unlock. 5.18 closed the locked file unflushed: a
+	# binary hold lost its rows ('wb' left the file empty), and a plain file in text mode still wrote them through its close,
+	# after the unlock ('r+' then over a row another process appended meanwhile). A compressed hold keeps its rows where the
+	# codec writer's close had not begun, or had ended all but its last step (gzip on Python 3.12 and later); one cut part way
+	# cannot run again, and its member, cut short, is dropped with the buffer (closein: nothing after the unlock either).
+	if cut == 'markclose' and sys.version_info < (3, 12):
+		pytest.skip('gzip marks itself closed in a step of its own from Python 3.12')
+	p = str(tmp_path / ('s' + suffix))
+	script = tmp_path / 'release.py'
+	script.write_text(_A_CTRL_C_BEFORE_RELEASE_FILE_OBJS_WRITE_ENDED)
+	# 60 s: the run takes about 0.3 s (2026-11-14); only a hang takes this long.
+	done = subprocess.run([sys.executable, str(script), HERE, p, mode, cut], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+						  universal_newlines=True, timeout=60)
+	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
+	assert done.returncode == 0 and lines, done.stdout + done.stderr
+	made, how, atUnlock, end, found, warned, writeLock, held, keys = json.loads(lines[0])
+	log = done.stdout + done.stderr
+	assert made and how == 'KeyboardInterrupt', log
+	assert (writeLock, held) == (False, False), log
+	assert atUnlock == end, log  # (no byte after the unlock)
+	if cut == 'closein':
+		assert (found, warned) == (0, False), log
+		assert keys == (['z'] if mode == 'wb' else ['a', 'z']), log
+	else:
+		assert (found, warned, keys) == (30, False, ['a', 'z']), log
+
+
+def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
+	# From Python 3.11 a signal lands only at a function's entry, a call or a backward jump: release_file_obj() has no
+	# backward jump before its first call, so no Ctrl-C lands between its entry and its first step.
+	if sys.version_info < (3, 11):
+		pytest.skip('Python 3.6 to 3.10 take a signal between other steps too')
+	ops = [instruction.opname for instruction in dis.get_instructions(TSVZ.TSVZed.release_file_obj)]
+	first = next(i for i, op in enumerate(ops) if op.startswith('CALL'))
+	assert not [op for op in ops[:first] if op.startswith('JUMP_BACKWARD') and op != 'JUMP_BACKWARD_NO_INTERRUPT'], ops[:first + 1]
