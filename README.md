@@ -409,8 +409,8 @@ that `fork()` made connects anew there (below).
   handler's change inside `popitem()` or `move_to_end()`, a new key's place, the lone key after a handler's `clear()`, a
   `#` key, the 5.15 final review's test gaps, the loops' back jumps, and a Ctrl-C during the writer thread's own reload.
   Then a store opened by a relative path, which follows the path after `os.chdir()`; a Ctrl-C inside
-  `release_file_obj()` before its flush, which loses what was written through the file; a Ctrl-C while `get_file_obj()`
-  makes a compressed file's codec writer, which writes after the unlock; and the compaction.
+  `release_file_obj()` as it closes a compressed hold's codec writer, which loses what was written through it; and the
+  compaction.
 
 ## Upgrading to 5.17 from 5.16
 
@@ -494,7 +494,7 @@ handler makes inside a store's own write returns where the store has no writer t
   in 5.16; [known](docs/limitations.md#a-second-ctrl-c-inside-a-sets-clean-up-or-a-ctrl-c-in-a-write-made-after-close-or-in-a-forked-child-can-leave-a-lock-held)), and Python 3.6 to 3.9 (measured on 3.6 and 3.9), where a signal at the end of a `try` or `with`
   block still leaves the file locked, or `writeLock` held ([known](docs/limitations.md#on-python-36-to-39-a-signal-handler-that-ends-the-process-inside-a-stores-own-write-can-still-hang-in-a-few-of-8000-signals)). A `TSVZedLite`'s write of a
   `.tsvz` file is not covered: a Ctrl-C it catches can leave the file append-locked until the Lite closes, as in 5.16
-  ([fixed in 5.18](#upgrading-to-518-from-517)).
+  ([fixed in 5.18](#upgrading-to-518-from-517) where the path still names the file).
 - The planned "write lock that knows its holder", which was to tell a call made inside the store's own write from a new
   one, became a look at the call stack for the store's own job (above): a reentrant write lock still hung at 619 of
   1,060 steps of 5.16's commit's sweep, since the nested commit opens the file again and waits for the file lock its own
@@ -529,7 +529,8 @@ handler makes inside a store's own write returns where the store has no writer t
   to the store after a put-off call, and the process it forks inside a closed store's write (the handler bullet above),
   a handler's `move_to_end()` or set inside the last commit of a close or an exit, and the remake that a forked child
   keeps from its parent's failed rewrite; a `TSVZedLite` on a `.tsvz` file whose caught Ctrl-C leaves its file
-  append-locked until it closes (5.16 the same; [fixed in 5.18](#upgrading-to-518-from-517)); a program that holds the file with
+  append-locked until it closes (5.16 the same; [fixed in 5.18](#upgrading-to-518-from-517) where the path still names the
+  file); a program that holds the file with
   `get_file_obj()`, lets go of it in a `finally` and catches a Ctrl-C there, which can leave `writeLock` held, so that
   the store's next commit waits for ever (5.16 the same; from 5.18 only a Ctrl-C just as `get_file_obj()` takes the lock,
   [planned for 5.19](docs/limitations.md#a-ctrl-c-caught-just-as-get_file_obj-takes-writelock-leaves-it-held-and-the-stores-next-commit-then-waits-for-ever),

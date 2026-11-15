@@ -814,57 +814,37 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   runs (Recommended)" on the 5.18 review's question: on Python 3.6 to 3.10, 8 to 25 of 960 against 6 to 13 on 3.11 and
   3.14, the same for the build approved on 2026-11-13 and for 5.18 as released.
 
-### A Ctrl-C caught inside release_file_obj() before its flush loses what was written through the file
+### A Ctrl-C caught while release_file_obj() closes a compressed hold's codec writer loses what was written through it
 - Kind: deferred
-- What the operator sees: a program holds the store's file with `get_file_obj()`, writes, and a Ctrl-C lands in
-  `release_file_obj()` before its flush is done. The clean-up lets go of the lock and closes the locked file
-  without writing what its buffer holds:
-  - a `'wb'` hold leaves the file empty (the take emptied it), or, past its buffer, without the last buffer's
-    worth;
-  - an `'ab'` hold loses its rows (past its buffer, the last buffer's worth);
-  - a compressed hold cut inside its codec writer's close leaves a member cut short, which every later read skips
-    with a warning; one that still fitted its buffers leaves nothing, and no warning.
-
-  5.17 did the same. From Python 3.11 a signal lands there only inside a compressed hold's codec writer's close: a
-  plain file's hold has no step before its flush ends. On Python 3.6 to 3.10 a signal also lands between two steps
-  before the flush. There a plain file held in text mode still writes its rows after the unlock (its close
-  flushes), and in `'r+'` mode they can land on a row another process appended meanwhile, as in 5.17.
-
-  Real Ctrl-Cs, not caught, into a `get_file_obj('wb')` rewrite loop of a plain `.tsv`, 960 a run: the store was
-  left empty after 103 to 158 in 5.17 and 105 to 144 in 5.18, nearly all just after the take's truncate (`'wb'`
-  empties the file once it is locked, as `open()` does). Of those, in `release_file_obj()`: none on Python 3.11 and
-  3.14 in either, and 0 to 4 on 3.6 to 3.10 in either.
-- Why: the clean-up closes the file that holds the lock unflushed, so that nothing is written through it after
-  the unlock. A flush in the clean-up, for a release a Ctrl-C cut before its own flush, was not in 5.18's plan; the
-  release itself flushes first, as 5.17's did. Found by the 5.18 re-review's second opinion; the same as 5.17.
-- Plan (5.19): for a release a Ctrl-C cut before its own flush, flush under the lock as the clean-up's first step (the
-  codec's writer first, for a compressed hold), inside an existing `finally` link rather than a new one (a new link added hangs on 3.6 and 3.9 in 5.18's
-  round 1), so that a cut release still writes what was written through the file. A codec writer's close that a
-  Ctrl-C cut cannot be run again, so that member stays cut short. Close a text file through the buffered file
-  under it, so that its close writes nothing after the unlock, and keep the error a failed flush raises there
-  today. Measure it with gfoki and this rewrite loop. A program that retries after the `KeyboardInterrupt` may
-  then append the rows twice; a key's later line wins.
+- What the operator sees: a program holds a compressed store's file with `get_file_obj()` (a codec's writer over the
+  locked file), writes, and catches a Ctrl-C that lands inside the codec writer's close in `release_file_obj()`, part
+  way through. The clean-up lets go of the locks and drops what the close had put in the locked file's buffer, so the
+  hold's rows are not written: a member that still fitted its buffers leaves nothing, and no warning; a larger one, or a
+  text hold (whose wrapper flushes the codec first), leaves a member cut short, which every later read skips with a
+  warning. Nothing is written after the unlock. Real Ctrl-Cs, caught, into a tight loop of small `.tsv.gz` `'ab'`
+  holds, 960 a run: 133, 75, 45 and 69 landed there on Python 3.14, 3.11, 3.9 and 3.6 (5.18 in the same hour: 134, 69,
+  58 and 54).
+  From 5.19 a Ctrl-C anywhere else in `release_file_obj()` after its entry still writes the rows under the lock: a
+  plain file's hold, a compressed one cut before its codec writer's close began, or after its writes ended (gzip's
+  last step, marking itself closed, on Python 3.12 and later). In 5.18 a cut binary hold lost its rows, and a plain
+  file held in text mode wrote them after the unlock (in `'r+'` mode over a row another process had appended). The
+  same loop on a plain `.tsv`, 960 a run: 5.18 lost the row at 1 and 1 on Python 3.9 and 3.6, 5.19 at none; an
+  uncaught Ctrl-C into a `get_file_obj('wb')` rewrite loop left the store empty in `release_file_obj()` at 3 and 5
+  (3.9, 3.6) in 5.18 and at none in 5.19, on Python 3.6 to 3.14 (the rest of the 112 to 129 emptied stores, in both,
+  are just after the take's truncate).
+- Why: a codec writer's close (`GzipFile`, `BZ2File`, `LZMAFile`, `ZstdFile`) that a Ctrl-C cut cannot be run again:
+  it marks itself closed whatever its writes did (gzip clears its file before its writes up to Python 3.11, and in a
+  `finally` from 3.12). Writing what it left would put a member cut short in the file, which reads skip and, as a
+  file's first member, stop at, and a later one-shot append can be acknowledged behind it and never read.
+- Plan (5.19): one of two, measured with this loop and with another process appending:
+  - a codec close of TSVZ's own that can be run again: the compressor's last output and the trailer made as bytes
+    and kept on the writer before one write to the locked file, so the clean-up writes what is still kept (it changes
+    the object `get_file_obj()` hands out for a compressed file, a codec module's writer today);
+  - SIGINT blocked around the close on the main thread (`signal.pthread_sigmask`, POSIX), so a Ctrl-C is taken once
+    the close has ended (another signal with a handler can still cut it, and Windows has no mask).
 - Revisit when: 5.19.
-- Noted: 2026-11-14, found by the 5.18 re-review's second opinion; a deferral, not asked.
-
-### A Ctrl-C caught while get_file_obj() makes a compressed file's codec writer writes after the unlock
-- Kind: deferred
-- What the operator sees: a program takes `get_file_obj('wb')` of a compressed store and catches a Ctrl-C that lands
-  while the codec's writer is made, after the take locked and emptied the file. The failure path lets go of the lock
-  and then closes the file, which writes what the codec had put in its buffer (part of a member's header) at the
-  start of the file. A one-shot append that was waiting for the lock then fails with an error that the first member
-  is cut short, its row not written. The holder's next commit warns once and makes the file again. Another process's
-  row written before that close would be written over: in 110 runs with a real waiting append, it never was. In
-  `'ab'` and `'a'` the late bytes are an empty member at the end, which reads as nothing. Real Ctrl-Cs caught in a
-  tight loop of small compressed `'wb'` holds: 39 to 66 of 960 wrote late (Python 3.14 and 3.6). 5.17 does the same.
-- Why: the failure path unlocks first and then closes the file with a flush. Found by the 5.18 re-review's second
-  opinion; the same as 5.17.
-- Plan (5.19): close the codec's writer or text wrapper it made, then close the locked file without a flush
-  (`_closeUnflushed`), so that nothing is written after the unlock. Add a test that cuts just after the writer is
-  made and finds the file empty. A candidate was measured: no byte after the unlock, and a waiting append kept its
-  row in 100 of 100.
-- Revisit when: 5.19.
-- Noted: 2026-11-14, found by the 5.18 re-review's second opinion; a deferral, not asked.
+- Noted: 2026-11-14, found by the 5.18 re-review's second opinion; a deferral, not asked. Narrowed the same day to the
+  cut codec close, the rest fixed in 5.19's first commit (the main session's ruling).
 
 ### A store opened by a relative path follows the path after os.chdir()
 - Kind: deferred

@@ -608,3 +608,23 @@ entries go last, in the same commit as the change:
 - Lesson: a second handle on a file an object already holds open is checked against that file (device and inode) before
   it is used, and the object's own handle takes over where the check fails. A path can come to name another file, and
   writes through one and reads through the other then disagree.
+
+## 2026-11-14 TSVZ 5.18: a clean-up finds the file that holds the lock by an attribute read, not by a call or a record on the store
+- Changed: `get_file_obj()` marks the file it locked (`_tsvzRaw = None` on it; a codec's writer or a text wrapper over it
+  carries that file as its `_tsvzRaw`), and `release_file_obj()` reads the attribute before its clean-up, with no call.
+  5.18's first rounds looked it up with `getattr()` inside the clean-up's `try`, the handed-out file standing in when
+  the look was cut.
+- Why we had to change: `getattr()` is a call, and from Python 3.11 a signal lands at a call. A Ctrl-C there left the
+  clean-up the codec's writer as "the locked file": it unlocked, then closed the writer, which wrote its member after
+  the unlock, at the hold's own offset, over the row a waiting one-shot append had just written and been told was saved
+  (the 5.18 re-review's second round, with real processes). 5.17 made the same call before its `try`, and kept the lock
+  there for ever.
+- Original design was wrong because: the clean-up asked which object holds the lock with a step that can itself be cut,
+  and then had to survive its own cut: a fallback, a second close, a set close order, each fix finding a new fault in
+  the next round. The design check's other candidate, a record of the locked file on the store, ended the overwrite
+  but made something else worse than 5.17: the store outlives the program's own variable, so a program ended by an
+  uncaught Ctrl-C while it held the file no longer had the open file's buffer written as the interpreter ended (a
+  `'wb'` hold left the store empty after 21 to 23 of 960 real Ctrl-Cs, where 5.17 lost none on Python 3.11 and 3.14).
+- Lesson: a clean-up learns what it must release from something it can read with no call (an attribute set when the
+  resource was taken), so no signal can cut the question; and a record of an open file on a longer-lived object keeps
+  the interpreter from writing that file at exit, so the rows a dying program held are lost.
