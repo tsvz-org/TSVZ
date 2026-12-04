@@ -10338,7 +10338,7 @@ def test_tsvzed_legacy_ctrl_c_during_the_exit_hooks_rewrite_leaves_the_store_clo
 #: block, then freed as the interpreter ends (HOW with: issue #4's case); left open, so the exit hook closes it, then freed
 #: (exit); or closed twice, then deleted (twice).
 _CLOSED_AGAIN = r"""
-import sys
+import sys, time
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 p, log, how = sys.argv[2:5]
@@ -10348,7 +10348,7 @@ class Tee(object):
 		print('[%s] %s' % (level.upper(), message), flush=True)
 		with open(log, 'a') as f:
 			f.write('[%s] %s\n' % (level.upper(), message))
-kwargs = dict(teeLogger=Tee(), createIfNotExist=True, verbose=True, append_check_delay=60)  # (no tick: k is queued at exit)
+kwargs = dict(teeLogger=Tee(), createIfNotExist=True, verbose=True, append_check_delay=60)  # (no second tick)
 if p.endswith('.tsv'):  # (the issue's arguments; a .tsvz store warns that it ignores the rewrite ones)
 	kwargs.update(rewrite_on_load=False, rewrite_on_exit=True, rewrite_interval=0, strict=False)
 if how == 'with':
@@ -10356,6 +10356,11 @@ if how == 'with':
 		store['k'] = ['v']
 else:
 	store = TSVZ.TSVZed(p, **kwargs)
+	# k is set once the writer thread's first tick, under way after the load, is over: so k is queued at exit. A commit
+	# in that tick could write it; a .tsvz store, with nothing to write, was then let go of at exit and said no line
+	# (68 to 121 of 1,500 runs with 32 at once).
+	while not store._wake._waiters:
+		time.sleep(0.001)
 	store['k'] = ['v']
 	if how == 'twice':
 		store.close()
