@@ -69,6 +69,7 @@ The user's rulings on how the cas repos are worked, one line each; a line change
 - CentOS 7 (2026-11-04): "for centos 7, which is already EOL, we only target all the last packages released for it. this also includes EPEL which is also in archive right now."
 - EL8 (2026-11-05): "yes rocky 8 it is. let's also only test on them when you think test on real kernel is needed."
 - macOS (2026-11-11): tests run on the user's own always-on Mac, as a standard user made for them, never with sudo.
+- Issue comments (2026-12-03, the user's pick in chief's dialog, "Yes, on these repos (Recommended)", whose text read "cas comments on and closes issues on your own cas repos: findings and fix versions only, no private detail. If auto mode refuses a comment, it still comes to you."): the main session comments on and closes issues here itself; a refused comment is not retried.
 
 ## Questions waiting for the user
 - **The `#` key (5.19):** should a whole read of a store (the follow after another process's change, as `reload()` does) keep the `#` keys that memory holds, or drop them? Not yet asked; ask it when 5.19's sections' group starts.
