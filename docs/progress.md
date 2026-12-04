@@ -10,6 +10,9 @@ State as of 2026-11-14, main = 7eb2345 (5.18, tag v5.18, released). Every state 
 
 ## Open work
 
+### Issue #4 (filed 2026-12-03 from a downstream check of the cas-toolbox 2026.49.3 upgrade)
+- **#4: a store closed again at interpreter exit (`__del__` after a `with` block) logs a second "Append thread for ... stopped"; with Tee_Logger 6.51 that record prints a "Logging error" traceback.** State: being verified (2026-12-03, by tee-logger's fix round, which reads TSVZ's side and changes nothing here); the traceback is fixed on tee-logger's side (its issue #2, 6.52); the second line on stdout is TSVZ's and waits on the 5.19 pause (the user's ask, 2026-11-14), so it comes to the user as a question once verified. From: the user, 2026-12-03 (relayed by chief): "I have downstream user ( the other machine ) integrate / check for using new cas scripts. it have found several issues. I have it post these to github. can you ask cas to check them as well?"
+
 ### TSVZ 5.19 (no written plan; README "Upgrading to 5.18" has the "Planned for 5.19" list, and docs/limitations.md has 15 deferred entries with "Revisit when: 5.19", each with a "Plan (5.19)" bullet)
 - **Paused 2026-11-14 at the user's ask, first commit built:** branch feat/519 (worktree tsvz-519) at bc46ba1: 6f31838 (code and tests) and bc46ba1 (docs) build the first five rows below. Full suite on 3.14: 3401 passed, 55 skipped; 16 new tests fail on 5.18; the real-Ctrl-C loops are in the builder's notes. Left: the full suites on 3.11 (as nobody) and 3.6 (as root), three more XFS-disk pairs of the `get_file_obj()` loop at a quieter load; then the review. The design check is measured and paused before its last runs (next row).
 First commit, small and code-level, before the design check:
