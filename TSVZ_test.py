@@ -10375,7 +10375,7 @@ print('done', flush=True)
 def test_a_store_closed_again_says_it_stopped_once(tmp_path, ext, how):
 	# Issue #4: a store closed again (by __del__ after a with block or after the exit hook's close, or by a second close())
 	# said "Append thread for ... stopped" each time, the last one as the interpreter ended (with Tee_Logger 6.51, a
-	# "Logging error" traceback). A closed store's close() now does nothing.
+	# "Logging error" traceback). A closed store's close() now does nothing, unless the exit let go of it.
 	p, log, script = str(tmp_path / ('s.' + ext)), str(tmp_path / 'log.txt'), tmp_path / 'closed_again.py'
 	script.write_text(_CLOSED_AGAIN)
 	# 60 s: the run takes a fraction of a second; only a wait for ever takes this long, on a machine the suite keeps busy.

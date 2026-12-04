@@ -8448,8 +8448,10 @@ memoryOnly:{self.memoryOnly}
 		return self
 	
 	def stopAppendThread(self):
+		# Stopped already (a second close(), __del__ after a with block): it writes nothing (a row set since waits for a
+		# commit) and says nothing again (5.19).
 		if self._closed and not self._letGo:
-			return  # stopped already (a second close(), __del__ after a with block): nothing to write, nothing said again (5.19)
+			return
 		try:
 			# Once the exit let go of the store, a close() (another exit handler's) still writes what is queued, here.
 			if not self.shutdownEvent.is_set() or self._letGo:

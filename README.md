@@ -7,7 +7,7 @@ key-value store in a delimiter-separated text file**. The first column of each
 row is the key; the file behaves like an ordered dictionary that is persisted to
 disk as you change it.
 
-**Version 5.18**, Python **3.6+**, one self-contained module (`TSVZ.py`): drop it
+**Version 5.19**, Python **3.6+**, one self-contained module (`TSVZ.py`): drop it
 next to your code and `import TSVZ`, or install it.
 
 ```bash
@@ -262,8 +262,9 @@ writes in the thread that asks, one call at a time, so a Ctrl-C in its `rewrite(
 `mapToFile()` or `hardMapToFile()` can leave a `.tsv`-family file damaged and a
 compressed one unreadable, until the next rewrite makes it again from memory
 ([known](docs/limitations.md#a-write-after-close-or-in-a-forked-child-can-be-cut-by-a-ctrl-c)).
-After `close()`, a row set is written by `commitAppendToFile()` (or a rewrite of a
-`.tsv`-family file), not by a second `close()` or the program's exit
+After `close()`, a row set is written by `commitAppendToFile()` (for a `.tsv`-family
+file also by `mapToFile()`, `hardMapToFile()` or `rewrite(force=True)`), not by a second
+`close()` or the program's exit
 ([planned for 5.20](docs/limitations.md#a-row-set-after-close-is-written-only-by-a-commit)).
 A call that a signal handler makes to that store inside such a write is made as soon as
 the write ends, unless a Ctrl-C ended it (which

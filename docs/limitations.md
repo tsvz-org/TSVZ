@@ -377,13 +377,14 @@ line below is that entry's history.
 ### A row set after close() is written only by a commit
 - Kind: deferred (5.20)
 - What the operator sees: a `TSVZed` row set after `close()` waits in the store's queue, and only
-  `commitAppendToFile()` (or, for a `.tsv`-family file, a rewrite such as `mapToFile()`) writes it: a second `close()`
-  and the program's exit leave it, so the row is lost when the program ends without one (`.tsv` and `.tsvz`, 5.18 and
-  5.19 alike; a forked child's own `close()` commits its queue).
+  `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()` or `rewrite(force=True)`; a
+  plain `rewrite()` writes nothing) writes it: a second `close()` and the program's exit leave it, so the row is lost
+  when the program ends without one (`.tsv` and `.tsvz`, 5.18 and 5.19 alike; a forked child's own `close()` commits
+  its queue when the store was open at the fork, not when it was closed before).
 - Why: 5.19 is the fix of issue #4 alone (the user's answer of 2026-12-04, "The close fix ships alone as 5.19"), and
   stores with no writer thread are the paused 5.20 design check's part.
-- Plan: a `close()` of a stopped store commits its queue, as a forked child's does, or the design check's route for
-  stores with no writer thread.
+- Plan (5.20): a `close()` of a stopped store commits its queue, as a forked child's does, or the design check's route
+  for stores with no writer thread.
 - Revisit when: 5.20.
 - Noted: 2026-12-04, from the 5.19 build; a deferral, not asked.
 
@@ -732,7 +733,7 @@ line below is that entry's history.
     - **A process a handler forks inside a forked child's plain commit, which returns from the handler, reports a failed
       write.** It goes on with its copy of the commit, after the fork hook has emptied its queue, so its
       `popleft()` raises and it prints "Failed to write at commitAppendToFile ... pop from an empty deque". Every row is
-      fine. 5.16 the same (the re-review's `forkreturn.py` with a handler that only forks). Plan: cover it as 5.17 covers a
+      fine. 5.16 the same (the re-review's `forkreturn.py` with a handler that only forks). Plan (5.20): cover it as 5.17 covers a
       `clear()`'s write, an interval rewrite and a one-column delete's commit, with a fork-inside-a-write test of a plain
       commit.
     - **A handler's `move_to_end()`, or a set, inside the last commit of a close or an exit is never written.** A forked
@@ -740,7 +741,7 @@ line below is that entry's history.
       and calls `move_to_end('b')`. The move is put off and made after the commit, and its 2 lines stay queued: memory
       says `[a, c, b]`, the file `[a, b, c]`. The exit path is the same. A handler's plain set there leaves its line
       queued and not written. 5.16: the set the same, the move waited for ever (the re-review's `g2.py`, Python 3.14; a
-      second `close()` of a closed store commits nothing in 5.16 as well, so it does not count). Plan: close and exit of a
+      second `close()` of a closed store commits nothing in 5.16 as well, so it does not count). Plan (5.20): close and exit of a
       store with no writer thread commit once more when a handler queued lines during their last commit. It needs its
       own design: a handler can land in that commit too, and the cases where a close or an exit writes nothing (the
       held-file limitation above) must stay as they are.
