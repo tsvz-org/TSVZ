@@ -374,6 +374,19 @@ line below is that entry's history.
   allowance going as its fix lands.
 - Noted: 2026-11-11, from the 5.15 final review's test gaps; a deferral, not asked. The fork bullet was done in 5.17.
 
+### A row set after close() is written only by a commit
+- Kind: deferred (5.20)
+- What the operator sees: a `TSVZed` row set after `close()` waits in the store's queue, and only
+  `commitAppendToFile()` (or, for a `.tsv`-family file, a rewrite such as `mapToFile()`) writes it: a second `close()`
+  and the program's exit leave it, so the row is lost when the program ends without one (`.tsv` and `.tsvz`, 5.18 and
+  5.19 alike; a forked child's own `close()` commits its queue).
+- Why: 5.19 is the fix of issue #4 alone (the user's answer of 2026-12-04, "The close fix ships alone as 5.19"), and
+  stores with no writer thread are the paused 5.20 design check's part.
+- Plan: a `close()` of a stopped store commits its queue, as a forked child's does, or the design check's route for
+  stores with no writer thread.
+- Revisit when: 5.20.
+- Noted: 2026-12-04, from the 5.19 build; a deferral, not asked.
+
 ### A write after close(), or in a forked child, can be cut by a Ctrl-C
 - Kind: known limitation
 - What the operator sees: a `TSVZed` has no writer thread once it is closed, nor in a child that `fork()` made, so
