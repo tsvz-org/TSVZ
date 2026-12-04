@@ -44,7 +44,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.18'
+version = '5.19'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-11-14'
@@ -7325,6 +7325,7 @@ memoryOnly:{self.memoryOnly}
 	_refusalReported = False
 	_refusals = 0  # refusals in a row, since the last _accepted(): each doubles the wait before the next try
 	_closing = False  # stopAppendThread() makes its last rewrite: none is tried after it
+	_closed = False  # stopAppendThread() stopped the store: a later one does nothing (once _letGo: writes the queue, says nothing)
 	_writing = 0  # write jobs and writes under way on the writer thread (_startWrite): the exit lets go of none of them
 	_letGo = False  # the exit let go of the store (_atExit), or abandoned it: its writer thread starts no write
 	_exiting = False  # _stopLiveStores stops it at exit: a Ctrl-C there finishes the store, which does not run on
@@ -8447,6 +8448,8 @@ memoryOnly:{self.memoryOnly}
 		return self
 	
 	def stopAppendThread(self):
+		if self._closed and not self._letGo:
+			return  # stopped already (a second close(), __del__ after a with block): nothing to write, nothing said again (5.19)
 		try:
 			# Once the exit let go of the store, a close() (another exit handler's) still writes what is queued, here.
 			if not self.shutdownEvent.is_set() or self._letGo:
@@ -8471,8 +8474,10 @@ memoryOnly:{self.memoryOnly}
 						self._closing = self._exiting  # a Ctrl-C stopped the wait: the store runs on, but not at exit
 						raise
 			self._finish()
-			if self.verbose:
-				self.__teePrintOrNot(f"Append thread for {self._fileName} stopped")
+			if not self._closed:
+				self._closed = True
+				if self.verbose:
+					self.__teePrintOrNot(f"Append thread for {self._fileName} stopped")
 		except Exception as e:
 			self.__teePrintOrNot(f"Failed to stop append thread for {self._fileName}: {e}",'error')
 			import traceback
