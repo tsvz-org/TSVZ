@@ -369,7 +369,7 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.19 from 5.18
 
-The file formats and the API are unchanged, and an upgrade needs nothing.
+The file formats are unchanged, and an upgrade needs nothing.
 
 - **A `TSVZed` closed again does nothing** ([issue #4](https://github.com/tsvz-org/TSVZ/issues/4)): a second
   `close()` writes nothing and logs nothing, so a store closed by its `with` block or by the exit is silent when it is
@@ -379,7 +379,7 @@ The file formats and the API are unchanged, and an upgrade needs nothing.
 - **An exception raised in a `TSVZed` or `TSVZedLite` `with` block reaches the caller.** In 5.18 the block's exit
   returned the store, which is true once it holds a row, so Python dropped the exception (a Ctrl-C too) and the program
   went on after the block. A program whose `with` block raised now sees the exception.
-- **Planned for 5.20**: the work 5.18 planned for 5.19 (below), unchanged.
+- **Planned for 5.20**: the work 5.18 planned for 5.19 (below), with what was found since.
 
 ## Upgrading to 5.18 from 5.17
 
