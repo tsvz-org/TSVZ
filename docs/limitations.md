@@ -377,13 +377,12 @@ line below is that entry's history.
 ### A row set after close() is written only by a commit
 - Kind: deferred (5.20)
 - What the operator sees: a `TSVZed` row set after `close()` waits in the store's queue, and only
-  `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()` or `rewrite(force=True)`; a
-  plain `rewrite()` writes nothing) writes it: a second `close()` and the program's exit leave it, so the row is lost
+  `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a
+  plain `rewrite()` when one is due) writes it: a second `close()` and the program's exit leave it, so the row is lost
   when the program ends without one (`.tsv` and `.tsvz`, 5.18 and 5.19 alike; a forked child's own `close()` commits
-  its queue when the store was open at the fork, not when it was closed before).
-- Why: 5.19 is the fix of issue #4 alone (the user's answer of 2026-12-04, "The close fix ships alone as 5.19"), and
-  stores with no writer thread are the paused 5.20 design check's part.
-- Plan (5.20): a `close()` of a stopped store commits its queue, as a forked child's does, or the design check's route
+  its queue when the store was open at the fork and the parent did not hold the file through `get_file_obj()`).
+- Why: 5.19 is the fix of issue #4 alone, and 5.20 takes up stores with no writer thread as a whole.
+- Plan (5.20): a `close()` of a stopped store commits its queue, as a forked child's does, or the route 5.20 chooses
   for stores with no writer thread.
 - Revisit when: 5.20.
 - Noted: 2026-12-04, from the 5.19 build; a deferral, not asked.
