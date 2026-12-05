@@ -2,7 +2,7 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
-5.19 was the fix of issue #4 alone (2026-12-04): what was planned for 5.19 is planned for 5.20, and each "Moved to 5.19"
+5.19 was a fix-only release (2026-12-04): what was planned for 5.19 is planned for 5.20, and each "Moved to 5.19"
 line below is that entry's history.
 
 ### Some writers and readers still meet another process's rewrite part way
@@ -374,14 +374,14 @@ line below is that entry's history.
   allowance going as its fix lands.
 - Noted: 2026-11-11, from the 5.15 final review's test gaps; a deferral, not asked. The fork bullet was done in 5.17.
 
-### A row set after close() is written only by a commit
+### A row set after close() is not written by a later close() or the exit
 - Kind: deferred (5.20)
 - What the operator sees: a `TSVZed` row set after `close()` waits in the store's queue, and only
   `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a
   plain `rewrite()` when one is due) writes it: a second `close()` and the program's exit leave it, so the row is lost
   when the program ends without one (`.tsv` and `.tsvz`, 5.18 and 5.19 alike; a forked child's own `close()` commits
   its queue when the store was open at the fork and the parent did not hold the file through `get_file_obj()`).
-- Why: 5.19 is the fix of issue #4 alone, and 5.20 takes up stores with no writer thread as a whole.
+- Why: 5.19 is a fix-only release, and 5.20 takes up stores with no writer thread as a whole.
 - Plan (5.20): a `close()` of a stopped store commits its queue, as a forked child's does, or the route 5.20 chooses
   for stores with no writer thread.
 - Revisit when: 5.20.

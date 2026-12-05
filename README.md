@@ -263,9 +263,10 @@ writes in the thread that asks, one call at a time, so a Ctrl-C in its `rewrite(
 compressed one unreadable, until the next rewrite makes it again from memory
 ([known](docs/limitations.md#a-write-after-close-or-in-a-forked-child-can-be-cut-by-a-ctrl-c)).
 After `close()`, a row set is written by `commitAppendToFile()` (for a `.tsv`-family
-file also by `mapToFile()`, `hardMapToFile()` or `rewrite(force=True)`), not by a second
+file also by `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a plain `rewrite()`
+when one is due), not by a second
 `close()` or the program's exit
-([planned for 5.20](docs/limitations.md#a-row-set-after-close-is-written-only-by-a-commit)).
+([planned for 5.20](docs/limitations.md#a-row-set-after-close-is-not-written-by-a-later-close-or-the-exit)).
 A call that a signal handler makes to that store inside such a write is made as soon as
 the write ends, unless a Ctrl-C ended it (which
 drops it, and a commit's rows stay queued for the next commit), and returns at once
