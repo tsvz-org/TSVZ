@@ -10443,6 +10443,21 @@ def test_a_row_set_after_close_is_kept_by_a_second_close_for_the_commit(tmp_path
 	assert capsys.readouterr().out.count('Append thread for %s stopped\n' % p) == 1
 
 
+@pytest.mark.parametrize('error', [ValueError, KeyboardInterrupt])
+@pytest.mark.parametrize('rows', [0, 1])
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])
+def test_an_exception_raised_in_a_stores_with_block_reaches_the_caller(tmp_path, cls, rows, error):
+	# __exit__ returned close()'s store, which a row makes true, so Python dropped an exception raised in the with block
+	# (a Ctrl-C too) and the program went on after the block. It returns None now; the store is closed as before.
+	p = str(tmp_path / 's.tsv')
+	with pytest.raises(error):
+		with getattr(TSVZ, cls)(p, header='id\tv', verbose=False) as t:
+			if rows:
+				t['a'] = ['a', '1']
+			raise error('raised in the with block')
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == ({'a': ['a', '1']} if rows else {})
+
+
 def test_tsvzed_legacy_close_makes_a_damaged_file_again_however_lately_a_rewrite_was_refused(tmp_path, monkeypatch):
 	monkeypatch.setattr(TSVZ, '_REFUSED_RETRY_SECONDS', 60.0)  # no retry of the background writer's in between
 	p = str(tmp_path / 'last.tsv')

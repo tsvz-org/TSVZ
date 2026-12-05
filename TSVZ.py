@@ -7014,7 +7014,7 @@ class TSVZed(OrderedDict):
 		return self
 
 	def __exit__(self,exc_type,exc_value,traceback):
-		return self.close()
+		self.close()  # (None: an exception raised in the with block goes on to the caller; close() returns the store)
 	
 	def __repr__(self):
 		return f"""TSVZed(
@@ -9533,7 +9533,7 @@ file_descriptor:{self.fileObj.fileno() if self.fileObj is not None else None}
 		pass  # (no queue and no thread: nothing a forked child inherits needs a reset, _storesAfterFork)
 
 	def __exit__(self,exc_type,exc_value,traceback):
-		return self.close()
+		self.close()  # (None: an exception raised in the with block goes on to the caller, as TSVZed's)
 
 
 

@@ -376,6 +376,9 @@ The file formats and the API are unchanged, and an upgrade needs nothing.
   freed. In 5.18 a verbose store logged "Append thread for ... stopped" again at each close, the last one as the
   interpreter ended (where Tee_Logger 6.51 printed a "Logging error" traceback). A store left open with nothing to
   write at exit, and closed by a later exit handler, still writes what is queued at each such `close()`, as in 5.18.
+- **An exception raised in a `TSVZed` or `TSVZedLite` `with` block reaches the caller.** In 5.18 the block's exit
+  returned the store, which is true once it holds a row, so Python dropped the exception (a Ctrl-C too) and the program
+  went on after the block. A program whose `with` block raised now sees the exception.
 - **Planned for 5.20**: the work 5.18 planned for 5.19 (below), unchanged.
 
 ## Upgrading to 5.18 from 5.17
