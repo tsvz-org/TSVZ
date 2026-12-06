@@ -2,7 +2,7 @@
 
 Approved known limitations and deferrals. Reviewers: read this first, and don't raise these again.
 
-5.19 was a fix-only release (2026-12-04): what was planned for 5.19 is planned for 5.20, and each "Moved to 5.19"
+5.19 was a fix-only release (decided 2026-12-04): what was planned for 5.19 is planned for 5.20, and each "Moved to 5.19"
 line below is that entry's history.
 
 ### Some writers and readers still meet another process's rewrite part way
