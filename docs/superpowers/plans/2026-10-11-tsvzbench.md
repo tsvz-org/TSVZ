@@ -35,7 +35,7 @@ the blocks exactly; they are **tab-indented**.
 - The harness never imports `TSVZ`: it stays neutral between implementations.
 - Not added to `setup.py`'s `py_modules` (like `benchTSVZ.py`): a development tool, not part of the wheel.
 - Tests are plain pytest `test_*` functions, run from `TSVZ/` with `python3 -m pytest -q tsvzbench_test.py`. They use `TSVZ.py` beside them as the reference implementation (`TSVZBENCH_REFERENCE=/path/TSVZ.py` overrides it).
-- Benchmark runs (not tests) on this machine use a work directory under `/mnt/gen5` (f2fs directly on the T700), e.g. `--work-dir /mnt/gen5/tsvzbench/work` — never `/tmp` (tmpfs) or anything under `/mnt/klein` (mergerfs).
+- Benchmark runs (not tests) on this machine use a work directory under `/mnt/gen5` (f2fs directly on the T700), e.g. `--work-dir /mnt/gen5/tsvzbench/work` — never `/tmp` (tmpfs) or anything under `<cas checkout>` (mergerfs).
 - Commit on `main` of the TSVZ repo, as the design was; sentence-style messages like the history, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Do not push.
 
 ## Review Focus
@@ -54,7 +54,7 @@ likely to bite first; each has a test in the task that owns the code:
 - Create `TSVZ/tsvzbench.py`, built section by section (Tasks 1–10).
 - Create `TSVZ/tsvzbench_test.py`, one section per task.
 - Modify `TSVZ/README.md` (Task 10): a "Benchmarking implementations" section before "## Tests", and one line in the Tests block.
-- Modify `/mnt/klein/work/cas/CLAUDE.md` (Task 10; the cas directory is not a git repo, so this edit is not committed).
+- Modify `<cas checkout>/CLAUDE.md` (Task 10; the cas directory is not a git repo, so this edit is not committed).
 
 ---
 
@@ -137,7 +137,7 @@ def test_suite_and_overrides():
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `ModuleNotFoundError: No module named 'tsvzbench'`.
 
@@ -263,18 +263,18 @@ def parse_args(argv=None):
 
 - [ ] **Step 4: Make the script executable, like `benchTSVZ.py`**
 
-Make the script executable, like `benchTSVZ.py`: `chmod +x /mnt/klein/work/cas/TSVZ/tsvzbench.py`.
+Make the script executable, like `benchTSVZ.py`: `chmod +x <cas checkout>/TSVZ/tsvzbench.py`.
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `10 passed`.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Add tsvzbench: its command line, suites and constants.
 
@@ -360,7 +360,7 @@ def test_store_parts_order_and_bytes(tmp_path):
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'decode_field'`.
 
@@ -548,14 +548,14 @@ def store_bytes(store):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `18 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Add the tsvzbench replay model of spec §7, §13 and §14, and multi-part store assembly.
 
@@ -651,7 +651,7 @@ def test_planned_fixtures():
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute '_MAKERS'`.
 
@@ -909,14 +909,14 @@ def planned_fixtures(params, families):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `32 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Generate tsvzbench's fixtures: seven store shapes and three bulk inputs, cached by seed.
 
@@ -985,7 +985,7 @@ def test_output_rows_stream_from_a_file(tmp_path):
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'compare_rows'`.
 
@@ -1121,14 +1121,14 @@ def check_scrub_parts(ctx):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `41 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Add the tsvzbench gate: compare output and post-state with the replay model.
 
@@ -1185,7 +1185,7 @@ def test_child_rss_does_not_include_the_harness(tmp_path):
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'run_child'`.
 
@@ -1383,14 +1383,14 @@ atexit.register(kill_live_groups)
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `43 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Run tsvzbench's commands under a measuring launcher, so a child's peak RSS is its own.
 
@@ -1566,7 +1566,7 @@ def test_a_handler_that_ignores_stop_is_killed(tmp_path):
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'request'`.
 
@@ -1878,14 +1878,14 @@ def stop_dummy(pid):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `52 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Add tsvzbench's §21 client, handler lifecycle, concurrent clients and dummy server.
 
@@ -1948,7 +1948,7 @@ def test_tables_drop_whole_column_groups():
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'median'`.
 
@@ -2102,14 +2102,14 @@ def render_table(columns, rows, width=None, style=None):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `55 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Add tsvzbench's statistics and table formatting.
 
@@ -2196,7 +2196,7 @@ def test_socket_plan_is_deterministic_and_tracks_the_final_state(tmp_path):
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'probe'`.
 
@@ -2396,14 +2396,14 @@ class _BlindPlan(object):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `60 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Add tsvzbench's probes, workload cases and §21 request plans.
 
@@ -2566,7 +2566,7 @@ def test_fs_warning():
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: module 'tsvzbench' has no attribute 'Bench'`.
 
@@ -2940,14 +2940,14 @@ class Bench(object):
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `70 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py
 git commit -m "Run tsvzbench's workloads: gated warm-ups, rotated timed repetitions, handlers and the client ceiling.
 
@@ -2962,7 +2962,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Modify: `TSVZ/tsvzbench.py` (append the report methods to `class Bench`, then the section "Entry point")
 - Modify: `TSVZ/tsvzbench_test.py` (append section "report and entry point")
 - Modify: `TSVZ/README.md` (new section before "## Tests"; one line in the Tests block)
-- Modify: `/mnt/klein/work/cas/CLAUDE.md` (Benchmarks line; not a git repo)
+- Modify: `<cas checkout>/CLAUDE.md` (Benchmarks line; not a git repo)
 
 **Interfaces:**
 - Consumes: `Bench` and everything before it (Tasks 1–9).
@@ -3064,7 +3064,7 @@ def test_an_interrupt_during_a_handler_workload_leaves_no_process(tmp_path, monk
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: FAIL with `AttributeError: 'Bench' object has no attribute 'run'`.
 
@@ -3352,13 +3352,13 @@ if __name__ == '__main__':
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q -x tsvzbench_test.py`
 
 Expected: PASS, `75 passed` (about 30 s).
 
 Then the same suite on the oldest supported Python:
 
-Run: `cd /mnt/klein/work/cas/TSVZ && uv run --no-project --python 3.8 --with pytest python -m pytest -q tsvzbench_test.py`
+Run: `cd <cas checkout>/TSVZ && uv run --no-project --python 3.8 --with pytest python -m pytest -q tsvzbench_test.py`
 
 Expected: PASS, the same count.
 
@@ -3409,7 +3409,7 @@ In the `## Tests` code block of `TSVZ/README.md`, add after the `website/tsvz_si
 python3 -m pytest tsvzbench_test.py -q                     # the benchmark harness
 ```
 
-In `/mnt/klein/work/cas/CLAUDE.md`, replace the line
+In `<cas checkout>/CLAUDE.md`, replace the line
 
 ```markdown
 Benchmarks (not tests): `TSVZ/benchTSVZ.py`, `tee-logger/benchmark*.py`.
@@ -3421,23 +3421,23 @@ with
 Benchmarks (not tests): `TSVZ/benchTSVZ.py`, `TSVZ/tsvzbench.py` (compares tsvz-spec-v1 implementations as black boxes; tests in `TSVZ/tsvzbench_test.py`), `tee-logger/benchmark*.py`.
 ```
 
-Then check the website tests still pass (they read `README.md`): `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py` — expected PASS.
+Then check the website tests still pass (they read `README.md`): `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py` — expected PASS.
 
 - [ ] **Step 7: Run real benchmarks against the reference**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 mkdir -p /mnt/gen5/tsvzbench/work
 ./tsvzbench.py --impl ref='python3 TSVZ.py' --suite smoke --work-dir /mnt/gen5/tsvzbench/work; echo "exit $?"
 ./tsvzbench.py --impl ref='python3 TSVZ.py' --impl ref2='python3 TSVZ.py' --suite quick --work-dir /mnt/gen5/tsvzbench/work --json /mnt/gen5/tsvzbench/quick.json; echo "exit $?"
 ```
 
-Expected: both exit 0; every mark `✓` except `scrub multipart`, which is `refused`; the header shows `fs f2fs` and no FUSE warning; `ref2`'s ratios sit within about ±5% of `×1.00`, socket `mix` rows up to about ±10% (that spread is the noise floor), and its summary within ±2%; RSS grows with the store size (about 33 MiB at 1k rows, 40 MiB for `read` at 10k) instead of staying flat; the quick run takes about 50 s. Also run the relative command from another directory to see it fail cleanly: `cd /tmp && /mnt/klein/work/cas/TSVZ/tsvzbench.py --impl ref='python3 TSVZ.py' --suite smoke --work-dir /mnt/gen5/tsvzbench/work` must report `ref` as `-V failed: exit 2` and exit 1.
+Expected: both exit 0; every mark `✓` except `scrub multipart`, which is `refused`; the header shows `fs f2fs` and no FUSE warning; `ref2`'s ratios sit within about ±5% of `×1.00`, socket `mix` rows up to about ±10% (that spread is the noise floor), and its summary within ±2%; RSS grows with the store size (about 33 MiB at 1k rows, 40 MiB for `read` at 10k) instead of staying flat; the quick run takes about 50 s. Also run the relative command from another directory to see it fail cleanly: `cd /tmp && <cas checkout>/TSVZ/tsvzbench.py --impl ref='python3 TSVZ.py' --suite smoke --work-dir /mnt/gen5/tsvzbench/work` must report `ref` as `-V failed: exit 2` and exit 1.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ
+cd <cas checkout>/TSVZ
 git add tsvzbench.py tsvzbench_test.py README.md
 git commit -m "Report tsvzbench results as tables, footprint, summary and JSON, and document it.
 

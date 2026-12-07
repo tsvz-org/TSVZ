@@ -608,3 +608,17 @@ entries go last, in the same commit as the change:
 - Lesson: a second handle on a file an object already holds open is checked against that file (device and inode) before
   it is used, and the object's own handle takes over where the check fails. A path can come to name another file, and
   writes through one and reads through the other then disagree.
+
+## 2026-12-04 TSVZ 5.19: an exception raised in a store's with block reaches the caller
+- Changed: `TSVZed.__exit__` and `TSVZedLite.__exit__` close the store and return nothing, where they returned
+  `self.close()`, the store. An exception raised inside `with TSVZed(...) as s:` or `with TSVZedLite(...) as s:`, a
+  Ctrl-C and `sys.exit()` included, now reaches the caller; `close()` still returns the store. `TSVZClient.__exit__`
+  already returned nothing.
+- Why we had to change: Python drops an exception when `__exit__` returns a true value, and a store is true once it
+  holds a row (a dict's length). So with a row in the store, a failure inside the block was dropped without a word and
+  the program went on after the block as if nothing had failed; with an empty store it was raised. Found by 5.19's
+  final review's second opinions, run on 5.18 and 5.19.
+- Original design was wrong because: `__exit__` handed on `close()`'s return value for convenience, and that value's
+  truth decided, by accident, whether a failure inside the block was kept.
+- Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
+  returns nothing, never another method's result, whose truth would then decide.

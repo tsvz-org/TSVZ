@@ -7,7 +7,7 @@ key-value store in a delimiter-separated text file**. The first column of each
 row is the key; the file behaves like an ordered dictionary that is persisted to
 disk as you change it.
 
-**Version 5.18**, Python **3.6+**, one self-contained module (`TSVZ.py`): drop it
+**Version 5.19**, Python **3.6+**, one self-contained module (`TSVZ.py`): drop it
 next to your code and `import TSVZ`, or install it.
 
 ```bash
@@ -256,18 +256,23 @@ on another store of the same file, whose thread waits for this lock. A Ctrl-C ca
 `release_file_obj()` begins, or just as `get_file_obj()` takes the lock, can leave the
 lock held, and the store's next commit then waits for ever
 ([known](docs/limitations.md#a-ctrl-c-caught-as-release_file_obj-begins-can-leave-writelock-held-and-the-stores-next-commit-then-waits-for-ever),
-[planned for 5.19](docs/limitations.md#a-ctrl-c-caught-just-as-get_file_obj-takes-writelock-leaves-it-held-and-the-stores-next-commit-then-waits-for-ever)).)
+[planned for 5.20](docs/limitations.md#a-ctrl-c-caught-just-as-get_file_obj-takes-writelock-leaves-it-held-and-the-stores-next-commit-then-waits-for-ever)).)
 A store with no background thread (after `close()`, or in a child that `fork()` made)
 writes in the thread that asks, one call at a time, so a Ctrl-C in its `rewrite()`,
 `mapToFile()` or `hardMapToFile()` can leave a `.tsv`-family file damaged and a
 compressed one unreadable, until the next rewrite makes it again from memory
 ([known](docs/limitations.md#a-write-after-close-or-in-a-forked-child-can-be-cut-by-a-ctrl-c)).
+After `close()`, a row set is written by `commitAppendToFile()` (for a `.tsv`-family
+file also by `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a plain `rewrite()`
+when one is due), not by a second
+`close()` or the program's exit
+([planned for 5.20](docs/limitations.md#a-row-set-after-close-is-not-written-by-a-later-close-or-the-exit)).
 A call that a signal handler makes to that store inside such a write is made as soon as
 the write ends, unless a Ctrl-C ended it (which
 drops it, and a commit's rows stay queued for the next commit), and returns at once
 (5.17; it waited for ever before). What the handler does to the store after such a call
 happens before it: a set after its own `clear()` is lost when the clear is made, and a
-read after its `reload()` sees the old row ([deferred to 5.19](docs/limitations.md#a-signal-handlers-set-inside-a-forked-childs-or-a-closed-stores-own-write-can-leave-memory-apart-from-the-file)).
+read after its `reload()` sees the old row ([deferred to 5.20](docs/limitations.md#a-signal-handlers-set-inside-a-forked-childs-or-a-closed-stores-own-write-can-leave-memory-apart-from-the-file)).
 A handler that ends the process by `os._exit()` after such a call loses the call: end by
 `sys.exit()`, which makes it first
 ([known](docs/limitations.md#a-call-a-signal-handler-puts-off-inside-a-stores-own-write-is-lost-when-the-handler-ends-the-process-by-os_exit)),
@@ -362,6 +367,20 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.19 from 5.18
+
+The file formats are unchanged, and an upgrade needs nothing.
+
+- **A `TSVZed` closed again does nothing** ([issue #4](https://github.com/tsvz-org/TSVZ/issues/4)): a second
+  `close()` writes nothing and logs nothing, so a store closed by its `with` block or by the exit is silent when it is
+  freed. In 5.18 a verbose store logged "Append thread for ... stopped" again at each close, the last one as the
+  interpreter ended (where Tee_Logger 6.51 printed a "Logging error" traceback). A store left open with nothing to
+  write at exit, and closed by a later exit handler, still writes what is queued at each such `close()`, as in 5.18.
+- **An exception raised in a `TSVZed` or `TSVZedLite` `with` block reaches the caller.** In 5.18 the block's exit
+  returned the store, which is true once it holds a row, so Python dropped the exception (a Ctrl-C too) and the program
+  went on after the block. A program whose `with` block raised now sees the exception.
+- **Planned for 5.20**: the work 5.18 planned for 5.19 (below), with what was found since.
 
 ## Upgrading to 5.18 from 5.17
 

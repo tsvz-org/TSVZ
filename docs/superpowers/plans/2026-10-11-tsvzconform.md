@@ -44,7 +44,7 @@ exactly; code is **tab-indented**, and JSON strings keep their escapes (`\t`, `\
 - A step that appends a section to a Python file leaves exactly two blank lines between what is there and the new section (the sections are shown without them).
 - Spec edits are exact replacements in `TSVZ/tsvz-spec-v1.md`; each matches exactly once. v1 is a Draft: no version bump. Each decision is its own commit with its cases.
 - The site goes live only when `tsvz-site.service` restarts: do **not** restart it; the user decides.
-- `/mnt/klein/work/cas/CLAUDE.md` is outside any git repository: edit it, do not commit it.
+- `<cas checkout>/CLAUDE.md` is outside any git repository: edit it, do not commit it.
 - Commit on `main` of the TSVZ repo, as the design was; sentence-style messages like the history, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Do not push.
 - Step counts quoted below are from Python 3.13 on this machine, as root, without the `blake3` package. On Python 3.14 three more tests run (zstd); as a non-root user the two ownership pointer checks report `skip`.
 
@@ -66,7 +66,7 @@ first; each has a test in the task that owns the code:
 - Create `TSVZ/conformance/cases/{reader,writer,cli,handler}/*.json` (Tasks 9–14), `TSVZ/conformance/reference-baseline.json` (Task 15), `TSVZ/conformance/README.md` (Task 16).
 - Modify `TSVZ/tsvz-spec-v1.md` (Tasks 9–13, one commit per decision).
 - Modify `TSVZ/README.md`, `TSVZ/website/index.md`, `TSVZ/website/spec-glance.md` (Task 16).
-- Modify `/mnt/klein/work/cas/CLAUDE.md` (Task 16; not committed).
+- Modify `<cas checkout>/CLAUDE.md` (Task 16; not committed).
 
 ---
 
@@ -175,7 +175,7 @@ def test_delimiters_and_codecs():
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: ERROR collecting tsvzconform_test.py ... ModuleNotFoundError: No module named 'tsvzconform'.
 
 - [ ] **Step 3: Write the code**
@@ -386,13 +386,13 @@ def show(value):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `12 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform: its command line, constants and the §13 codec.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform: its command line, constants and the §13 codec.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -470,7 +470,7 @@ def test_the_probe_shows_the_final_marker_state(tmp_path):
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 7 failed, 12 passed — AttributeError: module 'tsvzconform' has no attribute 'Replay'.
 
 - [ ] **Step 3: Write the code**
@@ -665,13 +665,13 @@ def observe(store):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `19 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's oracle: a reader of §4–§17 and the observable state with its probe.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's oracle: a reader of §4–§17 and the observable state with its probe.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -775,7 +775,7 @@ def test_case_modes():
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 21 failed, 19 passed — AttributeError: module 'tsvzconform' has no attribute 'CorpusError'.
 
 - [ ] **Step 3: Write the code**
@@ -1076,13 +1076,13 @@ def case_modes(case):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `40 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's case format: validation, loading and modes.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's case format: validation, loading and modes.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1220,7 +1220,7 @@ def test_check_after_fidelity_and_paths(tmp_path):
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 16 failed, 40 passed — AttributeError: module 'tsvzconform' has no attribute 'match_stdout'.
 
 - [ ] **Step 3: Write the code**
@@ -1474,13 +1474,13 @@ def check_after(block, store, case_dir, before, serve_exit=None):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `56 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's output matchers, byte rules and after-block checks.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's output matchers, byte rules and after-block checks.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1650,7 +1650,7 @@ def test_a_handler_that_ignores_stop_is_killed(tmp_path):
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 8 failed, 56 passed — AttributeError: module 'tsvzconform' has no attribute 'run_command'.
 
 - [ ] **Step 3: Write the code**
@@ -1944,13 +1944,13 @@ class Handler(object):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `64 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's process runner, §21 client and handler lifecycle.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's process runner, §21 client and handler lifecycle.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2087,7 +2087,7 @@ def test_a_missing_tool_fails_and_a_runner_bug_is_an_error(tmp_path, monkeypatch
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 5 failed, 64 passed — AttributeError: module 'tsvzconform' has no attribute 'expand_expect'.
 
 - [ ] **Step 3: Write the code**
@@ -2401,13 +2401,13 @@ def run_case(case, mode, ctx):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `69 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Run tsvzconform's cases: steps, modes and results.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Run tsvzconform's cases: steps, modes and results.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2443,7 +2443,7 @@ def test_a_command_that_follows_a_bad_pointer_fails(tmp_path):
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 1 failed, 69 passed, 1 skipped — `test_a_command_that_follows_a_bad_pointer_fails` raises StopIteration (no check is registered yet) and the parametrized check test is skipped with "got empty parameter set".
 
 - [ ] **Step 3: Write the code**
@@ -2824,13 +2824,13 @@ def check_socket_access(cx):
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `89 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's procedural checks for the handler and pointer files.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's procedural checks for the handler and pointer files.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3000,7 +3000,7 @@ def test_an_interrupt_prints_the_results_so_far(tmp_path):
 
 - [ ] **Step 2: Run the tests to see them fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: 14 failed, 89 passed — AttributeError: module 'tsvzconform' has no attribute 'matches_only'.
 
 - [ ] **Step 3: Write the code**
@@ -3270,13 +3270,13 @@ if __name__ == '__main__':
 
 - [ ] **Step 4: Run the tests to see them pass**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `103 passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's selection, report and main.
+cd <cas checkout>/TSVZ && git add tsvzconform.py tsvzconform_test.py && git commit -m "Add tsvzconform's selection, report and main.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3364,7 +3364,7 @@ def test_the_oracle_passes_every_reader_case(case, tmp_path):
 
 - [ ] **Step 2: Run the tests**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `105 passed, 1 skipped` (no reader case yet: the oracle test has an empty parameter set).
 
 - [ ] **Step 3: Write the case files**
@@ -3592,16 +3592,16 @@ Write these files exactly. Each expectation follows from the clause its `note` g
 
 - [ ] **Step 4: Run the tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `149 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: no `FAIL`, `warn` or `error` line, and the `conformant:` line shows no ✗ (classes with no cases yet show `–`).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/cases/reader/04-framing.json conformance/cases/reader/06-versions.json conformance/cases/reader/07-pipeline.json conformance/cases/reader/09-tombstones.json conformance/cases/reader/10-whitespace.json conformance/cases/reader/11-comments.json tsvzconform_test.py && git commit -m "Add tsvzconform's corpus tests and the reader cases for §4 and §6–§11.
+cd <cas checkout>/TSVZ && git add conformance/cases/reader/04-framing.json conformance/cases/reader/06-versions.json conformance/cases/reader/07-pipeline.json conformance/cases/reader/09-tombstones.json conformance/cases/reader/10-whitespace.json conformance/cases/reader/11-comments.json tsvzconform_test.py && git commit -m "Add tsvzconform's corpus tests and the reader cases for §4 and §6–§11.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3674,19 +3674,19 @@ files in accordance with this document. Both support all four strict variants of
 
 - [ ] **Step 8: Decision 1 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `158 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: no `FAIL`, `warn` or `error` line, and the `conformant:` line shows no ✗ (classes with no cases yet show `–`).
 
 - [ ] **Step 9: Decision 1 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/05-variants.json && git commit -m "Say in spec §2.1 that conformant readers and writers support all four strict variants and read by §4–§17, with the variant cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/05-variants.json && git commit -m "Say in spec §2.1 that conformant readers and writers support all four strict variants and read by §4–§17, with the variant cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3749,19 +3749,19 @@ not part of the part's first line, is not fed into any integrity accumulator
 
 - [ ] **Step 12: Decision 7 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `161 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: no `FAIL`, `warn` or `error` line, and the `conformant:` line shows no ✗ (classes with no cases yet show `–`).
 
 - [ ] **Step 13: Decision 7 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/04-bom.json && git commit -m "Make readers remove a byte-order mark at the start of each part (spec §4.7), with its cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/04-bom.json && git commit -m "Make readers remove a byte-order mark at the start of each part (spec §4.7), with its cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3808,19 +3808,19 @@ or as a whole gives the same text.
 
 - [ ] **Step 16: Decision 8 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `163 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: no `FAIL`, `warn` or `error` line, and the `conformant:` line shows no ✗ (classes with no cases yet show `–`).
 
 - [ ] **Step 17: Decision 8 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/04-utf8.json && git commit -m "Make readers decode invalid UTF-8 to U+FFFD by maximal subparts (spec §4.8), with its cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/04-utf8.json && git commit -m "Make readers decode invalid UTF-8 to U+FFFD by maximal subparts (spec §4.8), with its cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3996,16 +3996,16 @@ Write these files exactly. Each expectation follows from the clause its `note` g
 
 - [ ] **Step 2: Run the tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `195 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: no `FAIL`, `warn` or `error` line, and the `conformant:` line shows no ✗ (classes with no cases yet show `–`).
 
 - [ ] **Step 3: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/cases/reader/12-markers.json conformance/cases/reader/13-escaping.json conformance/cases/reader/14-defaults.json && git commit -m "Add the reader cases for §12–§14.
+cd <cas checkout>/TSVZ && git add conformance/cases/reader/12-markers.json conformance/cases/reader/13-escaping.json conformance/cases/reader/14-defaults.json && git commit -m "Add the reader cases for §12–§14.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4044,19 +4044,19 @@ not recognized and passes through literally.
 
 - [ ] **Step 6: Decision 4 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `196 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: no `FAIL`, `warn` or `error` line, and the `conformant:` line shows no ✗ (classes with no cases yet show `–`).
 
 - [ ] **Step 7: Decision 4 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/13-token-case.json && git commit -m "Say in spec §13.4 that token names are case-sensitive, with its case.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/13-token-case.json && git commit -m "Say in spec §13.4 that token names are case-sensitive, with its case.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4131,19 +4131,19 @@ MAY warn about it.
 
 - [ ] **Step 10: Decision 5 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `200 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`. Nothing else fails.
 
 - [ ] **Step 11: Decision 5 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/12-marker-values.json && git commit -m "Define the boolean spellings and ignore marker lines with invalid values (spec §12.4.1, §12.4.5), with their cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/12-marker-values.json && git commit -m "Define the boolean spellings and ignore marker lines with invalid values (spec §12.4.1, §12.4.5), with their cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4221,16 +4221,16 @@ Write these files exactly. Each expectation follows from the clause its `note` g
 
 - [ ] **Step 2: Run the tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `211 passed`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`. Nothing else fails.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/cases/reader/17-multipart.json && git commit -m "Add the multi-part reader cases (§17).
+cd <cas checkout>/TSVZ && git add conformance/cases/reader/17-multipart.json && git commit -m "Add the multi-part reader cases (§17).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4334,19 +4334,19 @@ its bytes as uncompressed text. A command-line tool reports this as a failure
 
 - [ ] **Step 6: Decision 2 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `218 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `16.5-unsupported-zstd-part-fails`. Nothing else fails.
 
 - [ ] **Step 7: Decision 2 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/16-compression.json && git commit -m "Require gzip, make the other codecs optional and make an unsupported codec fail (spec §16.2, §16.5), with the compression cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/16-compression.json && git commit -m "Require gzip, make the other codecs optional and make an unsupported codec fail (spec §16.2, §16.5), with the compression cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4527,19 +4527,19 @@ algorithms under other names; their meaning is implementation-defined.
 
 - [ ] **Step 11: Decision 11 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `235 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `16.5-unsupported-zstd-part-fails`. Nothing else fails.
 
 - [ ] **Step 12: Decision 11 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/15-integrity.json tsvzconform_test.py && git commit -m "Define the digest algorithm registry (spec §15.2.1), with the integrity cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/15-integrity.json tsvzconform_test.py && git commit -m "Define the digest algorithm registry (spec §15.2.1), with the integrity cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4594,19 +4594,19 @@ with:
 
 - [ ] **Step 15: Decision 3 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `241 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `16.5-unsupported-zstd-part-fails`. Nothing else fails.
 
 - [ ] **Step 16: Decision 3 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/15-verify-lines.json && git commit -m "Define verify's line number and digests (spec §20.2), with the mismatch cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/15-verify-lines.json && git commit -m "Define verify's line number and digests (spec §20.2), with the mismatch cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4648,19 +4648,19 @@ ASCII case.
 
 - [ ] **Step 19: Decision 6 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `243 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `16.5-unsupported-zstd-part-fails`. Nothing else fails.
 
 - [ ] **Step 20: Decision 6 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/15-digest-case.json && git commit -m "Compare checksum digests ignoring ASCII case (spec §15.2), with its cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/15-digest-case.json && git commit -m "Compare checksum digests ignoring ASCII case (spec §15.2), with its cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4775,16 +4775,16 @@ Write these files exactly. Each expectation follows from the clause its `note` g
 
 - [ ] **Step 2: Run the tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `243 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `16.5-unsupported-zstd-part-fails`. Nothing else fails.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/cases/writer/13-encoding.json conformance/cases/writer/19-clear.json && git commit -m "Add the writer cases for encoding and clear.
+cd <cas checkout>/TSVZ && git add conformance/cases/writer/13-encoding.json conformance/cases/writer/19-clear.json && git commit -m "Add the writer cases for encoding and clear.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4880,19 +4880,19 @@ are discarded.
 
 - [ ] **Step 6: Decision 9 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `243 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `16.5-unsupported-zstd-part-fails`. Nothing else fails.
 
 - [ ] **Step 7: Decision 9 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/writer/19-snapshot.json && git commit -m "Let a snapshot keep the store's header comment (spec §19.2.3c, §19.6), with the scrub cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/writer/19-snapshot.json && git commit -m "Let a snapshot keep the store's header comment (spec §19.2.3c, §19.6), with the scrub cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4994,19 +4994,19 @@ with:
 
 - [ ] **Step 10: Decision 10 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `245 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `13.2-cr-token-decodes`, `13.3-set-encodes-carriage-returns`, `13.5-cr-token-at-the-end-of-a-row`, `16.5-unsupported-zstd-part-fails`, `19.2-scrub-keeps-a-carriage-return`. Nothing else fails.
 
 - [ ] **Step 11: Decision 10 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/13-carriage-return.json conformance/cases/writer/13-carriage-return.json && git commit -m "Add the <CR> token and make writers encode every carriage return (spec §13), with its cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/13-carriage-return.json conformance/cases/writer/13-carriage-return.json && git commit -m "Add the <CR> token and make writers encode every carriage return (spec §13), with its cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5112,19 +5112,19 @@ exactly (§19.4).
 
 - [ ] **Step 14: Decision 12 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `245 passed, 5 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `13.2-cr-token-decodes`, `13.3-set-encodes-carriage-returns`, `13.5-cr-token-at-the-end-of-a-row`, `16.5-unsupported-zstd-part-fails`, `19.2-scrub-keeps-a-carriage-return`. Nothing else fails.
 
 - [ ] **Step 15: Decision 12 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/writer/19-fidelity.json && git commit -m "Make a snapshot keep the final marker state (spec §19.2.3d, §19.4, §19.6), with the fidelity cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/writer/19-fidelity.json && git commit -m "Make a snapshot keep the final marker state (spec §19.2.3d, §19.4, §19.6), with the fidelity cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5246,19 +5246,19 @@ with:
 
 - [ ] **Step 18: Decision 13 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `249 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `13.2-cr-token-decodes`, `13.3-set-encodes-carriage-returns`, `13.5-cr-token-at-the-end-of-a-row`, `16.5-unsupported-zstd-part-fails`, `19.2-scrub-keeps-a-carriage-return`. Nothing else fails.
 
 - [ ] **Step 19: Decision 13 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/16-multi-member.json conformance/cases/writer/17-active-part.json && git commit -m "Make commands append to the last part and compressed parts take new members (spec §16.4, §16.6, §17.7), with their cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/reader/16-multi-member.json conformance/cases/writer/17-active-part.json && git commit -m "Make commands append to the last part and compressed parts take new members (spec §16.4, §16.6, §17.7), with their cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5602,16 +5602,16 @@ Write these files exactly. Each expectation follows from the clause its `note` g
 
 - [ ] **Step 2: Run the tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `249 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `13.2-cr-token-decodes`, `13.3-set-encodes-carriage-returns`, `13.5-cr-token-at-the-end-of-a-row`, `16.5-unsupported-zstd-part-fails`, `19.2-scrub-keeps-a-carriage-return`. Nothing else fails.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/cases/cli/20-invocation.json conformance/cases/cli/20-operations.json conformance/cases/cli/20-bulk.json && git commit -m "Add the command-line cases (§20).
+cd <cas checkout>/TSVZ && git add conformance/cases/cli/20-invocation.json conformance/cases/cli/20-operations.json conformance/cases/cli/20-bulk.json && git commit -m "Add the command-line cases (§20).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5654,19 +5654,19 @@ path, and flags: `active` for the part appends go to (§17.7), then the codec na
 
 - [ ] **Step 6: Decision 14 — run the tests, the site tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `249 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the spec still renders cleanly).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `13.2-cr-token-decodes`, `13.3-set-encodes-carriage-returns`, `13.5-cr-token-at-the-end-of-a-row`, `16.5-unsupported-zstd-part-fails`, `19.2-scrub-keeps-a-carriage-return`, `20.2-parts-in-replay-order`, `20.2-parts-names-the-bzip2-codec`. Nothing else fails.
 
 - [ ] **Step 7: Decision 14 — commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add tsvz-spec-v1.md conformance/cases/cli/20-parts.json && git commit -m "Name codecs in parts output (spec §20.2), with the parts cases.
+cd <cas checkout>/TSVZ && git add tsvz-spec-v1.md conformance/cases/cli/20-parts.json && git commit -m "Name codecs in parts output (spec §20.2), with the parts cases.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5772,16 +5772,16 @@ Write these files exactly. Each expectation follows from the clause its `note` g
 
 - [ ] **Step 2: Run the tests and the reference**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `249 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --impl 'python3 TSVZ.py' --feature bzip2,xz,crc32,sha256,file-first,handler -j 16 | grep -E '^(FAIL|warn|error) |^conformant'`
 Expected: exit status 1, and `FAIL` lines for exactly these cases, each in modes files, socket and forwarded (the reference's deviations, pinned in Task 15): `12.4.5-marker-value-is-not-stripped`, `13.2-cr-token-decodes`, `13.3-set-encodes-carriage-returns`, `13.5-cr-token-at-the-end-of-a-row`, `16.5-unsupported-zstd-part-fails`, `19.2-scrub-keeps-a-carriage-return`, `20.2-parts-in-replay-order`, `20.2-parts-names-the-bzip2-codec`. Nothing else fails.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/cases/handler/21-protocol.json && git commit -m "Add the handler cases (§21).
+cd <cas checkout>/TSVZ && git add conformance/cases/handler/21-protocol.json && git commit -m "Add the handler cases (§21).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5831,7 +5831,7 @@ def test_the_reference_matches_its_baseline(tmp_path, capsys):
 
 - [ ] **Step 2: Run them to see the baseline test fail**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py -k 'baseline or long_work'`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py -k 'baseline or long_work'`
 Expected: `1 failed, 1 passed` — `test_the_reference_matches_its_baseline` fails with FileNotFoundError for `conformance/reference-baseline.json`; `test_a_long_work_directory_path` passes (the decoy socket of Task 7 already lives in a short directory).
 
 - [ ] **Step 3: Write the baseline**
@@ -5864,19 +5864,19 @@ Expected: `1 failed, 1 passed` — `test_the_reference_matches_its_baseline` fai
 
 - [ ] **Step 4: Run the whole suite on three Pythons**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `251 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && uv run -q --no-project --python 3.8 --with pytest python -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && uv run -q --no-project --python 3.8 --with pytest python -m pytest -q tsvzconform_test.py`
 Expected: `251 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && uv run -q --no-project --python 3.14 --with pytest python -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && uv run -q --no-project --python 3.14 --with pytest python -m pytest -q tsvzconform_test.py`
 Expected: `254 passed, 3 skipped` (with `compression.zstd`, the zstd cases run and the unsupported-zstd case is skipped).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/reference-baseline.json tsvzconform_test.py && git commit -m "Pin the reference's conformance results in conformance/reference-baseline.json.
+cd <cas checkout>/TSVZ && git add conformance/reference-baseline.json tsvzconform_test.py && git commit -m "Pin the reference's conformance results in conformance/reference-baseline.json.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5886,7 +5886,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 **Files:**
 - Create: `TSVZ/conformance/README.md`
 - Modify: `TSVZ/README.md`, `TSVZ/website/index.md`, `TSVZ/website/spec-glance.md`
-- Modify: `/mnt/klein/work/cas/CLAUDE.md` (not in git)
+- Modify: `<cas checkout>/CLAUDE.md` (not in git)
 
 **Interfaces:**
 - Consumes: the runner's options and output (Tasks 1–8), the case format (Task 3), the corpus and baseline (Tasks 9–15).
@@ -6214,7 +6214,7 @@ with:
 
 Do not restart `tsvz-site.service`: publishing is the user's call.
 
-- [ ] **Step 4: Update `/mnt/klein/work/cas/CLAUDE.md`**
+- [ ] **Step 4: Update `<cas checkout>/CLAUDE.md`**
 
 Replace:
 
@@ -6232,19 +6232,19 @@ Conformance: `TSVZ/tsvzconform.py --impl CMD` tests any tsvz-spec-v1 implementat
 
 - [ ] **Step 5: Run every affected test**
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q website/tsvz_site_test.py`
 Expected: `90 passed` (the README's spec links and the edited pages render).
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 -m pytest -q tsvzconform_test.py`
+Run: `cd <cas checkout>/TSVZ && python3 -m pytest -q tsvzconform_test.py`
 Expected: `251 passed, 6 skipped`.
 
-Run: `cd /mnt/klein/work/cas/TSVZ && python3 tsvzconform.py --list | wc -l`
+Run: `cd <cas checkout>/TSVZ && python3 tsvzconform.py --list | wc -l`
 Expected: `291` (272 cases and 19 procedural checks).
 
 - [ ] **Step 6: Commit**
 
 ```bash
-cd /mnt/klein/work/cas/TSVZ && git add conformance/README.md README.md website/index.md website/spec-glance.md && git commit -m "Document tsvzconform in conformance/README.md, the README and tsvz.org, and bring the deviation list in line with the spec.
+cd <cas checkout>/TSVZ && git add conformance/README.md README.md website/index.md website/spec-glance.md && git commit -m "Document tsvzconform in conformance/README.md, the README and tsvz.org, and bring the deviation list in line with the spec.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```

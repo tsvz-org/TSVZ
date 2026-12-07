@@ -267,9 +267,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.18)
-	assert TSVZ.version == '5.18'
-	assert TSVZ.__version__ == '5.18'
+	# (the scripts report the full form; pip and PyPI show it as 5.19)
+	assert TSVZ.version == '5.19'
+	assert TSVZ.__version__ == '5.19'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -10332,6 +10332,130 @@ def test_tsvzed_legacy_ctrl_c_during_the_exit_hooks_rewrite_leaves_the_store_clo
 		t._atExit()
 	assert t._closing
 	t._finish()
+
+
+#: ARGV: TSVZ's directory, the file, the log, HOW. A verbose TSVZed with a teeLogger that sets k: closed by its with
+#: block, then freed as the interpreter ends (HOW with: issue #4's case); left open, so the exit hook closes it, then freed
+#: (exit); or closed twice, then deleted (twice).
+_CLOSED_AGAIN = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p, log, how = sys.argv[2:5]
+class Tee(object):
+	'''A teeLogger, as Tee_Logger's is to TSVZ: each line is printed and written to the log.'''
+	def teelog(self, message, level='info', **kwargs):
+		print('[%s] %s' % (level.upper(), message), flush=True)
+		with open(log, 'a') as f:
+			f.write('[%s] %s\n' % (level.upper(), message))
+kwargs = dict(teeLogger=Tee(), createIfNotExist=True, verbose=True, append_check_delay=60)  # (no second tick)
+if p.endswith('.tsv'):  # (the issue's arguments; a .tsvz store warns that it ignores the rewrite ones)
+	kwargs.update(rewrite_on_load=False, rewrite_on_exit=True, rewrite_interval=0, strict=False)
+if how == 'with':
+	with TSVZ.TSVZed(p, **kwargs) as store:
+		store['k'] = ['v']
+else:
+	store = TSVZ.TSVZed(p, **kwargs)
+	# k is set once the writer thread's first tick, under way after the load, is over: so k is queued at exit. A commit
+	# in that tick could write it; a .tsvz store, with nothing to write, was then let go of at exit and said no line
+	# (68 to 121 of 1,500 runs with 32 at once).
+	while not store._wake._waiters:
+		time.sleep(0.001)
+	store['k'] = ['v']
+	if how == 'twice':
+		store.close()
+		store.close()
+		del store
+print('done', flush=True)
+"""
+
+
+@pytest.mark.parametrize('how', ['with', 'exit', 'twice'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_store_closed_again_says_it_stopped_once(tmp_path, ext, how):
+	# Issue #4: a store closed again (by __del__ after a with block or after the exit hook's close, or by a second close())
+	# said "Append thread for ... stopped" each time, the last one as the interpreter ended (with Tee_Logger 6.51, a
+	# "Logging error" traceback). A closed store's close() now does nothing, unless the exit let go of it.
+	p, log, script = str(tmp_path / ('s.' + ext)), str(tmp_path / 'log.txt'), tmp_path / 'closed_again.py'
+	script.write_text(_CLOSED_AGAIN)
+	# 60 s: the run takes a fraction of a second; only a wait for ever takes this long, on a machine the suite keeps busy.
+	done = subprocess.run([sys.executable, str(script), HERE, p, log, how], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+						  universal_newlines=True, timeout=60)
+	assert done.returncode == 0 and done.stderr == '' and 'done\n' in done.stdout, done.stdout + done.stderr
+	with open(log) as f:
+		logged = f.read()
+	line = '[INFO] Append thread for %s stopped\n' % p
+	assert done.stdout.count(line) == 1 and logged.count(line) == 1, done.stdout
+	assert TSVZ.readTabularFile(p, header='', verbose=False)['k'][-1] == 'v'
+
+
+#: ARGV: TSVZ's directory, the file. A verbose store left open with nothing to write, so the exit hook lets go of it; an
+#: exit handler that runs after that hook sets a, closes the store, sets b and closes it again.
+_CLOSED_AFTER_THE_EXIT_LET_GO = r"""
+import atexit, sys
+p = sys.argv[2]
+def later():
+	print('let go', store._letGo, flush=True)
+	store['a'] = ['1']
+	store.close()
+	store['b'] = ['2']
+	store.close()
+	print('later done', flush=True)
+atexit.register(later)  # (before TSVZ's import: atexit runs the last registered first, so this runs after TSVZ's hook)
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+store = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=True, append_check_delay=60)
+"""
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_store_the_exit_let_go_of_writes_at_each_close_and_says_it_stopped_once(tmp_path, ext):
+	# Once the exit let go of a store, each close() (another exit handler's) writes what is queued, in the calling
+	# thread, as in 5.18; only the line that says the store stopped is not said again (issue #4).
+	p, script = str(tmp_path / ('s.' + ext)), tmp_path / 'let_go.py'
+	script.write_text(_CLOSED_AFTER_THE_EXIT_LET_GO)
+	done = subprocess.run([sys.executable, str(script), HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+						  universal_newlines=True, timeout=60)  # (60 s: as above)
+	# (the writer thread, let go of, may say it shut down once the exit has kept it out of stdout: on stderr)
+	assert done.returncode == 0 and 'Traceback' not in done.stderr, done.stdout + done.stderr
+	assert 'let go True\n' in done.stdout and 'later done\n' in done.stdout, done.stdout
+	assert done.stdout.count('Append thread for %s stopped\n' % p) == 1, done.stdout
+	rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
+	assert rows['a'] == ['a', '1'] and rows['b'] == ['b', '2'], dict(rows)
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_row_set_after_close_is_kept_by_a_second_close_for_the_commit(tmp_path, capsys, ext):
+	# A closed store still takes rows, written by a commit in the calling thread. A second close() leaves such a row queued,
+	# as 5.18's did (it writes nothing), and says nothing (issue #4).
+	import gc
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=True, append_check_delay=60)
+	t['a'] = ['1']
+	t.close()
+	t['b'] = ['2']
+	t.close()
+	t.commitAppendToFile()
+	rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
+	assert rows['a'] == ['a', '1'] and rows['b'] == ['b', '2'], dict(rows)
+	del t
+	gc.collect()
+	assert capsys.readouterr().out.count('Append thread for %s stopped\n' % p) == 1
+
+
+@pytest.mark.parametrize('error', [ValueError, KeyboardInterrupt])
+@pytest.mark.parametrize('rows', [0, 1])
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])
+def test_an_exception_raised_in_a_stores_with_block_reaches_the_caller(tmp_path, cls, rows, error):
+	# __exit__ returned close()'s store, which a row makes true, so Python dropped an exception raised in the with block
+	# (a Ctrl-C too) and the program went on after the block. It returns None now; the store is closed as before.
+	p = str(tmp_path / 's.tsv')
+	with pytest.raises(error):
+		with getattr(TSVZ, cls)(p, header='id\tv', verbose=False) as t:
+			if rows:
+				t['a'] = ['a', '1']
+			raise error('raised in the with block')
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == ({'a': ['a', '1']} if rows else {})
 
 
 def test_tsvzed_legacy_close_makes_a_damaged_file_again_however_lately_a_rewrite_was_refused(tmp_path, monkeypatch):
@@ -21008,7 +21132,7 @@ def test_a_rewrite_leaves_nothing_for_a_second_rewrite_where_it_weighed_a_later_
 #: of TSVZ.NAME, once, on the main thread: HOW in as the call begins; after, just after it returned (where a real signal
 #: lands from Python 3.11, at the end of the CALL); popped, for _unlockFile, with its _HELD entry gone and the lock not let
 #: go of yet. NAME entry, or gap: a KeyboardInterrupt at release_file_obj()'s entry, or just after get_file_obj()'s
-#: writeLock.acquire() returned (a settrace call or line event), the known limitation and the 5.19 deferral. The program
+#: writeLock.acquire() returned (a settrace call or line event), the known limitation and the 5.20 deferral. The program
 #: catches it and goes on. Printed, as JSON: how the call ended, whether the cut was made, writeLock and _fileObjHeld after
 #: it, another process's appendTabularFile of o ('returned' or 'hung', 10 s; 'not tried' for NAME entry), the store's next commit
 #: of z ('returned' or 'hung': 10 s, 3 s where a hang is what the case pins), and the file's keys.
@@ -21163,7 +21287,7 @@ def test_a_ctrl_c_in_get_file_objs_clean_up_after_a_failed_open_lets_go_of_the_l
 @pytest.mark.skipif(os.name != 'posix', reason='SIGALRM')
 @pytest.mark.parametrize('name', ['entry', 'gap'])
 def test_a_ctrl_c_at_release_file_objs_entry_or_get_file_objs_acquire_still_leaves_writelock_held(tmp_path, name):
-	# Pins: the known limitation "A Ctrl-C caught as release_file_obj() begins can leave writeLock held" (entry) and the 5.19
+	# Pins: the known limitation "A Ctrl-C caught as release_file_obj() begins can leave writeLock held" (entry) and the 5.20
 	# deferral "A Ctrl-C caught just as get_file_obj() takes writeLock leaves it held" (gap): the store's next commit waits
 	# for ever (3 s here). A change that ends one fails here, and its entry changes with it.
 	(out, cut, writeLock, held, other, commit, keys), log = _cut_file_obj_clean_up(tmp_path, '', 'release', name, '-')
