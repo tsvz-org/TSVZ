@@ -18699,6 +18699,18 @@ def test_a_change_made_again_alone_reads_no_cells_text_with_the_stores_lock_held
 	t.close()
 
 
+def test_a_set_made_again_alone_writes_what_its_first_try_would_have(tmp_path, monkeypatch):
+	# The try made again shapes the row from the cells read for it: a None, a 0 and an empty cell stay empty, in their places.
+	t = TSVZ.TSVZed(str(tmp_path / 'e.tsv'), header='id\ta\tb\tc', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	came = _a_section_after_every_gate(monkeypatch)
+	t._memLock.gate = None
+	_ends(lambda: t.__setitem__('k', ['k', None, 0, 'z']))
+	_ends(lambda: t.__setitem__('m', ('m', '', 0, 'z')))
+	assert len(came) == 2 and t['k'] == ['k', '', '', 'z'] and t['m'] == ['m', '', '', 'z']
+	monkeypatch.undo()
+	t.close()
+
+
 def test_a_set_made_again_alone_ends_beside_a_thread_that_holds_what_a_cells_text_waits_for(tmp_path, monkeypatch):
 	# An object with a lock of its own keeps itself in a store: one thread sets a row under that lock, and another sets the
 	# object, whose text is read under it. Read with the store's lock held, each thread waited for the other for ever.
