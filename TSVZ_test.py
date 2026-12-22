@@ -17792,6 +17792,34 @@ def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_se
 	assert rows['a'] == ['a', '1'] and rows['b'] == ['b', '2']
 
 
+def test_a_signal_handlers_set_as_a_closed_stores_commit_looks_through_the_queue_does_not_break_the_commit(tmp_path):
+	# After close() a commit runs in the thread that asks for it, where a handler's set can land between two rows of its look
+	# for a one-column delete (_dropQueued): the commit raised "RuntimeError: deque mutated during iteration".
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	t.close()
+	for key in 'ab':
+		t[key] = [key, '1']
+	landed = []
+
+	def land(frame, event, arg):
+		if event == 'line' and not landed:
+			landed.append(1)
+			t['h'] = ['h', '1']
+		return land
+
+	def tracer(frame, event, arg):
+		return land if frame.f_code.co_name == '<genexpr>' and frame.f_back.f_code is TSVZ.TSVZed._dropQueued.__code__ else None
+	sys.settrace(tracer)
+	try:
+		t.commitAppendToFile()
+	finally:
+		sys.settrace(None)
+	assert landed
+	t.commitAppendToFile()
+	assert sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['a', 'b', 'h']
+
+
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, ext):
 	# The common graceful stop. The exit of the interrupted set's section raised RuntimeError over the SystemExit (exit
@@ -22432,6 +22460,7 @@ def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_ag
 		t._rest = lambda busy: seen.append(busy) or rest(busy)
 
 		def aSet():
+			_the_writer_thread_waits(t)  # (a row that lands past a tick's look at the queue goes in its commit, unseen here)
 			t['b'] = ['b', '1']
 
 		def aJob():

@@ -8377,8 +8377,8 @@ memoryOnly:{self.memoryOnly}
 
 	def _dropQueued(self):
 		"""True when a drop item (_DropKey) is queued: the next commit rewrites, as soon as it may (_rewriteAllowed)."""
-		with self._memLock:  # (a set or delete queues under it: not while the queue is looked through)
-			return any(isinstance(row, _DropKey) for row in self.appendQueue)
+		with self._memLock:  # (another thread's set waits for it; a signal handler's, in a closed store, does not: so a list)
+			return any(isinstance(row, _DropKey) for row in list(self.appendQueue))
 
 	def _commitOnce(self):
 		"""_commitOnceStarted, unless the exit has let go of the store (nothing is written)."""
