@@ -1194,24 +1194,26 @@ def _pathAtOpen(fileName):
 	return now if leads(here) else fileName
 
 
+def _pathNow(kept):
+	"""The path of the moment for what an object keeps for one (_pathAtOpen), or for a name."""
+	return kept() if callable(kept) else kept
+
+
 def _keptName(key, take=_pathAtOpen):
-	"""A property for a path an object keeps: set, it holds in ``__dict__[key]`` what ``take`` makes of the name; read, it
-	is the path of the moment."""
-	def read(self):
-		kept = self.__dict__[key]
-		return kept() if callable(kept) else kept
-	return property(read, lambda self, name: self.__dict__.__setitem__(key, take(name)))
+	"""A property for a path an object keeps: set, its attribute ``key`` holds what ``take`` makes of the name; read, it is
+	the path of the moment (before it is set, AttributeError, as for any attribute)."""
+	return property(lambda self: _pathNow(getattr(self, key)), lambda self, name: setattr(self, key, take(name)))
 
 
 def _activePart(self):
 	"""The .tsvz part a store appends to: where the store's path can move, behind the directory it has at this moment."""
-	part = self.__dict__['_keptActive']
-	if callable(self.__dict__['_keptName']):
+	part = self._keptActive
+	if callable(self._keptName):
 		return os.path.join(os.path.dirname(self._fileName), os.path.basename(part))
 	return part
 
 
-_keptActivePart = property(_activePart, lambda self, path: self.__dict__.__setitem__('_keptActive', path))
+_keptActivePart = property(_activePart, lambda self, path: setattr(self, '_keptActive', path))
 
 
 _REFUSED_RETRY_SECONDS = 1.0  # shortest wait before a refused rewrite is tried again (rewrite_interval when longer);
@@ -1380,7 +1382,7 @@ class _Reporter(object):
 
 	def flush(self):
 		for count, where, detail in self._events.values():
-			message = 'TSVZ warning: {}: {}'.format(self.path, detail)
+			message = 'TSVZ warning: {}: {}'.format(_pathNow(self.path), detail)
 			if count > 1:
 				message += ' ({} occurrences{})'.format(count, ', first at ' + where if where else '')
 			elif where:
@@ -4768,7 +4770,9 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 	3.39 (``strict`` raises ``ValueError`` on a mismatch) against the first
 	line of part 0 that is neither a marker nor blank. A read the store changed
 	under is done again into ``taskDic`` as the caller passed it
-	(``_specSteadyRead``).
+	(``_specSteadyRead``). ``fileName``: a name, or what a store keeps for its
+	path (``_pathAtOpen``), asked for at each read: a read done again after its
+	directory was renamed finds the store where it is now.
 	"""
 	if reporter is None:
 		reporter = _Reporter(fileName, teeLogger)
@@ -4778,7 +4782,7 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 		if again and taskDic is not None:
 			taskDic.clear()
 			taskDic.update(given)
-		load = _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
+		load = _specLoadOnce(_pathNow(fileName), delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
 							 storeOffset, taskDic, reporter, teeLogger, verbose)
 		return load, load.parts, load.infos
 	load = _specSteadyRead(read, reporter)
@@ -6374,7 +6378,7 @@ class TSVZed(OrderedDict):
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
 									self.strict, self.teeLogger, self.delimiter, self.errors):
-					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+					load = _specLoad(self._keptName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose)
 				unreadable = reporter.incomplete()
@@ -9013,7 +9017,7 @@ class TSVZedLite(MutableMapping):
 			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
 									self.strict, None, self.delimiter, self.errors):
 				return self
-			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+			load = _specLoad(self._keptName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 							 strict=self.strict, defaults=self._constructorDefaults,
 							 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
 							 reporter=reporter, verbose=self.verbose)
@@ -9048,7 +9052,7 @@ class TSVZedLite(MutableMapping):
 		index = bisect.bisect_right(self._transOffsets, pos) - 1
 		rowState = self._transStates[index] if index >= 0 else self._specState.rowState
 		state = _SpecState.fromRowState(rowState)
-		reporter = _Reporter(self._fileName)
+		reporter = _Reporter(self._keptName)  # (the path is asked for only when there is something to report)
 		record = None
 		if raw.endswith(b'\n'):
 			record = _specProcessRecord(_decodeLine(raw, reporter, f'offset {pos}'), state, self.delimiter, reporter, None)
@@ -9923,7 +9927,7 @@ class _ServeStore(object):
 	def _loadSpec(self, reporter, log):
 		self.parts = _storeParts(self.path)[0]
 		before = self._stamps(self.parts)
-		load = _specLoad(self.path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
+		load = _specLoad(self._keptPath, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
 						 strict=self.strict, taskDic=self.mapping(), reporter=reporter, teeLogger=log,
 						 verbose=self.verbose)
 		self.data, self.state, self.width = load.data, load.state, load.correctColumnNum
@@ -11167,7 +11171,7 @@ class TSVZClient(MutableMapping):
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
 		# (what the client keeps, not the path it has now: the engine follows it as the client does)
-		self._backend = _ServeLocal(_ServeStore(self.__dict__['_keptName'], teeLogger=self.teeLogger, create=True))
+		self._backend = _ServeLocal(_ServeStore(self._keptName, teeLogger=self.teeLogger, create=True))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""

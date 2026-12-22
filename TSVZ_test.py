@@ -22444,6 +22444,7 @@ def test_a_store_of_a_relative_path_follows_its_directory_through_a_rename(home_
 			os.mkdir(home)
 		t['b'] = ['b', 'B']
 		assert written() == ['a', 'b']
+		go(away)  # (the store remembers where the rename took it)
 		if kind != 'TSVZClient':
 			t.reload()
 		assert sorted(t.keys()) == ['a', 'b'] and t['a'] == ['a', 'A']
@@ -22457,7 +22458,7 @@ def test_a_store_of_a_relative_path_follows_its_directory_through_a_rename(home_
 		t['c'] = ['c', 'C']
 		assert written() == ['c']
 		t.close()
-	assert os.listdir(moved) == [name]
+	assert os.listdir(moved) == [name] and os.listdir(away) == []
 	assert os.listdir(home) == [] if again else not os.path.exists(home)
 
 
@@ -22552,9 +22553,9 @@ def test_a_chdir_in_another_thread_sends_no_row_of_a_busy_writer_astray(home_and
 			keys.add('first')
 			t.commitAppendToFile()
 			os.rename(home, home + '.done')
-			home += '.done'
+			old, home = home, home + '.done'
 		for i in range(300):
-			key = 'k%d' % (i % 50)
+			key = 'k%d' % i  # (a key of its own: a row lost or written elsewhere is missed at the end)
 			t[key] = [key, str(i)]
 			keys.add(key)
 			go(away)
@@ -22565,6 +22566,130 @@ def test_a_chdir_in_another_thread_sends_no_row_of_a_busy_writer_astray(home_and
 		t.close()
 	assert sorted(TSVZ.readTabularFile(os.path.join(home, name), verbose=False)) == sorted(keys)
 	assert os.listdir(away) == []
+	assert not renamed or not os.path.exists(old)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('taken', [False, True], ids=['free', 'taken'])
+@pytest.mark.parametrize('ext', ['tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('kind, when', [('TSVZed', 'open'), ('TSVZed', 'reload'), ('TSVZedLite', 'open'),
+										 ('TSVZedLite', 'reload'), ('TSVZClient', 'open')])
+def test_a_rename_of_the_directory_while_a_spec_store_is_read_loses_no_row(home_and_away, monkeypatch, kind, when, ext, taken):
+	# The read is done again when the part it read is gone, but by the path taken before the rename: it found nothing, so the
+	# store came up empty with no word said and went on showing that, or showed the rows of another store given the old name.
+	# 5.19 read from the directory it stood in, which the rename took along.
+	home, away, go = home_and_away
+	name, moved = 'rel.' + ext, home + '.done'
+
+	def stored(path, rows):
+		_touch(path, gzip.compress(rows) if ext.endswith('gz') else rows)
+	stored(name, b'a\tA\nb\tB\n')
+	real = TSVZ._specLoadOnce
+
+	def read_then_rename(*args):
+		load = real(*args)
+		if os.path.basename(args[0]) == name and not os.path.exists(moved):
+			os.rename(home, moved)
+			if taken:
+				os.mkdir(home)
+				stored(os.path.join(home, name), b'other\tO\n')
+		return load
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		if when == 'open':
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_rename)
+			t = getattr(TSVZ, kind)(name)
+		else:
+			t = getattr(TSVZ, kind)(name)
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_rename)
+			t.reload()
+		assert os.path.isdir(moved)
+		assert sorted(t.keys()) == ['a', 'b'] and t['a'] == ['a', 'A']
+		t['c'] = ['c', 'C']
+		t.close()
+	assert sorted(TSVZ.readTabularFile(os.path.join(moved, name), verbose=False)) == ['a', 'b', 'c']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+def test_a_chdir_between_the_looks_that_follow_a_rename_opens_nothing_in_the_other_directory(home_and_away, monkeypatch):
+	# Another thread's chdir, just as the store takes its directory's path again: the one arm the busy writer above cannot force.
+	home, away, go = home_and_away
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = TSVZ.TSVZedLite('rel.tsv', verbose=False)
+		os.rename(home, home + '.done')
+		real = os.getcwd
+
+		def chdir_first():
+			os.chdir(away)
+			return real()
+		monkeypatch.setattr(os, 'getcwd', chdir_first)
+		with contextlib.suppress(OSError):
+			t.reload()
+		monkeypatch.setattr(os, 'getcwd', real)
+		t.close()
+	assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
+def test_a_store_of_a_relative_path_with_parts_appends_to_the_newest_after_a_chdir(home_and_away, kind):
+	home, away, go = home_and_away
+	_touch('rel.tsvz', b'a\told\n')
+	_touch('rel.tsvz.1', b'b\tB\n')
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)('rel.tsvz') as t:
+			go(away)
+			t['a'] = ['a', 'new']
+	go(home)
+	assert _bytes('rel.tsvz') == b'a\told\n' and _bytes('rel.tsvz.1') == b'b\tB\na\tnew\n'
+	assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
+def test_every_member_of_an_open_store_can_be_looked_at(tmp_path, kind, name):
+	# What a store does not have answers AttributeError. A loose store has no part to append to, and the property that names
+	# one raised KeyError: inspect.getmembers() and a mock's spec= failed on every .tsv store.
+	import inspect
+	from unittest import mock
+	with contextlib.redirect_stdout(io.StringIO()):
+		with getattr(TSVZ, kind)(str(tmp_path / name)) as t:
+			assert '_fileName' in dict(inspect.getmembers(t))
+			mock.Mock(spec=t)
+
+
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_subclass_finds_no_path_before_the_constructor_has_set_one(tmp_path, kind):
+	# getattr(self, '_fileName', None) in a subclass's constructor, ahead of the base's, gives the default, as in 5.19.
+	seen = []
+
+	class Named(getattr(TSVZ, kind)):
+		def __init__(self, path):
+			seen.append(getattr(self, '_fileName', None))
+			super().__init__(path)
+	p = str(tmp_path / 's.tsv')
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with Named(p) as t:
+			assert seen == [None] and t._fileName == p
+
+
+def test_a_get_on_a_tsvzedlite_of_a_relative_path_looks_up_the_path_only_to_report(home_and_away, monkeypatch, capsys):
+	# A read at an offset took the path, a look at the directory, at every get, to name the file in a warning it seldom prints.
+	home, away, go = home_and_away
+	here = os.getcwd()
+	_touch('rel.tsvz', b'a\tA\nb\t\xff\n')
+	with TSVZ.TSVZedLite('rel.tsvz', verbose=False) as t:
+		go(away)
+		capsys.readouterr()
+		asked, real, me = [], os.stat, threading.get_ident()
+
+		def recorded(path, *args, **kwargs):
+			if threading.get_ident() == me:  # (a store another test left open looks from its own thread)
+				asked.append(path)
+			return real(path, *args, **kwargs)
+		monkeypatch.setattr(os, 'stat', recorded)
+		assert t['a'] == ['a', 'A'] and asked == []
+		monkeypatch.setattr(os, 'stat', real)
+		assert t['b'] == ['b', '\ufffd']
+		assert 'TSVZ warning: ' + os.path.join(here, 'rel.tsvz') + ': invalid UTF-8' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
