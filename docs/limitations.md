@@ -843,10 +843,10 @@ line below is that entry's history.
   instant an open or a reload looks for the file, the store can come up empty, or show the other directory's store of
   that name, until it is read again (a client with no handler: once a file is made or removed in its directory). A strict
   store can raise "Header mismatch" or `FileNotFoundError` there instead, and one being made in that instant can start
-  without its header line. Beside a thread that changes directory without pause, 22 of 360 opens of a 60,000-row store
-  came up wrong. A row the program then sets because it found none
-  replaces the one in the file. If the directory is renamed and the program is no longer in it, writes fail and are
-  reported, or go to the old name if a directory was made there again.
+  without its header line. Beside a thread that changes directory without pause, 46 of 720 opens of a 60,000-row store
+  came up wrong (5.19: 247). A row the program then sets because it found none replaces the one in the file. If the
+  directory is renamed and the program is no longer in it, writes fail and are reported, or go to the old name if a
+  directory was made there again.
 - Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
   passed through every open. 5.19 was wrong in both cases after any `os.chdir()`.
 - Revisit when: someone hits it. An absolute path avoids the first case.
