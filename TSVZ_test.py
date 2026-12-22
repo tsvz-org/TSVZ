@@ -13512,6 +13512,7 @@ def test_a_delete_in_a_store_still_at_no_column_count_holding_one_cell_rows(tmp_
 
 
 def test_keys_gone_from_a_one_column_store_another_way_lose_their_lines_at_a_rewrite(tmp_path, monkeypatch):
+	monkeypatch.setattr(TSVZ, '_FAILURE_RETRY_FIRST', 60)  # (the background writer's own retry of the clear stays out of it)
 	p = str(tmp_path / 'c.tsv')
 	_touch(p, b'a\nb\nc\n')
 	t = TSVZ.TSVZed(p, rewrite_on_load=False, append_check_delay=60)
@@ -14283,7 +14284,7 @@ def test_a_rewrite_that_failed_is_tried_again_on_its_own(tmp_path, monkeypatch):
 		raise PermissionError(13, 'Permission denied')
 	monkeypatch.setattr(TSVZ, '_openUntruncated', denied)
 	t.hardMapToFile()
-	assert t._failing('rewrite') and b'a\t1' in _bytes(p)
+	assert 'rewrite' in t._failures and b'a\t1' in _bytes(p)  # (on record until it works; held back for 0.1 s only)
 	monkeypatch.setattr(TSVZ, '_openUntruncated', real)
 	assert _wait_for(lambda: _bytes(p) == b'id\tv\na\t2\n', 5)
 	t.close()
