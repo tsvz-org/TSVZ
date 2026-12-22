@@ -9580,6 +9580,7 @@ file_descriptor:{self.fileObj.fileno() if self.fileObj is not None else None}
 			self.fileObj,
 			self.errors,
 		)
+		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
 		Changes in one will affect the other.
@@ -9804,8 +9805,10 @@ class _ServeStore(object):
 	path = _keptPath
 
 	def __init__(self, fileName, delimiter=..., header='', defaults=None, strict=False, teeLogger=None,
-				 verbose=False, create=False, createDefaults=None, lazy=False):
+				 verbose=False, create=False, createDefaults=None, lazy=False, kept=None):
 		self.path = fileName
+		if kept is not None:  # (a client's engine: the name as the client keeps it, not bound again from the directory of now)
+			self._keptName = kept
 		self.spec = _isSpecPath(fileName)
 		if self.spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(fileName).ext]
@@ -11154,7 +11157,7 @@ class TSVZClient(MutableMapping):
 				reason = 'its handler cannot be used ({})'.format(e)
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
-		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True))
+		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True, kept=self._keptName))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""

@@ -22764,6 +22764,32 @@ def test_a_read_cut_by_a_chdir_is_made_once_more_however_often_the_directory_cha
 	assert reads == ['rel.tsvz', os.path.join(here, 'rel.tsvz')]
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_client_that_connects_anew_and_a_copy_made_elsewhere_follow_the_directory_through_a_rename(home_and_away, ext):
+	# A client's handler gone (or the program forked) while the program is elsewhere: the engine it makes then was handed the path
+	# and bound it again from there, with no way back to the directory, so after a rename of that directory a set was refused, or
+	# went into another made at the old name (5.19 went on in the file). TSVZedLite.copy() the same: its reload() failed.
+	home, away, go = home_and_away
+	name, moved = 'rel.' + ext, home + '.done'
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		c = TSVZ.TSVZClient(name)
+		t = TSVZ.TSVZedLite(name, verbose=False)
+		go(away)
+		c._cut = True  # (as after a cut request: the next one connects anew)
+		assert len(c) == 0
+		other = t.copy()
+		go(home)
+		os.rename(home, moved)
+		c['k'] = ['k', 'K']
+		other.reload()
+		assert list(other) == ['k'] and list(c.keys()) == ['k']
+		c.close()
+		t.close()
+	assert sorted(TSVZ.readTabularFile(os.path.join(moved, name), verbose=False)) == ['k']
+	assert os.listdir(away) == [] and not os.path.exists(home)
+
+
 @pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
 def test_a_store_of_a_relative_path_with_parts_appends_to_the_newest_after_a_chdir(home_and_away, kind):
 	home, away, go = home_and_away
