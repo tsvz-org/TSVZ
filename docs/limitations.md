@@ -173,25 +173,6 @@ line below is that entry's history.
   `sys.exit()` inside the store's own commit (the file's lines `a b c c h`; the last copy wins and every read is right;
   5.16 waited for ever there); the user chose "Widen it (Recommended)".
 
-### A Ctrl-C while the writer thread reloads after another process's change waits for that reload
-- Kind: deferred
-- What the operator sees: a program with a big store open ends up to a second or two after its Ctrl-C when the Ctrl-C
-  comes while the store's writer thread reads the file again after another process changed it: a `.tsvz` store's
-  sync after another process's append, or a loose store's read of a file another process replaced. 5.15 stops a load
-  a Ctrl-C took the waiter from (the constructor's, `reload()`), but this read is the thread's own tick, which no one
-  waits for, so it does not stop. A 1.5M-row store, SIGINT 0.3 s after the change, medians of 7 runs (5.14, then
-  5.15): on Python 3.14, a `.tsvz` store's sync 1.47 and 1.22 s and a loose store's read of a replaced file 0.97 and
-  0.97 s, where one with no read under way ends in 0.41 to 0.57 s; on 3.6, 0.46 to 0.97 s against 0.46 to 0.52 s.
-- Why: the tick's reads run inside its sync, which also serves its commits and rewrites; a stop there needs its own
-  flag set at exit and its own sweep of the write path, more than this release's load stop.
-- Plan (5.20): the tick's reload, both kinds, runs with a stop of its own that `_atExit` sets when it lets go of the
-  store (for a loose store, the same swap of its reader's file), and `_appendWork` ends on `_LoadStopped`; with a
-  sweep of the tick's write path.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: its stop runs through the exit path and the tick's write path, with a sweep of their own,
-  which go with the 5.19 Ctrl-C group; the operator sees the exit a second or two after the Ctrl-C.
-- Noted: 2026-11-10, found by the 5.15 plan's measurement; a deferral, not asked.
-
 ### A Ctrl-C caught inside a set, delete, pop or move can leave that one key apart
 - Kind: deferred
 - What the operator sees: a program that catches a Ctrl-C and goes on. When the Ctrl-C lands inside a set, delete,

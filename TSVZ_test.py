@@ -22336,9 +22336,9 @@ def test_whatever_queues_a_line_wakes_an_idle_stores_writer_thread(tmp_path, kin
 		t._idle = True  # (as _rest() leaves it while the thread waits with nothing to do)
 		next(case[2] for case in _QUEUEING if case[:2] == (kind, op))(t)
 		assert not t._idle
-		while t.appendQueue and time.monotonic() < deadline:
+		while _bytes(p) == before and time.monotonic() < deadline:  # (the file, not the queue: a rewrite empties it first)
 			time.sleep(0.001)
-		assert not t.appendQueue and _bytes(p) != before
+		assert _bytes(p) != before
 	finally:
 		t.close()
 
@@ -22393,3 +22393,207 @@ def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, ext)
 			assert t['o%d' % n] == ['o%d' % n, '1']
 	finally:
 		t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.20: the exit during the writer thread's own read of another process's change
+# --------------------------------------------------------------------------
+def _another_process_changes(p):
+	"""What another process does to the store's file: a .tsvz one appended to, a loose one replaced (both read whole)."""
+	if p.endswith('.tsvz'):
+		TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)
+		return
+	head, tail = os.path.split(p)
+	copy = os.path.join(head, 'copy-' + tail)
+	shutil.copy(p, copy)
+	TSVZ.appendTabularFile(copy, ['other', '1'], verbose=False)
+	os.replace(copy, p)
+
+
+def _a_store_with_a_change_to_follow(p, dirty=False, **kwargs):
+	"""A store of k0 to k9 whose writer thread waits out a minute's tick (append_check_delay=60: only _wake starts one)."""
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, **kwargs)
+	for n in range(10):
+		t['k%d' % n] = ['k%d' % n, '1']
+	t.commitAppendToFile()
+	if dirty:
+		t['k0'] = ['k0', 'new']
+		t.commitAppendToFile()
+	deadline = time.monotonic() + 30
+	while not t._wake._waiters and time.monotonic() < deadline:
+		time.sleep(0.0005)
+	assert t._wake._waiters and t.dirty == dirty
+	_another_process_changes(p)
+	return t
+
+
+def _the_exit_decided(t):
+	"""A function that is true once _atExit() has decided what it does with ``t``: it lets go of it, or stops its writer thread."""
+	stopping, real = threading.Event(), t.stopAppendThread
+
+	def stopAppendThread():
+		stopping.set()
+		real()
+	t.stopAppendThread = stopAppendThread
+	return lambda: stopping.is_set() or t.shutdownEvent.is_set()
+
+
+@pytest.mark.parametrize('how', ['exit', 'with', 'close'])
+@pytest.mark.parametrize('state', ['clean', 'queued', 'dirty', 'rewrite'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+def test_the_exit_stops_a_read_of_another_processs_change_and_writes_what_is_queued(tmp_path, monkeypatch, ext, state, how):
+	# The writer thread's tick read the file again after another process's change, and a program that a Ctrl-C ended in
+	# that moment waited for the whole read (a big store: seconds), and then, with a row to write or superseded lines in the file,
+	# for a second one of the exit's own. Memory ends with the program, so the read stops, in a with block that a Ctrl-C
+	# leaves too. Where the exit rewrites the file, it reads it first; close() leaves memory as the file is.
+	if state == 'rewrite' and ext == 'tsvz':
+		pytest.skip('a .tsvz store is never rewritten')
+	p = str(tmp_path / ('s.' + ext))
+	t = _a_store_with_a_change_to_follow(p, dirty=state == 'dirty', rewrite_on_exit=state == 'rewrite')
+	decided, inside, stopped = _the_exit_decided(t), threading.Event(), []
+
+	def entered():  # (the writer thread, in its tick's read: it reads on once the exit has decided)
+		if not inside.is_set() and threading.current_thread() is t.appendThread:
+			inside.set()
+			deadline = time.monotonic() + 30
+			while not decided() and time.monotonic() < deadline:
+				time.sleep(0.0005)
+			stopped.append(bool(t._loadJob and t._loadJob[5]))
+	readLoop, partLines = TSVZ._legacyReadLoop, TSVZ._iterPartLines
+	monkeypatch.setattr(TSVZ, '_legacyReadLoop', lambda *args: entered() or readLoop(*args))
+	monkeypatch.setattr(TSVZ, '_iterPartLines', lambda *args, **kwargs: entered() or partLines(*args, **kwargs))
+	before = _bytes(p)
+	t._wake.set()
+	assert inside.wait(30)
+	if state == 'queued':
+		t['q'] = ['q', '1']
+	if how == 'exit':
+		t._atExit()
+	elif how == 'close':
+		t.close()
+	else:
+		with pytest.raises(KeyboardInterrupt):
+			with t:
+				raise KeyboardInterrupt
+	assert t._workerDone.wait(30)
+	monkeypatch.undo()
+	# (a row for a compressed loose file: its append looks through what another process wrote for damage)
+	needed = state == 'rewrite' or (state == 'queued' and ext == 'tsv.gz')
+	assert ('other' in t) == (how == 'close' or needed)
+	assert stopped == [not (how == 'close' or needed)]  # (a read the exit needs is not stopped, to be made again)
+	assert not t.writeLock.locked() and not t._memLock._is_owned() and not t._damaged
+	if state in ('clean', 'dirty'):
+		assert _bytes(p) == before
+	expected = {'k%d' % n: ['k%d' % n, '1'] for n in range(10)}
+	expected['other'] = ['other', '1']
+	if state == 'dirty':
+		expected['k0'] = ['k0', 'new']
+	if state == 'queued':
+		expected['q'] = ['q', '1']
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
+	t.commitAppendToFile()  # (no lock on the file is left)
+	t['late'] = ['late', '1']
+	t.commitAppendToFile()
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False)['late'] == ['late', '1']
+
+
+class _Stepped(object):
+	"""Traces a store's writer thread (threading.settrace): from arm(n, act), act() runs at the n-th line of TSVZ.py's code
+	that the thread's tick comes to, each line counted once (a loop over the rows is not swept again for each), up to its
+	wait for the next tick."""
+
+	def __init__(self):
+		self.armed, self.seen, self.at, self.act = False, set(), 0, None
+
+	def arm(self, n, act):
+		self.seen, self.at, self.act, self.armed = set(), n, act, True
+
+	def tracer(self, frame, event, arg):
+		if frame.f_code.co_filename != TSVZ.__file__:
+			return None
+		if self.armed and frame.f_code.co_name == '_rest':
+			self.armed = False
+		return self.line
+
+	def line(self, frame, event, arg):
+		if self.armed and event == 'line' and frame.f_lineno not in self.seen:
+			self.seen.add(frame.f_lineno)
+			if len(self.seen) == self.at:
+				self.act()
+				self.armed = False  # (after it: the test takes a thread disarmed with no exit begun for a tick that ended)
+		return self.line
+
+
+@pytest.mark.parametrize('kind, part', [(kind, part) for kind in ('tsv', 'tsvz') for part in range(4)] + [('one', 0)])  # (each part: every fourth line)
+def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part):
+	# The exit's stop of a tick's read (_atExit) lands at each line of a tick that follows another process's change and then
+	# writes a queued row. A read stops only where nothing has been written (one: a one-column store's queued delete, whose
+	# commit is a rewrite that needs the read: never).
+	monkeypatch.setattr(os, 'fsync', lambda fd: None)  # (a busy disk made the sweep take 12 times as long)
+	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
+	stepped, n, stopped = _Stepped(), part + 1, 0
+	raised, hook = [], getattr(threading, 'excepthook', None)
+	if hook is not None:
+		threading.excepthook = raised.append
+	try:
+		while True:
+			p = str(tmp_path / ('s%d.' % n + ('tsvz' if kind == 'tsvz' else 'tsv')))
+			threading.settrace(stepped.tracer)
+			try:
+				t = TSVZ.TSVZed(p, header=header, verbose=False, append_check_delay=60)
+			finally:
+				threading.settrace(None)
+			for key in 'abc':
+				t[key] = [key] + value
+			t.commitAppendToFile()
+			deadline = time.monotonic() + 30
+			while not t._wake._waiters and time.monotonic() < deadline:
+				time.sleep(0.0002)
+			if kind == 'one':
+				del t['b']
+			else:
+				t['q'] = ['q'] + value
+			if kind == 'tsvz':
+				TSVZ.appendTabularFile(p, ['other'] + value, verbose=False)
+			else:
+				with open(p, 'ab') as f:  # (with a row queued, the file is read whole)
+					f.write('\t'.join(['other'] + value).encode() + b'\n')
+			decided, exits, late = _the_exit_decided(t), [], []
+			read = t._specReload if kind == 'tsvz' else t._syncFile
+
+			def noted():
+				late.append(decided() and not t._loadJob[5])  # (a marked read stops as it begins)
+				return read()
+			setattr(t, read.__name__, noted)
+
+			def leave():  # (the writer thread, at the n-th line: the exit begins, and has decided unless it waits for a lock held here)
+				gone = threading.Thread(target=t._atExit, daemon=True)
+				gone.start()
+				exits.append(gone)
+				deadline = time.monotonic() + 30
+				while not decided() and not t._memLock._is_owned() and time.monotonic() < deadline:
+					time.sleep(0.0002)
+			stepped.arm(n, leave)
+			t._wake.set()
+			deadline = time.monotonic() + 30
+			while not exits and stepped.armed and time.monotonic() < deadline:
+				time.sleep(0.0002)
+			if not exits:
+				assert not stepped.armed, 'the tick did not end'
+				t.close()
+				break
+			exits[0].join(30)
+			assert not exits[0].is_alive() and t._workerDone.wait(30), n
+			stopped += 'other' not in t
+			assert kind == 'one' or not any(late), n  # (no read begins once the exit has decided)
+			rows = TSVZ.readTabularFile(p, header=header, verbose=False)
+			assert sorted(rows) == (['a', 'c', 'other'] if kind == 'one' else ['a', 'b', 'c', 'other', 'q']), (n, _bytes(p))
+			lines = _bytes(p).split(b'\n')
+			assert lines[-1] == b'' and [line.split(b'\t')[0] for line in lines].count(b'q') == (kind != 'one'), (n, lines)
+			assert not t.writeLock.locked() and not t._damaged and not raised, (n, raised)
+			os.remove(p)
+			n += 4
+	finally:
+		if hook is not None:
+			threading.excepthook = hook
+	assert n > 40 and (stopped > 5) == (kind != 'one'), (n, stopped)  # (it went through the tick, and stopped reads)
