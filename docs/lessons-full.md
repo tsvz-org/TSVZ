@@ -642,3 +642,26 @@ entries go last, in the same commit as the change:
   truth decided, by accident, whether a failure inside the block was kept.
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
+
+## 2026-12-21 TSVZ 5.20: one rule names a key
+- Changed: every lookup, set and delete names its key through `_keyNames`: the live key a reader makes of the key once it
+  is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end, decoded), else the key
+  right-stripped, which is what a class's set stores. It covers `TSVZed`, `TSVZedLite` and `TSVZClient` in any store, and
+  the command line and a handler in a legacy file. In a `.tsvz` store the command line's name is the spec's alone (§20.2.7).
+  So, in a file of `a` and `a<LF>`:
+  - `tsvz get`, `has`, `pop`, `setdefault` and a `TSVZClient` given `'a\n'` name `a<LF>`; before, they named `a`.
+  - a delete in a one-column file takes the named key's lines out; before, it took out both keys' lines.
+  - a set through `TSVZedLite`, `TSVZClient` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
+
+  Where only `a` is live, `tsvz delete` of `'a\n'` deletes `a`, as `pop` and the one-column delete did; before, at two
+  columns, it wrote a line that deleted nothing. A `TSVZClient` of a `.tsvz` store finds the key its own set of `'a\n'`
+  stored. `tsvz setdefault` of a missing `'a\n'` prints the row it wrote. `</sep/>` names `<sep>`, as a reader reads it.
+- Why we had to change: each command had its own short form of the rule, so a key that `keys` listed could be missed by
+  `get`, popped as another key, or deleted together with it, and `for k in t: t[k] = v` added a row beside the one it meant.
+- Original design was wrong because: `key.rstrip()` describes the reader's rule but is not it. A reader trims the encoded
+  cell, where a line break is `<LF>`, so the two differ on just the keys that end in a line break or the delimiter. Each
+  caller then patched its own copy (the live key first, the line's key stripped too, no strip at all).
+- What stays, since changing it would rename keys in programs that work today: a class's set still right-strips a key that
+  is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
+- Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
+  back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.

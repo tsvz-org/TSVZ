@@ -2019,7 +2019,7 @@ _sanitize_replacements = {
 }
 _inverse_sanitize_replacements = {v: k for k, v in _sanitize_replacements.items()}
 
-def _sanitize(data,delimiter = ...):
+def _sanitize(data,delimiter = ...,warn = True):
 	if not data:
 		return data
 	delimiter = get_delimiter(delimiter)
@@ -2027,14 +2027,9 @@ def _sanitize(data,delimiter = ...):
 		tok = m.group(0)
 		if tok == delimiter:
 			return "<sep>"
-		if tok == "</sep/>":
-			eprint("Warning: '</sep/>' is a reserved token and is invalid as field data; "
-				   "it will be read back as the literal '<sep>'.")
-			return tok
-		if tok == "</LF/>":
-			eprint("Warning: '</LF/>' is a reserved token and is invalid as field data; "
-				   "it will be read back as the literal '<LF>'.")
-			return tok
+		if warn and tok in ("</sep/>", "</LF/>"):
+			eprint(f"Warning: '{tok}' is a reserved token and is invalid as field data; "
+				   f"it will be read back as the literal '{_inverse_sanitize_replacements[tok]}'.")
 		return _sanitize_replacements.get(tok, tok)
 	pattern = _get_sanitization_re(delimiter)
 	if isinstance(data,str):
@@ -3286,10 +3281,11 @@ def _legacyHoldsHeader(line0, header, consumed, encoding, delimiter):
 				and _headerMatches(header, line0.decode(encoding or 'utf8', errors='replace').rstrip('\r\n'), delimiter))
 
 
-def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding, both=False):
+def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding, both=False, exact=False):
 	"""The legacy lines ``raw`` (bytes, without their newline) without the lines of each key of ``dropAt`` before the
 	index it gives (a row queued after a delete stays); line 1 is left alone when a reader takes it for its header
-	(``skipFirst``). No line moves and no cell changes.
+	(``skipFirst``). No line moves and no cell changes. A line's key is what a TSVZed reads it as, right-stripped once
+	decoded, or with ``exact`` what every other reader does (``a<LF>`` is then another key than ``a``).
 
 	A reader takes its column count from its first keyed line: the file's first (when the count comes from the lines,
 	``widthFromLines``), and with ``both`` also the first after line 1, which a reader that takes line 1 for a header the
@@ -3325,10 +3321,10 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 	d = delimiter.encode(enc)
 	texts = [line.decode(enc, errors='replace') for line in raw]
 	kinds = [_legacyLineKind(text, 1, False, delimiter) for text in texts]
+	keys = [key if exact or key is None else key.rstrip() for _, key, _, _ in kinds]
 
 	def goes(i):
-		kind, key = kinds[i][:2]
-		return not (i == 0 and skipFirst) and kind == 'row' and i < dropAt.get(key.rstrip(), 0)
+		return not (i == 0 and skipFirst) and kinds[i][0] == 'row' and i < dropAt.get(keys[i], 0)
 
 	def valued(i):  # (a row that holds a value: a row, not a deletion, at two columns)
 		return _legacyLineKind(texts[i], 2, False, delimiter)[0] == 'row'
@@ -3363,18 +3359,18 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 			continue
 		later = [j for j in range(i + 1, len(raw)) if kinds[j][0] == 'row' and not goes(j)]
 		# (named: the keys a row with a value before the place names, which is line 1's key alone, and none at line 1's place)
-		named = {kinds[j][1].rstrip() for j in range(i) if valued(j)}
+		named = {keys[j] for j in range(i) if valued(j)}
 		# (the first row after the place, past defaults lines that hold a value where 3.39 keeps one, 5.14: a reader that took
 		# line 1 takes a line as wide after them; a reset, or another defaults line, stops the search)
 		row = nxt
 		while row is not None and row not in stand and kinds[row][0] == 'defaults' and keepsAValue(row):
 			row = after(row)
-		key = kinds[row][1].rstrip() if row is not None and row not in stand and valued(row) else None
+		key = keys[row] if row is not None and row not in stand and valued(row) else None
 		# (another key's first row: past a reset too, as its stand-in deletes a key not yet read, whatever the defaults)
 		other = row
 		while other is not None and other not in stand and kinds[other][0] in ('defaults', 'reset'):
 			other = after(other)
-		otherKey = kinds[other][1].rstrip() if other is not None and other not in stand and valued(other) else None
+		otherKey = keys[other] if other is not None and other not in stand and valued(other) else None
 		if key in named and kinds[row][2] == kinds[0][2]:
 			pick = [row]  # (line 1's key: its first row after the place, as wide as line 1; 5.12: tried first)
 		elif otherKey is not None and otherKey not in named and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] > 1 and kinds[i][2] == 1:
@@ -3382,7 +3378,7 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 		else:
 			pick = [j for j in later if not valued(j)]
 			if not pick and not (both and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] == 1):
-				pick = [j for j in later if kinds[j][1].rstrip() not in named]
+				pick = [j for j in later if keys[j] not in named]
 		if pick:
 			stand[i] = raw[pick[0]].strip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)
 	return [stand.get(i, line) for i, line in enumerate(raw) if i in stand or not goes(i)]
@@ -3505,8 +3501,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		if not raw:
 			return None
 		fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
-		kept = _legacyDropLines(raw, dict.fromkeys((key.rstrip() for key in keys), len(raw)), consumed and not lineOneIsRow,
-								fromLines, delimiter, encoding, lineOneIsRow)
+		kept = _legacyDropLines(raw, dict.fromkeys((_keyAsRead(key, delimiter) for key in keys), len(raw)),
+								consumed and not lineOneIsRow, fromLines, delimiter, encoding, lineOneIsRow, True)
 		return None if kept == raw else b''.join(line + b'\n' for line in kept)
 	if not os.path.isfile(fileName):
 		return False
@@ -3763,7 +3759,40 @@ def _specNameKey(key, delimiter, strip, live):
 	"""
 	if not strip or key in live or not _specStrippable(key, delimiter):
 		return key
-	return _specDecodeField(_specEncodeField(key, delimiter, isKey=True).rstrip(' \t'), delimiter)
+	return _keyAsRead(key, delimiter, strip)
+
+
+def _keyAsRead(key, delimiter, strip=None):
+	"""The key a reader makes of ``key`` once it is written: the cell as it is encoded, without the whitespace a reader
+	takes off its end, decoded. In a legacy file (``strip`` None) a line break or a delimiter at the end is written
+	``<LF>`` or ``<sep>`` and stays, and a blank goes. ``strip``: the stripping of a .tsvz store."""
+	if strip is None:
+		return _legacyCells(_legacyLineBody(_sanitize(key, delimiter, warn=False)), delimiter)[0]
+	return _specDecodeField(_specEncodeField(key, delimiter, isKey=True).rstrip(' \t'), delimiter) if strip else key
+
+
+def _plainKey(key):
+	"""Whether ``key`` can only name itself (_keyNames): a reader makes of it, once it is written, the key it is."""
+	return '<' not in key and key == key.rstrip()
+
+
+def _keyNames(key, delimiter, strip=None):
+	"""The keys that a requested ``key`` may name; the first that is live is the one it names (_namedKey): what a reader makes
+	of it once it is written (_keyAsRead), then ``key`` right-stripped, which is the key a class sets for it. One key when the
+	two are the same. The one rule for every lookup and delete, by the classes in any store and by the command line in a
+	legacy file; in a .tsvz store the command line's is the spec's alone (_specNameKey)."""
+	if _plainKey(key):
+		return (key,)
+	name, stripped = _keyAsRead(key, delimiter, strip), key.rstrip()
+	return (name,) if name == stripped else (name, stripped)
+
+
+def _namedKey(names, live):
+	"""The one of ``names`` (_keyNames) that is a key of ``live``, else the last."""
+	for name in names:
+		if name in live:
+			return name
+	return names[-1]
 
 
 def _specNamesKeys(rows, delimiter):
@@ -4798,13 +4827,20 @@ def _specReplayQueued(load, records, delimiter):
 				load.data[key] = row
 
 
-def _specCells(key, value, delimiter):
-	"""``(key, cells)`` as a .tsvz set takes them (as 3.39 did): the key and every cell right-stripped, the key first."""
-	key = str(key).rstrip()
+def _setCells(key, value, delimiter, nameKey):
+	"""``(key, cells)`` as a class's set takes them (as 3.39 did): the key and every cell right-stripped, the key first.
+	A key the strip changes is the one ``nameKey``, the store's _keyToSet, gives: the live key a reader makes of it, if there
+	is one (_keyNames), so a set and a get of one spelling meet, and ``t[k] = v`` for each ``k`` of ``t`` sets k's own row."""
+	given = str(key)
+	key = given.rstrip()
 	if isinstance(value, str):
 		value = value.split(delimiter)
 	cells = [str(s).rstrip() if s else '' for s in value]
-	return key, (cells if cells and cells[0] == key else [key] + cells)
+	if not cells or cells[0] != key:
+		cells = [key] + cells
+	if key != given:
+		key = cells[0] = nameKey(given)
+	return key, cells
 
 
 def _specFill(cells, defaults):
@@ -6659,29 +6695,29 @@ class TSVZed(OrderedDict):
 		return value, columns
 
 	def _nameKey(self, key):
-		"""The key a requested ``key`` names: the live key equal to it, else ``key`` right-stripped (spec §20.2.7).
-
-		The fallback strips every trailing whitespace whatever the stripping
-		marker says, as ``__setitem__`` strips every key it writes.
-		"""
+		"""The key a requested ``key`` names: the live key equal to it, else the one of _keyNames."""
 		key = str(key)
-		return key if OrderedDict.__contains__(self, key) else key.rstrip()
+		return key if OrderedDict.__contains__(self, key) else self._keyToSet(key)
+
+	def _keyToSet(self, key):
+		"""The one of _keyNames that ``key`` names here (_setCells); never a live key a reader would strip (.tsvz, §9.6)."""
+		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip if self._spec else None), dict.keys(self))
 
 	def __getitem__(self, key):
 		key = str(key)
 		row = dict.get(self, key, _NO_ROW)  # one probe for the usual hit
-		return row if row is not _NO_ROW else OrderedDict.__getitem__(self, key.rstrip())
+		return row if row is not _NO_ROW else OrderedDict.__getitem__(self, self._nameKey(key))
 
 	def __contains__(self, key):
 		# OrderedDict.setdefault asks this before it reads or writes, so it names keys as t[key] does.
 		key = str(key)
-		return dict.__contains__(self, key) or dict.__contains__(self, key.rstrip())
+		return dict.__contains__(self, key) or (not _plainKey(key) and dict.__contains__(self, self._keyToSet(key)))
 
 	def get(self, key, default=None):
 		key = str(key)
 		row = dict.get(self, key, _NO_ROW)
-		if row is _NO_ROW:
-			row = dict.get(self, key.rstrip(), _NO_ROW)
+		if row is _NO_ROW and not _plainKey(key):
+			row = dict.get(self, self._keyToSet(key), _NO_ROW)
 		return default if row is _NO_ROW else row
 
 
@@ -6774,7 +6810,7 @@ class TSVZed(OrderedDict):
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz (design §5.2): write the given cells, keep the padded row in memory."""
-		key, value = _specCells(key, value, self.delimiter)
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
 		if not key:
 			self.__teePrintOrNot('Key cannot be empty','error')
 			return
@@ -6794,7 +6830,7 @@ class TSVZed(OrderedDict):
 				_specFill(value, self.defaults)
 				record = _specFormatRecord(value, self.delimiter)
 				self.correctColumnNum = _specPadRow(value, self._specState, self.correctColumnNum if self.correctColumnNum > 0 else -1)
-				if key in self:
+				if dict.__contains__(self, key):
 					if OrderedDict.__getitem__(self, key) == value:
 						return
 					self.dirty = True
@@ -8884,13 +8920,13 @@ class TSVZedLite(MutableMapping):
 		return 'tsvz' if self._spec else 'tsv'
 
 	def _nameKey(self, key):
-		"""The key a requested ``key`` names: the live key equal to it, else ``key`` right-stripped (spec §20.2.7).
-
-		The fallback strips every trailing whitespace whatever the stripping
-		marker says, as ``__setitem__`` strips every key it writes.
-		"""
+		"""The key a requested ``key`` names: the live key equal to it, else the one of _keyNames."""
 		key = str(key)
-		return key if key in self.indexes else key.rstrip()
+		return key if key in self.indexes else self._keyToSet(key)
+
+	def _keyToSet(self, key):
+		"""As TSVZed's."""
+		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip if self._spec else None), self.indexes)
 
 	def __contains__(self, key):
 		if self._spec:
@@ -9000,7 +9036,7 @@ class TSVZedLite(MutableMapping):
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz: as TSVZed's, written immediately."""
-		key, value = _specCells(key, value, self.delimiter)
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
 		if not key:
 			eprint('Error: Key cannot be empty')
 			return
@@ -9304,18 +9340,10 @@ class TSVZedLite(MutableMapping):
 	def __setitem__(self,key,value):
 		if self._spec:
 			return self._specSetItem(key, value)
-		key = str(key).rstrip()
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
 		if not key:
 			eprint('Error: Key cannot be empty')
 			return
-		if isinstance(value,str):
-			value = value.split(self.delimiter)
-		# sanitize the value
-		value = [str(s).rstrip() if s else '' for s in value]
-		# the first field in value should be the key
-		# add it if it is not there
-		if not value or value[0] != key:
-			value = [key]+value
 		# verify the value has the correct number of columns
 		if self.correctColumnNum != 1 and len(value) == 1:
 			# a lone key (no following values) means delete the key, per the
@@ -10009,10 +10037,10 @@ class _ServeStore(object):
 			return not (_storeParts(self.path)[0] if self.spec else os.path.isfile(self.path))
 
 	def resolve(self, key):
-		"""The key a requested key names (spec §20.2.7; 3.39 rstrip for loose files)."""
+		"""The key a requested key names (spec §20.2.7; _keyNames for a loose file)."""
 		if self.spec:
 			return _specNameKey(key, self.delimiter, self.state.strip, self.data)
-		return key.rstrip()
+		return _namedKey(_keyNames(key, self.delimiter), self.data)
 
 	def read(self, log):
 		with self.lock:
@@ -10155,15 +10183,23 @@ class _ServeStore(object):
 		"""Append the tombstones of ``delete`` (``[(cells, marker), ...]``) as one batch (spec §20.2.7), or in a loose file
 		of one column take the keys' lines out (_dropKeys).
 
-		Naming a key a reader would strip needs the store as it is now, read
-		under the lock, so that delete is atomic (spec §21.8.2). Returns False,
-		having written nothing, when that read could not be completed.
+		Naming a key a reader would strip, or in a loose file one that may name two keys (_keyNames), needs the store as it
+		is now, read under the lock, so that delete is atomic (spec §21.8.2). Returns False, having written nothing, when
+		that read could not be completed. In a loose file a key of only whitespace names nothing.
 		"""
 		with self.lock:
-			if self.spec and _specNamesKeys(rows, self.delimiter):
+			if self.spec:
+				reads = _specNamesKeys(rows, self.delimiter)
+			else:
+				names = [_keyNames(cells[0], self.delimiter) for cells, marker in rows]
+				reads = any(len(keys) > 1 for keys in names)
+			if reads:
 				self._fresh(log)
 				if self.unreadable:
 					return False
+			if not self.spec:
+				rows = [([key], False) for key in (_namedKey(keys, self.data) for keys in names) if key]
+			elif reads:
 				rows = _specDeleteRows(rows, self.delimiter, self.state.strip, self.data)
 			rows, first = self._dropKeys(rows, log)
 			queued = self._submit(rows, sync, log, first)
@@ -10219,7 +10255,7 @@ class _ServeStore(object):
 			if queued is not None:
 				self.writer.wait(queued[0])
 			self.sync(log)
-			row = self.data.get(key)
+			row = self.data.get(self.resolve(cells[0]))  # (named again: what was written may be the key it names now)
 			row = list(row) if row is not None else None
 		self._ack(queued)
 		return row
@@ -11135,13 +11171,18 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first."""
-		key = str(key).rstrip()
-		if isinstance(value, str):
-			value = value.split(self.delimiter)
-		cells = [str(cell).rstrip() if cell else '' for cell in value]
-		if not cells or cells[0] != key:
-			cells = [key] + cells
-		return cells
+		return _setCells(key, value, self.delimiter, self._keyToSet)[1]
+
+	def _keyToSet(self, key):
+		"""As TSVZed's, asked of the handler."""
+		key, absent = self._encodable(key)
+		name = None if absent else self._liveKey(key)
+		return key.rstrip() if name is None else _keyAsRead(name, self.delimiter, True if self._spec else None)
+
+	def _liveKey(self, key):
+		"""The live key that a handler names for ``key``, else None."""
+		lines, status, _ = self._request(['get', _serveEncode(key)])
+		return _serveDecodeLine(lines[0])[0] if status == 0 and lines else None
 
 	@staticmethod
 	def _fields(cells):
@@ -11152,8 +11193,8 @@ class TSVZClient(MutableMapping):
 		"""'tsvz' for tsvz-spec-v1 files (.tsvz/.csvz/.nsvz/.psvz), 'tsv' for 3.39-format files."""
 		return 'tsvz' if self._spec else 'tsv'
 
-	def _named(self, key):
-		"""``(text, absent)``: the key as it is sent, and whether no store can hold it.
+	def _encodable(self, key):
+		"""``(text, absent)``: ``key`` as it can be sent, and whether no store can hold it.
 
 		With ``errors='strict'`` text that is not UTF-8 (a lone surrogate) names no key: a writer
 		refuses it and a reader reads the byte as U+FFFD, never as itself, so nothing is sent
@@ -11167,8 +11208,16 @@ class TSVZClient(MutableMapping):
 		except UnicodeEncodeError:
 			if self._errors == 'strict':
 				return key, True
-			return self._encoded(key), False
+			key = self._encoded(key)
 		return key, False
+
+	def _named(self, key):
+		"""_encodable(key) with the key that ``key`` names, as ``TSVZed`` names it (_keyNames): a handler names one by the
+		spec alone in a .tsvz store (§20.2.7), and would miss the key right-stripped that a set of ``key`` stored."""
+		key, absent = self._encodable(key)
+		if not absent and key[-1:].isspace():
+			key = self._liveKey(key) or key.rstrip() or key
+		return key, absent
 
 	def __getitem__(self, key):
 		name, absent = self._named(key)
@@ -11226,8 +11275,8 @@ class TSVZClient(MutableMapping):
 		key, absent = self._named(key)
 		if absent:
 			return  # no such key: a missing key is not an error
-		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7).
-		retry = not (self._spec and _specStrippable(key, self.delimiter))
+		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7, _keyNames).
+		retry = not _specStrippable(key, self.delimiter) if self._spec else len(_keyNames(key, self.delimiter)) == 1
 		self._request(['delete', _serveEncode(key)], write=True, retry=retry)
 
 	_marker = object()
@@ -11278,12 +11327,14 @@ class TSVZClient(MutableMapping):
 		return _serveDecodeLine(lines[0]) if lines else None
 
 	def update(self, other=(), **kwds):
-		"""Set many keys with one request (one batch append)."""
+		"""Set many keys with one request (one batch append), after one for the live keys when a key ends in whitespace."""
 		pairs = list(other.items()) if hasattr(other, 'items') else list(other)
 		pairs += list(kwds.items())
 		bulk = []
+		live = set(self.keys()) if any(str(key)[-1:].isspace() for key, value in pairs) else ()
 		for key, value in pairs:
-			cells = self._cells(key, value)
+			cells = _setCells(key, value, self.delimiter, lambda given: _namedKey(
+				_keyNames(given, self.delimiter, True if self._spec else None), live))[1]
 			if cells[0]:
 				bulk.append(_serveRecordLine(cells, bool(_MARKER_RE.match(cells[0]))))
 		if bulk:
