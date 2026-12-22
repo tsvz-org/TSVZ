@@ -771,3 +771,32 @@ entries go last, in the same commit as the change:
   before: reading the file whole in its place (this change's first form) dropped what memory alone held, a row changed in
   place or set while `memoryOnly` was on, which is what a program calls these two to save. Where the look itself fails, a
   call that asks for the write keeps doing it, with a warning, or the program has no way left to save its rows.
+
+## 2026-12-22 TSVZ 5.20: a lock's take is recorded in the C call that makes it
+- Changed: every write and read of the file by a `TSVZed`, and `get_file_obj()`, takes `writeLock` inside the `try` that lets
+  go of it, by `took.extend(map(lock.acquire, (True,)))`: `took` holds an item exactly when the lock was taken. One method
+  (`_underWriteLock`) does it for all but `get_file_obj()`, which returns with the lock held; up to Python 3.9 that method
+  keeps the `with` statement. No API changes.
+- Why we had to change: at `with lock:` (Python 3.14), and at `lock.acquire()` followed by a note of it (every version), a
+  signal's exception could land after the take and before the block or the note. The lock was then held for ever: 28 to 46 of
+  8,000 real signals in the commit loop of a store that writes in the main thread, and 2 to 15 of 960 caught Ctrl-Cs around
+  `get_file_obj()` in a running one. Two entries of docs/limitations.md planned a lock that knows its holder for it.
+- Original design was wrong because: it took "no `try` can tell a lock it took from one it never got" for the end of the
+  matter. That is true of an `except` clause, which only sees the exception, and not of a record made in the same C call.
+- Lesson: where a signal handler or a Ctrl-C can land between a take and the note of it, make both in one C call
+  (`list.extend(map(take, ...))`) inside the `try` whose `finally` reads the note. Look for that before building a lock with
+  an owner, or moving the work to another thread. Where a signal can land differs between interpreter versions, so the
+  same code is measured on each: up to Python 3.9 one lands between any two steps, and this `finally` hung 23 of 8,000 where
+  the `with` hung 6.
+
+## 2026-12-22 TSVZ 5.20: a closed store says what it does not write, and no message ends a write
+- Changed: a second `close()`, the program's exit and the end of a closed `TSVZed` say once, as a warning, how many changes
+  made after `close()` are not in the file and which call writes them; they were dropped without a word. A message that neither
+  stderr nor stdout takes is dropped; its error came out of the call that said it.
+- Why we had to change: a row set after `close()` was lost in silence. In a program that had closed its streams (a daemon), the
+  first message of a `verbose=True` store ended its write, then its writer thread, and no later row reached the file.
+- Original design was wrong because: "a closed store does nothing" was right for the file and wrong for the reader of the
+  program; and a message was code like any other, so its failure was the failure of the work around it.
+- Lesson: a call that will not write what it holds says so once, with what would. Writing it there was no better: a loop that
+  empties a closed store in memory would have emptied its file. Telling about a piece of work is never part of the work: when
+  no one can be told, the work goes on.
