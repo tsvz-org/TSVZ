@@ -1695,8 +1695,9 @@ def _fileHoldsNothing(fileName):
 def _writeAll(fd, data):
 	"""Write all of ``data`` where ``fd`` stands, unbuffered: os.write may take only part of it.
 
-	A function of its own for its loop (5.20): from Python 3.12 a loop inside a ``try`` or ``with`` body can jump back
-	outside the exception table, where a Ctrl-C skips that body's clean-up. The table covers a call."""
+	A function of its own for its loop (5.20): the exception table can leave out the back jump of a loop inside a ``try``
+	or ``with`` body, where a Ctrl-C then skips that body's clean-up (Python 3.13; 3.12 leaves the jump out too but looks
+	the clause up one instruction before the loop's top, which was inside here). The table covers a call."""
 	view = memoryview(data)
 	while view:
 		view = view[os.write(fd, view):]

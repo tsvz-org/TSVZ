@@ -22612,40 +22612,49 @@ def test_a_failed_write_that_stdout_cannot_name_does_not_end_the_writer_thread(t
 
 
 def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, monkeypatch):
-	# An empty name stays empty (os.path.abspath('') is the working directory), and a removed working directory, where
-	# os.getcwd() raises, is no error of the store's.
+	# An empty name stays empty (behind the working directory it would name that directory), and a removed working
+	# directory, where os.getcwd() raises, is no error of the store's.
+	monkeypatch.chdir(str(tmp_path))
+
+	def keeps(name):
+		with TSVZ.TSVZed(name, createIfNotExist=False) as t:
+			t.memoryOnly = True
+			t['a'] = ['a', 'A']
+			assert (t._fileName, dict(t)) == (name, {'a': ['a', 'A']})
 	with contextlib.redirect_stdout(io.StringIO()):
-		names = ['']
+		keeps('')  # (where the working directory has a path: the name must not be put behind it)
 		if os.name == 'posix':
 			gone = tmp_path / 'gone'
 			gone.mkdir()
 			monkeypatch.chdir(str(gone))
 			gone.rmdir()
-			names.append('rel.tsv')
-		for name in names:
-			with TSVZ.TSVZed(name, createIfNotExist=False) as t:
-				t.memoryOnly = True
-				t['a'] = ['a', 'A']
-				assert (t._fileName, dict(t)) == (name, {'a': ['a', 'A']})
+			keeps('')
+			keeps('rel.tsv')
 
 
 # --------------------------------------------------------------------------
-# 5.20: from Python 3.12 a loop inside a try or with body can jump back outside the exception table, and a Ctrl-C there
-# skips the body's clean-up: such a loop goes into a function of its own, or is listed here with why it does no harm
+# 5.20: from Python 3.12 the exception table can leave out a loop's back jump inside a try or with body, where a Ctrl-C can
+# skip the body's clean-up (a real one did on 3.13 in 5.19's append and put-back loops, not on 3.12, which looks the clause up
+# at the instruction before the loop's top): such a loop goes into a function of its own, or is listed here with why it does
+# no harm
 # --------------------------------------------------------------------------
 _ON_THE_WRITER_THREAD = ('runs on the writer thread, which takes no signal (after close() or in a forked child: the known '
-						 'limitation "A write after close(), or in a forked child, can be cut by a Ctrl-C")')
+						 'limitation "A second Ctrl-C inside a set\'s clean-up, or a Ctrl-C in a write made after close() or in a '
+						 'forked child, can leave a lock held")')
 _ONLY_READS = ('leaves the file it reads open until the traceback goes, with no lock on it, as a Ctrl-C at a covered step of a '
 			   '.tsvz read can too')
 _ONLY_WARNS = 'its finally clause only prints the warnings of the read that was cut'
 _BACK_JUMPS_THAT_DO_NO_HARM = {
 	'TSVZed._applyAppended': _ON_THE_WRITER_THREAD,
 	'TSVZed._clearFile.<locals>.emptied': _ON_THE_WRITER_THREAD,
+	'TSVZed._dropQueued': _ON_THE_WRITER_THREAD,
 	'TSVZed._readFrom': _ON_THE_WRITER_THREAD,
 	'TSVZed._readWidened': _ON_THE_WRITER_THREAD,
+	'TSVZed._remadeLines': _ON_THE_WRITER_THREAD,
 	'TSVZed._snapshotForRewrite': _ON_THE_WRITER_THREAD,
 	'_ServeConnection.request': 'the client drops a connection whose request was cut, and its lock with it (TSVZClient._request)',
-	'_ServeStore.sync': "_serveRespond lets go of the store's lock on the way out of a Ctrl-C",
+	'_ServeStore.sync': ("_serveRespond lets go of the store's lock on the way out of a Ctrl-C (a command line's own request "
+						 "ends with the command)"),
 	'_gzipUnpad': 'its except clause is for zlib.error, which no signal raises',
 	'_iterPartLines': _ONLY_READS,
 	'_read_last_valid_line_forward': _ONLY_READS,
@@ -22655,6 +22664,7 @@ _BACK_JUMPS_THAT_DO_NO_HARM = {
 	'_specFirstLines': _ONLY_READS,
 	'_specScrub': _ONLY_WARNS,
 	'read_last_valid_line': _ONLY_READS,
+	'openFileAsCompressed': 'no file is open yet as it looks at the mode',
 }
 
 
@@ -22669,6 +22679,9 @@ def _back_jumps_out_of_the_table(source):
 		if isinstance(node, (ast.FunctionDef, ast.Lambda, ast.ClassDef, ast.GeneratorExp)):
 			inside = False
 		if isinstance(node, (ast.For, ast.While, ast.ListComp, ast.SetComp, ast.DictComp)):
+			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
+		if (isinstance(node, ast.Call) and getattr(node.func, 'id', None) in ('any', 'all', 'tuple') and node.args
+				and isinstance(node.args[0], ast.GeneratorExp)):  # (from Python 3.14 compiled in place, as a loop of this function)
 			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
 		for name, value in ast.iter_fields(node):
 			guarded = (isinstance(node, (ast.Try, ast.With)) and name == 'body'
@@ -22705,8 +22718,10 @@ def test_a_loop_inside_a_clean_up_jumps_back_inside_the_exception_table_or_does_
 		'def ended_by_an_if(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif x:', '\t\t\t\tprint(x)',
 		'def filtered(v):', '\ttry:', '\t\treturn [x for x in v if x]', '\tfinally:', '\t\tprint()',
 		'def by_continue(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif not x:', '\t\t\t\tcontinue', '\t\t\tprint(x)',
-		'def around(v, lock):', '\tfor x in v:', '\t\twith lock:', '\t\t\tprint(x)', '\t\tif x:', '\t\t\tprint(x)'])
-	assert _back_jumps_out_of_the_table(sample)[0] == {'ended_by_an_if': [4], 'filtered': [8]}
+		'def around(v, lock):', '\tfor x in v:', '\t\twith lock:', '\t\t\tprint(x)', '\t\tif x:', '\t\t\tprint(x)',
+		'def drains(v, lock):', '\twith lock:', '\t\treturn any(x for x in v)'])
+	inlined = {'drains': [25]} if sys.version_info >= (3, 14) else {}  # (from 3.14 any() over a generator is a loop of drains)
+	assert _back_jumps_out_of_the_table(sample)[0] == dict({'ended_by_an_if': [4], 'filtered': [8]}, **inlined)
 	with open(TSVZ.__file__, encoding='utf-8') as f:
 		found, functions = _back_jumps_out_of_the_table(f.read())
 	assert {name: lines for name, lines in found.items() if name not in _BACK_JUMPS_THAT_DO_NO_HARM} == {}
@@ -22747,8 +22762,9 @@ def _a_ctrl_c_as_a_short_write_goes_on(monkeypatch):
 @pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='sys.monitoring (3.12+), where the exception table has the hole')
 @pytest.mark.parametrize('door', ['append', 'lite'])
 def test_a_ctrl_c_between_the_parts_of_a_short_append_cuts_the_row_off_again(tmp_path, monkeypatch, door):
-	# os.write took part of the row, and the Ctrl-C landed at the loop's jump back for the rest: on 3.12 and 3.13 the clause that
-	# cuts that part off again was skipped, and the file kept a torn row (5.19).
+	# os.write took part of the row, and the Ctrl-C landed at the loop's jump back for the rest: on 3.13 the clause that cuts
+	# that part off again was skipped, and the file kept a torn row (5.19). The helper raises at the jump itself, which finds
+	# the hole on 3.12 too, where a real signal is looked up one instruction before the loop's top and does no harm.
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\na\tA\n')
 	t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
@@ -22764,8 +22780,8 @@ def test_a_ctrl_c_between_the_parts_of_a_short_append_cuts_the_row_off_again(tmp
 
 @pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='sys.monitoring (3.12+), where the exception table has the hole')
 def test_a_second_ctrl_c_as_a_cut_rewrite_puts_the_old_bytes_back_leaves_no_lock(tmp_path, monkeypatch):
-	# The first Ctrl-C cut the rewrite; the second lands at the jump back of the loop that puts the old bytes back. On 3.12 and
-	# 3.13 it skipped the unlock and the close too (5.19): the file stayed locked while the traceback lived, so a write of the
+	# The first Ctrl-C cut the rewrite; the second lands at the jump back of the loop that puts the old bytes back. On 3.13 it
+	# skipped the unlock and the close too (5.19): the file stayed locked while the traceback lived, so a write of the
 	# program's own except clause waited for ever.
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\tthe old bytes\n')
