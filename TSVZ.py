@@ -7364,7 +7364,8 @@ memoryOnly:{self.memoryOnly}
 	# A commit appended after another process's change it has not read: the file holds bytes not read into memory, so the
 	# next read is whole (_externalChange and _changedSince are True meanwhile). _known still says how the file begins, as
 	# far as a commit of a compressed file looked at it for damage and with what that commit wrote (5.17), and the file's
-	# time is that write's: the next commit looks only after it (_movedSince). Then a 1-tuple: _known as of the last read.
+	# time is that write's: the next commit looks only after it (_movedSince). Then (_known as of the last read, the keys
+	# committed since), for _takeAppended.
 	_unseen = False
 	_refusedAt = None  # when a rewrite was last refused for text that cannot be written (_specClock); None when it was not
 	_refusalReported = False
@@ -7921,6 +7922,7 @@ memoryOnly:{self.memoryOnly}
 			if self.appendQueue and not self._damaged and not read:
 				return True, False
 			queued = set(row[0] for row in list(self.appendQueue) if row)  # (a list: as in _dropQueued)
+			queued.update(self._unseen[1] if self._unseen else ())  # (its own lines in ``rest``: memory may have changed since)
 			for key, (row, readded) in changes.items():
 				held = dict.get(self, key)
 				if key in queued or (read and read[0].get(key) is not (None if held is None else True)):
@@ -8488,12 +8490,14 @@ memoryOnly:{self.memoryOnly}
 				if known is None and not self._damaged:
 					# Another process's change is not known until it is read: the next tick reads all of it, whatever
 					# the file's time says (a time that ticks coarsely may not have moved).
-					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known,), 0
+					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known, set()), 0
 				with self._memLock:  # a set or delete queues under it: not while the queue is listed
 					rows = list(self.appendQueue)
 				if not self._closing:
 					# Only what comes before a drop item: a row after it must stay after the lines the drop takes out.
 					rows = list(itertools.takewhile(lambda row: not isinstance(row, _DropKey), rows))
+				if self._unseen:
+					self._unseen[1].update(row[0] for row in rows)
 				chunks = []
 				for row in rows:
 					if isinstance(row, _DropKey):

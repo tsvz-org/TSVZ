@@ -22936,10 +22936,12 @@ def _in_memory_only(change, back=True):
 	return changed
 
 
-def _committed_then_changed_in_place(t):
-	t['a'] = ['a', 'set']
-	t.commitAppendToFile()  # (after the other process's change, which the store has not read)
-	t['a'][1] = 'mine'
+def _committed_then_changed_in_place(value):
+	def changed(t):
+		t['a'] = ['a', 'set']
+		t.commitAppendToFile()  # (after the other process's change, which the store has not read)
+		t['a'][1] = value
+	return changed
 
 
 #: What a program did to its store of a, b and c (each '1') before it calls mapToFile() or hardMapToFile(), and the rows that
@@ -22953,7 +22955,8 @@ _OWN_CHANGES = [
 	('memory-only-sets', _in_memory_only(lambda t: (t.__setitem__('a', ['a', 'mine']), t.__setitem__('m', ['m', '1']))), {'a': 'mine', 'm': '1'}),
 	('memory-only-delete', _in_memory_only(lambda t: t.__delitem__('a')), {'a': None}),
 	('memory-only-still', _in_memory_only(lambda t: t.__setitem__('a', ['a', 'mine']), back=False), {'a': 'mine'}),
-	('committed-then-in-place', _committed_then_changed_in_place, {'a': 'mine'}),
+	('committed-then-in-place', _committed_then_changed_in_place('mine'), {'a': 'mine'}),
+	('committed-then-put-back', _committed_then_changed_in_place('1'), {'a': '1'}),  # (what the file said before the two changes)
 ]
 
 
@@ -23024,7 +23027,7 @@ def test_a_whole_write_a_program_asks_for_keeps_its_own_changes_and_the_rows_ano
 	change, kept = next(case[1:] for case in _THEIR_CHANGES if case[0] == their)
 	n = 0
 	for own, act, mine in _OWN_CHANGES:
-		if own == 'committed-then-in-place' and (state == 'running' or kept is None):
+		if own.startswith('committed') and (state == 'running' or kept is None):
 			continue  # (there the thread's tick after the commit, or a compressed file's commit itself, reads the file first)
 		for method in ('mapToFile', 'hardMapToFile'):
 			n += 1
