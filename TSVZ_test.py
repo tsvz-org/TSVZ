@@ -4317,7 +4317,7 @@ def test_cli_prints_a_table_on_a_terminal(tmp_path):
 @pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')
 def test_get_terminal_size_reads_columns_from_stdin_when_stdout_is_piped():
 	"""`tsvz read --format table f | less` on a 200x40 terminal: os.get_terminal_size() fails on the
-	pipe, so the TIOCGWINSZ fallback reads stdin, whose winsize struct holds the rows before the columns."""
+	pipe, so stdin's terminal gives the size."""
 	import fcntl
 	import pty
 	import struct
@@ -4331,6 +4331,27 @@ def test_get_terminal_size_reads_columns_from_stdin_when_stdout_is_piped():
 		os.close(slave)
 		os.close(master)
 	assert out.split() == ['200', '40']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')
+def test_get_terminal_size_takes_what_stdouts_terminal_does_not_know_from_stdins():
+	# stdout a pty of 200 columns and no rows, stdin one of 100x40: the columns are stdout's, the rows stdin's.
+	import fcntl
+	import pty
+	import struct
+	import termios
+	environ = {name: value for name, value in os.environ.items() if name not in ('COLUMNS', 'LINES')}
+	outer, outslave = pty.openpty()
+	inner, inslave = pty.openpty()
+	try:
+		fcntl.ioctl(outslave, termios.TIOCSWINSZ, struct.pack('HHHH', 0, 200, 0, 0))
+		fcntl.ioctl(inslave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 100, 0, 0))
+		out = subprocess.run([sys.executable, '-c', 'import sys, TSVZ; sys.stderr.write("%d %d" % TSVZ.get_terminal_size())'],
+							 stdin=inslave, stdout=outslave, stderr=subprocess.PIPE, cwd=HERE, env=environ, universal_newlines=True, check=True).stderr
+	finally:
+		for fd in (outer, outslave, inner, inslave):
+			os.close(fd)
+	assert out == '200 40'
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')

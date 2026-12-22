@@ -795,19 +795,12 @@ def get_terminal_size():
 		(int,int): the number of columns and rows of the terminal
 	'''
 	columns = rows = 0
-	try:
-		columns, rows = os.get_terminal_size()
-	except Exception:
-		pass
-	if not (columns and rows):
+	for fd in (1, 0):
 		try:
-			import struct
-			import termios
-			packed = fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack('HHHH', 0, 0, 0, 0))
-			stdinRows, stdinColumns = struct.unpack('HHHH', packed)[:2]
-			columns, rows = columns or stdinColumns, rows or stdinRows
+			size = os.get_terminal_size(fd)
 		except Exception:
-			pass
+			continue
+		columns, rows = columns or size[0], rows or size[1]
 	if not (columns and rows):
 		size = shutil.get_terminal_size(fallback=(240, 50))  # (before Python 3.11 a terminal's 0 comes back as it is)
 		columns, rows = columns or size[0] or 240, rows or size[1] or 50
