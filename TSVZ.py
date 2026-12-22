@@ -44,7 +44,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.18'
+version = '5.19'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-11-14'
@@ -7016,7 +7016,7 @@ class TSVZed(OrderedDict):
 		return self
 
 	def __exit__(self,exc_type,exc_value,traceback):
-		return self.close()
+		self.close()  # (None: an exception raised in the with block goes on to the caller; close() returns the store)
 	
 	def __repr__(self):
 		return f"""TSVZed(
@@ -7327,6 +7327,7 @@ memoryOnly:{self.memoryOnly}
 	_refusalReported = False
 	_refusals = 0  # refusals in a row, since the last _accepted(): each doubles the wait before the next try
 	_closing = False  # stopAppendThread() makes its last rewrite: none is tried after it
+	_closed = False  # stopAppendThread() stopped the store: a later one does nothing (once _letGo: writes the queue, says nothing)
 	_writing = 0  # write jobs and writes under way on the writer thread (_startWrite): the exit lets go of none of them
 	_letGo = False  # the exit let go of the store (_atExit), or abandoned it: its writer thread starts no write
 	_exiting = False  # _stopLiveStores stops it at exit: a Ctrl-C there finishes the store, which does not run on
@@ -8449,6 +8450,10 @@ memoryOnly:{self.memoryOnly}
 		return self
 	
 	def stopAppendThread(self):
+		# Stopped already (a second close(), __del__ after a with block): it writes nothing (a row set since waits for a
+		# commit) and says nothing again (5.19).
+		if self._closed and not self._letGo:
+			return
 		try:
 			# Once the exit let go of the store, a close() (another exit handler's) still writes what is queued, here.
 			if not self.shutdownEvent.is_set() or self._letGo:
@@ -8473,8 +8478,10 @@ memoryOnly:{self.memoryOnly}
 						self._closing = self._exiting  # a Ctrl-C stopped the wait: the store runs on, but not at exit
 						raise
 			self._finish()
-			if self.verbose:
-				self.__teePrintOrNot(f"Append thread for {self._fileName} stopped")
+			if not self._closed:
+				self._closed = True
+				if self.verbose:
+					self.__teePrintOrNot(f"Append thread for {self._fileName} stopped")
 		except Exception as e:
 			self.__teePrintOrNot(f"Failed to stop append thread for {self._fileName}: {e}",'error')
 			import traceback
@@ -8672,7 +8679,7 @@ memoryOnly:{self.memoryOnly}
 			file = None  # (a write that failed is not tried again)
 			self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
 			if isinstance(raw, io.TextIOBase):
-				raise  # (a text file's failed write raises, as its close did before 5.19)
+				raise  # (a text file's failed write raises, as its close did before 5.20)
 		finally:
 			# Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that
 			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first
@@ -9548,7 +9555,7 @@ file_descriptor:{self.fileObj.fileno() if self.fileObj is not None else None}
 		pass  # (no queue and no thread: nothing a forked child inherits needs a reset, _storesAfterFork)
 
 	def __exit__(self,exc_type,exc_value,traceback):
-		return self.close()
+		self.close()  # (None: an exception raised in the with block goes on to the caller, as TSVZed's)
 
 
 
