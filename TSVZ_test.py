@@ -22820,13 +22820,15 @@ def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, mo
 	# directory, where os.getcwd() raises, is no error of the store's.
 	monkeypatch.chdir(str(tmp_path))
 
-	def keeps(name):
+	def keeps(name, then=None):
 		with TSVZ.TSVZed(name, createIfNotExist=False) as t:
 			t.memoryOnly = True
 			t['a'] = ['a', 'A']
+			if then:
+				monkeypatch.chdir(then)
 			assert (t._fileName, dict(t)) == (name, {'a': ['a', 'A']})
 	with contextlib.redirect_stdout(io.StringIO()):
-		keeps('')  # (where the working directory has a path: the name must not be put behind it)
+		keeps('', str(tmp_path.parent))  # (left from a directory that has a path: the name must not be put behind it)
 		if os.name == 'posix':
 			gone = tmp_path / 'gone'
 			gone.mkdir()
