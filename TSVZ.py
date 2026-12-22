@@ -1151,69 +1151,42 @@ def _isSpecPath(path):
 	return _parsePartName(path).ext in STRICT_EXTENSIONS
 
 
-def _pathAtOpen(fileName):
-	"""What an object that keeps ``fileName`` holds for it (read through _keptName): for a relative name, a function that
-	answers the path of the moment, so that a later os.chdir() does not move the file and a rename of the directory takes it
-	along (5.20); else the name itself (absolute, empty, Windows, or a working directory whose own path does not lead back
-	to it: removed, or below one this user may not enter).
-
-	The path is the name behind the directory of the open while that directory's path still leads to it (st_dev, st_ino).
-	Where it no longer does and the process is still in that directory, it is taken again from os.getcwd(); where that cannot
-	be followed (setuid away from a private parent), it is the name as given. The name stays whole behind the directory: on
-	POSIX a ``..`` after a symbolic link leads to the parent of the link's target, where os.path.abspath() takes both out of
-	the text."""
-	if not fileName:
-		return fileName
-	if os.name == 'nt':  # (a name can be relative to a drive too, and Windows itself takes a '..' by the text)
-		return os.path.abspath(fileName)
-	if os.path.isabs(fileName):  # (no look at the working directory, which may be on a mount that hangs)
-		return fileName
-
-	def leads(directory):
-		try:
-			return os.path.samestat(os.stat(directory), home)
-		except OSError:
-			return False
-
-	def now():
-		nonlocal here
-		if not leads(here) and leads(os.curdir):  # (renamed, or a path this process may not follow any more)
-			try:
-				taken = os.getcwd()
-			except OSError:
-				return fileName
-			if not leads(taken):  # (or another thread changed directory meanwhile)
-				return fileName if leads(os.curdir) else os.path.join(here, fileName)
-			here = taken
-		return os.path.join(here, fileName)
+@property
+def _keptPath(self):
+	"""The path of the file an object keeps (its _fileName, or a _ServeStore's path), which an os.chdir() does not move
+	(5.20). While the process is in the directory a relative name was given in, it is that name, which the system resolves in
+	one step: a rename of the directory takes the file along. Anywhere else it is the path the file had there."""
+	name, home, path = self._keptName
 	try:
-		here = os.getcwd()
-		home = os.stat(os.curdir)
-	except OSError:  # (the working directory is removed)
-		return fileName
-	return now if leads(here) else fileName
+		return name if home is None or os.path.samestat(os.stat(os.curdir), home) else path
+	except OSError:  # (no name opens from a working directory that cannot be looked at)
+		return path
 
 
-def _pathNow(kept):
-	"""The path of the moment for what an object keeps for one (_pathAtOpen), or for a name."""
-	return kept() if callable(kept) else kept
+@_keptPath.setter
+def _keptPath(self, name):
+	kept = name, None, None  # (alone: an absolute or empty name, or one whose directory's own path does not lead back to it)
+	if name and os.name == 'nt':  # (a name can be relative to a drive too; no directory a process is in is renamed there)
+		kept = os.path.abspath(name), None, None
+	elif name and not os.path.isabs(name):
+		with contextlib.suppress(OSError):  # (removed, or below a directory this user may not enter)
+			here, home = os.getcwd(), os.stat(os.curdir)
+			if os.path.samestat(os.stat(here), home):
+				kept = name, home, os.path.join(here, name)  # (not abspath(): a '..' after a link is the link's target's)
+	self._keptName = kept
 
 
-def _keptName(key, take=_pathAtOpen):
-	"""A property for a path an object keeps: set, its attribute ``key`` holds what ``take`` makes of the name; read, it is
-	the path of the moment (before it is set, AttributeError, as for any attribute)."""
-	return property(lambda self: _pathNow(getattr(self, key)), lambda self, name: setattr(self, key, take(name)))
+@property
+def _keptPart(self):
+	"""The part a .tsvz store appends to (its _activePath): in the directory its _fileName has at this moment."""
+	if self._keptName[1] is None:
+		return self._keptActive
+	return os.path.join(os.path.dirname(self._fileName), os.path.basename(self._keptActive))
 
 
-def _activePart(self):
-	"""The .tsvz part a store appends to: where the store's path can move, behind the directory it has at this moment."""
-	part = self._keptActive
-	if callable(self._keptName):
-		return os.path.join(os.path.dirname(self._fileName), os.path.basename(part))
-	return part
-
-
-_keptActivePart = property(_activePart, lambda self, path: setattr(self, '_keptActive', path))
+@_keptPart.setter
+def _keptPart(self, path):
+	self._keptActive = path
 
 
 _REFUSED_RETRY_SECONDS = 1.0  # shortest wait before a refused rewrite is tried again (rewrite_interval when longer);
@@ -1382,7 +1355,7 @@ class _Reporter(object):
 
 	def flush(self):
 		for count, where, detail in self._events.values():
-			message = 'TSVZ warning: {}: {}'.format(_pathNow(self.path), detail)
+			message = 'TSVZ warning: {}: {}'.format(self.path, detail)
 			if count > 1:
 				message += ' ({} occurrences{})'.format(count, ', first at ' + where if where else '')
 			elif where:
@@ -4770,9 +4743,7 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 	3.39 (``strict`` raises ``ValueError`` on a mismatch) against the first
 	line of part 0 that is neither a marker nor blank. A read the store changed
 	under is done again into ``taskDic`` as the caller passed it
-	(``_specSteadyRead``). ``fileName``: a name, or what a store keeps for its
-	path (``_pathAtOpen``), asked for at each read: a read done again after its
-	directory was renamed finds the store where it is now.
+	(``_specSteadyRead``).
 	"""
 	if reporter is None:
 		reporter = _Reporter(fileName, teeLogger)
@@ -4782,7 +4753,7 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 		if again and taskDic is not None:
 			taskDic.clear()
 			taskDic.update(given)
-		load = _specLoadOnce(_pathNow(fileName), delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
+		load = _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
 							 storeOffset, taskDic, reporter, teeLogger, verbose)
 		return load, load.parts, load.infos
 	load = _specSteadyRead(read, reporter)
@@ -5445,12 +5416,8 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 	alone, so a multi-part store never gets tombstones for the keys of a torn
 	view. A path naming one part of a multi-part store is refused, and so is a
 	single file declaring a spec version newer than ``MAX_SPEC_VERSION``.
-	``fileName``: a name, or what a store keeps for its path (``_pathAtOpen``),
-	asked for at each attempt: a store whose directory was renamed meanwhile is
-	cleared where it is now, not another one given the old name.
 	"""
 	changing = 'clear skipped: the store kept changing while it was being cleared; nothing was written'
-	kept, fileName = fileName, _pathNow(fileName)
 	reporter = _Reporter(fileName, teeLogger)
 	attempt = None
 	cleared, seen = False, None
@@ -5465,10 +5432,9 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 			raise FileNotFoundError("Something catastrophic happened! File still not found after creation")
 		headerChecked = False
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
-			fileName = _pathNow(kept)
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
 			parts, stamp = _specSnapshot(fileName)
-			load = _specLoad(kept, delimiter, header=header, verifyHeader=False, strict=False,
+			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False,
 							 reporter=attempt, teeLogger=teeLogger, verbose=verbose)
 			if attempt.has('torn'):  # read again already: never clear the keys of a torn view
 				attempt.note('changing', None, changing)
@@ -5480,9 +5446,8 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 				return False, None
 			if len(load.parts) > 1:
 				tombstones = _specFormatRecords(_specTombstones(load.data, delimiter, load.state.strip), delimiter)
-				if tombstones:  # (beside the store as it is now: a rename since the read sends none into another store's directory)
-					active = os.path.join(os.path.dirname(_pathNow(kept)), os.path.basename(load.active))
-					seen = _specAppendPayload(active, _encodeText(tombstones, 'utf-8', errors), attempt,
+				if tombstones:
+					seen = _specAppendPayload(load.active, _encodeText(tombstones, 'utf-8', errors), attempt,
 											  memberSize=load.state.memberSize)[2]
 				attempt.note('multipart', None, 'cleared a multi-part store by appending tombstones; older parts are not compacted')
 				cleared = True
@@ -6049,10 +6014,8 @@ class TSVZed(OrderedDict):
 	Parameters
 	----------
 	fileName : str
-		Path to the TSV file to be managed. A relative one is taken from the working directory here: a later os.chdir()
-		does not move the store, and messages and repr() name the absolute path (5.20). A rename of the directory takes
-		it along only while it is still the working directory. Where the directory's own path cannot be followed
-		(removed, or below one this user may not enter), the name stays relative.
+		Path to the TSV file to be managed. A store opened by a relative one stays with its file after a later os.chdir() (5.20);
+		give an absolute one if other threads change directory.
 	teeLogger : object, optional
 		Logger object with a teelog method for logging messages. If None, uses print.
 	header : str, optional
@@ -6200,8 +6163,7 @@ class TSVZed(OrderedDict):
 	>>> tsv['key3'] = 'key3\tBob\t300'
 	>>> tsv.close()
 	"""
-	_fileName = _keptName('_keptName')  # (read as the path of the moment: _pathAtOpen)
-	_activePath = _keptActivePart
+	_fileName, _activePath = _keptPath, _keptPart
 
 	def __teePrintOrNot(self,message,level = 'info'):
 		def write():
@@ -6223,12 +6185,11 @@ class TSVZed(OrderedDict):
 		super().__init__()
 		self._constructed = False  # setDefaults() writes a #_defaults_# marker only once this is True
 		self._spec = _isSpecPath(fileName)
-		self._fileName = fileName
-		fileName = self._fileName  # (the path it has now)
 		self.version = version
 		self.strict = strict
 		self.externalFileUpdateTime = getFileUpdateTimeNs(fileName)
 		self.lastUpdateTime = self.externalFileUpdateTime
+		self._fileName = fileName
 		self.teeLogger = teeLogger
 		self.errors = _checkErrors(errors)
 		if self._spec:
@@ -6282,7 +6243,7 @@ class TSVZed(OrderedDict):
 							  teeLogger)
 			self._specState = _SpecState(self.defaults)
 			self._parts = []
-			self._activePath = fileName
+			self._activePath = self._fileName
 			self._dirMtimeNs = _dirMtimeNs(fileName)
 			self._writeFailing = False
 			self._specLoaded = False
@@ -6384,7 +6345,7 @@ class TSVZed(OrderedDict):
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
 									self.strict, self.teeLogger, self.delimiter, self.errors):
-					load = _specLoad(self._keptName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose)
 				unreadable = reporter.incomplete()
@@ -7028,7 +6989,7 @@ class TSVZed(OrderedDict):
 					self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
 					self.deSynced = True
 					return self
-				cleared, seen = _specClear(self._keptName, teeLogger=self.teeLogger, header=self.header,
+				cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
 										   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
 				if seen is not None:
 					self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
@@ -8836,8 +8797,7 @@ class TSVZedLite(MutableMapping):
 	Parameters
 	----------
 	fileName : str
-		Path to the Tabular file to read from or create. A relative one is taken from the working directory here (and by
-		switchFile()), as TSVZed takes it (5.20); a pickle and a copy() hold the absolute path it has when they are made.
+		Path to the Tabular file to read from or create; a relative one (switchFile()'s too) as TSVZed takes it.
 	header : str, optional
 		Header row for the file. Can be a delimited string or empty string (default: '').
 	createIfNotExist : bool, optional
@@ -8900,8 +8860,7 @@ class TSVZedLite(MutableMapping):
 	collections.abc.MutableMapping : The abstract base class that this class implements.
 	"""
 	_appendWidth = 0  # what a row it appends is padded to, from line 1 (_legacyAppendWidth)
-	_fileName = _keptName('_keptName')  # (read as the path of the moment: _pathAtOpen)
-	_activePath = _keptActivePart
+	_fileName, _activePath = _keptPath, _keptPart
 
 	#['__new__', '__repr__', '__hash__', '__lt__', '__le__', '__eq__', '__ne__', '__gt__', '__ge__', '__iter__', '__init__',
 	#  '__or__', '__ror__', '__ior__', '__len__', '__getitem__', '__setitem__', '__delitem__', '__contains__', '__sizeof__',
@@ -8914,10 +8873,9 @@ class TSVZedLite(MutableMapping):
 					):
 		self._constructed = False  # setDefaults() writes a #_defaults_# marker only once this is True
 		self._spec = _isSpecPath(fileName)
-		self._fileName = fileName
-		fileName = self._fileName  # (the path it has now)
 		self.version = version
 		self.strict = strict
+		self._fileName = fileName
 		self.errors = _checkErrors(errors)
 		if self._spec:
 			reporter = _Reporter(fileName)
@@ -9023,7 +8981,7 @@ class TSVZedLite(MutableMapping):
 			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
 									self.strict, None, self.delimiter, self.errors):
 				return self
-			load = _specLoad(self._keptName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 							 strict=self.strict, defaults=self._constructorDefaults,
 							 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
 							 reporter=reporter, verbose=self.verbose)
@@ -9058,11 +9016,13 @@ class TSVZedLite(MutableMapping):
 		index = bisect.bisect_right(self._transOffsets, pos) - 1
 		rowState = self._transStates[index] if index >= 0 else self._specState.rowState
 		state = _SpecState.fromRowState(rowState)
-		reporter = _Reporter(self._keptName)  # (the path is asked for only when there is something to report)
+		reporter = _Reporter(None)
 		record = None
 		if raw.endswith(b'\n'):
 			record = _specProcessRecord(_decodeLine(raw, reporter, f'offset {pos}'), state, self.delimiter, reporter, None)
-		reporter.flush()
+		if reporter._events:
+			reporter.path = self._fileName  # (asked for only here: a look at the working directory, at every get)
+			reporter.flush()
 		segments = []
 		if record and record[1] is not None:
 			segments = record[1]
@@ -9126,7 +9086,7 @@ class TSVZedLite(MutableMapping):
 		clean-up still drops it (5.18; through the kept fileObj, which lives on, 5.17 left the part append-locked until the
 		Lite closed, and its own clear_file() and other processes' appends waited). It does so only while the path still names
 		the file the Lite keeps open, since a row's offset is read through that file (_specAppendOwn): once the path names
-		another (a rename, a removal or a replace; not an os.chdir(), from 5.20: _pathAtOpen) the append goes through the kept
+		another (a rename, a removal or a replace; not an os.chdir(), from 5.20) the append goes through the kept
 		file, as 5.17's did. The kept fileObj drops what it read ahead."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
@@ -9222,7 +9182,7 @@ class TSVZedLite(MutableMapping):
 		"""Clear the store. For .tsvz, raise OSError when the clear was refused (the reason is
 		reported as a warning); memory is reloaded from the store either way."""
 		if self._spec:
-			cleared = _specClearTabularFile(self._keptName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
+			cleared = _specClearTabularFile(self._fileName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
 											errors=self.errors)
 			if self.fileObj is not None:
 				self.fileObj.close()
@@ -9250,15 +9210,14 @@ class TSVZedLite(MutableMapping):
 			verifyHeader = self.verifyHeader
 		if self.fileObj is not None:
 			self.fileObj.close()
+		self._fileName = newFileName
 		self.correctColumnNum = self._givenColumns  # (the new file's is read from it)
 		self._spec = _isSpecPath(newFileName)
-		self._fileName = newFileName
-		newFileName = self._fileName  # (the path it has now)
 		if self._spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(newFileName).ext]
 			self._specState = _SpecState(self._constructorDefaults)
 			self._transOffsets, self._transStates = [], []
-			self._activePath = newFileName
+			self._activePath = self._fileName
 			self._pendingDefaults = False
 			self.reload()
 			self.fileObj = None if self._inMemoryRows else open(self._activePath, 'r+b')
@@ -9826,13 +9785,11 @@ class _ServeStore(object):
 	read at the first request that needs it, not here.
 	"""
 
-	#: As given (the command line's), or what a client keeps for its own path (_pathAtOpen), so both name one file.
-	path = _keptName('_keptPath', lambda name: name)
+	path = _keptPath
 
 	def __init__(self, fileName, delimiter=..., header='', defaults=None, strict=False, teeLogger=None,
 				 verbose=False, create=False, createDefaults=None, lazy=False):
 		self.path = fileName
-		fileName = self.path
 		self.spec = _isSpecPath(fileName)
 		if self.spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(fileName).ext]
@@ -9933,7 +9890,7 @@ class _ServeStore(object):
 	def _loadSpec(self, reporter, log):
 		self.parts = _storeParts(self.path)[0]
 		before = self._stamps(self.parts)
-		load = _specLoad(self._keptPath, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
+		load = _specLoad(self.path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
 						 strict=self.strict, taskDic=self.mapping(), reporter=reporter, teeLogger=log,
 						 verbose=self.verbose)
 		self.data, self.state, self.width = load.data, load.state, load.correctColumnNum
@@ -10326,7 +10283,7 @@ class _ServeStore(object):
 			self.writer.barrier()
 			try:
 				if self.spec:
-					return _specClearTabularFile(self._keptPath, teeLogger=log, header=self.header, verifyHeader=self.strict,
+					return _specClearTabularFile(self.path, teeLogger=log, header=self.header, verifyHeader=self.strict,
 												 verbose=self.verbose, delimiter=self.delimiter) is not False
 				self._legacyHeaderNow(log)  # a strict mismatch is an error; else the file is left with the header given
 				return clearTabularFile(self.path, teeLogger=log, header=self.given, verifyHeader=False,
@@ -11123,7 +11080,7 @@ class TSVZClient(MutableMapping):
 	  split on the delimiter, cells are right-stripped, the key goes first).
 	- ``sync=True`` acknowledges every write only after it is on disk.
 	- ``timeout``: seconds to wait for each answer (None: no limit).
-	- ``fileName``: a relative path is taken from the working directory, as ``TSVZed`` takes it (5.20).
+	- ``fileName``: a relative path is taken as ``TSVZed`` takes it.
 	- ``errors``: 'strict' (the default) raises a ``ValueError`` (``TSVZEncodeError``) for a write whose
 	  key or value cannot be encoded as UTF-8 (a lone surrogate from a non-UTF-8 file name), before
 	  anything is sent; 'replace' writes '?' for it. Any codec error handler is taken (a name that is
@@ -11136,16 +11093,15 @@ class TSVZClient(MutableMapping):
 	  returns its row whatever the default holds.
 	"""
 
-	_fileName = _keptName('_keptName')  # (read as the path of the moment: _pathAtOpen)
+	_fileName = _keptPath
 
 	def __init__(self, fileName, sync=False, timeout=None, teeLogger=None, errors='strict'):
 		self._errors = _checkErrors(errors)
-		self._spec = _isSpecPath(fileName)
 		self._fileName = fileName
-		fileName = self._fileName  # (the path it has now)
 		self._sync = sync
 		self._timeout = timeout
 		self.teeLogger = teeLogger
+		self._spec = _isSpecPath(fileName)
 		self.delimiter = get_delimiter(..., file_name=fileName)
 		self._backend = None
 		self._lock = _SectionLock()  # (never nested: a hold found at a request's start is a Ctrl-C's, see _SectionLock)
@@ -11176,8 +11132,7 @@ class TSVZClient(MutableMapping):
 				reason = 'its handler cannot be used ({})'.format(e)
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
-		# (what the client keeps, not the path it has now: the engine follows it as the client does)
-		self._backend = _ServeLocal(_ServeStore(self._keptName, teeLogger=self.teeLogger, create=True))
+		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""

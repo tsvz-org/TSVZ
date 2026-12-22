@@ -835,6 +835,18 @@ line below is that entry's history.
 - Noted: 2026-11-14, found by the 5.18 re-review's second opinion; a deferral, not asked. Narrowed the same day to the
   cut codec close, the rest fixed in 5.20's first commit (the main session's ruling).
 
+### A store of a relative path can miss its file while another thread changes directory, or once its directory is renamed and the program has left it
+- Kind: known limitation
+- What the operator sees: a program opens a store by a relative path. If another thread calls `os.chdir()` in the
+  instant a write opens the file, that row can land in a new file in the other directory, with no message (a client
+  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). If the directory is renamed
+  and the program is no longer in it, writes fail and are reported, or go to the old name if a directory was made there
+  again.
+- Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
+  passed through every open. 5.19 was wrong in both cases after any `os.chdir()`.
+- Revisit when: someone hits it. An absolute path avoids the first case.
+- Approved: (waiting for the answer to a question of 2026-12-22)
+
 ### A parent that forks and ends by os._exit does not write the rows it queued last
 - Kind: known limitation
 - What the operator sees: a program sets rows, forks a child that outlives it, and ends by `os._exit`, as a

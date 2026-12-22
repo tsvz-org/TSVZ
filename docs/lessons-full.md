@@ -643,32 +643,30 @@ entries go last, in the same commit as the change:
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
 
-## 2026-12-21 TSVZ 5.20: an object that keeps a file by a relative path keeps the directory it was in
-- Changed: a `TSVZed`, a `TSVZedLite` (its `switchFile()` too) and a `TSVZClient` that are given a relative path open,
-  stat, lock and look for a handler behind the working directory of the open, while that directory's path still leads to
-  it (the same device and inode). Where the path no longer does and the process is still in that directory, they take
-  the path again from `os.getcwd()` (a rename); where that cannot be followed (`setuid()` away from a private parent),
-  they use the name as given. Messages, `repr()`, `str()` and a `TSVZedLite`'s pickle name the path as it is then; an
-  absolute path is used and shown as given. On Windows every path goes through `os.path.abspath()`, once.
+## 2026-12-22 TSVZ 5.20: a store of a relative path stays with its file after an os.chdir()
+- Changed: a `TSVZed`, a `TSVZedLite` (its `switchFile()` too) and a `TSVZClient` that are given a relative path keep,
+  beside the name, the path of the directory it was given in and that directory's identity (its device and inode).
+  While the program is in that directory they use the name as given, as 5.19 did; from anywhere else, the name behind the
+  directory's path. Messages, `repr()`, `str()` and a `TSVZedLite`'s pickle say the same: the name as given, and the
+  absolute path once the program has left. On Windows every path goes through `os.path.abspath()`, once.
 - Why we had to change: each open used the path as given, so after an `os.chdir()` the store went on in another
   directory. A `.tsv` `TSVZed` wrote a whole new file there and the first file kept only the rows written before; a
   `.tsvz` `TSVZed` and a client put the later rows in a new file there, and the client no longer found the earlier ones.
   A `TSVZedLite`'s `reload()` and `clear_file()` went there too (a compressed one's sets as well; a plain one's stayed
-  in the file it held open). A client whose connection ended after the `chdir()` no longer found its handler either, and
-  a pickle loaded in another directory made an empty store there. Nothing said so.
+  in the file it held open). A client whose connection ended after the `chdir()` no longer found its handler either.
+  Nothing said so.
 - Original design was wrong because: a relative path means something only together with a working directory, which is
   the process's and changes under the object. The store kept half of its file's name.
-- Not an absolute path taken once, which the first build of this did: a directory renamed, or a program that gave up the
-  right to follow its path (`setuid`, `chroot`), lost the rows that 5.19, which opened from the directory it stood in,
-  had kept, or wrote them into another directory made at the old name.
-- Not the name as given while the process stands in that directory: another thread's `chdir()` between that look and
-  the open sent rows astray.
+- Not an absolute path from the open on, as the first builds of this had it. While the program is in the directory the
+  system resolves the given name in one step, so a rename of the directory, or a `setuid()` or `chroot()` after which its
+  path cannot be followed, changes nothing. A path put in the name's place goes stale there: rows were lost, or written
+  into another directory made at the old name, and a `.tsvz` clear could empty another store that had taken it. Taking
+  the path again at each use left the moments inside a read, a clear and a write, one fix each.
 - Not `os.path.abspath()`: it takes a `..` out with the symbolic link before it, by the text, where the system goes to
-  the parent of the link's target, so `link/../f` would have named another file than 5.19 wrote. The name stays whole
-  behind the directory. And where the directory's own path does not lead back to it at the open (removed, or below one
-  the user may not enter), the name stays relative: it opens there, and the absolute path does not.
-- Left: a program that left the directory before the rename, or after it with no look in between, keeps the old path.
-  A set under way at the moment of a rename can fail.
-- Lesson: an object that opens a file more than once keeps, for a relative path, the directory it was in and that
-  directory's identity, and looks again from the working directory once that path no longer leads to it; a path taken
-  once stops following a rename or a dropped privilege. (A `..` after a symbolic link rules out `abspath()`.)
+  the parent of the link's target, so `link/../f` would name another file than the one the store was opened on. The name
+  stays whole behind the directory. Where the directory's own path does not lead back to it at the open (removed, or
+  below one the user may not enter), the name is kept alone, as in 5.19.
+- Left: another thread's `os.chdir()` between the look at the working directory and the open, and a directory renamed
+  once the program has left it (docs/limitations.md).
+- Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the
+  other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place.
