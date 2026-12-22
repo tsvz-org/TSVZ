@@ -649,7 +649,7 @@ entries go last, in the same commit as the change:
   it (the same device and inode). Where the path no longer does and the process is still in that directory, they take
   the path again from `os.getcwd()` (a rename); where that cannot be followed (`setuid()` away from a private parent),
   they use the name as given. Messages, `repr()`, `str()` and a `TSVZedLite`'s pickle name the path as it is then; an
-  absolute path is used and shown as given (on Windows, as `os.path.abspath()` writes it, taken once).
+  absolute path is used and shown as given. On Windows every path goes through `os.path.abspath()`, once.
 - Why we had to change: each open used the path as given, so after an `os.chdir()` the store went on in another
   directory. A `.tsv` `TSVZed` wrote a whole new file there and the first file kept only the rows written before; a
   `.tsvz` `TSVZed` and a client put the later rows in a new file there, and the client no longer found the earlier ones.
@@ -667,7 +667,8 @@ entries go last, in the same commit as the change:
   the parent of the link's target, so `link/../f` would have named another file than 5.19 wrote. The name stays whole
   behind the directory. And where the directory's own path does not lead back to it at the open (removed, or below one
   the user may not enter), the name stays relative: it opens there, and the absolute path does not.
-- Left: a rename followed by a `chdir()` away before the store looks.
+- Left: a program that left the directory before the rename, or after it with no look in between, keeps the old path.
+  A set under way at the moment of a rename can fail.
 - Lesson: an object that opens a file more than once keeps, for a relative path, the directory it was in and that
-  directory's identity, and opens behind the directory's path only while that still leads to it; a path taken once stops
-  following a rename or a dropped privilege. (A `..` after a symbolic link rules out `abspath()`.)
+  directory's identity, and looks again from the working directory once that path no longer leads to it; a path taken
+  once stops following a rename or a dropped privilege. (A `..` after a symbolic link rules out `abspath()`.)

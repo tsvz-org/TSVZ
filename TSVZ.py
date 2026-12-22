@@ -6044,9 +6044,9 @@ class TSVZed(OrderedDict):
 	----------
 	fileName : str
 		Path to the TSV file to be managed. A relative one is taken from the working directory here: a later os.chdir()
-		does not move the store, a rename of the directory takes it along, and messages and repr() name the absolute
-		path (5.20). Where the directory's own path cannot be followed (removed, or below one this user may not enter),
-		the name stays relative.
+		does not move the store, and messages and repr() name the absolute path (5.20). A rename of the directory takes
+		it along only while it is still the working directory. Where the directory's own path cannot be followed
+		(removed, or below one this user may not enter), the name stays relative.
 	teeLogger : object, optional
 		Logger object with a teelog method for logging messages. If None, uses print.
 	header : str, optional

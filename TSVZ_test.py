@@ -22283,7 +22283,7 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 
 
 # --------------------------------------------------------------------------
-# 5.20: a store takes a relative path once, at its open: os.chdir() does not move it
+# 5.20: a store of a relative path stays with its file: os.chdir() does not move it, a rename of the directory takes it along
 # --------------------------------------------------------------------------
 @pytest.fixture
 def home_and_away(tmp_path, monkeypatch):
@@ -22828,7 +22828,7 @@ def _back_jumps_out_of_the_table(source):
 			inside = False
 		if isinstance(node, (ast.For, ast.While, ast.ListComp, ast.SetComp, ast.DictComp)):
 			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
-		if (isinstance(node, ast.Call) and getattr(node.func, 'id', None) in ('any', 'all', 'tuple') and node.args
+		if (isinstance(node, ast.Call) and getattr(node.func, 'id', None) in ('any', 'all', 'tuple', 'list', 'set') and node.args
 				and isinstance(node.args[0], ast.GeneratorExp)):  # (from Python 3.14 compiled in place, as a loop of this function)
 			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
 		for name, value in ast.iter_fields(node):
@@ -22861,7 +22861,8 @@ def _back_jumps_out_of_the_table(source):
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='up to Python 3.11 the exception table covers every back jump')
 def test_a_loop_inside_a_clean_up_jumps_back_inside_the_exception_table_or_does_no_harm():
-	# (the first two loops are found on every Python from 3.12 to 3.15; the last two are covered, or in no body)
+	# (the first two loops are found on every Python from 3.12 to 3.15, drains from 3.14; by_continue and around are covered,
+	# or in no body)
 	sample = '\n'.join([
 		'def ended_by_an_if(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif x:', '\t\t\t\tprint(x)',
 		'def filtered(v):', '\ttry:', '\t\treturn [x for x in v if x]', '\tfinally:', '\t\tprint()',
