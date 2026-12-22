@@ -701,8 +701,8 @@ entries go last, in the same commit as the change:
   way still open need never end.
 
 ## 2026-12-21 TSVZ 5.20: a read the program did not ask for keeps its '#' keys
-- Changed: a `TSVZed` of a `.tsv`-family file keeps the `#` keys memory holds, each in its place, whenever it follows another
-  process's change. `reload()` still drops them.
+- Changed: a `TSVZed` of a `.tsv`-family file keeps the `#` keys memory holds whenever it follows another process's change.
+  `reload()` still drops them.
 - Why we had to change: with nothing queued the store read only what was appended, and kept them; with a row queued it read
   the file whole, and lost them. The same program lost its key or not by the timing of another process's line.
 - Original design was wrong because: the two ways to follow a change were taken for the same thing, and one of them was built
