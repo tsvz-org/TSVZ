@@ -695,3 +695,13 @@ entries go last, in the same commit as the change:
   again if so. Without that look, three seconds of sets beside `reload()` left 361 keys wrong.
 - Lesson: a repair after an interruption can itself be interrupted: make the change indivisible, check in the same step that
   what it was computed from still holds, and compute it again if not.
+
+## 2026-12-21 TSVZ 5.20: a read the program did not ask for keeps its '#' keys
+- Changed: a `TSVZed` of a `.tsv`-family file keeps the `#` keys memory holds, each in its place, whenever it follows another
+  process's change. `reload()` still drops them.
+- Why we had to change: with nothing queued the store read only what was appended, and kept them; with a row queued it read
+  the file whole, and lost them. The same program lost its key or not by the timing of another process's line.
+- Original design was wrong because: the two ways to follow a change were taken for the same thing, and one of them was built
+  from `reload()`, which means "make memory the file".
+- Lesson: when one job has a fast way and a slow way, what a caller sees must not tell them apart; and what a program keeps
+  only in memory leaves it only when the program asks.

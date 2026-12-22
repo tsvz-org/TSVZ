@@ -9402,7 +9402,7 @@ def test_tsvzed_legacy_another_process_append_is_read_from_where_the_store_left_
 	t.commitAppendToFile()
 	reads = []
 	real = TSVZ.TSVZed._readFrom
-	monkeypatch.setattr(TSVZ.TSVZed, '_readFrom', lambda self, f, locked: reads.append(1) or real(self, f, locked))
+	monkeypatch.setattr(TSVZ.TSVZed, '_readFrom', lambda self, f, locked, **kwargs: reads.append(1) or real(self, f, locked, **kwargs))
 	_append_external(p, _compressedAs(suffix, b'c\t1\nb\t2\n'))  # another process sets c and updates b
 	t.checkExternalChanges()
 	t.rewrite()  # what the background writer makes at its next tick
@@ -9953,7 +9953,7 @@ def test_tsvzed_legacy_commits_after_another_process_clean_append_read_nothing_w
 	t = _stopped(p)
 	reads = []
 	real = TSVZ.TSVZed._readFrom
-	monkeypatch.setattr(TSVZ.TSVZed, '_readFrom', lambda self, f, locked: reads.append(locked) or real(self, f, locked))
+	monkeypatch.setattr(TSVZ.TSVZed, '_readFrom', lambda self, f, locked, **kwargs: reads.append(locked) or real(self, f, locked, **kwargs))
 	for i in range(5):
 		_append_external(p, TSVZ._compressBytes('gzip', b'ext%d\tE\n' % i))
 		t['mine%d' % i] = ['mine%d' % i, 'M']
@@ -14979,7 +14979,7 @@ def test_a_store_that_holds_no_row_but_has_a_column_count_reads_only_what_follow
 	assert t.correctColumnNum == 2 and dict(t) == {}
 	whole = []
 	real = t._readFrom
-	monkeypatch.setattr(t, '_readFrom', lambda f, locked: whole.append(1) or real(f, locked))
+	monkeypatch.setattr(t, '_readFrom', lambda f, locked, **kwargs: whole.append(1) or real(f, locked, **kwargs))
 	for i in range(3):
 		with open(p, 'ab') as f:
 			f.write(b'k%d\t1\n' % i)
@@ -15661,6 +15661,46 @@ def test_widening_writes_what_memory_changed_and_what_is_queued(tmp_path):
 	assert t['c'] == ['c', '1', '2'] and t['b'] == ['b', '2', ''] and t['#note'] == ['#note', 'memory only']
 	t.close()
 	assert TSVZ.readTabularFile(p, header=WIDE) == {'a': ['a', 'X', ''], 'b': ['b', '2', ''], 'c': ['c', '1', '2']}
+
+
+@pytest.mark.parametrize('queued', ['nothing', 'a-set', 'a-move', 'a-delete'])
+@pytest.mark.parametrize('where', ['first', 'middle', 'last'])
+def test_a_hash_key_stays_in_its_place_when_the_store_follows_another_processs_change(tmp_path, where, queued):
+	# A '#' key is memory only. A store that followed another process's line with nothing queued kept it, and one with a row
+	# queued, which reads the file whole, lost it (8 of 10 runs): what the program holds hung on the timing. Its place is
+	# where following line by line leaves it. reload(), which the program asks for, makes memory the file: it drops it.
+	p = str(tmp_path / 'n.tsv')
+	_touch(p, b'id\tv\n')
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, append_check_delay=60, verbose=False)
+	for k in {'first': '#abc', 'middle': 'a#bc', 'last': 'abc#'}[where]:
+		t[k] = [k, '1']
+	t.commitAppendToFile()
+	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's tick is over: it commits nothing of what follows)
+	{'nothing': lambda: None, 'a-set': lambda: t.__setitem__('x', ['x', '1']), 'a-move': lambda: t.move_to_end('a'),
+	 'a-delete': lambda: t.__delitem__('a')}[queued]()
+	TSVZ.appendTabularFile(p, ['z', '1'], verbose=False)
+	t.checkExternalChanges()
+	t.rewrite()
+	want = {'nothing': {'first': '#abcz', 'middle': 'a#bcz', 'last': 'abc#z'}, 'a-set': {'first': '#abczx', 'middle': 'a#bczx', 'last': 'abc#zx'},
+			'a-move': {'first': '#bcza', 'middle': '#bcza', 'last': 'bc#za'}, 'a-delete': {'first': '#bcz', 'middle': '#bcz', 'last': 'bc#z'}}
+	assert ''.join(t) == want[queued][where] and t['#'] == ['#', '1']
+	t.commitAppendToFile()
+	rows = list(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
+	assert rows == [k for k in t if k != '#']
+	t.reload()
+	assert list(t) == rows
+	t.close()
+
+
+def test_a_hash_key_stays_in_its_place_when_a_rewrite_widens_line_1(tmp_path):
+	p = str(tmp_path / 'n.tsv')
+	_touch(p, b'id\tv\na\t1\n')
+	t = TSVZ.TSVZed(p, header=WIDE, verbose=False, append_check_delay=60)
+	t['#note'] = ['#note', 'memory only']
+	t['b'] = ['b', '2']
+	t.hardMapToFile()  # (memory reads the file again, as wide as line 1 is now)
+	assert list(t.items()) == [('a', ['a', '1', '']), ('#note', ['#note', 'memory only']), ('b', ['b', '2', ''])]
+	t.close()
 
 
 @pytest.mark.parametrize('text, header', [
@@ -17797,7 +17837,7 @@ def handlerCase(d, n):
 	if not any(note.startswith('fail') for note in notes):
 		if rows not in runs:
 			notes.append('fail:serial:file=%r serial=%r' % (rows, runs))
-		elif any(k.startswith('#') for k in t.keys()) and list(t.keys()) not in orders:  # (a '#' key memory still holds: in its place)
+		elif list(t.keys()) not in orders:  # (the '#' key too: held, and in its place)
 			notes.append('fail:memory-order:%r serial=%r' % (list(t.keys()), orders))
 	if OP in DEFAULTS_OPS:
 		if OP == 'setdefaults':  # (no line: memory holds the defaults the program set, or the handler's own)

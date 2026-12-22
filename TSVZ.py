@@ -7601,7 +7601,8 @@ memoryOnly:{self.memoryOnly}
 				self._appendWidth = _legacyAppendWidth(self.header, None if first is None else first.decode(
 					self.encoding or 'utf8', errors='replace'), self.delimiter) if self.verifyHeader else 0  # (the line 1 it wrote)
 				if getattr(lines, 'widened', False) or not self:
-					self._readWidened(f)  # (no row left: the column count is what the file now says, as a reopen takes it)
+					# (no row left: the column count is what the file now says, as a reopen takes it)
+					self._readFrom(f, True, notes=True)
 			except BaseException:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
@@ -7622,16 +7623,6 @@ memoryOnly:{self.memoryOnly}
 						# the unlock, or before this try began, never leaves the file locked under its traceback)
 						_closeUnflushed(f)  # a buffer a failed write left is dropped, not written after the unlock
 		return True
-
-	def _readWidened(self, f):
-		"""Memory becomes what the open legacy file ``f``, just rewritten, reads now that line 1 is widened: its rows gain
-		the new cells and the store the new column count. A '#' key, which no file holds, stays."""
-		with self._memLock:
-			held = [(key, row) for key, row in OrderedDict.items(self) if key.startswith('#')]
-		self._readFrom(f, True)
-		with self._memLock:
-			for key, row in held:
-				OrderedDict.__setitem__(self, key, row)
 
 	def _syncFile(self):
 		"""Take in another process's change to the legacy file (_syncFrom), reading it as reload() does: under the READ
@@ -7690,7 +7681,7 @@ memoryOnly:{self.memoryOnly}
 								 f"damaged and memory held the only good copy (a rewrite of this object's failed, part way or "
 								 f"before it began on damage another writer left), {why}; memory is written over them",'warning')
 			return False
-		return self._readFrom(f, locked)
+		return self._readFrom(f, locked, notes=True)
 
 	def _applyAppended(self, f, rest, size):
 		"""Apply ``rest``, what follows the first ``size`` bytes of the open legacy file ``f`` (a compressed one read member
@@ -7748,10 +7739,12 @@ memoryOnly:{self.memoryOnly}
 			self.__teePrintOrNot(f"Read what another process appended to {self._fileName}: {len(self)} records")
 		return None, bool(damage)
 
-	def _readFrom(self, f, locked):
+	def _readFrom(self, f, locked, notes=False):
 		"""Make memory what the open legacy file ``f`` holds (None: no file), with the queued rows replayed on it. It is
 		read apart from memory, then memory is changed in place under _memLock, never emptied (a key the file still
-		holds is never missing for another thread) and takes the file's order. _known is then the bytes read."""
+		holds is never missing for another thread) and takes the file's order. _known is then the bytes read.
+		``notes``: keep the '#' keys memory holds, which no file does (_withNotes), as every read the program did not ask for
+		does: it follows another process's change, or a line 1 this store widened. reload() drops them (5.20)."""
 		seen = getFileUpdateTimeNs(self._fileName)  # before the read: a change during or after it is seen by the next check
 		given = self._givenDefaults
 		loaded = _TSVZedLoad(self, self._givenColumns, list(given))  # (as the first read did)
@@ -7809,7 +7802,7 @@ memoryOnly:{self.memoryOnly}
 			elif self.correctColumnNum == 1:
 				loaded.columns = 1  # (no line read, an emptied store: its rows read back at one column, not as deletions)
 			loaded.replay(list(self.appendQueue))
-			self._replaceRows(loaded)
+			self._replaceRows(self._withNotes(loaded) if notes else loaded)
 			if self._givenDefaults is given:  # (not when setDefaults() gave others during the read: they stay)
 				self._readWhole = False
 				self.defaults = loaded.defaults
@@ -7824,8 +7817,8 @@ memoryOnly:{self.memoryOnly}
 				self.correctColumnNum = len(self.header)  # (no keyed line: the header's, which the next line written follows)
 			elif len(self._givenDefaults) > 1:
 				self.correctColumnNum = len(self._givenDefaults)  # (no keyed line: what the store's reader will take)
-			elif self:
-				self.correctColumnNum = len(self[next(iter(self))])
+			elif loaded:
+				self.correctColumnNum = len(next(iter(loaded.values())))
 			elif self.correctColumnNum != 1 or not self._constructed:  # (the constructor's 1 is correctColumnNum=, no fact of the file)
 				self.correctColumnNum = -1
 			# (else a one-column file another process emptied: a lone key stays a row, until a line says otherwise, _syncFrom)
@@ -7835,6 +7828,27 @@ memoryOnly:{self.memoryOnly}
 		self.externalFileUpdateTime = self.lastUpdateTime = seen
 		self.deSynced = False  # memory is the file again: a change seen before needs no rewrite
 		return known is None and f is not None
+
+	def _withNotes(self, rows):
+		"""``rows``, what a whole read of the file gave with the queue replayed, and among them the '#' keys memory holds, each
+		where following the change line by line would leave it: the rows a change leaves in place come first in ``rows``, in
+		memory's order, and a '#' key stays among them; a row that is new, or was deleted and set again, comes after them all.
+		The caller holds _memLock."""
+		held = list(OrderedDict.items(self))
+		notes = [(i, key, row) for i, (key, row) in enumerate(held) if str(key).startswith('#')]
+		if not notes:
+			return rows
+		notes.reverse()  # (taken from the end)
+		place = {key: i for i, (key, _) in enumerate(held)}
+		merged, last = OrderedDict(), -1
+		for key, row in rows.items():
+			i = place.get(key, -1)
+			last = i if i > last else len(held)  # (no longer in memory's order: past the rows left in place)
+			while notes and notes[-1][0] < last:
+				merged.__setitem__(*notes.pop()[1:])
+			merged[key] = row
+		merged.update(note[1:] for note in reversed(notes))
+		return merged
 
 	def _replaceRows(self, rows):
 		"""Make memory hold the mapping ``rows`` in its order, changed in place, never emptied: a key both hold is never

@@ -254,22 +254,6 @@ line below is that entry's history.
   lines for as captured by the next pass, and a two-handler sweep in the suite). The user did not ask for it
   explicitly: the 5.15 re-review found the cases, and the 5.15 design check proposed the known limitation.
 
-### A '#' key can leave memory when the store follows another process's change while rows are queued
-- Kind: deferred
-- What the operator sees: a loose store that holds a `#` key (memory only: it is never written). When it follows
-  another process's change while it has rows queued, it reads the file whole and replays the queue, and the `#` key,
-  which the file does not hold, is gone from memory; with nothing queued it reads only what was appended, and the key
-  stays. So whether a `#` key outlives another process's append depends on the timing: 8 of 10 runs lost it on Python
-  3.14 (a move queued, another process's line, then the follow; 5.14: 6 of 10). `reload()` drops it always.
-- Why: found by the 5.15 final review fixes' sweep of a store with a `#` key; 5.14 the same. Whether a whole read
-  keeps `#` keys is a choice of what `reload()` means, as `_readWidened` keeps them and `reload()` does not.
-- Plan (5.20): decide whether a whole read keeps the `#` keys memory holds (in their place, as `_readWidened` does), and
-  make the follow and `reload()` agree; the sweep's check of a `#` key's place then covers memory without it too.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: its plan begins with a decision of what a whole read keeps (undecided: a question for the
-  user, to be asked with 5.19); with the sections' group.
-- Noted: 2026-11-11, found by the 5.15 final review's fixes; a deferral, not asked.
-
 ### A row set after close() is not written by a later close() or the exit
 - Kind: deferred (5.20)
 - What the operator sees: a `TSVZed` row set after `close()` waits in the store's queue, and only

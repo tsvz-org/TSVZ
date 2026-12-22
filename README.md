@@ -349,8 +349,9 @@ has changed the file, and it is the same file (device and inode) and still begin
 those bytes, nothing this store set is still waiting to be written, and
 `setDefaults()` has not changed its defaults since, only what follows is read and
 applied to memory, as a read of the file applies it: memory keeps an order set by
-`move_to_end`, and its `#` keys. Any other change reloads the file, changing memory
-in place, so a live key is never missing meanwhile.
+`move_to_end`. Any other change reloads the file, changing memory
+in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
+which such a file does not hold, in their places (5.20); `reload()` drops them.
 
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot
