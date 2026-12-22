@@ -6907,17 +6907,11 @@ class TSVZed(OrderedDict):
 	def _appendPart(self):
 		"""(.tsvz) The part a commit appends to: the highest there is now (spec §17.7). Another process may have begun a
 		higher one since this store last read the directory, and a row appended below it loses to that part's. The directory
-		is listed again only when its time has moved, or was too new at the last listing to tell two changes apart
-		(_SERVE_RACY_SECONDS): a big directory takes longer to list than a commit takes. Where no numbered part is listed,
-		which a listing that failed says too, it is the part last read."""
-		dirMtime = _dirMtimeNs(self._fileName)  # (before the listing: a part made during it moves the time)
-		listed, part = self._listedPart
-		if listed != dirMtime:
-			part = _storeParts(self._fileName)[1]
-			if part == self._fileName:
-				part = self._activePath
-			self._listedPart = (None if time.time() - dirMtime / 1e9 < _SERVE_RACY_SECONDS else dirMtime, part)
-		return part
+		is listed at every commit, as `tsvz serve` lists it at every batch: its time does not vouch for an earlier listing
+		(a pooled file system shows one branch's, which a file made on another does not move). Where no numbered part is
+		listed, which a listing that failed says too, it is the part last read."""
+		part = _storeParts(self._fileName)[1]
+		return self._activePath if part == self._fileName else part
 
 	def _specCommitLocked(self, items=None):
 		"""Append ``items``, the queue's first len(items) records (None: the whole queue), to the active part; the caller
@@ -7391,7 +7385,6 @@ memoryOnly:{self.memoryOnly}
 	_fileObjHeld = False  # get_file_obj() holds the file (writeLock and the file lock) until release_file_obj()
 	_parentHeldFile = False  # in a forked child: what the warning says when its parent or an ancestor held the file (get_file_obj) at a fork
 	_loadReader = None  # that load's reader of a loose file, whose file _stopLoad swaps for _STOPPED
-	_listedPart = (None, None)  # (.tsvz) the directory's time and the part a commit appends to, as _appendPart last listed it
 
 	def _refuse(self, where, error, explicit=False):
 		"""Remember that a rewrite was refused with ``error``; raise it for an ``explicit`` call, else report it once.

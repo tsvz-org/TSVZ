@@ -22923,35 +22923,49 @@ def test_a_commit_keeps_to_the_part_last_read_when_the_directory_cannot_be_liste
 		t.close()
 
 
-def test_a_commit_lists_the_directory_only_when_its_time_has_moved_or_was_too_new_to_tell(tmp_path, monkeypatch):
+def test_a_commit_goes_to_the_highest_part_where_the_directorys_time_does_not_move(tmp_path):
+	# A pooled file system shows one branch's directory time, so a part made on another branch does not move it: the commit
+	# lists the directory whatever its time says.
 	d = tmp_path / 'd'
 	d.mkdir()
 	p = str(d / 's.tsvz')
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
-	listed, real = [], TSVZ._storeParts
-
-	def storeParts(*args):
-		if sys._getframe(1).f_code.co_name == '_appendPart':
-			listed.append(1)
-		return real(*args)
-	monkeypatch.setattr(TSVZ, '_storeParts', storeParts)
-
-	def commit(n):
-		t['k%d' % n] = ['k%d' % n, '1']
-		t.commitAppendToFile()
-		return len(listed)
 	try:
-		old = time.time() - 100
+		old = time.time() - 100  # (old, so that no rule about a time too new to trust could list it again)
 		os.utime(str(d), (old, old))
-		first = commit(0)
-		assert commit(1) == first == 1  # (the directory's time did not move)
-		_another_process_begins_a_part(p, b'x\t1\n')
-		assert commit(2) == 2 and b'k2\t1' in _bytes(p + '.1')
-		# That time is new: a part made now may leave it as it was (a coarse file system clock), and is still found.
-		moved = os.stat(str(d)).st_mtime_ns
-		_another_process_begins_a_part(p, b'y\t1\n', 2)
-		os.utime(str(d), ns=(moved, moved))
-		assert commit(3) == 3 and b'k3\t1' in _bytes(p + '.2')
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		still = os.stat(str(d)).st_mtime_ns
+		_another_process_begins_a_part(p, b'k\tother\n')
+		os.utime(str(d), ns=(still, still))
+		t['k'] = ['k', 'mine']
+		t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
+	finally:
+		t.close()
+
+
+def test_a_listing_that_fails_once_does_not_hold_later_commits_to_the_part_last_read(tmp_path, monkeypatch):
+	# A listing that fails lists no numbered part, so that commit goes to the part last read. The next one lists again.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+
+	def listdir(path):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+	try:
+		_another_process_begins_a_part(p, b'k\tother\n')
+		old = time.time() - 100  # (the directory's time does not move between the two commits)
+		os.utime(str(d), (old, old))
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', listdir)
+			t['a'] = ['a', '1']
+			t.commitAppendToFile()
+		assert b'a\t1' in _bytes(p)
+		t['k'] = ['k', 'mine']
+		t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
 	finally:
 		t.close()
 
