@@ -22569,6 +22569,48 @@ def test_a_store_of_an_absolute_path_asks_nothing_about_the_working_directory(tm
 	assert asked == []
 
 
+def _cafe_directory(tmp_path, monkeypatch):
+	"""A working directory with a name an ASCII stream cannot take (bytes, so that any file system encoding makes it)."""
+	path = os.path.join(os.fsencode(str(tmp_path)), 'café'.encode('utf-8'))
+	os.mkdir(path)
+	monkeypatch.chdir(os.fsdecode(path))
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='a directory name the stream cannot take')
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_new_store_is_made_where_stdout_cannot_take_its_directorys_name(tmp_path, monkeypatch, kind):
+	# "Created <path>" goes to stdout: its fallback repeated the print that had just failed, so the constructor raised. 5.19
+	# named the file as given, and raised nothing.
+	_cafe_directory(tmp_path, monkeypatch)
+	raw = io.BytesIO()
+	stream = io.TextIOWrapper(raw, encoding='ascii', write_through=True)  # (kept: a wrapper that is let go closes raw)
+	with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)('new.tsv') as t:
+			t['a'] = ['a', 'A']
+	assert b'Created ' in raw.getvalue() and b'caf\\' in raw.getvalue()
+	assert sorted(TSVZ.readTabularFile('new.tsv', verbose=False)) == ['a']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='a directory name the stream cannot take')
+def test_a_failed_write_that_stdout_cannot_name_does_not_end_the_writer_thread(tmp_path, monkeypatch):
+	_cafe_directory(tmp_path, monkeypatch)
+	raw = io.BytesIO()
+	with contextlib.redirect_stdout(io.TextIOWrapper(raw, encoding='ascii', write_through=True)), \
+			contextlib.redirect_stderr(io.StringIO()):
+		with TSVZ.TSVZed('s.tsv', append_check_delay=0.01) as t:
+			t['a'] = ['a', 'A']
+			t.commitAppendToFile()
+			os.remove('s.tsv')
+			os.mkdir('s.tsv')  # (every write now fails, and says where)
+			t['b'] = ['b', 'B']
+			assert _wait_for(lambda: b'Failed to' in raw.getvalue() or not t.appendThread.is_alive())
+			assert b'Failed to' in raw.getvalue() and t.appendThread.is_alive()
+			os.rmdir('s.tsv')
+			assert _wait_for(lambda: not t.appendQueue, 10)
+	# (b only: a commit that looked just before the rmdir appends to a new file, as 5.19's would, and a is not in it)
+	assert 'b' in TSVZ.readTabularFile('s.tsv', verbose=False)
+
+
 def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, monkeypatch):
 	# An empty name stays empty (os.path.abspath('') is the working directory), and a removed working directory, where
 	# os.getcwd() raises, is no error of the store's.

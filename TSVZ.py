@@ -1102,8 +1102,8 @@ def __teePrintOrNot(message,level = 'info',teeLogger = None):
 					teeLogger.teelog(message,level)
 			else:
 				print(message,flush=True)
-		except Exception:
-			print(message,flush=True)
+		except Exception:  # (a stream that cannot take the text, as a directory's name in a path: escaped, so nothing raises)
+			print(str(message).encode('ascii', 'backslashreplace').decode(), flush=True)
 	_say(write, message)
 
 # ---------------------------------------------------------------------------
@@ -6196,8 +6196,8 @@ class TSVZed(OrderedDict):
 					self.teeLogger.teelog(message,level)
 				else:
 					print(message,flush=True)
-			except Exception:
-				print(message,flush=True)
+			except Exception:  # (escaped, as the module's __teePrintOrNot)
+				print(str(message).encode('ascii', 'backslashreplace').decode(), flush=True)
 		_say(write, message)
 
 	def getResourceUsage(self,return_dict = False):
