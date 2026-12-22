@@ -101,12 +101,13 @@ tsvz -V
 - **Other writers:** a `TSVZed` notices another process's change by the active
   part's inode, size and times and by the list of parts, and reloads. Rows it
   has queued but not yet written stay in memory across that reload, and a live
-  key is never missing while it runs. It looks every `append_check_delay`
-  (10 ms by default). A store in which nothing was set, deleted or reloaded and
-  no change seen for more than a minute (reading rows does not count) looks
-  less often, down to ten times a second after ten minutes, so another
-  process's row can take up to 0.1 s to show: a program that reads or changes
-  it right away calls `reload()` first.
+  key is never missing while it runs. A `TSVZed` of any format looks every
+  `append_check_delay` (10 ms by default). At that default, one that has had
+  nothing to do for more than a minute (no row set or deleted, no `reload()`,
+  no change seen; reading rows does not count) looks less often, down to ten
+  times a second from ten minutes on, so another process's row can take up to
+  0.1 s to show: a program that reads or changes that row right away calls
+  `reload()` first.
 
 ## Command line
 
@@ -254,7 +255,10 @@ constructor's load hand it the job and wait, so a Ctrl-C stops the wait: a write
 thread has begun is finished, one it has not begun is not made (its rows stay queued
 for the next commit), and a load stops, leaving memory as it was (the call still
 raises `KeyboardInterrupt`). At exit a write in progress is
-finished: a Ctrl-C then says so and keeps waiting, and a second one abandons it. A
+finished: a Ctrl-C then says so and keeps waiting, and a second one abandons it. The
+thread's own read of another process's change is not stopped, and the end of the program can
+wait for it on a big store
+([known](docs/limitations.md#a-ctrl-c-while-the-writer-thread-reads-another-processs-change-waits-for-that-read)). A
 closed store is freed. (`get_file_obj()` and `release_file_obj()`, kept from 3.39,
 hand the locked file to the calling thread; while it holds it, that thread must not wait
 on another store of the same file, whose thread waits for this lock. A Ctrl-C caught as

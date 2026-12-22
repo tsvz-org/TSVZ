@@ -6001,8 +6001,8 @@ class TSVZed(OrderedDict):
 		Minimum time interval (in seconds) between full file rewrites. 0 means do not rewrite. In a child that fork() made
 		it is 0 (5.17), as rewrite_on_exit is False.
 	append_check_delay : float, default=0.01
-		Time (in seconds) between the worker thread's looks: a row set reaches the file within it, and another process's
-		change is read into memory as late. A store with nothing to do (reading rows is not something to do) waits one part in
+		Time (in seconds) between the worker thread's looks: a row set is written to the file at the next one, and another
+		process's change is read into memory there. A store with nothing to do (reading rows is not something to do) waits one part in
 		6,000 of the time it has had nothing to do where that is longer, up to 10 delays and 0.1 s (5.20): at the default,
 		longer from one minute on, and 0.1 s from ten. A program that needs another process's change now calls reload().
 	monitor_external_changes : bool, default=True
@@ -8665,7 +8665,7 @@ memoryOnly:{self.memoryOnly}
 		_LIVE_STORES.pop(id(self), None)
 
 	def _followsAtExit(self):
-		"""True when the exit makes a rewrite of a legacy file, which first takes in another process's change:
+		"""True when the exit makes a rewrite of a legacy file, which may wait to take in another process's change first:
 		rewrite_on_exit, or one that is due (_rewrite). (A .tsvz store is never rewritten: only its queue is written.)"""
 		return not self._spec and bool(self.rewrite_on_exit or ((self.dirty or self._damaged) and self._rewriteDue()))
 
