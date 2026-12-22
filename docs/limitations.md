@@ -197,7 +197,7 @@ line below is that entry's history.
 - What the operator sees: Python 3.12 to 3.14 leave a loop's back jump (and the test before it) inside a `try` or `with`
   body out of the exception table, so a KeyboardInterrupt raised there skips the block's exit and every `except` clause
   around it. A real signal lands at a back jump. 5.15 moved the two loops that held a lock or a take-back there
-  (`move_to_end`'s, which holds none from 5.20, and `_call`'s wait for the writer thread) into methods of their own, whose calls the
+  (`move_to_end`'s, gone in 5.20, and `_call`'s wait for the writer thread) into methods of their own, whose calls the
   table covers.
   A static scan of TSVZ.py (the 5.15 review's, an exception-table check: each back jump, call and resume inside a
   `try` or `with` body of a function that the table does not cover) lists 32 more such back jumps on Python 3.12.15 and

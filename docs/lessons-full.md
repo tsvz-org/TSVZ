@@ -692,9 +692,12 @@ entries go last, in the same commit as the change:
   (5.13 the hold left behind, 5.15 the change undone), and the repair was more code to land in.
 - What had to come with it: the change is computed before it is made, so it must not be made from something that is no longer
   so. The same call first looks whether anything it was computed from can have changed (the gate), and the change is computed
-  again if so. Without that look, three seconds of sets beside `reload()` left 361 keys wrong.
+  again if so. Without that look, three seconds of sets beside `reload()` left 361 keys wrong. The second time it is computed
+  with the lock held, where no other thread comes in between: computed again with the way open, as often as it took, a change
+  that took longer than the writer thread's tick was never made (a logger of 30 ms a message, a row of 300,000 cells).
 - Lesson: a repair after an interruption can itself be interrupted: make the change indivisible, check in the same step that
-  what it was computed from still holds, and compute it again if not.
+  what it was computed from still holds, and compute it again if not, where nothing can change it meanwhile: a retry with the
+  way still open need never end.
 
 ## 2026-12-21 TSVZ 5.20: a read the program did not ask for keeps its '#' keys
 - Changed: a `TSVZed` of a `.tsv`-family file keeps the `#` keys memory holds, each in its place, whenever it follows another
