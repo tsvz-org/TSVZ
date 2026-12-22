@@ -352,10 +352,13 @@ applied to memory, as a read of the file applies it: memory keeps an order set b
 `move_to_end`, and its `#` keys. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile.
 
-`mapToFile()`, `hardMapToFile()` and `rewrite(force=True)` take in such a change before
-they write. The first two write memory over it, with the warning `Overwriting external
-changes`, where `monitor_external_changes` is `False`, where the store is `memoryOnly`, and
-where the store cannot read the file (a strict one whose file got another header).
+`mapToFile()` and `hardMapToFile()` write memory to the file, and first take in the rows
+another process has appended; a key the program has changed, a row changed in place
+included, keeps the program's row. They write over any other change of the file (replaced,
+compacted, emptied, cut short, damaged, another header), and with
+`monitor_external_changes=False` over appended rows too, with the warning `Overwriting
+external changes`. `rewrite(force=True)` follows any change as above before it writes, so a
+row changed in place and not set (`t['a'][1] = 'X'`) can be lost there.
 
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot

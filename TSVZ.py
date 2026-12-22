@@ -6068,9 +6068,9 @@ class TSVZed(OrderedDict):
 		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always,
 		as mapToFile() does (it returns False when it could not, and reports why, where mapToFile() raises a refusal).
 	mapToFile()
-		Write the whole file from memory, which takes in another process's change first (5.20: that was overwritten), as
-		rewrite(force=True) does. It is overwritten, with a warning, where monitor_external_changes is False, where the
-		store is memoryOnly, and where the store cannot read it (a strict one whose file got another header).
+		Write the whole file from memory, which first takes in the rows another process has appended (from 5.20); a key the
+		program has changed keeps the program's row. Any other change of the file, and with monitor_external_changes=False
+		appended rows too, is written over, with a warning.
 	hardMapToFile()
 		The same.
 	clear()
@@ -7364,7 +7364,7 @@ memoryOnly:{self.memoryOnly}
 	# A commit appended after another process's change it has not read: the file holds bytes not read into memory, so the
 	# next read is whole (_externalChange and _changedSince are True meanwhile). _known still says how the file begins, as
 	# far as a commit of a compressed file looked at it for damage and with what that commit wrote (5.17), and the file's
-	# time is that write's: the next commit looks only after it (_movedSince).
+	# time is that write's: the next commit looks only after it (_movedSince). Then a 1-tuple: _known as of the last read.
 	_unseen = False
 	_refusedAt = None  # when a rewrite was last refused for text that cannot be written (_specClock); None when it was not
 	_refusalReported = False
@@ -7484,8 +7484,8 @@ memoryOnly:{self.memoryOnly}
 
 	def _readLines(self, kept, consumed, start, strict):
 		"""What the legacy lines ``kept`` say, as this store's whole read takes them, streamed (no rows):
-		``(flags, width)``, one flag per key (_TSVZedDiff) and the column count the read ended with. ``start`` and ``strict``
-		are the count that read starts from and how it reads, which _snapshotForRewrite takes from line 1."""
+		``(flags, width, defaults)``, one flag per key (_TSVZedDiff), and the column count and the defaults the read ended with.
+		``start`` and ``strict`` are the count that read starts from and how it reads."""
 		diff = _TSVZedDiff(self, self._givenColumns, list(self._givenDefaults))
 		reporter = _Reporter(self._fileName, None)  # (never flushed: the store's own reads report)
 		stream = _LinesFile(kept)
@@ -7493,7 +7493,7 @@ memoryOnly:{self.memoryOnly}
 			stream.readline()
 		width = _legacyReadLoop(stream, '', diff, start, 1 if consumed else 0, strict, self.delimiter, diff.defaults,
 								False, self.encoding, reporter)[0]
-		return diff.flags, width
+		return diff.flags, width, diff.defaults
 
 	def _fileLines(self, f):
 		"""The lines of the legacy file (bytes, without their newline), read through the locked ``f``; None when it is to be
@@ -7608,7 +7608,7 @@ memoryOnly:{self.memoryOnly}
 				# given the store's header, defaults and count reads at it)
 				kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
 				del raw
-				flags, diffWidth = self._readLines(kept, consumed, start, strict)
+				flags, diffWidth, _ = self._readLines(kept, consumed, start, strict)
 				with self._memLock:
 					values = [row for key, row in OrderedDict.items(self) if flags.get(key) is not True and not str(key).startswith('#')]
 					gone = [key for key, flag in flags.items() if flag is not None and not dict.__contains__(self, key)]
@@ -7719,9 +7719,9 @@ memoryOnly:{self.memoryOnly}
 		opened or locked (reported); what stops it raises.
 
 		The file is locked before anything is read and until all of it is on disk. Another process's change is taken
-		in first (``sync``; False: overwritten with a warning; None, a clear: not looked for) and again if it lands
-		while the rows are taken; while the file is damaged it is merged by the merge rule (_syncFrom). What stops the
-		write leaves dirty, deSynced and _damaged set and puts the queued rows back."""
+		in first (``sync``; 'appended': only what was appended, _takeAppended; False: overwritten with a warning; None, a
+		clear: not looked for) and again if it lands while the rows are taken; while the file is damaged it is merged by the
+		merge rule (_syncFrom). What stops the write leaves dirty, deSynced and _damaged set and puts the queued rows back."""
 		with self.writeLock:
 			if not os.path.isfile(self._fileName):
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
@@ -7741,9 +7741,11 @@ memoryOnly:{self.memoryOnly}
 				if self._unattended():  # the exit let go of the store (abandoned) while this waited for the lock
 					return False
 				for attempt in range(3):
-					if sync is not None and (self._damaged or (sync and self._changedSince(f))):
+					if sync == 'appended' and not self._damaged:
+						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
+					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
 						self._syncFrom(f, True)
-					elif sync is False and self._externalChange():
+					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
 					header, lines, queued = snapshot() if snapshot else self._snapshotForRewrite(f, commit)
 					if not sync or self._damaged or attempt == 2 or not self._changedSince(f):
@@ -7863,10 +7865,32 @@ memoryOnly:{self.memoryOnly}
 			return False
 		return self._readFrom(f, locked)
 
-	def _applyAppended(self, f, rest, size):
+	def _takeAppended(self, f):
+		"""Before mapToFile() or hardMapToFile() writes memory over the open legacy file ``f``: take in what was appended to it
+		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
+		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
+		change cannot be read or is not followed: memory is written over it."""
+		try:
+			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
+			known = self._unseen[0] if self._unseen else self._known
+			found = _readAfter(f, known) if self.monitor_external_changes else None
+			if found and (found[2] or codec or found[0][:1] in (b'', b'\n')):  # (else it may go on the last line)
+				f.seek(0)
+				read = f.read(known[1])
+				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and
+									   any(self.header), self.correctColumnNum, self.strict and not self._followedWidening)
+				if self._applyAppended(f, found[0], known[1], read)[0] is None:  # (else an empty file got another header)
+					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
+					return True
+		except Exception:
+			pass  # (written over with the one warning, as before 5.20)
+		return False
+
+	def _applyAppended(self, f, rest, size, read=None):
 		"""Apply ``rest``, what follows the first ``size`` bytes of the open legacy file ``f`` (a compressed one read member
 		by member), to memory as a read of the file applies it: the last change of a key wins, a key deleted and set
-		again moves to the end, a key still queued keeps memory's row. Returns ``(header, torn)``: ``header`` None when
+		again moves to the end, a key still queued keeps memory's row, and with ``read``, what those first bytes say
+		(_readLines; _takeAppended), so does one memory holds otherwise. Returns ``(header, torn)``: ``header`` None when
 		applied; else, after bytes that hold nothing, their first line, which is not this store's header (an append to
 		an empty file writes it first), or True when a row was queued meanwhile (not while the file is damaged): what
 		follows would go before it in memory. ``torn`` when a compressed member is cut short or does not decode."""
@@ -7884,8 +7908,8 @@ memoryOnly:{self.memoryOnly}
 				line = first.decode(self.encoding or 'utf8', errors='replace').rstrip()
 				if first and not _headerMatches(self.header, line, self.delimiter):
 					return line, False
-			defaults = list(self.defaults)
-			given = self._givenDefaults
+			defaults = list(read[2] if read else self.defaults)
+			given = None if read and (self._readWhole or self.defaults != defaults) else self._givenDefaults  # (None: the program's stay)
 			changes = _TSVZedMerge(self, self.correctColumnNum, list(defaults))
 			width = _legacyReadLoop(io.BytesIO(rest), '', changes, self.correctColumnNum, 0,
 									self.strict and not self._followedWidening,  # (as the whole read took this file)
@@ -7894,13 +7918,13 @@ memoryOnly:{self.memoryOnly}
 			reporter.flush()
 		with self._memLock:
 			# No set or delete is half done: each holds _memLock from its change of memory to its queueing.
-			if self.appendQueue and not self._damaged:
+			if self.appendQueue and not self._damaged and not read:
 				return True, False
-			queued = set(row[0] for row in self.appendQueue if row)
+			queued = set(row[0] for row in list(self.appendQueue) if row)  # (a list: as in _dropQueued)
 			for key, (row, readded) in changes.items():
-				if key in queued:
-					continue
 				held = dict.get(self, key)
+				if key in queued or (read and read[0].get(key) is not (None if held is None else True)):
+					continue
 				if row is None:
 					if held is not None:
 						OrderedDict.__delitem__(self, key)  # not OrderedDict.pop: on 3.6 it calls TSVZed.__delitem__
@@ -8027,19 +8051,13 @@ memoryOnly:{self.memoryOnly}
 		self._worked('rewrite')
 		return True
 
-	def _followsFirst(self):
-		"""True when mapToFile() and hardMapToFile() take in another process's change before they write (5.20: they wrote
-		memory over it). Not in a store kept in memory only: its changes are in neither the file nor the queue, and a file
-		read whole would drop them."""
-		return self.monitor_external_changes and not self.memoryOnly
-
 	def hardMapToFile(self):
 		if self._spec:
 			_warnOnce(self, 'hardMapToFile()', self._fileName,
 					  'hardMapToFile() is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
 					  self.teeLogger)
 			return self
-		self._call(self._hardMapToFile, self._followsFirst(), True)
+		self._call(self._hardMapToFile, 'appended', True)
 		return self
 
 	def _hardMapToFile(self, sync=False, explicit=False, commit=False):
@@ -8050,10 +8068,6 @@ memoryOnly:{self.memoryOnly}
 		except TSVZEncodeError as e:
 			self._refuse('hardMapToFile()', e, explicit)
 		except Exception as e:
-			if sync and explicit and not self._damaged:
-				# Another process's change cannot be read (a strict store's file whose line 1 is another header, say): memory is
-				# written over it, as asked, with a warning. (rewrite(force=True) leaves such a file as it is.)
-				return self._hardMapToFile(False, explicit)
 			self._failed('rewrite', f"Failed to write at hardMapToFile() to {self._fileName}: {e}")
 			self.deSynced = True
 		return False
@@ -8064,7 +8078,7 @@ memoryOnly:{self.memoryOnly}
 					  'mapToFile() is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
 					  self.teeLogger)
 			return self
-		self._call(self._mapToFile, self._followsFirst(), True)
+		self._call(self._mapToFile, 'appended', True)
 		return self
 
 	def _mapToFile(self, sync=False, explicit=False):
@@ -8474,7 +8488,7 @@ memoryOnly:{self.memoryOnly}
 				if known is None and not self._damaged:
 					# Another process's change is not known until it is read: the next tick reads all of it, whatever
 					# the file's time says (a time that ticks coarsely may not have moved).
-					self._unseen, self.externalFileUpdateTime = True, 0
+					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known,), 0
 				with self._memLock:  # a set or delete queues under it: not while the queue is listed
 					rows = list(self.appendQueue)
 				if not self._closing:
