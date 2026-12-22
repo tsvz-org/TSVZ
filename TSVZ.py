@@ -466,7 +466,7 @@ class _RewriteRows(object):
 	keys are in-memory only (comments / internal), never written.
 
 	The snapshot is every row's cells in one list (``cells``) and each row's count in an array (``lengths``), made
-	from ``values`` (the rows, listed under _memLock; those of '#' keys left out) in one pass that takes each
+	from ``values`` (the rows as _snapshotForRewrite listed them; those of '#' keys left out) in one pass that takes each
 	row's cells once, so the two always agree: 8 bytes a cell and 4 a row, not the rows' bytes. check() encodes
 	every row of it, dropping each, and raises the TSVZEncodeError of one that cannot be written, before anything
 	is: it encodes the cells as they are, joined, and sanitizes (_sanitize) only a row that fails so, for the error
@@ -7542,8 +7542,8 @@ memoryOnly:{self.memoryOnly}
 		The file is locked before anything is read and until all of it is on disk. Another process's change is taken
 		in first (``sync``; False: overwritten with a warning; None, a clear: not looked for) and again if it lands
 		while the rows are taken; while the file is damaged it is merged by the merge rule (_syncFrom). What stops the
-		write leaves dirty, deSynced and _damaged set. The queued rows it writes stay queued until they are on disk (5.20: taken
-		out first, and put back by what stopped the write, a Ctrl-C after close() that skipped the put-back lost them).
+		write leaves dirty, deSynced and _damaged set. The queued rows it writes stay queued until they are on disk, so that a
+		write cut anywhere drops none.
 		"""
 		with self.writeLock:
 			if not os.path.isfile(self._fileName):

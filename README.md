@@ -245,7 +245,9 @@ exits 1 with the message.
 
 A set, `del`, `pop`, `popitem` or `move_to_end` of a `TSVZed` is one step: a Ctrl-C leaves
 it made or not made, and a signal handler that uses the store finds memory and what is
-to be written agreeing, in the same order (5.20).
+to be written agreeing, in the same order (5.20; on a `.tsvz` file `move_to_end` reorders
+memory only). This rests on the interpreter's global lock: a free-threaded Python build is
+not supported.
 
 A `TSVZed` writes a `.tsv`, `.csv`, `.nsv` or `.psv` file (compressed or not) from
 its background thread only: `rewrite()`, `mapToFile()`, `hardMapToFile()`,
@@ -351,7 +353,7 @@ those bytes, nothing this store set is still waiting to be written, and
 applied to memory, as a read of the file applies it: memory keeps an order set by
 `move_to_end`. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
-which such a file does not hold, in their places (5.20); `reload()` drops them.
+which a `.tsv`-family file does not hold, in their places (5.20); `reload()` drops them.
 
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot
