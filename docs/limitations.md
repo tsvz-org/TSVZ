@@ -839,12 +839,13 @@ line below is that entry's history.
 - Kind: known limitation
 - What the operator sees: a program opens a store by a relative path. If another thread calls `os.chdir()` in the
   instant a write opens the file, that row can land in a new file in the other directory, with no message (a client
-  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). A store opened or read
-  again while another thread goes to another directory and back can come up empty, or show the other directory's store
-  of that name, until it is read again (beside a thread that changes directory without pause, about 1 open in 5 of a
-  60,000-row store; 5.19: more than half); a row the program then sets because it found none replaces the one in the
-  file. If the directory is renamed and the program is no longer in it, writes fail and are reported, or go to the old
-  name if a directory was made there again.
+  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). If the thread leaves in the
+  instant an open or a reload looks for the file, and is back before that read ends, the store can come up empty, or
+  show the other directory's store of that name, until it is read again (a client with no handler: once a file is made
+  or removed in its directory). Beside a thread that changes directory without pause that was 4 of 266 opens of a
+  60,000-row store. A row the program then sets because it found none replaces the one in the file. If the directory is
+  renamed and the program is no longer in it, writes fail and are reported, or go to the old name if a directory was
+  made there again.
 - Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
   passed through every open. 5.19 was wrong in both cases after any `os.chdir()`.
 - Revisit when: someone hits it. An absolute path avoids the first case.

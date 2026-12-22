@@ -4668,8 +4668,8 @@ def _specUnsteady(parts, infos):
 _specClock = time.monotonic
 
 
-def _specSteadyRead(read, reporter):
-	"""Return what ``read(again)`` returns, done again while the store changed under it (spec §19.8).
+def _specSteadyRead(read, reporter, now=lambda: None):
+	"""Return what ``read(again, path)`` returns, done again while the store changed under it (spec §19.8).
 
 	Readers take no lock, so a part rewritten in place while it is read (a
 	scrub) gives a torn view. ``read`` replays the store and returns ``(result,
@@ -4677,14 +4677,20 @@ def _specSteadyRead(read, reporter):
 	``_specUnsteady`` finds a part changed, the events the read noted on
 	``reporter`` are forgotten and it is done again, up to ``_SPEC_READS``
 	times in all. The last read is then kept, noted 'torn': an incomplete read,
-	which nothing is written on the strength of.
+	which nothing is written on the strength of. ``path`` is what ``now()`` gives
+	before each read: the path a store kept by a relative one has then
+	(``_keptPath``). A read by the name that it changed in, by another thread's
+	``os.chdir()``, may have found no part, or another store's: done again too.
 	"""
 	mark = reporter.mark()
 	for attempt in range(_SPEC_READS):
 		if attempt:
 			reporter.rewind(mark)  # only the read kept reports its tolerance events
-		result, parts, infos = read(bool(attempt))
+		path = now()
+		result, parts, infos = read(bool(attempt), path)
 		changed = _specUnsteady(parts, infos)
+		if changed is None and now() != path and not os.path.isabs(path):
+			changed = 'the working directory kept changing while it was read'
 		if changed is None:
 			return result
 	reporter.note('torn', None, '{} ({} reads); the read may be torn'.format(changed, _SPEC_READS))
@@ -4700,7 +4706,7 @@ def _specVerify(fileName, delimiter, reporter):
 	algorithm this Python lacks is reported, since it cannot be verified. A
 	read the store changed under is done again (``_specSteadyRead``).
 	"""
-	def read(again):
+	def read(again, path):
 		state = _SpecState()
 		parts, _ = _storeParts(fileName, reporter)
 		infos = []
@@ -4732,7 +4738,7 @@ class _SpecLoad(object):
 
 def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, defaults=None,
 			  correctColumnNum=-1, storeOffset=False, taskDic=None, reporter=None, teeLogger=None,
-			  verbose=False):
+			  verbose=False, now=lambda: None):
 	"""Replay the store ``fileName`` names into ``taskDic`` (design §4).
 
 	``defaults`` is the normalised ``['#_defaults_#', ...]`` preamble. Rows are
@@ -4741,20 +4747,20 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 	3.39 (``strict`` raises ``ValueError`` on a mismatch) against the first
 	line of part 0 that is neither a marker nor blank. A read the store changed
 	under is done again into ``taskDic`` as the caller passed it
-	(``_specSteadyRead``).
+	(``_specSteadyRead``), by the path ``now()`` gives then, where it is given.
 	"""
 	if reporter is None:
 		reporter = _Reporter(fileName, teeLogger)
 	given = list(taskDic.items()) if taskDic else []
 
-	def read(again):
+	def read(again, path):
 		if again and taskDic is not None:
 			taskDic.clear()
 			taskDic.update(given)
-		load = _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
+		load = _specLoadOnce(path or fileName, delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
 							 storeOffset, taskDic, reporter, teeLogger, verbose)
 		return load, load.parts, load.infos
-	load = _specSteadyRead(read, reporter)
+	load = _specSteadyRead(read, reporter, now)
 	if load.headerChecked is not None:  # judged silently in each read; said, or raised on, once
 		_lineContainHeader(header, load.headerChecked, verbose=verbose, teeLogger=teeLogger, strict=strict,
 						   delimiter=delimiter)
@@ -4796,8 +4802,7 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 					if width == -1:
 						width = len(header)
 				elif strict:
-					_lineContainHeader(header, candidate, verbose=verbose, teeLogger=teeLogger, strict=True,
-									   delimiter=delimiter)  # raises: the store's own header line is not torn
+					break  # (_specLoad raises on it, unless the read is done again)
 		if record is None:
 			if verbose and text.startswith('#_'):
 				f0 = text.split(delimiter, 1)[0]
@@ -6338,21 +6343,14 @@ class TSVZed(OrderedDict):
 		reporter = _Reporter(self._fileName, self.teeLogger)
 		reporter.stop = self._loadJob  # (reload()'s job: the read stops once its waiter left)
 		load = None
-
-		def read(path):
-			if _specEnsureStore(path, self.createIfNotExist, self.header, self._constructorDefaults,
-								self.strict, self.teeLogger, self.delimiter, self.errors):
-				return _specLoad(path, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
-								 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
-								 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose)
 		with self.writeLock:
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
-				path = self._fileName
-				load = read(path)
-				if path not in (self._fileName, self._keptName[2]):  # (another thread's os.chdir(): it may have read another file)
-					reporter.rewind(())
-					load = read(self._keptName[2])  # (the absolute path of the open, which no chdir moves: no third read)
+				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
+									self.strict, self.teeLogger, self.delimiter, self.errors):
+					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
+									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
 				unreadable = reporter.incomplete()
 				torn = reporter.has('torn')
 			finally:
@@ -8982,23 +8980,14 @@ class TSVZedLite(MutableMapping):
 	def _specLiteLoad(self, target):
 		"""Load key -> offset (active, uncompressed part) or key -> row (elsewhere) into ``target``."""
 		reporter = _Reporter(self._fileName)
-
-		def read(path):
-			if _specEnsureStore(path, self.createIfNotExist, self.header, self._constructorDefaults,
-								self.strict, None, self.delimiter, self.errors):
-				return _specLoad(path, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
-								 strict=self.strict, defaults=self._constructorDefaults,
-								 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
-								 reporter=reporter, verbose=self.verbose)
 		try:
-			path = self._fileName
-			load = read(path)
-			if path not in (self._fileName, self._keptName[2]):  # (another thread's os.chdir(): it may have read another file)
-				target.clear()
-				reporter.rewind(())
-				load = read(self._keptName[2])  # (the absolute path of the open, which no chdir moves: no third read)
-			if load is None:
+			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
+									self.strict, None, self.delimiter, self.errors):
 				return self
+			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+							 strict=self.strict, defaults=self._constructorDefaults,
+							 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
+							 reporter=reporter, verbose=self.verbose, now=lambda: self._fileName)
 			unreadable = reporter.incomplete()
 		finally:
 			reporter.flush()
@@ -9845,15 +9834,11 @@ class _ServeStore(object):
 	def reload(self, log):
 		"""Replay the whole store."""
 		with self.lock:
-			path = self.path
-			reporter = _Reporter(path, log)
+			reporter = _Reporter(self.path, log)
 			try:
-				self._noteDirMtime(_dirMtimeNs(path))
+				self._noteDirMtime(_dirMtimeNs(self.path))
 				if self.spec:
-					self._loadSpec(reporter, log, path)
-					if path not in (self.path, self._keptName[2]):  # (another thread's os.chdir(): it may have read another file)
-						reporter.rewind(())
-						self._loadSpec(reporter, log, self._keptName[2])  # (which no chdir moves: no third read)
+					self._loadSpec(reporter, log)
 				else:
 					self._loadLegacy(reporter, log)
 				self.unreadable = reporter.incomplete()
@@ -9863,7 +9848,7 @@ class _ServeStore(object):
 				raise
 			finally:
 				reporter.flush()
-			if not self.spec and reporter.path != self.path:  # (another thread changed directory meanwhile: it may be another file)
+			if reporter.path != self.path:  # (another thread changed directory meanwhile: what was read may be another file)
 				self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
@@ -9911,12 +9896,12 @@ class _ServeStore(object):
 				stamps[path] = None
 		return stamps
 
-	def _loadSpec(self, reporter, log, path):
-		self.parts = _storeParts(path)[0]
+	def _loadSpec(self, reporter, log):
+		self.parts = _storeParts(self.path)[0]
 		before = self._stamps(self.parts)
-		load = _specLoad(path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
+		load = _specLoad(self.path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
 						 strict=self.strict, taskDic=self.mapping(), reporter=reporter, teeLogger=log,
-						 verbose=self.verbose)
+						 verbose=self.verbose, now=lambda: self.path)
 		self.data, self.state, self.width = load.data, load.state, load.correctColumnNum
 		if load.parts != self.parts or reporter.has('torn'):
 			# The part list changed while it was read, or the read may be torn: the next sync reads it again.

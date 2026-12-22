@@ -667,8 +667,11 @@ entries go last, in the same commit as the change:
   stays whole behind the directory. Where the directory has no path at the open (removed), the name is kept alone, as
   in 5.19.
 - Once the file stays put, a read that went elsewhere is worse than before: the view is another file's and the writes
-  are this one's. So each whole read compares the path before and after, and reads again when it changed.
-- Left: another thread's `os.chdir()` between the look at the working directory and the open, or away and back inside
-  one read, and a directory renamed once the program has left it (docs/limitations.md).
+  are this one's. So a `.tsvz` read asks for the path anew each time it is made, and is made again when that changed, in
+  the loop that already reads a changing store again. That loop had always seen the cut, but read again by the name that
+  was gone; a compare put around it, in three places, missed the reads that raised and those cut away and back.
+- Left: another thread's `os.chdir()` between the look at the working directory and the open (for a read, away and back
+  from that instant), and a directory renamed once the program has left it (docs/limitations.md).
 - Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the
-  other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place.
+  other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place. A new
+  reason to do something again belongs in the loop that already does it again, not in one around it.
