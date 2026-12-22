@@ -5528,9 +5528,9 @@ def test_clients_ignore_untrusted_pointer_files(tmp_path):
 		status, out, err = _run('get', p, 'a')
 		assert (status, out) == (0, 'a\t1\n') and reason in err, reason
 	os.remove(p + '.serve')
-	os.symlink('/dev/zero', p + '.serve')
+	os.symlink('/dev/null', p + '.serve')  # (a device whose read ends at once, so a client that read it would end too)
 	status, out, err = _run('get', p, 'a')
-	assert (status, out) == (0, 'a\t1\n') and 'not a regular file' in err
+	assert (status, out) == (0, 'a\t1\n') and 'not a regular file (' in err  # (refused by its open: a link is not followed)
 	os.remove(p + '.serve')
 	os.mkfifo(p + '.serve')
 	r = subprocess.run([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'get', p, 'a'], stdout=subprocess.PIPE,
