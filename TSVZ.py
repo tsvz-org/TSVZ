@@ -8702,11 +8702,11 @@ memoryOnly:{self.memoryOnly}
 						except Exception:
 							pass
 				finally:
-					if took:  # (else a Ctrl-C cut the wait for the lock)
+					if took:  # (else the wait for the lock was cut)
 						self._fileObjHeld = False
 						self.writeLock.release()
-			if not isinstance(e, Exception):
-				raise
+			if not took or not isinstance(e, Exception):
+				raise  # (nothing taken: a signal handler's error cut the wait, and it is the caller's)
 			self._failed('append' if 'a' in modes else 'rewrite', f"Failed to open file {self._fileName}: {e}", trace=False)
 			return None
 
@@ -8735,8 +8735,8 @@ memoryOnly:{self.memoryOnly}
 		except Exception as e:
 			file = None  # (a write that failed is not tried again)
 			self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
-			if isinstance(raw, io.TextIOBase):
-				raise  # (a text file's failed write raises, as its close did before 5.20)
+			if isinstance(e, OSError) and isinstance(raw, io.TextIOBase):
+				raise  # (a text file's failed write raises, as its close did before 5.20; one the program closed does not)
 		finally:
 			# Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that
 			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first

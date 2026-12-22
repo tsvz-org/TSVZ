@@ -16677,6 +16677,82 @@ def test_get_file_obj_that_fails_after_the_lock_lets_go_of_it(tmp_path, monkeypa
 	t.close()
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='SIGALRM')
+def test_an_error_a_signal_handler_raises_while_get_file_obj_waits_for_writelock_comes_out_of_it(tmp_path, capsys):
+	# A program bounds the wait with an alarm whose handler raises: nothing was taken and no open failed, so the error is its own.
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60)  # (no tick writes)
+	held, done = threading.Event(), threading.Event()
+
+	def holding():
+		with t.writeLock:
+			held.set()
+			done.wait(30)
+	holder = threading.Thread(target=holding, daemon=True)
+	holder.start()
+	assert held.wait(10)
+
+	def alarm(sig, frame):
+		raise TimeoutError('out of time')
+	old = signal.signal(signal.SIGALRM, alarm)
+	capsys.readouterr()  # (the constructor made the file, and said so)
+	try:
+		with pytest.raises(TimeoutError, match='out of time'):
+			signal.setitimer(signal.ITIMER_REAL, 0.05)  # (set inside: an alarm before the block would go uncaught)
+			t.get_file_obj('ab')
+	finally:
+		signal.setitimer(signal.ITIMER_REAL, 0)
+		signal.signal(signal.SIGALRM, old)
+		locked = t.writeLock.locked()  # (the holder's, which has not let go yet)
+		done.set()
+		holder.join(10)
+	assert locked and not t.writeLock.locked() and not t._fileObjHeld
+	said = capsys.readouterr()
+	assert (said.out, said.err) == ('', '')
+	t.close()
+
+
+@pytest.mark.parametrize('mode', ['a', 'r+'])
+def test_release_file_obj_raises_for_a_text_hold_whose_write_fails(tmp_path, capsys, mode):
+	# 5.19 raised it from the file's close: reported alone, a caller would take rows that are not on disk for written.
+	p = str(tmp_path / 's.tsv')
+	t = _stopped(p)
+	f = t.get_file_obj(mode)
+	f.seek(0, 2)
+	f.write('a\t1\n')
+
+	def failing():
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	f.flush = failing  # as on a full disk: the text is still buffered, and every try to write it fails
+	with pytest.raises(OSError, match='No space left'):
+		t.release_file_obj(f)
+	assert 'Failed to release file' in capsys.readouterr().out
+	assert not t.writeLock.locked() and not t._fileObjHeld
+	t.close()
+
+
+@pytest.mark.parametrize('how', ['close', 'with'])
+@pytest.mark.parametrize('mode', ['a', 'r+'])
+def test_release_file_obj_of_a_text_hold_the_program_closed_reports_it_and_returns(tmp_path, capsys, mode, how):
+	# 5.19 reported it and returned. Raised from a finally, it took the place of the program's own exception.
+	p = str(tmp_path / 's.tsv')
+	t = _stopped(p)
+	f = t.get_file_obj(mode)
+	if how == 'close':
+		f.close()
+		t.release_file_obj(f)
+	else:
+		with pytest.raises(KeyError, match='the program'):
+			try:
+				with f:
+					raise KeyError('the program')
+			finally:
+				t.release_file_obj(f)
+	assert 'Failed to release file' in capsys.readouterr().out
+	assert not t.writeLock.locked() and not t._fileObjHeld
+	t.close()
+
+
 # --------------------------------------------------------------------------
 # 5.6 second fix round: strict stores and widened headers, the width look of a delete, lone keys under defaults
 # --------------------------------------------------------------------------
