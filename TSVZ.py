@@ -7661,12 +7661,15 @@ memoryOnly:{self.memoryOnly}
 		header = None  # True: a row was queued while what follows was read
 		# A last line with no newline is read again: what is appended may complete it (a compressed file's appends
 		# are members of their own). Not while rows are queued (unless the file is damaged): what follows would go after
-		# them in memory, where the file will hold them after it. Nor when a store holds no row and the last whole read took
-		# no column count from the file (a file with no keyed line yet): its first keyed line sets it, which a whole read takes.
-		# (A store emptied at one column is read whole too: a lone key there is a row until a line says otherwise.)
+		# them in memory, where the file will hold them after it. Nor when a store holds no row (a '#' key is memory only:
+		# none of the file's) and the last whole read took no column count from the file (a file with no keyed line yet):
+		# its first keyed line sets it, which a whole read takes. (A store emptied at one column is read whole too: a lone
+		# key there is a row until a line says otherwise.)
 		if (found is not None and (found[2] or self._damaged or _isCompressedFile(self._fileName))
 				and (self._damaged or (not self.appendQueue and not self._readWhole
-									   and (self or (self.correctColumnNum != 1 and not self._widthOpen))))):
+									   and ((self.correctColumnNum != 1 and not self._widthOpen)
+											# (the keys are listed first: another thread may set one meanwhile)
+											or any(not str(key).startswith('#') for key in list(OrderedDict.keys(self))))))):
 			rest, known, _ = found
 			header, torn = self._applyAppended(f, rest, self._known[1])
 			if header is None:
@@ -7733,8 +7736,8 @@ memoryOnly:{self.memoryOnly}
 						OrderedDict.move_to_end(self, key)
 			if changes.defaults != defaults and DEFAULTS_INDICATOR_KEY not in queued and self._givenDefaults is given:
 				self.defaults = changes.defaults  # (not when setDefaults() gave others during the read: they stay)
-			if self.correctColumnNum == -1 and self:
-				self.correctColumnNum = width if width > 0 else len(self[next(iter(self))])
+			if self.correctColumnNum == -1 and width > 0:  # (the count what follows took; a '#' key's row gives none)
+				self.correctColumnNum = width
 		if self.verbose:
 			self.__teePrintOrNot(f"Read what another process appended to {self._fileName}: {len(self)} records")
 		return None, bool(damage)
@@ -7830,10 +7833,10 @@ memoryOnly:{self.memoryOnly}
 		return known is None and f is not None
 
 	def _withNotes(self, rows):
-		"""``rows``, what a whole read of the file gave with the queue replayed, and among them the '#' keys memory holds, each
-		where following the change line by line would leave it: the rows a change leaves in place come first in ``rows``, in
-		memory's order, and a '#' key stays among them; a row that is new, or was deleted and set again, comes after them all.
-		The caller holds _memLock."""
+		"""``rows``, what a whole read of the file gave with the queue replayed, and among them the '#' keys memory holds: each
+		stays before the first row of ``rows`` that memory lacks or holds in another order, and else where memory had it. With
+		nothing queued that is where following the change line by line leaves it; a row still queued is read after another
+		process's rows, so a '#' key set after it can end up before it. The caller holds _memLock."""
 		held = list(OrderedDict.items(self))
 		notes = [(i, key, row) for i, (key, row) in enumerate(held) if str(key).startswith('#')]
 		if not notes:

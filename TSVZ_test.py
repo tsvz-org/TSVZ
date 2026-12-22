@@ -15663,9 +15663,10 @@ def test_widening_writes_what_memory_changed_and_what_is_queued(tmp_path):
 	assert TSVZ.readTabularFile(p, header=WIDE) == {'a': ['a', 'X', ''], 'b': ['b', '2', ''], 'c': ['c', '1', '2']}
 
 
+@pytest.mark.parametrize('line', ['new', 'update'])  # (a new row, or an update, which leaves every place as it is)
 @pytest.mark.parametrize('queued', ['nothing', 'a-set', 'a-move', 'a-delete'])
 @pytest.mark.parametrize('where', ['first', 'middle', 'last'])
-def test_a_hash_key_stays_in_its_place_when_the_store_follows_another_processs_change(tmp_path, where, queued):
+def test_a_hash_key_stays_in_its_place_when_the_store_follows_another_processs_change(tmp_path, where, queued, line):
 	# A '#' key is memory only. A store that followed another process's line with nothing queued kept it, and one with a row
 	# queued, which reads the file whole, lost it (8 of 10 runs): what the program holds hung on the timing. Its place is
 	# where following line by line leaves it. reload(), which the program asks for, makes memory the file: it drops it.
@@ -15678,17 +15679,81 @@ def test_a_hash_key_stays_in_its_place_when_the_store_follows_another_processs_c
 	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's tick is over: it commits nothing of what follows)
 	{'nothing': lambda: None, 'a-set': lambda: t.__setitem__('x', ['x', '1']), 'a-move': lambda: t.move_to_end('a'),
 	 'a-delete': lambda: t.__delitem__('a')}[queued]()
-	TSVZ.appendTabularFile(p, ['z', '1'], verbose=False)
+	before = ''.join(t)
+	TSVZ.appendTabularFile(p, ['z', '1'] if line == 'new' else ['b', '2'], verbose=False)
 	t.checkExternalChanges()
 	t.rewrite()
 	want = {'nothing': {'first': '#abcz', 'middle': 'a#bcz', 'last': 'abc#z'}, 'a-set': {'first': '#abczx', 'middle': 'a#bczx', 'last': 'abc#zx'},
 			'a-move': {'first': '#bcza', 'middle': '#bcza', 'last': 'bc#za'}, 'a-delete': {'first': '#bcz', 'middle': '#bcz', 'last': 'bc#z'}}
-	assert ''.join(t) == want[queued][where] and t['#'] == ['#', '1']
+	assert ''.join(t) == (want[queued][where] if line == 'new' else before) and t['#'] == ['#', '1']
 	t.commitAppendToFile()
 	rows = list(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
 	assert rows == [k for k in t if k != '#']
 	t.reload()
 	assert list(t) == rows
+	t.close()
+
+
+@pytest.mark.parametrize('keys, queued, line, want', [
+	(['a', 'b', 'c', '#'], lambda t: t.__delitem__('a'), b'c\t9\n', ['b', 'c', '#']),
+	(['a', 'b', 'c', '#'], lambda t: t.__setitem__('x', ['x', '1']), b'a\t\na\t9\n', ['b', 'c', '#', 'a', 'x']),
+	(['a', 'b', 'c', '#', '#2'], lambda t: t.__delitem__('a'), b'c\t9\n', ['b', 'c', '#', '#2']),
+	(['a', '#', '#2', 'b', 'c'], lambda t: t.__setitem__('x', ['x', '1']), b'z\t1\n', ['a', '#', '#2', 'b', 'c', 'z', 'x']),
+], ids=['after-the-last-row', 'before-a-row-set-again', 'two-after-the-last-row', 'two-before-one-row'])
+def test_hash_keys_keep_their_places_when_the_file_is_read_whole(tmp_path, keys, queued, line, want):
+	p = str(tmp_path / 'n.tsv')
+	_touch(p, b'id\tv\n')
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, append_check_delay=60, verbose=False)
+	for k in keys:
+		t[k] = [k, '1']
+	t.commitAppendToFile()
+	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's tick is over)
+	queued(t)  # (queued: the file is read whole, not followed line by line)
+	with open(p, 'ab') as f:
+		f.write(line)
+	t.checkExternalChanges()
+	t.rewrite()
+	assert list(t) == want
+	t.close()
+
+
+def _followed(t, p, mode, content):
+	"""Another process writes ``content`` (``mode`` 'wb': in place of the file; 'ab': after it), and ``t`` follows it."""
+	with open(p, mode) as f:
+		f.write(content)
+	t.checkExternalChanges()
+	t.rewrite()
+
+
+def test_a_hash_keys_row_is_none_of_the_files_to_an_emptied_store_that_follows(tmp_path):
+	# A header-less store holds only its '#' key once another process empties the file. Counted as a row, it kept the old
+	# column count, one: the file's next line was followed at one column, and a later lone key was written as a row, which
+	# every reader takes for a deletion.
+	p = str(tmp_path / 'n.tsv')
+	_touch(p, b'a\nb\n')
+	t = TSVZ.TSVZed(p, verbose=False, rewrite_on_load=False, append_check_delay=60)
+	assert t.correctColumnNum == 1
+	t['#n'] = ['#n']
+	_followed(t, p, 'wb', b'')
+	_followed(t, p, 'ab', b'k\tv\n')
+	assert t.correctColumnNum == 2 and t['k'] == ['k', 'v'] and '#n' in t
+	t['z'] = ['z']  # (a lone key at two columns is a deletion)
+	t.commitAppendToFile()
+	assert {k: v for k, v in t.items() if k != '#n'} == dict(TSVZ.readTabularFile(p, verbose=False))
+	t.close()
+
+
+def test_a_hash_keys_row_gives_a_followed_file_no_column_count(tmp_path):
+	p = str(tmp_path / 'n.tsv')
+	_touch(p, b'a\t1\n')
+	t = TSVZ.TSVZed(p, verbose=False, rewrite_on_load=False, append_check_delay=60)
+	t['#meta'] = ['#meta', 'x', 'y', 'z']
+	_followed(t, p, 'wb', b'')
+	assert t.correctColumnNum == -1
+	_followed(t, p, 'ab', b'# a comment\n')  # (no keyed line: no count; the '#' key's row gave four)
+	assert t.correctColumnNum == -1 and '#meta' in t
+	t['k'] = ['k', 'v']
+	assert t['k'] == ['k', 'v']
 	t.close()
 
 
