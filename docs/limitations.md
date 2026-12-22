@@ -845,7 +845,7 @@ line below is that entry's history.
 - Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
   passed through every open. 5.19 was wrong in both cases after any `os.chdir()`.
 - Revisit when: someone hits it. An absolute path avoids the first case.
-- Approved: (waiting for the answer to a question of 2026-12-22)
+- Approved: chief's decision C1028, 2026-12-22 (not the user's words; the user may reverse it): a known limitation.
 
 ### A parent that forks and ends by os._exit does not write the rows it queued last
 - Kind: known limitation
