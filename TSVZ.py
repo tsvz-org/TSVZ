@@ -8244,8 +8244,8 @@ memoryOnly:{self.memoryOnly}
 		below it is its parent's, and a call put off there would wait in a line that nothing in the new process drains.
 		The fork hook gives that process's store a new mark, which tells it from the frame's. (A closed store has no
 		hook: a process forked inside its job keeps the store's mark (None, or the pid of the forked child whose store
-		was closed), finds the frame, and its calls are put off and not made, where 5.16's waited for ever on the
-		writeLock it inherited held. docs/limitations.md.)"""
+		was closed), finds the frame, and its calls are put off until the write it returns into ends, and lost if it ends in the
+		handler by os._exit(), where 5.16's waited for ever on the writeLock it inherited held. docs/limitations.md.)"""
 		code = TSVZed._runJob.__code__
 		frame = sys._getframe(1)
 		while frame is not None:

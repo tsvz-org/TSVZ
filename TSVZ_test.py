@@ -22640,7 +22640,7 @@ def test_a_compaction_keeps_a_strict_readers_first_line_of_a_key_that_a_reader_g
 	# The 5.15 plan's item 8 kept a strict reader's first line of a key only where that reader takes a row between it and
 	# its last. The random differential found readers given other arguments than the writer's that the rule moved: one
 	# given line 1 for its header where the writer was given none (a, d became d, a), and one given a count of 3 that the
-	# writer was not given (c lost its X). 5.14 kept the line; so does 5.15 (docs/limitations.md: the deferral).
+	# writer was not given (c lost its X). 5.14 kept the line; so does 5.15 (a known limitation: docs/limitations.md).
 	p = str(tmp_path / 'f.tsv')
 	_touch(p, text)
 
