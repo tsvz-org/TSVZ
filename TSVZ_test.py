@@ -23202,14 +23202,16 @@ def test_a_whole_write_a_program_asks_for_after_a_last_line_with_no_newline_and_
 		t.close()
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
 @pytest.mark.parametrize('before', [b'', b'other\t1\n'], ids=['alone', 'after-a-whole-line'])
 @pytest.mark.parametrize('cut', [b'k\t', b'k\tne', b'k'], ids=['before-the-value', 'in-the-value', 'in-the-key'])
 @pytest.mark.parametrize('state', ['running', 'closed'])
 @pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
-def test_a_whole_write_a_program_asks_for_does_not_take_in_a_line_another_process_has_not_finished(tmp_path, capsys, method, state, cut, before):
+def test_a_whole_write_a_program_asks_for_does_not_take_in_a_line_another_process_has_not_finished(tmp_path, capsys, method, state, cut, before, ext):
 	# (by a writer that takes no lock. Read as it stands, 'k' and a tab delete k's row, 'k\tne' gives it part of a value, and 'k'
-	# alone, the start of a line of k2, deletes it too. The whole lines before are taken in; the rest is written over.)
-	p = str(tmp_path / 's.tsv')
+	# alone, the start of a line of k2, deletes it too. The whole lines before are taken in; the rest is written over. A whole
+	# compressed member can end so too: its writer's next one goes on.)
+	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 	try:
 		t['k'] = ['k', 'old']

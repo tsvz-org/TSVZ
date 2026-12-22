@@ -7882,10 +7882,8 @@ memoryOnly:{self.memoryOnly}
 				read = f.read(known[1])
 				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and
 									   any(self.header), self.correctColumnNum, self.strict and not self._followedWidening)
-				# (not a line still being written: read as it stands, a key alone deletes that key's row)
-				rest = found[0] if codec else found[0][:found[0].rfind(b'\n') + 1]
 				# (else: an empty file got another header, or part of what was appended is not taken in)
-				if self._applyAppended(f, rest, known[1], read) == (None, False) and rest == found[0]:
+				if self._applyAppended(f, found[0], known[1], read) == (None, False):
 					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
 					return True
 		except Exception:
@@ -7896,7 +7894,8 @@ memoryOnly:{self.memoryOnly}
 		"""Apply ``rest``, what follows the first ``size`` bytes of the open legacy file ``f`` (a compressed one read member
 		by member), to memory as a read of the file applies it: the last change of a key wins, a key deleted and set
 		again moves to the end, a key still queued keeps memory's row, and with ``read``, what those first bytes say
-		(_readLines; _takeAppended), so does one memory holds otherwise. Returns ``(header, torn)``: ``header`` None when
+		(_readLines; _takeAppended), so does one memory holds otherwise, and a last line with no newline is left out (``torn``).
+		Returns ``(header, torn)``: ``header`` None when
 		applied; else, after bytes that hold nothing, their first line, which is not this store's header (an append to
 		an empty file writes it first), or True when a row was queued meanwhile (not while the file is damaged): what
 		follows would go before it in memory. ``torn`` when a compressed member is cut short or does not decode."""
@@ -7909,6 +7908,9 @@ memoryOnly:{self.memoryOnly}
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
+			if read:  # (not a line still being written: read as it stands, a key alone deletes that key's row)
+				whole = rest.rfind(b'\n') + 1
+				rest, damage = rest[:whole], damage or whole < len(rest)
 			if any(self.header) and self.verifyHeader and _holdsNothing(f, codec, size):
 				first, _, rest = rest.partition(b'\n')
 				line = first.decode(self.encoding or 'utf8', errors='replace').rstrip()
