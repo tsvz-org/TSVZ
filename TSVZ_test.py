@@ -20259,12 +20259,15 @@ def test_a_forked_childs_rows_are_readable_after_damage_another_writer_left_with
 		done.stderr
 
 
-#: ARGV: TSVZ's directory, the file, MODE, CHANGED, OP. A store that committed a and b; CHANGED 'changed': a line is then
+#: ARGV: TSVZ's directory, the file, MODE, CHANGED, OP. A store that committed a and b holds get_file_obj(MODE) and prints
+#: how its file lock is held (_HELD: 'ofd' byte ranges on Linux, 'flock' elsewhere). CHANGED 'changed': a line is then
 #: appended to the file by a plain open() (another writer's change, which the store has not read); 'still': none. The
-#: parent then holds get_file_obj(MODE), prints how its file lock is held (_HELD: 'ofd' byte ranges on Linux, 'flock'
-#: elsewhere), forks, and waits for the child while it holds the file. The child does OP (move: move_to_end('a');
+#: parent then forks, and waits for the child while it holds the file. The child does OP (move: move_to_end('a');
 #: set+move: a set first; check+rewrite: checkExternalChanges() then rewrite()) and ends by its normal exit. 10 s (an
 #: alarm in the child): one that does not wait ends in well under a second, and a wait for ever is what is looked for.
+#: The change comes under the hold because the writer thread looks at the file once more after each commit, and its read
+#: waits for the hold: made before it, the change was at times read by then, and the child, with none to follow, rightly
+#: did not wait (until 5.20 the test failed so on every Python, from 4 runs in 1,000 to 1 in 4 on a busy machine).
 _FORKED_HELD = r"""
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
@@ -20274,11 +20277,11 @@ t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_
 t['a'] = ['a', '1']
 t['b'] = ['b', '1']
 t.commitAppendToFile()
+f = t.get_file_obj(mode)
+print('lock', sorted(set(held[0] for held in TSVZ._HELD.values())), flush=True)
 if changed:
 	with open(p, 'ab') as g:
 		g.write(b'x\t1\n')
-f = t.get_file_obj(mode)
-print('lock', sorted(set(held[0] for held in TSVZ._HELD.values())), flush=True)
 pid = os.fork()
 if pid == 0:
 	signal.alarm(10)
@@ -21431,7 +21434,11 @@ except KeyboardInterrupt:
 	out = 'KeyboardInterrupt'
 if name not in ('entry', 'gap'):
 	setattr(TSVZ, name, real)
-writeLock, held = t.writeLock.locked(), t._fileObjHeld
+# (Left held, not held just now: the writer thread's look at the file after the commit above can come as late as here, and
+# holds writeLock for its read. Asked with locked(), the test failed so in up to 1 run in 6 on a busy machine, on 3.14.)
+writeLock, held = not t.writeLock.acquire(timeout=3 if name in ('entry', 'gap') else 10), t._fileObjHeld
+if not writeLock:
+	t.writeLock.release()
 code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], header="id\\tv", verbose=False)\n' % (
 	sys.argv[1], p)
 other = 'not tried'
