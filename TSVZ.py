@@ -17,11 +17,13 @@ import atexit
 import bisect
 import codecs
 import contextlib
+import copy
 import errno
 import functools
 import hashlib
 import io
 import itertools
+import operator
 import os
 import re
 import shutil
@@ -464,7 +466,7 @@ class _RewriteRows(object):
 	keys are in-memory only (comments / internal), never written.
 
 	The snapshot is every row's cells in one list (``cells``) and each row's count in an array (``lengths``), made
-	from ``values`` (the rows, listed under _memLock; those of '#' keys left out) in one pass that takes each
+	from ``values`` (the rows as _snapshotForRewrite listed them; those of '#' keys left out) in one pass that takes each
 	row's cells once, so the two always agree: 8 bytes a cell and 4 a row, not the rows' bytes. check() encodes
 	every row of it, dropping each, and raises the TSVZEncodeError of one that cannot be written, before anything
 	is: it encodes the cells as they are, joined, and sanitizes (_sanitize) only a row that fails so, for the error
@@ -2019,7 +2021,7 @@ _sanitize_replacements = {
 }
 _inverse_sanitize_replacements = {v: k for k, v in _sanitize_replacements.items()}
 
-def _sanitize(data,delimiter = ...):
+def _sanitize(data,delimiter = ...,warn = True):
 	if not data:
 		return data
 	delimiter = get_delimiter(delimiter)
@@ -2027,14 +2029,9 @@ def _sanitize(data,delimiter = ...):
 		tok = m.group(0)
 		if tok == delimiter:
 			return "<sep>"
-		if tok == "</sep/>":
-			eprint("Warning: '</sep/>' is a reserved token and is invalid as field data; "
-				   "it will be read back as the literal '<sep>'.")
-			return tok
-		if tok == "</LF/>":
-			eprint("Warning: '</LF/>' is a reserved token and is invalid as field data; "
-				   "it will be read back as the literal '<LF>'.")
-			return tok
+		if warn and tok in ("</sep/>", "</LF/>"):
+			eprint(f"Warning: '{tok}' is a reserved token and is invalid as field data; "
+				   f"it will be read back as the literal '{_inverse_sanitize_replacements[tok]}'.")
 		return _sanitize_replacements.get(tok, tok)
 	pattern = _get_sanitization_re(delimiter)
 	if isinstance(data,str):
@@ -2754,11 +2751,10 @@ def _updateTimeNs(st):
 	"""getFileUpdateTimeNs() of the file ``st`` is the stat of: 0 for one that is not a regular file (/dev/null)."""
 	return st.st_mtime_ns if stat.S_ISREG(st.st_mode) else 0
 
-def get_time_ns():
-	try:
-		return time.time_ns()
-	except Exception:
-		# try to get the time in nanoseconds
+try:
+	get_time_ns = time.time_ns
+except AttributeError:  # Python 3.6
+	def get_time_ns():
 		return int(time.time()*1e9)
 
 def scrubTSV(fileName,teeLogger = None,header = '',createIfNotExist = False, lastLineOnly = False,verifyHeader = True,verbose = False,taskDic = None,encoding = 'utf8',strict = False,delimiter = '\t',defaults = ...,errors = 'strict'):
@@ -3286,10 +3282,11 @@ def _legacyHoldsHeader(line0, header, consumed, encoding, delimiter):
 				and _headerMatches(header, line0.decode(encoding or 'utf8', errors='replace').rstrip('\r\n'), delimiter))
 
 
-def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding, both=False):
+def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding, both=False, exact=False):
 	"""The legacy lines ``raw`` (bytes, without their newline) without the lines of each key of ``dropAt`` before the
 	index it gives (a row queued after a delete stays); line 1 is left alone when a reader takes it for its header
-	(``skipFirst``). No line moves and no cell changes.
+	(``skipFirst``). No line moves and no cell changes. A line's key is what a TSVZed reads it as, right-stripped once
+	decoded, or with ``exact`` what every other reader does (``a<LF>`` is then another key than ``a``).
 
 	A reader takes its column count from its first keyed line: the file's first (when the count comes from the lines,
 	``widthFromLines``), and with ``both`` also the first after line 1, which a reader that takes line 1 for a header the
@@ -3325,10 +3322,10 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 	d = delimiter.encode(enc)
 	texts = [line.decode(enc, errors='replace') for line in raw]
 	kinds = [_legacyLineKind(text, 1, False, delimiter) for text in texts]
+	keys = [key if exact or key is None else key.rstrip() for _, key, _, _ in kinds]
 
 	def goes(i):
-		kind, key = kinds[i][:2]
-		return not (i == 0 and skipFirst) and kind == 'row' and i < dropAt.get(key.rstrip(), 0)
+		return not (i == 0 and skipFirst) and kinds[i][0] == 'row' and i < dropAt.get(keys[i], 0)
 
 	def valued(i):  # (a row that holds a value: a row, not a deletion, at two columns)
 		return _legacyLineKind(texts[i], 2, False, delimiter)[0] == 'row'
@@ -3363,18 +3360,18 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 			continue
 		later = [j for j in range(i + 1, len(raw)) if kinds[j][0] == 'row' and not goes(j)]
 		# (named: the keys a row with a value before the place names, which is line 1's key alone, and none at line 1's place)
-		named = {kinds[j][1].rstrip() for j in range(i) if valued(j)}
+		named = {keys[j] for j in range(i) if valued(j)}
 		# (the first row after the place, past defaults lines that hold a value where 3.39 keeps one, 5.14: a reader that took
 		# line 1 takes a line as wide after them; a reset, or another defaults line, stops the search)
 		row = nxt
 		while row is not None and row not in stand and kinds[row][0] == 'defaults' and keepsAValue(row):
 			row = after(row)
-		key = kinds[row][1].rstrip() if row is not None and row not in stand and valued(row) else None
+		key = keys[row] if row is not None and row not in stand and valued(row) else None
 		# (another key's first row: past a reset too, as its stand-in deletes a key not yet read, whatever the defaults)
 		other = row
 		while other is not None and other not in stand and kinds[other][0] in ('defaults', 'reset'):
 			other = after(other)
-		otherKey = kinds[other][1].rstrip() if other is not None and other not in stand and valued(other) else None
+		otherKey = keys[other] if other is not None and other not in stand and valued(other) else None
 		if key in named and kinds[row][2] == kinds[0][2]:
 			pick = [row]  # (line 1's key: its first row after the place, as wide as line 1; 5.12: tried first)
 		elif otherKey is not None and otherKey not in named and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] > 1 and kinds[i][2] == 1:
@@ -3382,7 +3379,7 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 		else:
 			pick = [j for j in later if not valued(j)]
 			if not pick and not (both and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] == 1):
-				pick = [j for j in later if kinds[j][1].rstrip() not in named]
+				pick = [j for j in later if keys[j] not in named]
 		if pick:
 			stand[i] = raw[pick[0]].strip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)
 	return [stand.get(i, line) for i, line in enumerate(raw) if i in stand or not goes(i)]
@@ -3505,8 +3502,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		if not raw:
 			return None
 		fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
-		kept = _legacyDropLines(raw, dict.fromkeys((key.rstrip() for key in keys), len(raw)), consumed and not lineOneIsRow,
-								fromLines, delimiter, encoding, lineOneIsRow)
+		kept = _legacyDropLines(raw, dict.fromkeys((_keyAsRead(key, delimiter) for key in keys), len(raw)),
+								consumed and not lineOneIsRow, fromLines, delimiter, encoding, lineOneIsRow, True)
 		return None if kept == raw else b''.join(line + b'\n' for line in kept)
 	if not os.path.isfile(fileName):
 		return False
@@ -3537,9 +3534,9 @@ def _legacyWidened(raw, header, encoding, delimiter, errors):
 	for line in raw[1:]:
 		kind, key, count, _ = _legacyLineKind(line.decode(enc, errors='replace'), len(header), False, delimiter)
 		if kind == 'delete':
-			valueless.add(key.rstrip())
+			valueless.add(key)
 		elif kind == 'row' and count <= len(header):
-			valueless.discard(key.rstrip())  # (a wider line clears nothing: 3.39's strict reader drops it at the header's count)
+			valueless.discard(key)  # (a wider line clears nothing: 3.39's strict reader drops it at the header's count)
 		out.append(line.rstrip(b'\r') + pad * (len(header) - count) if kind in ('row', 'defaults') and count < len(header) else line)
 	return False if valueless and _legacyFileWidth(raw, header, True, encoding, delimiter) == 1 else out
 
@@ -3763,7 +3760,40 @@ def _specNameKey(key, delimiter, strip, live):
 	"""
 	if not strip or key in live or not _specStrippable(key, delimiter):
 		return key
-	return _specDecodeField(_specEncodeField(key, delimiter, isKey=True).rstrip(' \t'), delimiter)
+	return _keyAsRead(key, delimiter, strip)
+
+
+def _keyAsRead(key, delimiter, strip=None):
+	"""The key a reader makes of ``key`` once it is written: the cell as it is encoded, without the whitespace a reader
+	takes off its end, decoded. In a legacy file (``strip`` None) a line break or a delimiter at the end is written
+	``<LF>`` or ``<sep>`` and stays, and a blank goes. ``strip``: the stripping of a .tsvz store."""
+	if strip is None:
+		return _legacyCells(_legacyLineBody(_sanitize(key, delimiter, warn=False)), delimiter)[0]
+	return _specDecodeField(_specEncodeField(key, delimiter, isKey=True).rstrip(' \t'), delimiter) if strip else key
+
+
+def _plainKey(key):
+	"""Whether ``key`` can only name itself (_keyNames): a reader makes of it, once it is written, the key it is."""
+	return '<' not in key and key == key.rstrip()
+
+
+def _keyNames(key, delimiter, strip=None):
+	"""The keys that a requested ``key`` may name; the first that is live is the one it names (_namedKey): what a reader makes
+	of it once it is written (_keyAsRead), then ``key`` right-stripped, which is the key a class sets for it. One key when the
+	two are the same. The one rule for every lookup and delete, by the classes in any store and by the command line in a
+	legacy file; in a .tsvz store the command line's is the spec's alone (_specNameKey)."""
+	if _plainKey(key):
+		return (key,)
+	name, stripped = _keyAsRead(key, delimiter, strip), key.rstrip()
+	return (name,) if name == stripped else (name, stripped)
+
+
+def _namedKey(names, live):
+	"""The one of ``names`` (_keyNames) that is a key of ``live``, else the last."""
+	for name in names:
+		if name in live:
+			return name
+	return names[-1]
 
 
 def _specNamesKeys(rows, delimiter):
@@ -4798,13 +4828,20 @@ def _specReplayQueued(load, records, delimiter):
 				load.data[key] = row
 
 
-def _specCells(key, value, delimiter):
-	"""``(key, cells)`` as a .tsvz set takes them (as 3.39 did): the key and every cell right-stripped, the key first."""
-	key = str(key).rstrip()
+def _setCells(key, value, delimiter, nameKey):
+	"""``(key, cells)`` as a class's set takes them (as 3.39 did): the key and every cell right-stripped, the key first.
+	A key the strip changes is the one ``nameKey``, the store's _keyToSet, gives: the live key a reader makes of it, if there
+	is one (_keyNames), so a set and a get of one spelling meet, and ``t[k] = v`` for each ``k`` of ``t`` sets k's own row."""
+	given = str(key)
+	key = given.rstrip()
 	if isinstance(value, str):
 		value = value.split(delimiter)
 	cells = [str(s).rstrip() if s else '' for s in value]
-	return key, (cells if cells and cells[0] == key else [key] + cells)
+	if not cells or cells[0] != key:
+		cells = [key] + cells
+	if key != given:
+		key = cells[0] = nameKey(given)
+	return key, cells
 
 
 def _specFill(cells, defaults):
@@ -5673,36 +5710,25 @@ class _RLock(_thread.RLock):
 
 
 class _SectionLock(_RLock):
-	"""A lock for sections that TSVZ's own code never nests, which a Ctrl-C cannot leave held for good: a TSVZed's _memLock
-	(5.13), a path's lock (_pathLock) and a TSVZClient's (5.15).
+	"""A lock for sections that TSVZ's own code never nests, which a Ctrl-C cannot leave held for good: a path's lock
+	(_pathLock), a TSVZClient's (5.15) and, as a _StoreLock, a TSVZed's _memLock (5.13).
 
 	A KeyboardInterrupt can land just after a ``with`` statement takes its lock and before the block is set up (seen on
 	3.14), or where the block's exit never runs (3.6's end of a block; CPython bpo-29988). A plain lock was then held for
 	ever, the writer thread waited for it, and the exit for the writer: in 5.12 a Ctrl-C that ended a loop of sets hung
 	the exit about 1 time in 14 on 3.14 and 1 in 250 on 3.6. This one is an RLock, which knows the thread that holds it.
-	None of TSVZ's sections is entered from inside another (with a plain lock, that waited for ever): a thread that holds
-	it as it enters one, or as it waits for the writer thread (letGo), holds it from a Ctrl-C, and lets go of it first.
-	Another thread waits for such a hold until its holder next does either, or the exit does. A set, delete, pop or move
-	that a Ctrl-C goes up through lets go too (``except BaseException: letGo(); raise``, for a Ctrl-C that skipped the
-	exit of its ``with`` statement), so a program that catches the Ctrl-C and goes on holds nothing: in two runs of 320
-	write loops ended by a caught Ctrl-C, 15 and 17 left the hold on 3.6 and 12 and 2 on 3.14, before. Left are a second
-	Ctrl-C landing inside that clause, and the sections the writer thread's work runs in the main thread (after close(),
-	in a forked child).
+	None of TSVZ's sections is entered from inside another (with a plain lock, that waited for ever), but for a change made
+	again alone whose call a signal handler made give None once more: it takes _alone's section a second time. A thread that
+	holds it as it enters one, or as it waits for the writer thread (letGo), lets go of it first: the hold is a Ctrl-C's, or
+	that outer change's, which has nothing left to do in it. Another thread waits for a Ctrl-C's hold until its holder next
+	does either, or the exit does. In a TSVZed a set, a delete, a pop or a move holds no lock (5.20, _StoreLock), but a move
+	to the beginning and a change made again alone do, and each lets go of its own hold (_alone); what else can leave one
+	where the main thread does it is the writer thread's work, after close() and in a forked child (_runHere lets go of it as
+	the Ctrl-C goes up).
 
-	A signal handler that uses the store is not TSVZ's code: it runs inside the section it interrupted, and its own section
-	(or its wait for the writer thread) lets go of the interrupted one's hold. The exit of the interrupted section then
-	finds the lock not held, and ignores that (__exit__; a check of the hold before the release leaves a gap that a handler
-	lands in). The rest of that section runs without the lock, and the writer thread may have read the file into memory
-	or cleared it meanwhile (the handler's own reload() or clear(), another thread's reload, the sync with another
-	process's write that follows a commit: the handler's whole wait for the writer thread, not microseconds), which
-	undid in memory a change the section went on to queue. So each section of a TSVZed ends with a test of its hold: one
-	that finds it let go of makes its change again under the lock (TSVZed._again), and queues its line again unless that
-	line is still the last one queued (_requeue). Memory and the file then agree (5.12 to 5.14 left them apart on that
-	key, and a loose store's next rewrite wrote memory's side). The line is written twice where the handler committed,
-	rewrote or queued another line after the section's; the last copy wins (docs/limitations.md). A move_to_end has no
-	value of its own: its redo (_moveAgain) makes the move again with the rows and in the order memory holds now, so a
-	handler's change of a row, or its own move of another key, stays; it writes the move's lines again unless the
-	section's are still the last queued and are what memory makes now.
+	A signal handler that uses the store is not TSVZ's code: it runs inside the section it interrupted, and its wait for
+	the writer thread lets go of that section's hold. The exit of the interrupted section then finds the lock not held,
+	and ignores that (__exit__; a check of the hold before the release leaves a gap that a handler lands in).
 	(Its exit is a Python method, about 0.1 microsecond a section dearer than the RLock's own on 3.6, 0.04 on 3.14.)"""
 	__slots__ = ()
 
@@ -5716,6 +5742,54 @@ class _SectionLock(_RLock):
 			self.release()
 		except RuntimeError:
 			pass  # not held: a signal handler that used the store inside the section let go of it (letGo)
+
+
+class _StoreLock(_SectionLock):
+	"""A TSVZed's _memLock, and the gate its changes pass (5.20).
+
+	**A change is one C call.** A set, a delete, a pop, a move, new defaults or a marker changes memory and queues its line in
+	one ``next(zip(gate, change, line), None)``: zip takes one item from each, in order, and taking it is what calls the C
+	function behind it (``itertools.starmap(dict.get, ((self, key),))``). CPython runs a signal handler, raises a
+	KeyboardInterrupt and lets another thread run only between two steps of Python code, so none of them finds memory
+	changed and the line not queued, and no Ctrl-C leaves a change half made. (Up to 3.11 a garbage collection runs Python
+	code inside a C call, where the call allocates: nothing after the change of memory allocates.)
+
+	**The gate comes first.** A section (``with``) is work of many steps on memory: a read's swap, a clear. It takes the lock
+	and shuts the gate, and a gate once shut stays shut: it has no item, which ends the zip before anything changed (None).
+	So a change takes the gate first (a new one where it is shut: open() waits for another thread's section), then looks at
+	memory, the column count and the defaults and makes its line ready. A change of what rows are shaped by (the column
+	count, the defaults, a marker) shuts the gate in its own call (shutting()), for a change made ready by them.
+
+	**A change whose call gave None is made again alone** (TSVZed._alone), in a section of its own thread: no other section
+	and no other thread's change comes in between, however long it takes to make ready, so it ends. Only what that thread
+	runs meanwhile can (a signal handler, a teeLogger): its changes pass a gate of their own (open()), and shut this one
+	only where they change what rows are shaped by. (Not popitem(): after a section its key may no longer be at that end,
+	so it looks for the key there again, with a new gate.)
+
+	(One C call is one step only under the interpreter's lock: not on a free-threaded build, which setup.py does not claim.)"""
+	__slots__ = ('gate', 'mark')  # gate: the open gate, None while it is shut; mark: what each gate not yet shut looks for in it
+
+	def __init__(self):
+		self.gate, self.mark = None, []
+
+	def __enter__(self):
+		super().__enter__()
+		next(zip(*self.shutting()), None)  # (one call: nothing comes between the gate's two halves)
+		return True
+
+	def open(self):
+		"""A new gate, once another thread's section under way, if one is, has ended. It is for every change; in a section of
+		this thread's own, for the caller alone. One C call too, so that a Ctrl-C leaves nothing held."""
+		mine = object()
+		gate = itertools.takewhile(self.mark.count, itertools.repeat(mine))  # (an item for as long as mark holds ``mine``)
+		shared = None if self._is_owned() else gate
+		next(zip(iter(self.acquire, None), map(self.mark.append, (mine,)), itertools.starmap(setattr, ((self, 'gate', shared),)),
+				 iter(self.release, 0)))
+		return gate
+
+	def shutting(self):
+		"""The steps of a change that shut every gate."""
+		return itertools.starmap(setattr, ((self, 'gate', None),)), iter(self.mark.clear, 0)
 
 
 def _waited(flag, timeout):
@@ -6186,7 +6260,7 @@ class TSVZed(OrderedDict):
 		self.deSynced = False
 		self.memoryOnly = False
 		self.writeLock = threading.Lock()
-		self._memLock = _SectionLock()  # held while memory and appendQueue change together (a set, a delete, reload's swap)
+		self._memLock = _StoreLock()  # a section of the writer thread's holds it; a change passes its gate (a set, a delete)
 		self._failures = {}  # legacy writes that fail, by kind: when each is tried again, see _failed()
 		self._reported = {}  # and the failures of each kind reported since it last went through
 		self.shutdownEvent = _Flag()
@@ -6229,18 +6303,11 @@ class TSVZed(OrderedDict):
 			self._givenDefaults = list(defaults)
 			self.defaults = defaults
 			return
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # (a read's swap sees either both of these or neither)
-				self._givenDefaults = list(defaults)  # (the defaults a whole read starts from)
-				self._readWhole = True  # memory's defaults now differ from the file's: another process's change is read whole
-				self.defaults = defaults
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._setDefaultsAgain, defaults)
-		except BaseException:
-			self._memLock.letGo()
-			raise
+		lock = self._memLock
+		if not next(zip(lock.gate or lock.open(), self._setting('_givenDefaults', list(defaults)),  # (the defaults a whole read starts from)
+						# memory's defaults now differ from the file's: another process's change is read whole
+						self._setting('_readWhole', True), self._setting('defaults', defaults), *lock.shutting()), None):
+			self._alone(TSVZed.setDefaults, defaults)
 
 	def load(self):
 		self.reload()
@@ -6406,18 +6473,8 @@ class TSVZed(OrderedDict):
 
 	def _checkWritable(self, cells, what='row'):
 		"""Raise ``TSVZEncodeError`` now when ``cells`` could not be written: a row is refused before memory, the queue or the file change."""
-		if not self.memoryOnly:
-			_checkRow(cells, self.delimiter, self.encoding, self.errors, self.header, what)
-
-	def _checkDelete(self, key):
-		"""Raise ``TSVZEncodeError`` now when the tombstone of ``key`` could not be written, before memory changes.
-
-		A key read from a file under a legacy ``encoding=`` can hold U+FFFD (what reading puts for a byte it
-		could not decode), which that encoding may lack: the store could not name that key again, so the
-		delete is refused, not written as the tombstone of another key.
-		"""
-		if key == DEFAULTS_INDICATOR_KEY or not key.startswith('#'):
-			self._checkWritable([key])
+		if not self.memoryOnly and _mayRaise(self.errors):  # (as _checkRow, a call less for every set)
+			_encodeRow(cells, self.delimiter, self.encoding, self.errors, self.header, what)
 
 	def __setitem__(self,key,value):
 		if self._spec:
@@ -6426,183 +6483,97 @@ class TSVZed(OrderedDict):
 		if not key:
 			self.__teePrintOrNot('Key cannot be empty','error')
 			return
-		shaped = self._shapeRow(key, value, self.correctColumnNum, self.defaults)
+		isDefaults = key == DEFAULTS_INDICATOR_KEY
+		written = (isDefaults or not key.startswith('#')) and not self.memoryOnly  # (another '#' key is memory only)
+		lock = self._memLock
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		columns = self.correctColumnNum
+		shaped = self._shapeRow(key, value, columns, self.defaults)
 		if shaped is None:
 			return
-		value, newColumnNum = shaped
-		if key == DEFAULTS_INDICATOR_KEY and len(value) > 1 and any(value[1:]) and len(value) < len(self.defaults):
+		row, newColumnNum = shaped
+		if isDefaults and len(row) > 1 and any(row[1:]) and len(row) < len(self.defaults):
 			# R4, as a reader takes this line: a cell it lacks is the one before it
-			value = value + self.defaults[len(value):]
-		if self.correctColumnNum != 1 and len(value) == 1:
+			row = row + self.defaults[len(row):]
+		if columns != 1 and len(row) == 1:
 			# a lone key (no following values) means delete the key, per the
 			# TSVZ spec. del is a no-op when the key is absent (tolerated).
 			del self[key]
 			return
-		if (len(value) > 1 and not any(value[1:]) and key != DEFAULTS_INDICATOR_KEY
-				and not key.startswith('#') and not self.memoryOnly):
-			# L2: on disk this row is a delete; make memory agree with the file.
-			_warnOnce(self, 'empty-row', self._fileName,
-					  f'in .tsv files a row whose values are all empty is a delete; deleted {key!r} (use .tsvz to store empty rows)',
-					  self.teeLogger)
-			del self[key]
-			return
-		if key == DEFAULTS_INDICATOR_KEY or not key.startswith('#'):
+		if written:
+			if len(row) > 1 and not isDefaults and not any(row[1:]):
+				# L2: on disk this row is a delete; make memory agree with the file.
+				_warnOnce(self, 'empty-row', self._fileName,
+						  f'in .tsv files a row whose values are all empty is a delete; deleted {key!r} (use .tsvz to store empty rows)',
+						  self.teeLogger)
+				del self[key]
+				return
 			# What is written is what is checked: the row as cut to the column count and filled with the defaults,
 			# and before memory, the queue or the column count change.
-			self._checkWritable(value, 'defaults' if key == DEFAULTS_INDICATOR_KEY else 'row')
-		if key == DEFAULTS_INDICATOR_KEY:
-			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-				lock = self._memLock
-				with lock:  # with memory and the queue: a reload sets the column count under it too
-					self.correctColumnNum = newColumnNum
-					self.defaults = value
+			self._checkWritable(row, 'defaults' if isDefaults else 'row')
+		if isDefaults:
+			change = self._setting('defaults', row)
+		else:
+			held = dict.get(self, key, _NO_ROW)
+			if held is not _NO_ROW:
+				if held == row:
 					if self.verbose:
-						self.__teePrintOrNot(f"Defaults set to {value}")
-					if self.memoryOnly:
-						return
-					self.appendQueue.append(value)
-					self.lastUpdateTime = get_time_ns()
-					if self.verbose:
-						self.__teePrintOrNot(f"Appending Defaults {key} to the appendQueue")
-					lost = not lock._is_owned()
-				if lost:
-					self._again(self._defaultsAgain, value, newColumnNum)
-			except BaseException:
-				self._memLock.letGo()
-				raise
-			return
+						self.__teePrintOrNot(f"Key {key} already exists with the same value")
+					return
+				self.dirty = True
+			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, row),))
+		steps = (gate, change, map(self.appendQueue.append, (row,))) if written else (gate, change)
+		if isDefaults or newColumnNum != columns:
+			steps += (self._setting('correctColumnNum', newColumnNum),) + lock.shutting()
+		if not next(zip(*steps), None):
+			# Made again alone, with the store's lock held, so from strings: a cell's __str__ is the program's code, which may
+			# wait for a thread that waits for that lock. (An iterator given as the value has been read: its cells as shaped)
+			if isinstance(value, (list, tuple)):
+				value = [str(s) if s else '' for s in value]
+			return self._alone(TSVZed.__setitem__, key, value if isinstance(value, (list, str)) else row)
+		self.lastUpdateTime = get_time_ns()
 		if self.verbose:
-			self.__teePrintOrNot(f"Setting {key} to {value}")
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # memory and the queue change together: see reload()
-				self.correctColumnNum = newColumnNum
-				held = dict.get(self, key, _NO_ROW)  # (one lookup: a signal handler's clear between two raised KeyError)
-				if held is not _NO_ROW:
-					if held == value:
-						if self.verbose:
-							self.__teePrintOrNot(f"Key {key} already exists with the same value")
-						return
-					self.dirty = True
-				# update the dictionary,
-				super().__setitem__(key,value)
-				if self.memoryOnly:
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} updated in memory only")
-					return
-				elif key.startswith('#'):
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} updated in memory only as it starts with #")
-					return
-				if self.verbose:
-					self.__teePrintOrNot(f"Appending {key} to the appendQueue")
-				self.appendQueue.append(value)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._setAgain, key, value, newColumnNum)
-		except BaseException:
-			self._memLock.letGo()
-			raise
-		# if not self.appendThread.is_alive():
-		#     self.commitAppendToFile()
-		# else:
-		#     self.appendEvent.set()
+			self.__teePrintOrNot(f"{'Defaults' if isDefaults else 'Key ' + key} set to {row}" + ('' if written else ' in memory only'))
 
-	def _again(self, change, *args):
-		"""A signal handler that used the store let go of a section's lock inside it (_SectionLock): the writer thread
-		may have read the file into memory or cleared it meanwhile. change(*args) makes memory what the section's lines
-		make it and queues them again (_requeue), under the lock, until a round runs with it held."""
+	def _setting(self, name, value):
+		"""A step of a change (_StoreLock): the store's attribute ``name`` set to ``value``."""
+		return itertools.starmap(setattr, ((self, name, value),))
+
+	def _alone(self, change, *args):
+		"""``change(self, *args)``, a change whose one call gave None (_StoreLock), or one that takes long to make ready, in a
+		section of this thread's own."""
 		lock = self._memLock
 		try:
-			while True:
-				with lock:
-					change(*args)
-					if lock._is_owned():
-						return
-		except BaseException:
-			lock.letGo()
-			raise
+			with lock:
+				return change(self, *args)
+		finally:
+			lock.letGo()  # (a hold a Ctrl-C left there)
 
-	def _requeue(self, item):
-		"""Queue ``item`` again (the caller holds _memLock), unless it is still the last line queued (the identity of
-		the object the section queued): then it is written after everything before it, as the section left it."""
-		queue = self.appendQueue
-		if not (queue and queue[-1] is item):
-			queue.append(item)
-
-	# The redos (_again): each makes memory what its section's lines make it, with all the state the section set (a reload
-	# resets the column count from the file), and queues the lines again. Methods called with arguments, not closures: a
-	# nested function makes the names it uses cells of the whole method, read through a cell at every set (7 to 9%).
-	def _setAgain(self, key, value, columns):  # (the legacy set of a row)
-		self.correctColumnNum = columns
-		OrderedDict.__setitem__(self, key, value)
-		self.dirty = True
-		self._requeue(value)
-
-	def _defaultsAgain(self, value, columns):  # (the legacy set of #_defaults_#)
-		self.correctColumnNum = columns
-		self.defaults = value
-		self._requeue(value)
-
-	def _defaultsDelAgain(self, item):  # (the legacy delete of #_defaults_#)
-		self.defaults = [DEFAULTS_INDICATOR_KEY]
-		self._requeue(item)
-
-	def _delAgain(self, key, item):  # (the legacy delete, pop and popitem)
-		if dict.__contains__(self, key):
-			OrderedDict.__delitem__(self, key)
-		self.dirty = True
-		if item is not None:
-			self._requeue(item)
-
-	def _moveAgain(self, moved, key, last, lines):  # (move_to_end: its move again, in the order memory holds now)
-		"""move_to_end's move made again, with the rows and in the order memory holds now, never the section's captured
-		ones: a signal handler's own change (a set, a delete, a reload, a move of another key) stays, and only the
-		section's move is made again. ``key`` goes to its end of memory again; for a move to the beginning, every other
-		key follows it in the order memory holds now (a '#' key, memory only, keeps its place among them). In the file,
-		a key of ``moved`` that memory no longer holds gets its deletion line (the section's own lines may have come
-		after the handler's), and the keys the move sends to the end get fresh lines (_moveLines), in one step. Neither
-		when the section's lines (``lines``) are still the last ones queued and are the lines memory makes now: they are
-		then written after everything queued before them, as the section left them."""
-		if dict.__contains__(self, key):
-			OrderedDict.move_to_end(self, key, last)
-		gone = [(k, row) for k, row in moved if not k.startswith('#') and not dict.__contains__(self, k)]
-		if last:
-			ends = [(k, dict.get(self, k)) for k, row in moved if dict.__contains__(self, k)]
-		else:
-			ends = [(k, row) for k, row in OrderedDict.items(self) if k != key]
-		fresh = self._moveLines(ends)
-		queue = self.appendQueue
-		if gone or not (lines and queue and queue[-1] is lines[-1] and fresh == lines):
-			for k, row in gone:
-				self._deleteLine(k, row)
-			if fresh:
-				self.dirty = True
-				queue.extend(fresh)
-
-	def _setDefaultsAgain(self, defaults):  # (setDefaults: no line; a read meanwhile can leave _readWhole False)
-		self._givenDefaults = list(defaults)
-		self._readWhole = True
-		self.defaults = defaults
-
-	def _specAgain(self, record):
-		"""(.tsvz) Memory as ``record`` makes it, replayed as a read replays a queued record (_specReplayQueued)."""
-		quiet = _Reporter('')  # (never flushed: reported when it was queued)
-		for line in record.split('\n'):
-			replayed = _specProcessRecord(line, self._specState, self.delimiter, quiet, None)
-			if replayed is None:
-				continue
-			key, row = replayed
-			if row is None:
-				if dict.__contains__(self, key):
-					OrderedDict.__delitem__(self, key)
-			else:
-				self.correctColumnNum = _specPadRow(row, self._specState, self.correctColumnNum if self.correctColumnNum > 0 else -1)
-				OrderedDict.__setitem__(self, key, row)
-		self.defaults = list(self._specState.defaults)
-		self.dirty = True
-		self._requeue(record)
+	def _take(self, key, end=None):
+		"""Delete ``key``, a key as memory names it, and queue its deletion: its row, or _NO_ROW when memory holds none.
+		``end``: popitem()'s way through the keys; _NO_ROW too when ``key`` is no longer the first it gives, or may not be."""
+		lock = self._memLock
+		gate = lock.gate or lock.open()
+		row = dict.get(self, key, _NO_ROW)
+		if row is _NO_ROW:
+			return row
+		if end is not None:
+			gate = zip(gate, filter(functools.partial(operator.is_, key), map(next, map(end, (self,)))))
+		# (the row that goes: a set since the look can have changed it)
+		steps = gate, itertools.starmap(dict.get, ((self, key),)), itertools.starmap(OrderedDict.__delitem__, ((self, key),))
+		if not self.memoryOnly and (self._spec or not key.startswith('#')):  # (a legacy '#' key is memory only)
+			# (a key read under a legacy encoding= can hold U+FFFD, which that encoding may lack: the delete is refused,
+			# not written as the tombstone of another key)
+			self._checkWritable([key])
+			steps += (map(self.appendQueue.append, (self._deletion(key, row),)),)
+		try:
+			took = next(zip(*steps), None)
+		except KeyError:
+			return _NO_ROW  # (it went since the look: nothing was changed or queued)
+		if not took:
+			return _NO_ROW if end is not None else self._alone(TSVZed._take, key)
+		self.lastUpdateTime = get_time_ns()
+		return took[1]
 
 	def _shapeRow(self, key, value, columns, defaults, load=False):
 		"""The row ``__setitem__`` keeps for ``key`` (stripped, not empty) and the column count after it; None when strict refuses it.
@@ -6659,29 +6630,29 @@ class TSVZed(OrderedDict):
 		return value, columns
 
 	def _nameKey(self, key):
-		"""The key a requested ``key`` names: the live key equal to it, else ``key`` right-stripped (spec §20.2.7).
-
-		The fallback strips every trailing whitespace whatever the stripping
-		marker says, as ``__setitem__`` strips every key it writes.
-		"""
+		"""The key a requested ``key`` names: the live key equal to it, else the one of _keyNames."""
 		key = str(key)
-		return key if OrderedDict.__contains__(self, key) else key.rstrip()
+		return key if OrderedDict.__contains__(self, key) else self._keyToSet(key)
+
+	def _keyToSet(self, key):
+		"""The one of _keyNames that ``key`` names here (_setCells); never a live key a reader would strip (.tsvz, §9.6)."""
+		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip if self._spec else None), dict.keys(self))
 
 	def __getitem__(self, key):
 		key = str(key)
 		row = dict.get(self, key, _NO_ROW)  # one probe for the usual hit
-		return row if row is not _NO_ROW else OrderedDict.__getitem__(self, key.rstrip())
+		return row if row is not _NO_ROW else OrderedDict.__getitem__(self, self._nameKey(key))
 
 	def __contains__(self, key):
 		# OrderedDict.setdefault asks this before it reads or writes, so it names keys as t[key] does.
 		key = str(key)
-		return dict.__contains__(self, key) or dict.__contains__(self, key.rstrip())
+		return dict.__contains__(self, key) or (not _plainKey(key) and dict.__contains__(self, self._keyToSet(key)))
 
 	def get(self, key, default=None):
 		key = str(key)
 		row = dict.get(self, key, _NO_ROW)
-		if row is _NO_ROW:
-			row = dict.get(self, key.rstrip(), _NO_ROW)
+		if row is _NO_ROW and not _plainKey(key):
+			row = dict.get(self, self._keyToSet(key), _NO_ROW)
 		return default if row is _NO_ROW else row
 
 
@@ -6690,153 +6661,102 @@ class TSVZed(OrderedDict):
 			return self._specDelItem(key)
 		key = self._nameKey(key)
 		if key == DEFAULTS_INDICATOR_KEY:
-			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-				lock = self._memLock
-				with lock:
-					self.defaults = [DEFAULTS_INDICATOR_KEY]
-					if self.verbose:
-						self.__teePrintOrNot("Defaults cleared")
-					if self.memoryOnly:
-						return
-					item = self.__appendEmptyLine(key)
-					if self.verbose:
-						self.__teePrintOrNot(f"Appending empty default line {key}")
-					lost = not lock._is_owned()
-				if lost:
-					self._again(self._defaultsDelAgain, item)
-			except BaseException:
-				self._memLock.letGo()
-				raise
+			lock = self._memLock
+			steps = (lock.gate or lock.open(), self._setting('defaults', [DEFAULTS_INDICATOR_KEY])) + lock.shutting()
+			if not self.memoryOnly:
+				steps += (map(self.appendQueue.append, (self._deletion(key),)),)
+			if not next(zip(*steps), None):
+				return self._alone(TSVZed.__delitem__, key)
+			if self.verbose:
+				self.__teePrintOrNot("Defaults cleared")
 			return
 		# delete the key from the dictionary and update the file
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # memory and the queue change together: see reload()
-				if key not in self:
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} not found")
-					return
-				self._checkDelete(key)
-				row = dict.get(self, key)
-				super().__delitem__(key)
-				if self.memoryOnly or key.startswith('#'):
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} deleted in memory")
-					return
-				item = self._deleteLine(key, row)
-				if self.verbose:
-					self.__teePrintOrNot(f"Appending empty line {key}")
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._delAgain, key, item)
-		except BaseException:
-			self._memLock.letGo()
-			raise
-		
+		found = self._take(key) is not _NO_ROW
+		if self.verbose:
+			self.__teePrintOrNot(f"Key {key} deleted" if found else f"Key {key} not found")
+
 	def _oneColumn(self, row):
 		"""True when a deletion line of the legacy row ``row`` would be the key alone and read as a row: the store has one
-		column, or none yet while memory holds a one-cell row. The caller holds _memLock."""
+		column, or none yet while memory holds a one-cell row."""
 		return self.correctColumnNum == 1 or (self.correctColumnNum == -1 and (
-			len(row) == 1 or any(len(value) == 1 for value in OrderedDict.values(self))))
+			len(row) == 1 or any(len(value) == 1 for value in tuple(OrderedDict.values(self)))))
 
-	def _deleteLine(self, key, row):
-		"""Queue the deletion of ``key`` (its row was ``row``), the caller holding _memLock: a deletion line or, in a
-		legacy store where that would read as a row, a drop item (_DropKey)."""
-		if not self._spec and self._oneColumn(row):
-			self.dirty = True
-			item = _DropKey([key])
-			self.appendQueue.append(item)
-			return item
-		return self.__appendEmptyLine(key)
-
-	def __appendEmptyLine(self,key):
-		# Append a tombstone line: the key followed by empty values. On read a
-		# row whose values are all empty deletes the key (see _processLine).
-		# Fillers MUST be empty strings ('') -- using the delimiter character
-		# here would be sanitized to '<sep>' and read back as a non-empty value,
-		# resurrecting the deleted key. The key has already been removed from
-		# the mapping by the caller, so self[key] must not be accessed.
+	def _deletion(self, key, row=None):
+		"""The line that deletes ``key`` (its row ``row``; None for the defaults line's), for its caller to queue: a deletion
+		line or, in a legacy store where that would read as a row, a drop item (_DropKey)."""
 		self.dirty = True
 		if self._spec:
 			# Spec §9.2: a tombstone is the lone key, never padded. One queue item, so it is committed whole.
-			item = _specTombstoneLines(key, self.delimiter, self._specState.strip)
-			self.appendQueue.append(item)
-			return item
-		if self.correctColumnNum > 1:
-			emptyLine = [key]+['']*(self.correctColumnNum-1)  # (not padded to _appendWidth: only a row with a value is)
-		else:
-			emptyLine = [key]
-		if self.verbose:
-			self.__teePrintOrNot(f"Appending {emptyLine} to the appendQueue")
-		self.appendQueue.append(emptyLine)
-		return emptyLine
+			return _specTombstoneLines(key, self.delimiter, self._specState.strip)
+		if self.correctColumnNum <= 1 and row is not None and self._oneColumn(row):
+			return _DropKey([key])
+		# The key followed by empty values: on read a row whose values are all empty deletes the key (see _processLine).
+		# Fillers MUST be empty strings ('') -- using the delimiter character here would be sanitized to '<sep>' and read
+		# back as a non-empty value, resurrecting the deleted key.
+		return [key] + [''] * (self.correctColumnNum - 1)  # (not padded to _appendWidth: only a row with a value is)
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz (design §5.2): write the given cells, keep the padded row in memory."""
-		key, value = _specCells(key, value, self.delimiter)
+		key, cells = _setCells(key, value, self.delimiter, self._keyToSet)
 		if not key:
 			self.__teePrintOrNot('Key cannot be empty','error')
 			return
 		if _MARKER_RE.match(key):
-			self._specSetMarker(key, value)
+			self._specSetMarker(key, cells)
 			return
-		if len(value) == 1:
+		if len(cells) == 1:
 			del self[key]
 			return
-		self._checkWritable(value)
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # memory and the queue change together: see _specReload
-				if self.strict and self.correctColumnNum > 0 and len(value) != self.correctColumnNum:
-					self.__teePrintOrNot(f"Value {value} does not have the correct number of columns: {self.correctColumnNum}. Refuse adding key...",'error')
-					return
-				_specFill(value, self.defaults)
-				record = _specFormatRecord(value, self.delimiter)
-				self.correctColumnNum = _specPadRow(value, self._specState, self.correctColumnNum if self.correctColumnNum > 0 else -1)
-				if key in self:
-					if OrderedDict.__getitem__(self, key) == value:
-						return
-					self.dirty = True
-				OrderedDict.__setitem__(self, key, value)
-				if self.memoryOnly:
-					return
-				self.appendQueue.append(record)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._specAgain, record)
-		except BaseException:
-			self._memLock.letGo()
-			raise
+		self._checkWritable(cells)
+		self._specSetRow(key, cells)
+
+	def _specSetRow(self, key, cells):
+		"""The set of a .tsvz row, once ``cells`` are known to be writable."""
+		lock = self._memLock
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		columns = self.correctColumnNum
+		if self.strict and columns > 0 and len(cells) != columns:
+			self.__teePrintOrNot(f"Value {cells} does not have the correct number of columns: {columns}. Refuse adding key...",'error')
+			return
+		row = list(cells)
+		_specFill(row, self.defaults)
+		record = _specFormatRecord(row, self.delimiter)
+		width = _specPadRow(row, self._specState, columns if columns > 0 else -1)
+		held = dict.get(self, key, _NO_ROW)
+		if held is not _NO_ROW:
+			if held == row:
+				return
+			self.dirty = True
+		steps = gate, itertools.starmap(OrderedDict.__setitem__, ((self, key, row),)), map(self.appendQueue.append, (record,))
+		if self.memoryOnly:
+			steps = steps[:2]
+		if width != columns:
+			steps += (self._setting('correctColumnNum', width),) + lock.shutting()
+		if not next(zip(*steps), None):
+			return self._alone(TSVZed._specSetRow, key, cells)
+		self.lastUpdateTime = get_time_ns()
 
 	def _specSetMarker(self, key, value):
 		"""Write a reserved-key marker (design §5.2 e); official markers also update the reader state."""
 		self._checkWritable(value, 'defaults' if key == DEFAULTS_INDICATOR_KEY else 'row')
 		keyLower = key.lower()
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # the reader state and the queue change together: see _specReload
-				if keyLower in _SPEC_MARKER_KEYS:
-					reporter = _Reporter(self._fileName, self.teeLogger)
-					applied = _specApplyMarker(self._specState, keyLower, value[1:], reporter, None)
-					reporter.flush()
-					if not applied:
-						return
-					self.defaults = list(self._specState.defaults)
-				if self.verbose:
-					self.__teePrintOrNot(f"Marker {key} set to {value[1:]}")
-				if self.memoryOnly:
-					return
-				record = _specFormatRecord(value, self.delimiter, marker=True)
-				self.appendQueue.append(record)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._specAgain, record)
-		except BaseException:
-			self._memLock.letGo()
-			raise
+		lock = self._memLock
+		steps = (lock.gate or lock.open(),)
+		reporter = _Reporter(self._fileName, self.teeLogger)
+		if keyLower in _SPEC_MARKER_KEYS:
+			state = copy.copy(self._specState)  # (applied to a copy, which takes the store's place for it in the one call)
+			if not _specApplyMarker(state, keyLower, value[1:], reporter, None):
+				reporter.flush()
+				return
+			steps += (self._setting('_specState', state), self._setting('defaults', list(state.defaults))) + lock.shutting()
+		if not self.memoryOnly:
+			steps += (map(self.appendQueue.append, (_specFormatRecord(value, self.delimiter, marker=True),)),)
+		if not next(zip(*steps), None):
+			return self._alone(TSVZed._specSetMarker, key, value)
+		reporter.flush()
+		if self.verbose:
+			self.__teePrintOrNot(f"Marker {key} set to {value[1:]}")
+		self.lastUpdateTime = get_time_ns()
 
 	def _specDelItem(self, key):
 		key = self._nameKey(key)
@@ -6844,25 +6764,8 @@ class TSVZed(OrderedDict):
 			# A lone marker key resets that marker (spec §12.1).
 			self._specSetMarker(key, [key])
 			return
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # memory and the queue change together: see _specReload
-				if key not in self:
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} not found")
-					return
-				self._checkDelete(key)
-				OrderedDict.__delitem__(self, key)
-				if self.memoryOnly:
-					return
-				item = self.__appendEmptyLine(key)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._specAgain, item)
-		except BaseException:
-			self._memLock.letGo()
-			raise
+		if self._take(key) is _NO_ROW and self.verbose:
+			self.__teePrintOrNot(f"Key {key} not found")
 
 	def _specCommit(self):
 		"""Append the queued records to the active part (design §5.4).
@@ -6870,7 +6773,8 @@ class TSVZed(OrderedDict):
 		Records stay queued until the write succeeds; a failure is reported once
 		and retried on the next tick. Nothing raised here may reach the worker.
 		"""
-		if not self._startWrite():  # (the exit let go of the store: no write starts that the interpreter's end could cut)
+		# (nothing queued, or the exit let go of the store: no write starts that the interpreter's end could cut)
+		if not self.appendQueue or not self._startWrite():
 			return self
 		try:
 			with self.writeLock:
@@ -6889,13 +6793,12 @@ class TSVZed(OrderedDict):
 		wins). The first len(items) are those listed: whatever else takes from the queue holds writeLock (a reload's
 		replay, a clear), and a set only appends."""
 		if items is None and not self.appendQueue:
-			return True  # (nothing queued, as most ticks find it: no section taken; a row queued meanwhile waits for the next)
+			return True  # (nothing queued; a row queued meanwhile waits for the next commit)
 		if self.memoryOnly:
 			self.appendQueue.clear()
 			return True
 		if items is None:
-			with self._memLock:  # (a set queues under it: not while the queue is listed)
-				items = list(self.appendQueue)
+			items = list(self.appendQueue)  # (listed in one call: a set only appends)
 		if not items:
 			return True
 		reporter = _Reporter(self._fileName, self.teeLogger)
@@ -6907,9 +6810,8 @@ class TSVZed(OrderedDict):
 			if written is None:
 				reporter.flush()
 				return False
-			with self._memLock:
-				for _ in range(len(items)):
-					self.appendQueue.popleft()  # (only those listed: rows queued since stay)
+			for _ in range(len(items)):
+				self.appendQueue.popleft()  # (only those listed: rows queued since stay)
 			_, before, after = written
 			if before == self._specSeen:
 				self._specNoteSeen(after)  # else another writer changed the part first: the next check reloads
@@ -7047,30 +6949,22 @@ memoryOnly:{self.memoryOnly}
 
 	def popitem(self, last=True):
 		# Not OrderedDict.popitem: before Python 3.11 it goes through self[key] and del self[key], which strip the key.
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # memory and the queue change together: see reload()
-				if not OrderedDict.__len__(self):
+		end = OrderedDict.__reversed__ if last else OrderedDict.__iter__
+		while True:
+			# (the first of a new iterator, made and read in one call: None for no key)
+			key = next(map(next, map(end, (self,))), None)
+			if key is None:
+				# A section under way can hold memory half made: the store is empty only where the look, made again in one
+				# call with a gate, finds no key.
+				lock = self._memLock
+				got = next(zip(lock.gate or lock.open(), map(next, map(end, (self,)), (None,))), None)
+				if got is not None and got[1] is None:
 					raise KeyError('dictionary is empty')
-				key = next(OrderedDict.__reversed__(self)) if last else next(OrderedDict.__iter__(self))
-				self._checkDelete(key)
-				value = OrderedDict.__getitem__(self, key)
-				OrderedDict.__delitem__(self, key)
-				item = None
-				if not self.memoryOnly and (self._spec or not key.startswith('#')):  # a legacy '#' key is memory only
-					item = self._deleteLine(key, value)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost and item is not None:
-				if self._spec:
-					self._again(self._specAgain, item)
-				else:
-					self._again(self._delAgain, key, item)
-		except BaseException:
-			self._memLock.letGo()
-			raise
-		return key, value
-	
+				continue
+			value = self._take(key, end)
+			if value is not _NO_ROW:  # (_NO_ROW: another key is at that end since the look, or a section came)
+				return key, value
+
 	__marker = object()
 
 	def pop(self, key, default=__marker):
@@ -7079,33 +6973,15 @@ memoryOnly:{self.memoryOnly}
 		is raised.
 
 		'''
+		# Not OrderedDict.pop: before Python 3.11 it goes through del self[key], which writes a tombstone too.
 		key = self._nameKey(key)
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:  # memory and the queue change together: see reload()
-				if not OrderedDict.__contains__(self, key):
-					if default is self.__marker:
-						raise KeyError(key)
-					return default
-				# Not OrderedDict.pop: before Python 3.11 it goes through del self[key], which writes a tombstone too.
-				self._checkDelete(key)
-				value = OrderedDict.__getitem__(self, key)
-				OrderedDict.__delitem__(self, key)
-				item = None
-				if not self.memoryOnly and (self._spec or not key.startswith('#')):  # a legacy '#' key is memory only
-					item = self._deleteLine(key, value)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost and item is not None:
-				if self._spec:
-					self._again(self._specAgain, item)
-				else:
-					self._again(self._delAgain, key, item)
-		except BaseException:
-			self._memLock.letGo()
-			raise
+		value = self._take(key)
+		if value is _NO_ROW:
+			if default is self.__marker:
+				raise KeyError(key)
+			return default
 		return value
-	
+
 	def move_to_end(self, key, last=True):
 		'''Move an existing element to the end (or beginning if last is false). Raise KeyError if the element does not
 		exist. In a legacy file the move is appended like any other change: the key's deletion, then its row, which is
@@ -7132,62 +7008,59 @@ memoryOnly:{self.memoryOnly}
 				return self
 			self.checkExternalChanges()
 			self._call(self._rewrite, False, None, True)
-		return self._move(key, last)
+		# (a move to the beginning looks at every row, which takes long: made alone at once)
+		return self._move(key, last) if last else self._alone(TSVZed._move, key, last)
 
 	def _move(self, key, last):
-		"""move_to_end()'s move of a legacy store's ``key``, once memory follows the file."""
-		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			lock = self._memLock
-			with lock:
-				if not dict.__contains__(self, key):
-					raise KeyError(key)
-				moved = self._movedRows(key, last)  # (refused before memory or the queue change, as a set or a delete is)
-				OrderedDict.move_to_end(self, key, last)
-				if self.memoryOnly:
-					return self
-				lines = self._queueMoves(moved)
-				self.lastUpdateTime = get_time_ns()
-				lost = not lock._is_owned()
-			if lost:
-				self._again(self._moveAgain, moved, key, last, lines)
-		except BaseException:
-			self._memLock.letGo()
-			raise
-		return self
-
-	# move_to_end's loops are methods of their own: Python 3.14 leaves a loop's back jump and test inside a try block out
-	# of the exception table, so a Ctrl-C there (a real signal lands at the back jump) skipped the section's exit and its
-	# clean-up, and the lock stayed held. A call is covered: the KeyboardInterrupt goes up through it as anywhere else.
-	def _movedRows(self, key, last):
-		"""The rows move_to_end queues again (the caller holds _memLock): every other key's for a move to the beginning,
-		else the key's own; each checked as a set or a delete is (_checkDelete, _checkWritable)."""
-		moved = [(k, row) for k, row in OrderedDict.items(self) if k != key] if not last else [(key, dict.get(self, key))]
-		if not self.memoryOnly:
-			for k, row in moved:
-				if not k.startswith('#'):
-					self._checkDelete(k)
-					self._checkWritable(row)
-		return moved
-
-	def _queueMoves(self, moved):
-		"""Queue the lines that move each of ``moved`` (_moveLines) in one step, the caller holding _memLock: a read the
-		writer thread makes replays all of the move or none of it, never part of a move to the beginning. Returns them."""
-		lines = self._moveLines(moved)
+		"""move_to_end()'s move of a legacy store's ``key``, once memory follows the file: its own place in memory, and the
+		lines that send it, or for a move to the beginning every other key, to the end of the file."""
+		lock = self._memLock
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		# (``same``: the steps that end the call when memory no longer holds what the lines are made from)
+		if last or self.memoryOnly:
+			row = dict.get(self, key)
+			if row is None:
+				raise KeyError(key)
+			moved = [(key, row)]
+			same = (filter(functools.partial(operator.is_, row), itertools.starmap(dict.get, ((self, key),))),)
+		else:
+			if not dict.__contains__(self, key):
+				raise KeyError(key)
+			moved, same = self._others(key)
+		lines = [] if self.memoryOnly else self._moveLines(moved)
 		if lines:
 			self.dirty = True
-			self.appendQueue.extend(lines)
-		return lines
+		# (iter(lines): the queue's extend() makes no iterator of its own once memory has changed)
+		if not next(zip(*same, gate, itertools.starmap(OrderedDict.move_to_end, ((self, key, last),)),
+						map(self.appendQueue.extend, (iter(lines),))), None):
+			del moved, same, lines  # (beside a signal handler that keeps writing, try after try: none keeps its listing)
+			return self._alone(TSVZed._move, key, last)
+		self.lastUpdateTime = get_time_ns()
+		return self
+
+	def _others(self, key):
+		"""Every (key, row) but ``key``'s, and the steps that end a change's call unless memory still holds what was listed.
+		Keys and rows are listed apart: a listing of items allocates for each row, and up to 3.11 a garbage collection can
+		then run Python code, which may add a key, in the middle of it ("OrderedDict mutated during iteration")."""
+		keys, rows = list(OrderedDict.keys(self)), list(OrderedDict.values(self))
+		return ([(other, row) for other, row in zip(keys, rows) if other != key],
+				(filter(functools.partial(operator.eq, keys), map(list, map(OrderedDict.keys, (self,)))),
+				 filter(functools.partial(operator.eq, rows), map(list, map(OrderedDict.values, (self,))))))
 
 	def _moveLines(self, moved):
-		"""The lines that move each (key, row) of ``moved`` to the end of the legacy file for every reader, in order (the
-		caller holds _memLock): a key's deletion, then its row. A row with an empty cell the defaults in effect would fill
-		(one read before them) goes between a reset and the same defaults again. A '#' key is memory only, and a row with
-		no value (a whitespace-only cell read, right-stripped) is not a line the format can write: their lines stay where
-		they are."""
+		"""The lines that move each (key, row) of ``moved`` to the end of the legacy file for every reader, in order, each
+		checked as a set or a delete is (_checkWritable): a key's deletion, then its row. A row with an empty
+		cell the defaults in effect would fill (one read before them) goes between a reset and the same defaults again. A
+		'#' key is memory only, and a row with no value (a whitespace-only cell read, right-stripped) is not a line the
+		format can write: their lines stay where they are."""
 		lines = []
 		for key, row in moved:
+			if key.startswith('#'):
+				continue
+			self._checkWritable([key])  # (its deletion, as _take checks it)
+			self._checkWritable(row)
 			one = self._oneColumn(row)
-			if key.startswith('#') or not (one or any(row[1:])):
+			if not (one or any(row[1:])):
 				continue
 			if one:
 				lines.append(_DropKey([key]))
@@ -7493,148 +7366,145 @@ memoryOnly:{self.memoryOnly}
 		return lines
 
 	def _snapshotForRewrite(self, f, commit=False):
-		"""``(None, lines, queued)``, what a rewrite writes, and the queued rows, taken from the queue (_writeFile puts them
-		back if it stops). A healthy file (Q-D3): its lines (_fileLines) with the queued rows after them, line 1 widened to
+		"""``(None, lines, queued)``, what a rewrite writes, and the queued rows it takes in, which stay queued until they are on
+		disk (_writeFileStarted). A healthy file (Q-D3): its lines (_fileLines) with the queued rows after them, line 1 widened to
 		the store's header when it is that header's beginning (_legacyWidened) and the lines
 		of drop items' keys left out (_legacyDropLines), compacted as a scrub compacts them (_legacyCompact), but for a
 		commit's (``commit``): it widens nothing. A file to
 		be made again: only what keeps its reading (_remadeLines); memory holds what was queued. Then, either way, what
-		memory holds that those lines do not say (_RewriteRows, a flat snapshot checked before anything is written: a
-		TSVZEncodeError changes nothing): rows that read otherwise (changed in place, put in memory straight, every row
-		of a file made again), deletion lines of keys memory no longer holds (in a one-column file, those keys' lines
-		left out too), and the store's defaults when the lines do not end with them."""
+		memory held as the queue was looked at that those lines do not say (_RewriteRows, a flat snapshot checked before
+		anything is written: a TSVZEncodeError changes nothing): rows that read otherwise (changed in place, put in memory
+		straight, every row of a file made again), deletion lines of keys memory did not hold (in a one-column file, those
+		keys' lines left out too), and the store's defaults when the lines do not end with them. A change made since is
+		queued, and its lines come after these: written here too, a new key would keep its place here, ahead of a key that the
+		queue deletes and sets again."""
 		delimiter, encoding, errors = self.delimiter, self.encoding, self.errors
 		enc = encoding or 'utf8'
 		raw = self._fileLines(f)
 		remade = raw is None
-		with self._memLock:
-			queued, self.appendQueue = self.appendQueue, deque()
-		try:
-			dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
-			if remade:
-				raw, queuedLines = self._remadeLines(f), ()
+		# (the queue, memory in its order and the defaults: listed in one C call, so that a change is in all of them or in
+		# none, as _StoreLock says)
+		queued, held, want = next(zip(map(list, (self.appendQueue,)), map(dict, map(OrderedDict.items, (self,))),
+									  map(list, map(getattr, (self,), ('defaults',)))))
+		dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
+		if remade:
+			raw, queuedLines = self._remadeLines(f), ()
+		else:
+			queuedLines = queued
+		for row in queuedLines:  # as the commit would append them: the compaction sees the file as it will be
+			if isinstance(row, _DropKey):
+				dropAt[row[0]] = len(raw)
+			elif row and (row[0] == DEFAULTS_INDICATOR_KEY or not str(row[0]).startswith('#')):
+				raw.append(_encodeRow(_sanitize(row,delimiter=delimiter),delimiter,encoding,errors,self.header))
+		header = list(self.header) if self.header and any(self.header) else []
+		consumed = bool(header) and self.verifyHeader
+		defaults = list(self._givenDefaults)
+		widened = None
+		if consumed and not remade and not commit:
+			# A rewrite asked for decides on the lines as they read once the queued deletes are made, a lone key they take
+			# out being no row the widening would lose, whether or not the writer thread committed its delete first; the
+			# deletes are made on the same drop the commit makes (a stand-in where a line set a reader's count). A
+			# commit's (``commit``: the rewrite a one-column delete makes) carries out the queue and widens nothing: the
+			# delete changes nothing else for the file's other readers, so the next rewrite asked for widens line 1.
+			fromLines = not _legacyHoldsHeader(raw[0] if raw else None, header, consumed, encoding, delimiter)
+			widened = _legacyWidened(_legacyDropLines(raw, dropAt, consumed, fromLines, delimiter, encoding) if dropAt else raw,
+									 header, encoding, delimiter, errors)
+			if widened:
+				raw = widened
+				dropAt = {}  # (the deletes made: line 1 now holds the header, so no line sets a count)
+			elif widened is False:
+				_warnOnce(self, 'not-widened', self._fileName, 'line 1 is not widened to the header given: the file holds rows '
+						  'with no value, which read as deletions at two columns or more', self.teeLogger)
+		line0 = raw[0] if raw else None
+		matched = _legacyHoldsHeader(line0, header, consumed, encoding, delimiter)
+		# A file of one column is compacted as one, whatever the store's defaults say: its lone keys are rows, and at their
+		# width they are deletions the compaction would carry out (a\nb\nc under defaults of two cells lost b and c). At
+		# two columns or more the defaults set the width of the reader the compaction keeps what it reads for.
+		width = _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter)
+		if width != 1 and not matched and len(defaults) > 1:
+			width = len(defaults)
+		# How the store's read takes these lines: the same width and strictness, or the rewrite takes rows the read kept
+		# for rows memory lacks, and adds them again.
+		wider = _legacyExtendsHeader(header, line0.decode(enc, errors='replace'), delimiter) if consumed and raw else 0
+		start = wider or (len(header) if consumed and (matched or not raw) else -1)
+		strict = self.strict and not wider
+		del line0
+		for _ in range(2):  # (twice when the lines say keys are live that are gone from memory, in a one-column file)
+			if dropAt:
+				raw = _legacyDropLines(raw, dropAt, consumed, not matched, delimiter, encoding)
+			# A commit's rewrite compacts too, or a one-column file that a store updates and deletes in grows with every
+			# superseded line, and each delete rewrites all of it (5.9). The compaction keeps what every count the file is
+			# read at takes (_legacyCompactReaders): one made at the store's count alone dropped a narrower line superseded
+			# there, the only line 3.39's strict reader takes at line 1's two (5.8).
+			# (a correctColumnNum the program gave is planned too, 5.11: the store reads at the file's count, but a reader
+			# given the store's header, defaults and count reads at it)
+			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
+			del raw
+			flags, diffWidth = self._readLines(kept, consumed, start, strict)
+			values = [row for key, row in held.items() if flags.get(key) is not True and not str(key).startswith('#')]
+			gone = [key for key, flag in flags.items() if flag is not None and key not in held]
+			if not gone or diffWidth > 1:
+				break
+			if self.correctColumnNum > 1:
+				# setDefaults() changed how the file reads, to one column; memory never held these: left as they read.
+				gone = []
+				break
+			# A lone key is a row in a one-column file: a line cannot delete there. Their lines go instead.
+			raw, dropAt = kept, dict.fromkeys(gone, len(kept))
+		del flags, held
+		# (no one-cell line is left: the file now reads at another count, and a reopen would read every row at it, so
+		# memory reads the file again once it is written, as it does for a widened line 1)
+		readAgain = bool(dropAt) and self.correctColumnNum == 1 and diffWidth > 1
+		tail = [_encodeRow(_sanitize([key] + [''] * (diffWidth - 1),delimiter=delimiter),delimiter,encoding,errors,self.header)
+				for key in gone]
+		# The store's defaults, when the lines do not end with them (plan Q2, answer c): one line padded to the
+		# column count (a strict reader takes no other width), with a reset in front when one line cannot say them
+		# (a cell the file's defaults set that the store's leave empty: an empty cell takes the one before it).
+		# Kept only when the store's reader then ends with them: a line it does not take (a reset at column count 1
+		# is a row there) would be added again at every rewrite.
+		def endOf(lines, begin=()):
+			return _fileDefaultsAtEnd(lines, diffWidth, delimiter, encoding, consumed, strict, begin)
+		own = endOf(kept)
+		goal = _trimmedCells(want) if any(want[1:]) else [DEFAULTS_INDICATOR_KEY]
+		reset = _encodeRow([DEFAULTS_INDICATOR_KEY],delimiter,encoding,errors,what='defaults')
+		lines = []
+		if any(want[1:]):
+			if goal != own:
+				lines = [_encodeRow(_sanitize(_fitRow(want, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
+									what='defaults')]
+				# (from none and from the store's defaults: a strict reader takes a narrower defaults line only under
+				# defaults with values, so the file's lines can read differently from the two)
+				if endOf(itertools.chain(kept, lines)) != goal or endOf(itertools.chain(kept, lines), defaults) != goal:
+					lines.insert(0, reset)
+		elif any(own[1:]) or (remade and any(defaults[1:])):
+			lines = [reset]
+		if lines and endOf(itertools.chain(kept, lines)) == goal:
+			if diffWidth > 0 and not remade:
+				kept.extend(lines)  # (before memory's rows: they read with the store's defaults)
 			else:
-				queuedLines = queued
-			for row in queuedLines:  # as the commit would append them: the compaction sees the file as it will be
-				if isinstance(row, _DropKey):
-					dropAt[row[0]] = len(raw)
-				elif row and (row[0] == DEFAULTS_INDICATOR_KEY or not str(row[0]).startswith('#')):
-					raw.append(_encodeRow(_sanitize(row,delimiter=delimiter),delimiter,encoding,errors,self.header))
-			header = list(self.header) if self.header and any(self.header) else []
-			consumed = bool(header) and self.verifyHeader
-			defaults = list(self._givenDefaults)
-			widened = None
-			if consumed and not remade and not commit:
-				# A rewrite asked for decides on the lines as they read once the queued deletes are made, a lone key they take
-				# out being no row the widening would lose, whether or not the writer thread committed its delete first; the
-				# deletes are made on the same drop the commit makes (a stand-in where a line set a reader's count). A
-				# commit's (``commit``: the rewrite a one-column delete makes) carries out the queue and widens nothing: the
-				# delete changes nothing else for the file's other readers, so the next rewrite asked for widens line 1.
-				fromLines = not _legacyHoldsHeader(raw[0] if raw else None, header, consumed, encoding, delimiter)
-				widened = _legacyWidened(_legacyDropLines(raw, dropAt, consumed, fromLines, delimiter, encoding) if dropAt else raw,
-										 header, encoding, delimiter, errors)
-				if widened:
-					raw = widened
-					dropAt = {}  # (the deletes made: line 1 now holds the header, so no line sets a count)
-				elif widened is False:
-					_warnOnce(self, 'not-widened', self._fileName, 'line 1 is not widened to the header given: the file holds rows '
-							  'with no value, which read as deletions at two columns or more', self.teeLogger)
-			line0 = raw[0] if raw else None
-			matched = _legacyHoldsHeader(line0, header, consumed, encoding, delimiter)
-			# A file of one column is compacted as one, whatever the store's defaults say: its lone keys are rows, and at their
-			# width they are deletions the compaction would carry out (a\nb\nc under defaults of two cells lost b and c). At
-			# two columns or more the defaults set the width of the reader the compaction keeps what it reads for.
-			width = _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter)
-			if width != 1 and not matched and len(defaults) > 1:
-				width = len(defaults)
-			# How the store's read takes these lines: the same width and strictness, or the rewrite takes rows the read kept
-			# for rows memory lacks, and adds them again.
-			wider = _legacyExtendsHeader(header, line0.decode(enc, errors='replace'), delimiter) if consumed and raw else 0
-			start = wider or (len(header) if consumed and (matched or not raw) else -1)
-			strict = self.strict and not wider
-			del line0
-			for _ in range(2):  # (twice when the lines say keys are live that are gone from memory, in a one-column file)
-				if dropAt:
-					raw = _legacyDropLines(raw, dropAt, consumed, not matched, delimiter, encoding)
-				# A commit's rewrite compacts too, or a one-column file that a store updates and deletes in grows with every
-				# superseded line, and each delete rewrites all of it (5.9). The compaction keeps what every count the file is
-				# read at takes (_legacyCompactReaders): one made at the store's count alone dropped a narrower line superseded
-				# there, the only line 3.39's strict reader takes at line 1's two (5.8).
-				# (a correctColumnNum the program gave is planned too, 5.11: the store reads at the file's count, but a reader
-				# given the store's header, defaults and count reads at it)
-				kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
-				del raw
-				flags, diffWidth = self._readLines(kept, consumed, start, strict)
-				with self._memLock:
-					values = [row for key, row in OrderedDict.items(self) if flags.get(key) is not True and not str(key).startswith('#')]
-					gone = [key for key, flag in flags.items() if flag is not None and not dict.__contains__(self, key)]
-					want = list(self.defaults)
-				if not gone or diffWidth > 1:
-					break
-				if self.correctColumnNum > 1:
-					# setDefaults() changed how the file reads, to one column; memory never held these: left as they read.
-					gone = []
-					break
-				# A lone key is a row in a one-column file: a line cannot delete there. Their lines go instead.
-				raw, dropAt = kept, dict.fromkeys(gone, len(kept))
-			del flags
-			# (no one-cell line is left: the file now reads at another count, and a reopen would read every row at it, so
-			# memory reads the file again once it is written, as it does for a widened line 1)
-			readAgain = bool(dropAt) and self.correctColumnNum == 1 and diffWidth > 1
-			tail = [_encodeRow(_sanitize([key] + [''] * (diffWidth - 1),delimiter=delimiter),delimiter,encoding,errors,self.header)
-					for key in gone]
-			# The store's defaults, when the lines do not end with them (plan Q2, answer c): one line padded to the
-			# column count (a strict reader takes no other width), with a reset in front when one line cannot say them
-			# (a cell the file's defaults set that the store's leave empty: an empty cell takes the one before it).
-			# Kept only when the store's reader then ends with them: a line it does not take (a reset at column count 1
-			# is a row there) would be added again at every rewrite.
-			def endOf(lines, begin=()):
-				return _fileDefaultsAtEnd(lines, diffWidth, delimiter, encoding, consumed, strict, begin)
-			own = endOf(kept)
-			goal = _trimmedCells(want) if any(want[1:]) else [DEFAULTS_INDICATOR_KEY]
-			reset = _encodeRow([DEFAULTS_INDICATOR_KEY],delimiter,encoding,errors,what='defaults')
-			lines = []
-			if any(want[1:]):
-				if goal != own:
-					lines = [_encodeRow(_sanitize(_fitRow(want, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
-										what='defaults')]
-					# (from none and from the store's defaults: a strict reader takes a narrower defaults line only under
-					# defaults with values, so the file's lines can read differently from the two)
-					if endOf(itertools.chain(kept, lines)) != goal or endOf(itertools.chain(kept, lines), defaults) != goal:
-						lines.insert(0, reset)
-			elif any(own[1:]) or (remade and any(defaults[1:])):
-				lines = [reset]
-			if lines and endOf(itertools.chain(kept, lines)) == goal:
-				if diffWidth > 0 and not remade:
-					kept.extend(lines)  # (before memory's rows: they read with the store's defaults)
+				tail.extend(lines)  # (after the rows: a file made again, or no column count yet, so it does not set one)
+		if values and diffWidth > 0:
+			# A row memory adds with an empty cell where the defaults then in effect hold a value would read filled:
+			# those rows go between a reset and the same defaults again (the file still ends with them).
+			end = endOf(kept, defaults)
+			if any(i < len(end) and end[i] and not str(row[i]).strip() for row in values for i in range(1, len(row))):
+				if remade:
+					kept.append(reset)  # (the store's reader starts from its own defaults; the file's line is the tail)
 				else:
-					tail.extend(lines)  # (after the rows: a file made again, or no column count yet, so it does not set one)
-			if values and diffWidth > 0:
-				# A row memory adds with an empty cell where the defaults then in effect hold a value would read filled:
-				# those rows go between a reset and the same defaults again (the file still ends with them).
-				end = endOf(kept, defaults)
-				if any(i < len(end) and end[i] and not str(row[i]).strip() for row in values for i in range(1, len(row))):
-					if remade:
-						kept.append(reset)  # (the store's reader starts from its own defaults; the file's line is the tail)
-					else:
-						again = _encodeRow(_sanitize(_fitRow(end, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
-										   what='defaults')
-						if endOf(itertools.chain(kept, (reset, again))) == end:
-							kept.append(reset)
-							tail.insert(0, again)
-			# (a narrower row padded: it reads the same at this column count, and a strict reader with no defaults in
-			# effect, as between a reset and the defaults, would drop it; a lone key stays one, for a reader at one column)
-			values = [_fitRow(row, diffWidth) if len(row) < diffWidth and any(row[1:]) else row for row in values]
-			rows = _RewriteRows(kept, values, delimiter, encoding, errors, self.header, tail=tail)
-			# (memory reads the file again when its lines were widened to the header, or a file made again begins with a
-			# header wider than the rows memory holds: they are padded in the file, so memory follows)
-			rows.widened = bool(widened) or readAgain or (remade and matched and 0 < self.correctColumnNum < len(header))
-			del values
-			rows.check()
-		except BaseException:
-			with self._memLock:
-				self.appendQueue.extendleft(reversed(queued))
-			raise
+					again = _encodeRow(_sanitize(_fitRow(end, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
+									   what='defaults')
+					if endOf(itertools.chain(kept, (reset, again))) == end:
+						kept.append(reset)
+						tail.insert(0, again)
+		# (a narrower row padded: it reads the same at this column count, and a strict reader with no defaults in
+		# effect, as between a reset and the defaults, would drop it; a lone key stays one, for a reader at one column)
+		values = [_fitRow(row, diffWidth) if len(row) < diffWidth and any(row[1:]) else row for row in values]
+		rows = _RewriteRows(kept, values, delimiter, encoding, errors, self.header, tail=tail)
+		# (memory reads the file again when its lines were widened to the header, or a file made again begins with a
+		# header wider than the rows memory holds: they are padded in the file, so memory follows)
+		rows.widened = bool(widened) or readAgain or (remade and matched and 0 < self.correctColumnNum < len(header))
+		del values
+		rows.check()
 		return None, rows, queued
 
 	def _openLocked(self, opener, mode=_REWRITE):
@@ -7677,7 +7547,9 @@ memoryOnly:{self.memoryOnly}
 		The file is locked before anything is read and until all of it is on disk. Another process's change is taken
 		in first (``sync``; False: overwritten with a warning; None, a clear: not looked for) and again if it lands
 		while the rows are taken; while the file is damaged it is merged by the merge rule (_syncFrom). What stops the
-		write leaves dirty, deSynced and _damaged set and puts the queued rows back."""
+		write leaves dirty, deSynced and _damaged set. The queued rows it writes stay queued until they are on disk, so that a
+		write cut anywhere drops none.
+		"""
 		with self.writeLock:
 			if not os.path.isfile(self._fileName):
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
@@ -7706,8 +7578,6 @@ memoryOnly:{self.memoryOnly}
 						break
 					# A writer that takes no lock appended while the rows were taken: taken in too, and taken again.
 					header = lines = None
-					with self._memLock:
-						self.appendQueue.extendleft(reversed(queued))
 				started = True
 				self.dirty = self._damaged = True
 				f.seek(0)
@@ -7722,16 +7592,17 @@ memoryOnly:{self.memoryOnly}
 				end = f.tell()  # its own bytes end here: a writer that takes no lock may append after them
 				self._damaged = self._remake = False
 				self.dirty = self.deSynced = False
+				# (in one C call: a Ctrl-C caught here, after close(), leaves all of them queued, or none)
+				deque(itertools.islice(iter(self.appendQueue.popleft, None), len(queued)), maxlen=0)
 				first = header if header is not None else (getattr(lines, 'first', None) or [None])[0]
 				self._appendWidth = _legacyAppendWidth(self.header, None if first is None else first.decode(
 					self.encoding or 'utf8', errors='replace'), self.delimiter) if self.verifyHeader else 0  # (the line 1 it wrote)
 				if getattr(lines, 'widened', False) or not self:
-					self._readWidened(f)  # (no row left: the column count is what the file now says, as a reopen takes it)
+					# (no row left: the column count is what the file now says, as a reopen takes it)
+					self._readFrom(f, True, notes=True)
 			except BaseException:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
-					with self._memLock:
-						self.appendQueue.extendleft(reversed(queued))
 				raise
 			finally:
 				try:
@@ -7749,16 +7620,6 @@ memoryOnly:{self.memoryOnly}
 						# the unlock, or before this try began, never leaves the file locked under its traceback)
 						_closeUnflushed(f)  # a buffer a failed write left is dropped, not written after the unlock
 		return True
-
-	def _readWidened(self, f):
-		"""Memory becomes what the open legacy file ``f``, just rewritten, reads now that line 1 is widened: its rows gain
-		the new cells and the store the new column count. A '#' key, which no file holds, stays."""
-		with self._memLock:
-			held = [(key, row) for key, row in OrderedDict.items(self) if key.startswith('#')]
-		self._readFrom(f, True)
-		with self._memLock:
-			for key, row in held:
-				OrderedDict.__setitem__(self, key, row)
 
 	def _syncFile(self):
 		"""Take in another process's change to the legacy file (_syncFrom), reading it as reload() does: under the READ
@@ -7797,12 +7658,17 @@ memoryOnly:{self.memoryOnly}
 		header = None  # True: a row was queued while what follows was read
 		# A last line with no newline is read again: what is appended may complete it (a compressed file's appends
 		# are members of their own). Not while rows are queued (unless the file is damaged): what follows would go after
-		# them in memory, where the file will hold them after it. Nor when a store holds no row and the last whole read took
-		# no column count from the file (a file with no keyed line yet): its first keyed line sets it, which a whole read takes.
-		# (A store emptied at one column is read whole too: a lone key there is a row until a line says otherwise.)
+		# them in memory, where the file will hold them after it. Nor when a store holds no row (a '#' key is memory only:
+		# none of the file's) and the last whole read took no column count from the file (a file with no keyed line yet):
+		# its first keyed line sets it, which a whole read takes. (A store emptied at one column is read whole too: a lone
+		# key there is a row until a line says otherwise.)
 		if (found is not None and (found[2] or self._damaged or _isCompressedFile(self._fileName))
 				and (self._damaged or (not self.appendQueue and not self._readWhole
-									   and (self or (self.correctColumnNum != 1 and not self._widthOpen))))):
+									   and ((self.correctColumnNum != 1 and not self._widthOpen)
+											# (one C call, which makes the keys' iterator itself and stops at the first key that
+											# is not a '#' key: no thread's set comes into it, and no key past that one is read)
+											or not all(map(str.startswith, map(str, itertools.chain.from_iterable(
+												map(OrderedDict.keys, (self,)))), itertools.repeat('#'))))))):
 			rest, known, _ = found
 			header, torn = self._applyAppended(f, rest, self._known[1])
 			if header is None:
@@ -7817,7 +7683,7 @@ memoryOnly:{self.memoryOnly}
 								 f"damaged and memory held the only good copy (a rewrite of this object's failed, part way or "
 								 f"before it began on damage another writer left), {why}; memory is written over them",'warning')
 			return False
-		return self._readFrom(f, locked)
+		return self._readFrom(f, locked, notes=True)
 
 	def _applyAppended(self, f, rest, size):
 		"""Apply ``rest``, what follows the first ``size`` bytes of the open legacy file ``f`` (a compressed one read member
@@ -7849,7 +7715,7 @@ memoryOnly:{self.memoryOnly}
 		finally:
 			reporter.flush()
 		with self._memLock:
-			# No set or delete is half done: each holds _memLock from its change of memory to its queueing.
+			# No set or delete is half done, or made in here (_StoreLock).
 			if self.appendQueue and not self._damaged:
 				return True, False
 			queued = set(row[0] for row in self.appendQueue if row)
@@ -7869,16 +7735,18 @@ memoryOnly:{self.memoryOnly}
 						OrderedDict.move_to_end(self, key)
 			if changes.defaults != defaults and DEFAULTS_INDICATOR_KEY not in queued and self._givenDefaults is given:
 				self.defaults = changes.defaults  # (not when setDefaults() gave others during the read: they stay)
-			if self.correctColumnNum == -1 and self:
-				self.correctColumnNum = width if width > 0 else len(self[next(iter(self))])
+			if self.correctColumnNum == -1 and width > 0:  # (the count what follows took; a '#' key's row gives none)
+				self.correctColumnNum = width
 		if self.verbose:
 			self.__teePrintOrNot(f"Read what another process appended to {self._fileName}: {len(self)} records")
 		return None, bool(damage)
 
-	def _readFrom(self, f, locked):
+	def _readFrom(self, f, locked, notes=False):
 		"""Make memory what the open legacy file ``f`` holds (None: no file), with the queued rows replayed on it. It is
 		read apart from memory, then memory is changed in place under _memLock, never emptied (a key the file still
-		holds is never missing for another thread) and takes the file's order. _known is then the bytes read."""
+		holds is never missing for another thread) and takes the file's order. _known is then the bytes read.
+		``notes``: keep the '#' keys memory holds, which no file does (_withNotes), as every read the program did not ask for
+		does: it follows another process's change, or a line 1 this store widened. reload() drops them (5.20)."""
 		seen = getFileUpdateTimeNs(self._fileName)  # before the read: a change during or after it is seen by the next check
 		given = self._givenDefaults
 		loaded = _TSVZedLoad(self, self._givenColumns, list(given))  # (as the first read did)
@@ -7928,7 +7796,7 @@ memoryOnly:{self.memoryOnly}
 				reporter.flush()
 			known = None if cut else (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest)
 		with self._memLock:
-			# No set or delete is half done: each holds _memLock from its change of memory to its queueing. What is
+			# No set or delete is half done, or made in here (_StoreLock). What is
 			# queued is not in the file (appends take writeLock, held here): replayed on what was read, as reading it
 			# once appended will, so memory stays what the file will hold.
 			if width > 0:
@@ -7936,7 +7804,7 @@ memoryOnly:{self.memoryOnly}
 			elif self.correctColumnNum == 1:
 				loaded.columns = 1  # (no line read, an emptied store: its rows read back at one column, not as deletions)
 			loaded.replay(list(self.appendQueue))
-			self._replaceRows(loaded)
+			self._replaceRows(self._withNotes(loaded) if notes else loaded)
 			if self._givenDefaults is given:  # (not when setDefaults() gave others during the read: they stay)
 				self._readWhole = False
 				self.defaults = loaded.defaults
@@ -7951,8 +7819,8 @@ memoryOnly:{self.memoryOnly}
 				self.correctColumnNum = len(self.header)  # (no keyed line: the header's, which the next line written follows)
 			elif len(self._givenDefaults) > 1:
 				self.correctColumnNum = len(self._givenDefaults)  # (no keyed line: what the store's reader will take)
-			elif self:
-				self.correctColumnNum = len(self[next(iter(self))])
+			elif loaded:
+				self.correctColumnNum = len(next(iter(loaded.values())))
 			elif self.correctColumnNum != 1 or not self._constructed:  # (the constructor's 1 is correctColumnNum=, no fact of the file)
 				self.correctColumnNum = -1
 			# (else a one-column file another process emptied: a lone key stays a row, until a line says otherwise, _syncFrom)
@@ -7962,6 +7830,27 @@ memoryOnly:{self.memoryOnly}
 		self.externalFileUpdateTime = self.lastUpdateTime = seen
 		self.deSynced = False  # memory is the file again: a change seen before needs no rewrite
 		return known is None and f is not None
+
+	def _withNotes(self, rows):
+		"""``rows``, what a whole read of the file gave with the queue replayed, and among them the '#' keys memory holds: each
+		stays before the first row of ``rows`` that memory lacks or holds in another order, and else where memory had it. With
+		nothing queued that is where following the change line by line leaves it; a row still queued is read after another
+		process's rows, so a '#' key set after it can end up before it. The caller holds _memLock."""
+		held = list(OrderedDict.items(self))
+		notes = [(i, key, row) for i, (key, row) in enumerate(held) if str(key).startswith('#')]
+		if not notes:
+			return rows
+		notes.reverse()  # (taken from the end)
+		place = {key: i for i, (key, _) in enumerate(held)}
+		merged, last = OrderedDict(), -1
+		for key, row in rows.items():
+			i = place.get(key, -1)
+			last = i if i > last else len(held)  # (no longer in memory's order: past the rows left in place)
+			while notes and notes[-1][0] < last:
+				merged.__setitem__(*notes.pop()[1:])
+			merged[key] = row
+		merged.update(note[1:] for note in reversed(notes))
+		return merged
 
 	def _replaceRows(self, rows):
 		"""Make memory hold the mapping ``rows`` in its order, changed in place, never emptied: a key both hold is never
@@ -8137,6 +8026,7 @@ memoryOnly:{self.memoryOnly}
 			line.clear()
 			raise
 		finally:
+			self._memLock.letGo()  # (a hold a Ctrl-C left in the job's sections)
 			self._drain(line, fork)
 
 	def _drain(self, line, fork):
@@ -8183,7 +8073,7 @@ memoryOnly:{self.memoryOnly}
 	# The wait's loop is a method of its own: Python 3.12 to 3.14 leave a loop's back jump inside a try block out of the
 	# exception table, so a Ctrl-C there (a real signal lands at the back jump, in the few instructions after a step of
 	# the wait timed out) skipped _call's take-back of the job. A call is covered: the KeyboardInterrupt goes up through
-	# it as anywhere else (as move_to_end's loops, _movedRows).
+	# it as anywhere else.
 	def _waitFor(self, job):
 		"""Wait for the writer thread to finish ``job``, in steps: a Ctrl-C stops the wait on every platform. True when the
 		thread stopped before it took the job, which is then taken back for the caller to run itself; and in a child that
@@ -8215,16 +8105,25 @@ memoryOnly:{self.memoryOnly}
 	def _startWrite(self):
 		"""Note a write job or a write starting, so the exit waits for it (_atExit); False, and nothing noted, on the
 		writer thread once the exit has let go of the store (_unattended). A write another thread asks for after that
-		runs in that thread (_workerRuns) and is written."""
-		with self._memLock:
+		runs in that thread (_workerRuns) and is written. It takes _memLock and shuts no gate, as _endWrite does: nothing
+		a change is made from changes here, and a gate shut at every commit would have changes made again (_StoreLock)."""
+		lock = self._memLock
+		_SectionLock.__enter__(lock)
+		try:
 			if self._unattended():
 				return False
 			self._writing += 1
 			return True
+		finally:
+			lock.__exit__()
 
 	def _endWrite(self):
-		with self._memLock:
+		lock = self._memLock
+		_SectionLock.__enter__(lock)
+		try:
 			self._writing -= 1
+		finally:
+			lock.__exit__()
 
 	def _runRequests(self):
 		"""Run, on the writer thread, the jobs _call handed it, in order. A job that writes (all but reload's and
@@ -8304,12 +8203,11 @@ memoryOnly:{self.memoryOnly}
 
 	def _dropQueued(self):
 		"""True when a drop item (_DropKey) is queued: the next commit rewrites, as soon as it may (_rewriteAllowed)."""
-		with self._memLock:  # (a set or delete queues under it: not while the queue is looked through)
-			return any(isinstance(row, _DropKey) for row in self.appendQueue)
+		return any(isinstance(row, _DropKey) for row in list(self.appendQueue))  # (listed in one call)
 
 	def _commitOnce(self):
-		"""_commitOnceStarted, unless the exit has let go of the store (nothing is written)."""
-		if not self._startWrite():
+		"""_commitOnceStarted, unless nothing is queued or the exit has let go of the store (nothing is written)."""
+		if not self.appendQueue or not self._startWrite():
 			return self
 		try:
 			return self._commitOnceStarted()
@@ -8389,8 +8287,7 @@ memoryOnly:{self.memoryOnly}
 					# Another process's change is not known until it is read: the next tick reads all of it, whatever
 					# the file's time says (a time that ticks coarsely may not have moved).
 					self._unseen, self.externalFileUpdateTime = True, 0
-				with self._memLock:  # a set or delete queues under it: not while the queue is listed
-					rows = list(self.appendQueue)
+				rows = list(self.appendQueue)  # (listed in one call: a set only appends)
 				if not self._closing:
 					# Only what comes before a drop item: a row after it must stay after the lines the drop takes out.
 					rows = list(itertools.takewhile(lambda row: not isinstance(row, _DropKey), rows))
@@ -8428,9 +8325,8 @@ memoryOnly:{self.memoryOnly}
 						digest.update(written[0])
 						self._known = (_fileIdentity(os.fstat(f.fileno())), mark[1] + len(written[0]), digest)
 						self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)
-				with self._memLock:
-					for _ in range(len(rows)):
-						self.appendQueue.popleft()  # only those listed: rows queued since stay
+				for _ in range(len(rows)):
+					self.appendQueue.popleft()  # only those listed: rows queued since stay
 				if chunks:
 					self._worked('append')
 					if self.verbose:
@@ -8525,7 +8421,7 @@ memoryOnly:{self.memoryOnly}
 								self._parentHeldFile and 'an ancestor held the file (get_file_obj) at an earlier fork')
 		self._fileObjHeld = False
 		self.writeLock = threading.Lock()
-		self._memLock = _SectionLock()
+		self._memLock = _StoreLock()
 		self.appendQueue.clear()
 		self._requests.clear()
 		self._loadJob = self._loadReader = None  # (the parent's writer thread's load, not here: its stop is for it)
@@ -8884,13 +8780,13 @@ class TSVZedLite(MutableMapping):
 		return 'tsvz' if self._spec else 'tsv'
 
 	def _nameKey(self, key):
-		"""The key a requested ``key`` names: the live key equal to it, else ``key`` right-stripped (spec §20.2.7).
-
-		The fallback strips every trailing whitespace whatever the stripping
-		marker says, as ``__setitem__`` strips every key it writes.
-		"""
+		"""The key a requested ``key`` names: the live key equal to it, else the one of _keyNames."""
 		key = str(key)
-		return key if key in self.indexes else key.rstrip()
+		return key if key in self.indexes else self._keyToSet(key)
+
+	def _keyToSet(self, key):
+		"""As TSVZed's."""
+		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip if self._spec else None), self.indexes)
 
 	def __contains__(self, key):
 		if self._spec:
@@ -9000,7 +8896,7 @@ class TSVZedLite(MutableMapping):
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz: as TSVZed's, written immediately."""
-		key, value = _specCells(key, value, self.delimiter)
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
 		if not key:
 			eprint('Error: Key cannot be empty')
 			return
@@ -9304,18 +9200,10 @@ class TSVZedLite(MutableMapping):
 	def __setitem__(self,key,value):
 		if self._spec:
 			return self._specSetItem(key, value)
-		key = str(key).rstrip()
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
 		if not key:
 			eprint('Error: Key cannot be empty')
 			return
-		if isinstance(value,str):
-			value = value.split(self.delimiter)
-		# sanitize the value
-		value = [str(s).rstrip() if s else '' for s in value]
-		# the first field in value should be the key
-		# add it if it is not there
-		if not value or value[0] != key:
-			value = [key]+value
 		# verify the value has the correct number of columns
 		if self.correctColumnNum != 1 and len(value) == 1:
 			# a lone key (no following values) means delete the key, per the
@@ -10009,10 +9897,10 @@ class _ServeStore(object):
 			return not (_storeParts(self.path)[0] if self.spec else os.path.isfile(self.path))
 
 	def resolve(self, key):
-		"""The key a requested key names (spec §20.2.7; 3.39 rstrip for loose files)."""
+		"""The key a requested key names (spec §20.2.7; _keyNames for a loose file)."""
 		if self.spec:
 			return _specNameKey(key, self.delimiter, self.state.strip, self.data)
-		return key.rstrip()
+		return _namedKey(_keyNames(key, self.delimiter), self.data)
 
 	def read(self, log):
 		with self.lock:
@@ -10155,15 +10043,23 @@ class _ServeStore(object):
 		"""Append the tombstones of ``delete`` (``[(cells, marker), ...]``) as one batch (spec §20.2.7), or in a loose file
 		of one column take the keys' lines out (_dropKeys).
 
-		Naming a key a reader would strip needs the store as it is now, read
-		under the lock, so that delete is atomic (spec §21.8.2). Returns False,
-		having written nothing, when that read could not be completed.
+		Naming a key a reader would strip, or in a loose file one that may name two keys (_keyNames), needs the store as it
+		is now, read under the lock, so that delete is atomic (spec §21.8.2). Returns False, having written nothing, when
+		that read could not be completed. In a loose file a key of only whitespace names nothing.
 		"""
 		with self.lock:
-			if self.spec and _specNamesKeys(rows, self.delimiter):
+			if self.spec:
+				reads = _specNamesKeys(rows, self.delimiter)
+			else:
+				names = [_keyNames(cells[0], self.delimiter) for cells, marker in rows]
+				reads = any(len(keys) > 1 for keys in names)
+			if reads:
 				self._fresh(log)
 				if self.unreadable:
 					return False
+			if not self.spec:
+				rows = [([key], False) for key in (_namedKey(keys, self.data) for keys in names) if key]
+			elif reads:
 				rows = _specDeleteRows(rows, self.delimiter, self.state.strip, self.data)
 			rows, first = self._dropKeys(rows, log)
 			queued = self._submit(rows, sync, log, first)
@@ -10219,7 +10115,7 @@ class _ServeStore(object):
 			if queued is not None:
 				self.writer.wait(queued[0])
 			self.sync(log)
-			row = self.data.get(key)
+			row = self.data.get(self.resolve(cells[0]))  # (named again: what was written may be the key it names now)
 			row = list(row) if row is not None else None
 		self._ack(queued)
 		return row
@@ -11135,13 +11031,18 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first."""
-		key = str(key).rstrip()
-		if isinstance(value, str):
-			value = value.split(self.delimiter)
-		cells = [str(cell).rstrip() if cell else '' for cell in value]
-		if not cells or cells[0] != key:
-			cells = [key] + cells
-		return cells
+		return _setCells(key, value, self.delimiter, self._keyToSet)[1]
+
+	def _keyToSet(self, key):
+		"""As TSVZed's, asked of the handler."""
+		key, absent = self._encodable(key)
+		name = None if absent else self._liveKey(key)
+		return key.rstrip() if name is None else _keyAsRead(name, self.delimiter, True if self._spec else None)
+
+	def _liveKey(self, key):
+		"""The live key that a handler names for ``key``, else None."""
+		lines, status, _ = self._request(['get', _serveEncode(key)])
+		return _serveDecodeLine(lines[0])[0] if status == 0 and lines else None
 
 	@staticmethod
 	def _fields(cells):
@@ -11152,8 +11053,8 @@ class TSVZClient(MutableMapping):
 		"""'tsvz' for tsvz-spec-v1 files (.tsvz/.csvz/.nsvz/.psvz), 'tsv' for 3.39-format files."""
 		return 'tsvz' if self._spec else 'tsv'
 
-	def _named(self, key):
-		"""``(text, absent)``: the key as it is sent, and whether no store can hold it.
+	def _encodable(self, key):
+		"""``(text, absent)``: ``key`` as it can be sent, and whether no store can hold it.
 
 		With ``errors='strict'`` text that is not UTF-8 (a lone surrogate) names no key: a writer
 		refuses it and a reader reads the byte as U+FFFD, never as itself, so nothing is sent
@@ -11167,8 +11068,16 @@ class TSVZClient(MutableMapping):
 		except UnicodeEncodeError:
 			if self._errors == 'strict':
 				return key, True
-			return self._encoded(key), False
+			key = self._encoded(key)
 		return key, False
+
+	def _named(self, key):
+		"""_encodable(key) with the key that ``key`` names, as ``TSVZed`` names it (_keyNames): a handler names one by the
+		spec alone in a .tsvz store (§20.2.7), and would miss the key right-stripped that a set of ``key`` stored."""
+		key, absent = self._encodable(key)
+		if not absent and key[-1:].isspace():
+			key = self._liveKey(key) or key.rstrip() or key
+		return key, absent
 
 	def __getitem__(self, key):
 		name, absent = self._named(key)
@@ -11226,8 +11135,8 @@ class TSVZClient(MutableMapping):
 		key, absent = self._named(key)
 		if absent:
 			return  # no such key: a missing key is not an error
-		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7).
-		retry = not (self._spec and _specStrippable(key, self.delimiter))
+		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7, _keyNames).
+		retry = not _specStrippable(key, self.delimiter) if self._spec else len(_keyNames(key, self.delimiter)) == 1
 		self._request(['delete', _serveEncode(key)], write=True, retry=retry)
 
 	_marker = object()
@@ -11278,12 +11187,14 @@ class TSVZClient(MutableMapping):
 		return _serveDecodeLine(lines[0]) if lines else None
 
 	def update(self, other=(), **kwds):
-		"""Set many keys with one request (one batch append)."""
+		"""Set many keys with one request (one batch append), after one for the live keys when a key ends in whitespace."""
 		pairs = list(other.items()) if hasattr(other, 'items') else list(other)
 		pairs += list(kwds.items())
 		bulk = []
+		live = set(self.keys()) if any(str(key)[-1:].isspace() for key, value in pairs) else ()
 		for key, value in pairs:
-			cells = self._cells(key, value)
+			cells = _setCells(key, value, self.delimiter, lambda given: _namedKey(
+				_keyNames(given, self.delimiter, True if self._spec else None), live))[1]
 			if cells[0]:
 				bulk.append(_serveRecordLine(cells, bool(_MARKER_RE.match(cells[0]))))
 		if bulk:
@@ -11707,11 +11618,13 @@ def _cliStdinLines(stdin, reporter):
 def _parseRecordLines(texts, delimiter, spec, keysOnly, reporter):
 	"""Parse record lines of a stream (spec §20.3) into ``[(cells, marker), ...]``.
 
-	A line whose first field matches the reserved pattern is a marker line
-	(``marker`` True, key kept as written). Other fields are decoded per §13
-	for a spec store, by 3.39's rules otherwise. Comment lines and empty lines
-	are skipped, and so is a line with an empty key (reported on
-	``reporter``). ``keysOnly`` keeps the first field only.
+	A spec store's line whose first field matches the reserved pattern is a
+	marker line (``marker`` True, key kept as written), and its other fields are
+	decoded per §13. A legacy file's line is what its reader makes of it
+	(_processLine): a comment when it begins with '#', but for a #_defaults_#
+	line, and its cells decoded by 3.39's rules. Comment lines and empty lines are
+	skipped, and so is a line with an empty key (reported on ``reporter``).
+	``keysOnly`` keeps the first field only.
 	"""
 	rows = []
 	for lineNo, text in enumerate(texts, 1):
@@ -11719,8 +11632,9 @@ def _parseRecordLines(texts, delimiter, spec, keysOnly, reporter):
 		if keysOnly:
 			fields = fields[:1]
 		first = fields[0]
-		marker = bool(_MARKER_RE.match(first))
-		if not marker and (first.startswith('#') or not text):
+		marker = spec and bool(_MARKER_RE.match(first))
+		isRow = marker or not first.startswith('#') or (not spec and first.startswith(DEFAULTS_INDICATOR_KEY))
+		if not text or not isRow:
 			continue
 		if spec:
 			cells = [first] + [_specDecodeField(field, delimiter) for field in fields[1:]] if marker else \

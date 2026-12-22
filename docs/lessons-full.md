@@ -642,3 +642,70 @@ entries go last, in the same commit as the change:
   truth decided, by accident, whether a failure inside the block was kept.
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
+
+## 2026-12-21 TSVZ 5.20: one rule names a key
+- Changed: every lookup, set and delete names its key through `_keyNames`: the live key a reader makes of the key once it
+  is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end, decoded), else the key
+  right-stripped, which is what a class's set stores. It covers `TSVZed`, `TSVZedLite` and `TSVZClient` in any store, and
+  the command line and a handler in a legacy file. In a `.tsvz` store the command line's name is the spec's alone (§20.2.7).
+  So, in a file of `a` and `a<LF>`:
+  - `tsvz get`, `has`, `pop`, `setdefault` and a `TSVZClient` given `'a\n'` name `a<LF>`; before, they named `a`.
+  - a delete in a one-column file takes the named key's lines out; before, it took out both keys' lines.
+  - a set through `TSVZedLite`, `TSVZClient` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
+
+  Where only `a` is live, `tsvz delete` of `'a\n'` deletes `a`, as `pop` and the one-column delete did; before, at two
+  columns, it wrote a line that deleted nothing. A `TSVZClient` of a `.tsvz` store finds the key its own set of `'a\n'`
+  stored. `tsvz setdefault` of a missing `'a\n'` prints the row it wrote. `</sep/>` names `<sep>`, as a reader reads it.
+- Why we had to change: each command had its own short form of the rule, so a key that `keys` listed could be missed by
+  `get`, popped as another key, or deleted together with it, and `for k in t: t[k] = v` added a row beside the one it meant.
+- Original design was wrong because: `key.rstrip()` describes the reader's rule but is not it. A reader trims the encoded
+  cell, where a line break is `<LF>`, so the two differ on just the keys that end in a line break or the delimiter. Each
+  caller then patched its own copy (the live key first, the line's key stripped too, no strip at all).
+- What stays, since changing it would rename keys in programs that work today: a class's set still right-strips a key that
+  is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
+- Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
+  back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
+
+## 2026-12-21 TSVZ 5.20: bulk input is read by the rule of the file it goes into
+- Changed: `tsvz set FILE -` and `delete FILE -` on a legacy file read their lines as its reader reads the file's own: a
+  line that begins with `#` is a comment, unless it begins with `#_defaults_#`. Before, any line whose first field was
+  shaped like a marker (`#_checksum_sha256_#`) was a record, and `#_defaults_#x`, a row to a reader, was skipped.
+- Why we had to change: the marker line went into the file as a comment, and every row of the batch was padded to its cell
+  count, so a file read back wider than it was given.
+- Original design was wrong because: the bulk parser was written for `.tsvz`, where markers exist, and the legacy branch
+  shared its first test.
+- Lesson: judge a line by the rule of the format it goes into, never by a sibling format's that shares the code.
+
+## 2026-12-21 TSVZ 5.20: a set, delete, pop or move is one step
+- Changed: a `TSVZed`'s set, `del`, `pop`, `popitem`, `move_to_end`, `setDefaults()` or marker changes memory and queues its
+  line in one call of a C function. A Ctrl-C leaves it made or not made. A signal handler that uses the store finds memory
+  and the queue agreeing wherever it lands, and its own change is never undone, doubled or put out of order. `del` of a key
+  that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there
+  (but for a move to the beginning that a handler keeps changing the store under: `RecursionError`).
+  The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
+  more (README, "Upgrading to 5.20").
+- Why we had to change: memory and the queue changed one after the other under a lock. A caught Ctrl-C between the two left
+  the key apart from the file. A signal handler that used the store there had to be let through the lock its own thread
+  held, so the change made itself again afterwards (5.15): it wrote lines twice, lost a new key's place, and could itself be
+  cut, by a second handler or a Ctrl-C.
+- Original design was wrong because: a lock keeps other threads out, and nothing keeps out a signal handler or a
+  KeyboardInterrupt, which run in the thread that holds it. Each release repaired one more place where one could land
+  (5.13 the hold left behind, 5.15 the change undone), and the repair was more code to land in.
+- What had to come with it: the change is computed before it is made, so it must not be made from something that is no longer
+  so. The same call first looks whether anything it was computed from can have changed (the gate), and the change is computed
+  again if so. Without that look, three seconds of sets beside `reload()` left 361 keys wrong. The second time it is computed
+  with the lock held, where no other thread comes in between: computed again with the way open, as often as it took, a change
+  that took longer than the writer thread's tick was never made (a logger of 30 ms a message, a row of 300,000 cells).
+- Lesson: a repair after an interruption can itself be interrupted: make the change indivisible, check in the same step that
+  what it was computed from still holds, and compute it again if not, where nothing can change it meanwhile: a retry with the
+  way still open need never end.
+
+## 2026-12-21 TSVZ 5.20: a read the program did not ask for keeps its '#' keys
+- Changed: a `TSVZed` of a `.tsv`-family file keeps the `#` keys memory holds whenever it follows another process's change.
+  `reload()` still drops them.
+- Why we had to change: with nothing queued the store read only what was appended, and kept them; with a row queued it read
+  the file whole, and lost them. The same program lost its key or not by the timing of another process's line.
+- Original design was wrong because: the two ways to follow a change were taken for the same thing, and one of them was built
+  from `reload()`, which means "make memory the file".
+- Lesson: when one job has a fast way and a slow way, what a caller sees must not tell them apart; and what a program keeps
+  only in memory leaves it only when the program asks.

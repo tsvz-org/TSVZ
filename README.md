@@ -132,7 +132,8 @@ named like an operation then needs a path prefix (`./read`).
   store; in a `.tsv` file it deletes KEY, as in 3.39.
 - **Bulk input.** `set STORE -` and `delete STORE -` read records or keys from
   stdin and append them in one write. An unterminated last line is ignored,
-  with a warning.
+  with a warning. For a `.tsv`-family file the lines are read as the file's own
+  are: one that begins with `#` is a comment, unless it begins with `#_defaults_#`.
 - **TSVZ extensions:**
   - `--x-header H` and `--x-defaults KEY<d>D1<d>...` decode backslash escapes such as `\t`;
   - `--x-header H` makes line 1 of a `.tsv`-family file its header for every operation
@@ -242,6 +243,12 @@ store cleared, or the store opened with the encoding it was written in; `errors=
 would write `?` for U+FFFD, losing the bytes the file holds there. The `tsvz` command
 exits 1 with the message.
 
+A set, `del`, `pop`, `popitem` or `move_to_end` of a `TSVZed` is one step: a Ctrl-C leaves
+it made or not made, and a signal handler that uses the store finds memory and what is
+to be written agreeing, in the same order (5.20; on a `.tsvz` file `move_to_end` reorders
+memory only). This rests on the interpreter's global lock: a free-threaded Python build is
+not supported.
+
 A `TSVZed` writes a `.tsv`, `.csv`, `.nsv` or `.psv` file (compressed or not) from
 its background thread only: `rewrite()`, `mapToFile()`, `hardMapToFile()`,
 `commitAppendToFile()`, `clear()`, `clear_file()`, `reload()`, `close()` and the
@@ -344,8 +351,9 @@ has changed the file, and it is the same file (device and inode) and still begin
 those bytes, nothing this store set is still waiting to be written, and
 `setDefaults()` has not changed its defaults since, only what follows is read and
 applied to memory, as a read of the file applies it: memory keeps an order set by
-`move_to_end`, and its `#` keys. Any other change reloads the file, changing memory
-in place, so a live key is never missing meanwhile.
+`move_to_end`. Any other change reloads the file, changing memory
+in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
+which a `.tsv`-family file does not hold (5.20); `reload()` drops them.
 
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot
@@ -1968,7 +1976,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L4 | New warnings on stderr (invalid encoding, lines dropped by `strict`); data unchanged. |
 | L5 | A damaged compressed file is read up to the damage instead of raising; from 5.4 a member cut short after the first is left out and the members after it are read (a damaged first member stops the read). |
 | L6 | `mapToFile` no longer glues a row it adds at the end of the file to the next one. |
-| L7 | `TSVZed`'s `in` and `get` find a key as `t[key]` does: the live key equal to it, else the key right-stripped. 3.39 matched them exactly, so `'x ' in t` was false while `t['x ']` read `x`, and `t.setdefault('x ', …)` overwrote `x`. |
+| L7 | `TSVZed`'s `in` and `get` find a key as `t[key]` does (L28). 3.39 matched them exactly, so `'x ' in t` was false while `t['x ']` read `x`, and `t.setdefault('x ', …)` overwrote `x`. |
 | L8 | Appending (`TSVZed`, `TSVZedLite`, `appendTabularFile`, `appendLinesTabularFile`) to an existing empty file (no byte, or a compressed file holding only empty streams) writes the store's header first, as creating the file does; 3.39 wrote the rows alone (a read then took the first one for the header), and `appendTabularFile` with `strict` refused the file. |
 | L9 | Reading such an empty file with a header (and `verifyHeader`) gives an empty store with that header: `readTabularFile`, `TSVZed` and `TSVZedLite` with `strict` no longer refuse it with `Header mismatch` (a `TSVZed` restarted after a rewrite that left the file empty failed in its constructor), and without `strict` no longer print a header mismatch. |
 | L10 | Writing text the file's encoding cannot hold (a lone surrogate from `os.fsdecode`, a character the `encoding=` lacks) raises `TSVZEncodeError`, a `ValueError`, and writes nothing; 3.39 and 4.9 wrote `?`, which `errors='replace'` brings back. |
@@ -1989,6 +1997,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L25 | A `TSVZed` rewrite writes its defaults line after the rows: a compacting rewrite after the file's lines and before the rows memory adds, only when the file does not already end with those defaults; a rewrite from memory after every row. 3.39 wrote it after the header. |
 | L26 | `TSVZed` no longer rewrites the file when it opens it: `rewrite_on_load` defaults to `False`; every rewrite is written whole. |
 | L27 | `move_to_end` appends a deletion line and the row; 3.39 reordered memory and rewrote the file. |
+| L28 | One rule names a key for every lookup, set and delete, by the classes, the `tsvz` command and a server (5.20): the live key a reader makes of it once it is written (`'a '` is `a`; `'a\n'` is the line `a<LF>`), else the key right-stripped. A `TSVZed` right-strips the keys it reads from these files, so `a<LF>` is `a` to it. |
 
 ### `.tsvz`, `.csvz`, `.nsvz`, `.psvz`: now tsvz-spec-v1
 
@@ -2008,7 +2017,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first. |
 | S13 | Compressed parts are written in members of at most 1 MiB of records (`#_member_size_#`), Zstandard frames with a checksum; an append never reads or repairs the part. |
 | S14 | A zero byte in a value is written `<NUL>`, and a raw zero byte in a record is read as zero-fill damage (spec §4.9): under the default `recover` only the bytes after it are read. **A value that 4.2 or 4.3 wrote with a raw zero byte therefore reads differently in 4.4.** Such values are rare; before upgrading, `grep -c -P '\x00' store.tsvz` (any `.tsvz`, `.csvz` or `.psvz` part) finds them. Stop 4.2 and 4.3 handlers before upgrading: they read `<NUL>` as text, as they read `<CR>`. |
-| S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key still right-strips it. |
+| S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key right-strips it, unless the live key it names is one no reader strips (`a<LF>`, 5.20). |
 
 ### The `tsvz` command
 

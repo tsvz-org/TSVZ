@@ -192,41 +192,13 @@ line below is that entry's history.
   which go with the 5.19 Ctrl-C group; the operator sees the exit a second or two after the Ctrl-C.
 - Noted: 2026-11-10, found by the 5.15 plan's measurement; a deferral, not asked.
 
-### A Ctrl-C caught inside a set, delete, pop or move can leave that one key apart
-- Kind: deferred
-- What the operator sees: a program that catches a Ctrl-C and goes on. When the Ctrl-C lands inside a set, delete,
-  pop, popitem or `move_to_end`, between its change of memory and its queueing of the line, memory has the change and
-  the file never gets it: the interrupted operation, half made. A loose store's next rewrite writes memory's side, so
-  the file follows; a `.tsvz` store keeps them apart until a reload. Counted by the suite's step sweep (`allow:opkey`),
-  5.15 on Python 3.14: `.tsv` set 20 of 325 steps, delete 78 of 263, pop and popitem 84 of about 250; `.tsvz` set 10
-  of 399, delete 184 of 365, pop and popitem 198 of about 360 (5.12 to 5.14 the same).
-  - `move_to_end(key, last=False)` moves every other key to the end, so a Ctrl-C between its change of memory and its
-    queueing of the lines (one step, from the 5.15 final review's fixes) leaves several keys' order apart (memory has
-    the whole move, the file none of it), not one key; the rows themselves agree (by reading: the Ctrl-C sweep compares
-    rows, not their order).
-  - Two signals: a signal handler's `reload()` landing inside a set or delete (it undoes the change in memory), then a
-    caught Ctrl-C between the section's end and its redo (`_again`, which 5.15 added for the handler alone), leaves the
-    key apart the same way: memory without the row and the file with it (a delete, by reading: the row back in memory).
-    A loose store's next rewrite then drops the row from the file, the loss the redo prevents for the handler alone.
-    Checked on Python 3.14 for a set, both kinds (the 5.15 review's probe, with the handler alone as the control).
-- Why: a fix finishes the operation in the section's `except BaseException` clause, which changes what a cut set
-  means (it completes) and needs its own sweep; 5.15's work on these sections was the signal handler's case.
-- Plan (5.20): the clause the sections already have calls the section's redo (`_setAgain`, `_delAgain` and the others
-  5.15 added for signal handlers) with its own arguments, under the lock, when the section had begun changing memory
-  or found its hold let go of (the two-signal case): a set cut by a Ctrl-C completes, and the KeyboardInterrupt still
-  goes up. With its own sweep.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: it changes what a cut set means in every section's clause and needs its own sweep; it
-  goes with the sections' redo group, whose code 5.15's two fix rounds changed.
-- Noted: 2026-11-10, found by the 5.15 plan; a deferral, not asked. The two-signal case and the move to the
-  beginning's several keys were added 2026-11-11, from the 5.15 review.
-
 ### A Ctrl-C at a loop's back jump inside a try or with block can skip its clean-up on Python 3.12 to 3.14, in loops 5.15 did not move
 - Kind: deferred
 - What the operator sees: Python 3.12 to 3.14 leave a loop's back jump (and the test before it) inside a `try` or `with`
   body out of the exception table, so a KeyboardInterrupt raised there skips the block's exit and every `except` clause
   around it. A real signal lands at a back jump. 5.15 moved the two loops that held a lock or a take-back there
-  (`move_to_end`'s, and `_call`'s wait for the writer thread) into methods of their own, whose calls the table covers.
+  (`move_to_end`'s, gone in 5.20, and `_call`'s wait for the writer thread) into methods of their own, whose calls the
+  table covers.
   A static scan of TSVZ.py (the 5.15 review's, an exception-table check: each back jump, call and resume inside a
   `try` or `with` body of a function that the table does not cover) lists 32 more such back jumps on Python 3.12.15 and
   36 on 3.14.8 (and 6 `JUMP_BACKWARD_NO_INTERRUPT` in a `with` statement's own exit on 3.14, where no signal is taken).
@@ -247,29 +219,6 @@ line below is that entry's history.
 - Moved to 5.19 on 2026-11-13: a release's work by its own Why (the static check first, then each loop with its own
   test); with the 5.19 Ctrl-C group; none is worse than 5.14.
 - Noted: 2026-11-11, found by the 5.15 review; a deferral, not asked.
-
-### A signal handler's change of the store inside popitem or move_to_end can make it raise the wrong exception
-- Kind: deferred
-- What the operator sees: a program whose signal handler changes a store while its main thread calls `popitem()` or
-  `move_to_end()` on it. When the signal lands inside the call, the store changes under it, and the call raises an
-  exception that says nothing of what happened, memory and the file agreeing. With the handler run at each step
-  (5.15, Python 3.14): `popitem` raises `StopIteration` at 11 of about 245 steps when the handler clears the store, and
-  `RuntimeError` ("OrderedDict mutated during iteration") at 1 when it clears, sets, deletes or syncs; `move_to_end`
-  raises `TypeError` at 14 of 524 when it clears, and `move_to_end(key, last=False)` raises that `RuntimeError` at 26
-  of 824 when the handler changes the keys while the move lists them (a set of a new key, a delete, a move, a clear or
-  a sync; 3 of 120 line steps on 3.6; counted at the 5.15 final review's fixes, as in the build before them). (A
-  delete, pop or move whose key a handler's `clear()` took raises `KeyError`, as for a missing key: that is right.)
-  Two handler calls, the second inside the redo the first one caused, are the known limitation after this entry.
-- Why: found by the 5.15 plan's sweep (the move to the beginning's, by the fix round's); the change is small but in two
-  hot methods, and wants its own tests.
-- Plan (5.20): `popitem` looks for its key again when the store changed between its look and its take, and raises
-  `KeyError('dictionary is empty')` when the store went empty; `move_to_end` raises `KeyError(key)` when its key went
-  inside it, and a move to the beginning lists the other keys again when the store changed while it listed them.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: two hot methods and handler-only; with the sections' redo group and the handler sweeps
-  that count it.
-- Noted: 2026-11-10, found by the 5.15 plan; a deferral, not asked. The two-handler cases, added 2026-11-11 from the
-  5.15 re-review, became the known limitation after this entry the same day.
 
 ### Two signal handler calls, the second inside the first one's redo, can make a set, delete, pop or move raise, or leave a key apart
 - Kind: known limitation
@@ -304,75 +253,6 @@ line below is that entry's history.
   running a change again when it raised while its lock was let go of, `_moveAgain` counting the keys a pass queued
   lines for as captured by the next pass, and a two-handler sweep in the suite). The user did not ask for it
   explicitly: the 5.15 re-review found the cases, and the 5.15 design check proposed the known limitation.
-
-### A set of a new key can leave its place in memory apart from the file's
-- Kind: deferred
-- What the operator sees: a program's signal handler sets another new key, moves a key, or follows another process's
-  line, while its main thread sets a new key (`t['x'] = ...`). When the handler lands between the set's change of
-  memory and its queued line, memory holds x before the handler's change and the file after it: the rows agree, and
-  the order differs until a reload (a loose store's next rewrite writes memory's order). The set's redo sets the row
-  again and leaves it where it was. Counted by the suite's handler sweep (`allow:new-key-order`) at the 5.15 final
-  review's fixes: 20 of 325 landings on Python 3.14 for each such handler, with or without a header (4 of 59 line
-  steps on 3.6), and a `.tsvz` store's 10 of 399 for a set of another key (2 of 72); 5.14 the same 20.
-- Why: found by the 5.15 final review's wider sweep; not worse than 5.14, and the fix is in the redo of every set.
-- Plan (5.20): `_setAgain` and `_specAgain` move a key that was new to the end when its line is still the last one
-  queued; the sweep's allowance goes.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: the fix is in the redo of every set (`_setAgain`, `_specAgain`); with the sections' redo
-  group.
-- Noted: 2026-11-11, found by the 5.15 final review; a deferral, not asked.
-
-### A signal handler's clear() in a store with no header can leave a deleted key as a row of the key alone
-- Kind: deferred
-- What the operator sees: a store whose file has no header line, and a signal handler that calls `clear()` while the
-  main thread deletes, pops or moves a row. After the clear the store has no column count, so the deletion line
-  written after it (the delete's own, or a move's redo's) is the lone key, which the emptied file reads as a row:
-  the key is in the file, as a row of the key alone, and not in memory. Counted by the suite's handler sweep
-  (`allow:lone-key`) at the 5.15 final review's fixes, Python 3.14: a delete 63 of 263 landings, `pop` 69 of 249,
-  `popitem` 69 of 245, `move_to_end` 91 of 524 and to the beginning 91 of 824 (3.6: 9 of 49, 10 of 46, 10 of 44, 17
-  of 81, 17 of 120). 5.14: 63, 67 and 67 for the first three, and for a move the whole row back at 182 of 532. With a
-  header every reader takes the line as a deletion (none in the sweeps with one).
-- Why: found by the 5.15 final review's wider sweep; 5.14 the same or worse.
-- Plan (5.20): the branch of `__appendEmptyLine` for a store with no column count writes what reads as a deletion
-  there (a drop item, as a one-column store's); the sweep's allowance goes.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: with the sections' redo group, whose sweeps carry its allowance.
-- Noted: 2026-11-11, found by the 5.15 final review; a deferral, not asked.
-
-### A '#' key can leave memory when the store follows another process's change while rows are queued
-- Kind: deferred
-- What the operator sees: a loose store that holds a `#` key (memory only: it is never written). When it follows
-  another process's change while it has rows queued, it reads the file whole and replays the queue, and the `#` key,
-  which the file does not hold, is gone from memory; with nothing queued it reads only what was appended, and the key
-  stays. So whether a `#` key outlives another process's append depends on the timing: 8 of 10 runs lost it on Python
-  3.14 (a move queued, another process's line, then the follow; 5.14: 6 of 10). `reload()` drops it always.
-- Why: found by the 5.15 final review fixes' sweep of a store with a `#` key; 5.14 the same. Whether a whole read
-  keeps `#` keys is a choice of what `reload()` means, as `_readWidened` keeps them and `reload()` does not.
-- Plan (5.20): decide whether a whole read keeps the `#` keys memory holds (in their place, as `_readWidened` does), and
-  make the follow and `reload()` agree; the sweep's check of a `#` key's place then covers memory without it too.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: its plan begins with a decision of what a whole read keeps (undecided: a question for the
-  user, to be asked with 5.19); with the sections' group.
-- Noted: 2026-11-11, found by the 5.15 final review's fixes; a deferral, not asked.
-
-### Test gaps the 5.15 final review's fixes leave
-- Kind: deferred
-- What the operator sees: nothing directly; the suite does not yet look at these, which the 5.15 final review's own
-  wider sweep (and the fixes' run of it) did, and where it found nothing beyond the deferrals above:
-  - the handler sweep runs no one-column store, and not the handlers `rewrite()`, a pop of another key, `popitem()`, a
-    delete of the operation's own key and a move of the operation's own key;
-  - the Ctrl-C sweep compares rows, not their order.
-
-  (A fork inside a `clear()`'s write, the tick's interval rewrite and a one-column delete's commit, not only inside an
-  explicit `rewrite()`, is tested from 5.17.)
-- Why: each handler and store adds sweeps to CI's serial run (each under 3.5 s on 3.14; the whole serial 3.14 run took
-  13 min 7 s here with the 160 sweeps the fixes added, of the job's 40 minutes); the fixes added the ones that guard
-  what they changed.
-- Plan (5.20): add them to the suite, measured against CI's time.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: the sweeps' allowances are the sections' group's deferrals; added with those fixes, each
-  allowance going as its fix lands.
-- Noted: 2026-11-11, from the 5.15 final review's test gaps; a deferral, not asked. The fork bullet was done in 5.17.
 
 ### A row set after close() is not written by a later close() or the exit
 - Kind: deferred (5.20)
