@@ -2985,8 +2985,8 @@ def test_tsvzed_spec_keeps_queue_when_writes_fail(tmp_path, capsys):
 	t = TSVZ.TSVZed(p, append_check_delay=0.01)
 	t._appendPart = lambda: str(d / 'missing-dir' / 'f.tsvz')  # every write now fails
 	t['a'] = ['a', '1']
-	time.sleep(0.1)
-	assert _wait_for(lambda: len(t.appendQueue) == 1)
+	assert _wait_for(lambda: t._writeFailing, 30)  # (a write has failed)
+	assert len(t.appendQueue) == 1
 	assert open(p, 'rb').read() == b''
 	del t._appendPart
 	assert _wait_for(lambda: not t.appendQueue)
@@ -16272,6 +16272,7 @@ def test_a_strict_store_on_a_widened_file_takes_a_narrower_row_appended_by_anoth
 	p = str(tmp_path / ('s' + ext))
 	_write_store(p, b'id\tv\tw\na\t1\n')
 	t = TSVZ.TSVZed(p, header='id\tv', strict=True, verbose=False, append_check_delay=60)
+	_the_writer_thread_waits(t)  # (its first tick is over: z is taken in by what is called here)
 	TSVZ.appendTabularFile(p, ['z', '9'], header='id\tv\tw', strict=False, verbose=False)
 	if how == 'check':
 		t.checkExternalChanges()
@@ -17084,7 +17085,6 @@ KIND, _, STORE = KIND.partition('+')
 START, STOP = int(sys.argv[6]), int(sys.argv[7])
 sys.path.insert(0, HERE)
 import TSVZ as T
-T._IDLE_WAIT = 0  # (no writer thread waits with nothing to do, or a set would take more steps on some runs: 'idle-set' says when)
 
 # The steps: each step of TSVZ's code in the main thread, the same on every run. 3.12+: every instruction
 # (sys.monitoring; settrace's opcode events start late there). 3.7 to 3.11: settrace's opcode events, and only those (on
@@ -17261,6 +17261,7 @@ def storeCase(d, n):
 	if OP == 'exit':
 		T._exitArmed = T._daemonsOut = False  # (as at the program's one exit)
 	if OP == 'idle-set':
+		idle(t)  # (asleep: the set lets go of its lock, one more step a Ctrl-C can land at)
 		t._idle = True  # (as the writer thread leaves it while it waits with nothing to do)
 	reached, error = stepped(n, interrupt, lambda: (theExit if OP == 'exit' else STORE_OPS[OP])(t))
 	if not reached:
@@ -22259,6 +22260,7 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_path, monkeypatch, ext):
 	# Until 5.20 the writer thread of a store nobody used ran a whole tick every 10 ms (append_check_delay): 3 to 4 ms of CPU
 	# a second per store, most of it the thread's wake. (Ticks are counted, not CPU time: a busy host makes fewer, never more.)
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 0.1)
 	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where ten minutes are in use)
 	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False)
 	try:
@@ -22270,7 +22272,7 @@ def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_p
 		before, start = len(ticks), time.monotonic()
 		time.sleep(2)
 		made, took = len(ticks) - before, time.monotonic() - start
-		assert made <= took / 0.1 + 2, (made, took)
+		assert 2 <= made <= took / 0.1 + 2, (made, took)  # (2 of about 20: a busy host makes fewer)
 	finally:
 		t.close()
 
@@ -22297,11 +22299,12 @@ class _ScriptedWake(object):
 		return self.on
 
 
-def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=(), queue=None):
+def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=(), queue=None, longest=0.1):
 	"""The waits a store makes between two ticks, its ticks having found nothing for ``quiet`` s; ``during(store, n)`` runs
-	in the n-th. ``queue(store)``: its queue, in place of a list of ``queued``."""
+	in the n-th. ``queue(store)``: its queue, in place of a list of ``queued``. ``longest``: _IDLE_WAIT."""
 	clock = [1000.0]
 	monkeypatch.setattr(TSVZ, '_specClock', lambda: clock[0])
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', longest)
 	t = types.SimpleNamespace(append_check_delay=delay, appendQueue=list(queued), _requests=[], shutdownEvent=TSVZ._Flag(), _idle=False)
 	if queue is not None:
 		t.appendQueue = queue(t)
@@ -22314,17 +22317,19 @@ def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=(), queue=
 def test_a_stores_wait_between_two_ticks_grows_with_the_time_it_has_had_nothing_to_do(monkeypatch):
 	# One part in 6,000 of that time, never less than append_check_delay, so a store used in the last minute looks every
 	# 10 ms as 5.19 did, and never more than ten of them or 0.1 s, which ten minutes reach.
+	assert 0 <= TSVZ._IDLE_WAIT <= 0.1  # (0: no store slows down)
 	waits = [_rested(monkeypatch, quiet) for quiet in (0, 10, 60, 120, 300, 600, 36000)]
 	assert waits == [[0.01], [0.01], [0.01], [0.02], [0.05], [0.1], [0.1]]
 	assert _rested(monkeypatch, 3, delay=0.001) == [0.001]
 	assert _rested(monkeypatch, 3600, delay=0.001) == [0.01]  # (ten delays: a short delay is a program that wants changes soon)
+	assert _rested(monkeypatch, 3600, delay=0.05) == [0.1]  # (not ten of them: 0.1 s)
 	assert _rested(monkeypatch, 3600, delay=5) == [5]  # (a delay past 0.1 s is the wait it asks for)
 	assert _rested(monkeypatch, 3600, delay=0) == [0]
 
 
 def test_a_store_with_no_idle_wait_looks_every_append_check_delay_however_long_it_is_idle(monkeypatch):
-	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 0)  # (the way back to 5.19's looks)
-	assert _rested(monkeypatch, 3600, during=lambda t, n: t._idle and pytest.fail('it says it is idle')) == [0.01]
+	# (_IDLE_WAIT = 0: the way back to 5.19's looks)
+	assert _rested(monkeypatch, 3600, during=lambda t, n: t._idle and pytest.fail('it says it is idle'), longest=0) == [0.01]
 
 
 def test_a_line_queued_between_the_two_steps_into_an_idle_wait_is_seen_or_wakes_the_thread(monkeypatch):
@@ -22492,6 +22497,7 @@ def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_ag
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, monkeypatch, ext):
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 0.1)
 	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where ten minutes are in use)
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
@@ -22600,6 +22606,7 @@ def test_the_exit_leaves_a_reload_another_thread_waits_for_running(tmp_path, ext
 	other.start()
 	assert inside.wait(30)
 	t._atExit()
+	assert t._letGo  # (it did not wait for the read)
 	go.set()
 	other.join(30)
 	assert got == ['loaded'] and t['other'] == ['other', '1'] and t._workerDone.wait(30)
@@ -22657,8 +22664,8 @@ def test_the_exit_makes_every_rewrite_a_store_owes(tmp_path, state):
 
 @pytest.mark.parametrize('reading', [False, True], ids=['no-tick', 'during-the-ticks-read'])
 def test_a_row_queued_at_exit_after_damage_another_writer_appended_to_a_compressed_file_is_read(tmp_path, reading):
-	# Appended after damage, no read would reach the row: the commit looks at what another process appended, under the file
-	# lock, and makes the file again from memory.
+	# Appended after damage, no read would reach the row: the tick that follows the change meets the damage, and the commit then
+	# makes the file again from memory.
 	p = str(tmp_path / 's.tsv.gz')
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 	t['a'] = ['a', '1']
@@ -22684,7 +22691,7 @@ def test_a_row_queued_at_exit_after_damage_another_writer_appended_to_a_compress
 
 @pytest.mark.parametrize('reading', [False, True], ids=['no-tick', 'during-the-ticks-read'])
 def test_a_one_column_delete_queued_at_exit_is_made_and_keeps_another_processs_key(tmp_path, reading):
-	# (one column: the delete is a rewrite, which takes in the other process's key first)
+	# (one column: the delete is a rewrite; the other process's key, which the tick takes in first, stays)
 	p = str(tmp_path / 's.tsv')
 	t = TSVZ.TSVZed(p, header='id', verbose=False, append_check_delay=60)
 	for key in 'abc':
@@ -22839,10 +22846,11 @@ class _Stepped(object):
 @pytest.mark.parametrize('kind, part', [(kind, part) for kind in ('tsv', 'tsvz', 'one') for part in range(4)])  # (every line, in four parts)
 def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part):
 	# The exit begins at each line of a tick that follows another process's change and then writes a queued row (one: a
-	# one-column store's queued delete, whose commit is a rewrite).
+	# one-column store's queued delete, whose commit is a rewrite). The interpreter may end as soon as _atExit() returns: where it
+	# let go of the store, the file is then as it stays.
 	monkeypatch.setattr(os, 'fsync', lambda fd: None)  # (a busy disk made the sweep take 12 times as long)
 	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
-	stepped, n, reading, inReads = _Stepped(), part + 1, [], []
+	stepped, n, reading, inReads, inWrites = _Stepped(), part + 1, [], [], []
 	raised, hook = [], getattr(threading, 'excepthook', None)
 	if hook is not None:
 		threading.excepthook = raised.append
@@ -22867,7 +22875,7 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 			else:
 				with open(p, 'ab') as f:  # (with a row queued, the file is read whole)
 					f.write('\t'.join(['other'] + value).encode() + b'\n')
-			decided, exits = _the_exit_decided(t), []
+			decided, exits, atLetGo = _the_exit_decided(t), [], []
 			read = t._specReload if kind == 'tsvz' else t._syncFile
 
 			def noted():
@@ -22881,12 +22889,17 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 			def leave():  # (the writer thread, at the n-th line: the exit begins, and has decided unless it waits for a lock held here)
 				if reading:
 					inReads.append(n)
+				if t._writing:
+					inWrites.append(n)
 				gone = threading.Thread(target=t._atExit, daemon=True)
 				gone.start()
 				exits.append(gone)
 				deadline = time.monotonic() + 30
 				while not decided() and not t._memLock._is_owned() and time.monotonic() < deadline:
 					time.sleep(0.0002)
+				if t._letGo:
+					gone.join(30)
+					atLetGo.append(_bytes(p))
 			stepped.arm(n, leave)
 			t._wake.set()
 			deadline = time.monotonic() + 30
@@ -22898,6 +22911,7 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 				break
 			exits[0].join(30)
 			assert not exits[0].is_alive() and t._workerDone.wait(30), n
+			assert atLetGo in ([], [_bytes(p)]), (n, atLetGo)
 			rows = TSVZ.readTabularFile(p, header=header, verbose=False)
 			assert sorted(rows) == (['a', 'c', 'other'] if kind == 'one' else ['a', 'b', 'c', 'other', 'q']), (n, _bytes(p))
 			lines = _bytes(p).split(b'\n')
@@ -22908,7 +22922,7 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 	finally:
 		if hook is not None:
 			threading.excepthook = hook
-	assert n > 40 and len(inReads) > 5, (n, inReads)  # (it went through the tick, its read too)
+	assert n > 40 and len(inReads) > 5 and len(inWrites) > 5, (n, inReads, inWrites)  # (it went through the tick, its read and write too)
 
 
 # --------------------------------------------------------------------------
