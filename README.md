@@ -132,7 +132,8 @@ named like an operation then needs a path prefix (`./read`).
   store; in a `.tsv` file it deletes KEY, as in 3.39.
 - **Bulk input.** `set STORE -` and `delete STORE -` read records or keys from
   stdin and append them in one write. An unterminated last line is ignored,
-  with a warning.
+  with a warning. For a `.tsv`-family file the lines are read as the file's own
+  are: one that begins with `#` is a comment, unless it begins with `#_defaults_#`.
 - **TSVZ extensions:**
   - `--x-header H` and `--x-defaults KEY<d>D1<d>...` decode backslash escapes such as `\t`;
   - `--x-header H` makes line 1 of a `.tsv`-family file its header for every operation

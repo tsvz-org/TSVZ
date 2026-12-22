@@ -11758,11 +11758,13 @@ def _cliStdinLines(stdin, reporter):
 def _parseRecordLines(texts, delimiter, spec, keysOnly, reporter):
 	"""Parse record lines of a stream (spec §20.3) into ``[(cells, marker), ...]``.
 
-	A line whose first field matches the reserved pattern is a marker line
-	(``marker`` True, key kept as written). Other fields are decoded per §13
-	for a spec store, by 3.39's rules otherwise. Comment lines and empty lines
-	are skipped, and so is a line with an empty key (reported on
-	``reporter``). ``keysOnly`` keeps the first field only.
+	A spec store's line whose first field matches the reserved pattern is a
+	marker line (``marker`` True, key kept as written), and its other fields are
+	decoded per §13. A legacy file's line is what its reader makes of it
+	(_processLine): a comment when it begins with '#', but for a #_defaults_#
+	line, and its cells decoded by 3.39's rules. Comment lines and empty lines are
+	skipped, and so is a line with an empty key (reported on ``reporter``).
+	``keysOnly`` keeps the first field only.
 	"""
 	rows = []
 	for lineNo, text in enumerate(texts, 1):
@@ -11770,8 +11772,9 @@ def _parseRecordLines(texts, delimiter, spec, keysOnly, reporter):
 		if keysOnly:
 			fields = fields[:1]
 		first = fields[0]
-		marker = bool(_MARKER_RE.match(first))
-		if not marker and (first.startswith('#') or not text):
+		marker = spec and bool(_MARKER_RE.match(first))
+		isRow = marker or not first.startswith('#') or (not spec and first.startswith(DEFAULTS_INDICATOR_KEY))
+		if not text or not isRow:
 			continue
 		if spec:
 			cells = [first] + [_specDecodeField(field, delimiter) for field in fields[1:]] if marker else \

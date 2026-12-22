@@ -665,3 +665,13 @@ entries go last, in the same commit as the change:
   is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
 - Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
   back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
+
+## 2026-12-21 TSVZ 5.20: bulk input is read by the rule of the file it goes into
+- Changed: `tsvz set FILE -` and `delete FILE -` on a legacy file read their lines as its reader reads the file's own: a
+  line that begins with `#` is a comment, unless it begins with `#_defaults_#`. Before, any line whose first field was
+  shaped like a marker (`#_checksum_sha256_#`) was a record, and `#_defaults_#x`, a row to a reader, was skipped.
+- Why we had to change: the marker line went into the file as a comment, and every row of the batch was padded to its cell
+  count, so a file read back wider than it was given.
+- Original design was wrong because: the bulk parser was written for `.tsvz`, where markers exist, and the legacy branch
+  shared its first test.
+- Lesson: judge a line by the rule of the format it goes into, never by a sibling format's that shares the code.

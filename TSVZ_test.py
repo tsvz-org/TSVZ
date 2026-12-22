@@ -2292,6 +2292,21 @@ def test_a_reserved_token_names_the_key_a_reader_makes_of_it(tmp_path, capsys):
 		assert 'is a reserved token' not in capsys.readouterr().err, way
 
 
+def test_bulk_input_of_a_legacy_file_is_read_as_its_reader_reads_it(tmp_path):
+	# 5.19 took any line whose first field was shaped like a marker for a record of the file: a comment line went in, and
+	# every row of the batch was padded to that line's cells. It skipped `#_defaults_# ` and `#_defaults_#x`, which a reader
+	# takes for a defaults line and a row.
+	lines = '#id\n#_checksum_sha256_#\t1\t2\t3\t4\n#_rotate_#\tdelete\nk\tv\t\n#_defaults_# \t\tD\nj\tw\t\n#_defaults_#x\t1\t2\n#_DEFAULTS_#\t\tE\n'
+	source, copy = str(tmp_path / 'a.tsv'), str(tmp_path / 'b.tsv')
+	_touch(source, lines.encode())
+	assert _run('set', copy, '-', stdin=lines)[0] == 0
+	assert _bytes(copy) == b'\nk\tv\t\n#_defaults_#\t\tD\nj\tw\t\n#_defaults_#x\t1\t2\n'
+	assert _run('read', copy) == _run('read', source)
+	assert _run('delete', copy, '-', stdin='#_rotate_#\n#x\n#_defaults_#x\nk\n')[0] == 0
+	assert _bytes(copy).split(b'\n')[5:] == [b'#_defaults_#x', b'k', b'']
+	assert list(TSVZ.readTabularFile(copy)) == ['j']
+
+
 @pytest.mark.parametrize('name', ['s.tsvz', 's.tsv'])
 @pytest.mark.parametrize('make', [lambda p: TSVZ.TSVZed(p, rewrite_on_load=False), TSVZ.TSVZedLite],
 						 ids=['TSVZed', 'TSVZedLite'])
