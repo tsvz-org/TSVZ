@@ -15758,6 +15758,31 @@ def test_a_hash_keys_row_gives_a_followed_file_no_column_count(tmp_path):
 	t.close()
 
 
+class _HashCounted(str):
+	"""A str that notes, in ``seen``, each hashing of it: an OrderedDict's iteration hashes every key it goes past."""
+	seen = []
+
+	def __hash__(self):
+		self.seen.append(1)
+		return str.__hash__(self)
+
+
+def test_a_one_column_store_that_follows_a_line_reads_no_key_past_the_first_that_is_a_rows(tmp_path):
+	# The follow asks whether memory holds a row at all (a '#' key is none of the file's). Every key was listed first, in one
+	# call that stops every thread: 100 ms a followed line at 500,000 rows.
+	p = str(tmp_path / 'one.tsv')
+	_touch(p, b'a\nb\n')
+	t = TSVZ.TSVZed(p, verbose=False, rewrite_on_load=False, append_check_delay=60)
+	assert t.correctColumnNum == 1
+	for i in range(1000):
+		OrderedDict.__setitem__(t, _HashCounted('k%d' % i), ['k%d' % i])
+	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's tick is over)
+	del _HashCounted.seen[:]
+	_followed(t, p, 'ab', b'c\n')
+	assert t['c'] == ['c'] and len(_HashCounted.seen) < 10, len(_HashCounted.seen)  # (listed, all 1000 of them)
+	t.close()
+
+
 def test_a_hash_key_stays_in_its_place_when_a_rewrite_widens_line_1(tmp_path):
 	p = str(tmp_path / 'n.tsv')
 	_touch(p, b'id\tv\na\t1\n')

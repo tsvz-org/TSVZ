@@ -7663,8 +7663,10 @@ memoryOnly:{self.memoryOnly}
 		if (found is not None and (found[2] or self._damaged or _isCompressedFile(self._fileName))
 				and (self._damaged or (not self.appendQueue and not self._readWhole
 									   and ((self.correctColumnNum != 1 and not self._widthOpen)
-											# (the keys are listed first: another thread may set one meanwhile)
-											or any(not str(key).startswith('#') for key in list(OrderedDict.keys(self))))))):
+											# (one C call, which makes the keys' iterator itself and stops at the first key that
+											# is not a '#' key: no thread's set comes into it, and no key past that one is read)
+											or not all(map(str.startswith, map(str, itertools.chain.from_iterable(
+												map(OrderedDict.keys, (self,)))), itertools.repeat('#'))))))):
 			rest, known, _ = found
 			header, torn = self._applyAppended(f, rest, self._known[1])
 			if header is None:
