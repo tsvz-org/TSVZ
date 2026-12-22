@@ -9106,7 +9106,7 @@ class TSVZedLite(MutableMapping):
 		reporter = _Reporter(self._activePath)
 		try:
 			if self.fileObj is None:
-				_specAppendPayload(self._activePath, data, reporter, memberSize=self._specState.memberSize)
+				_specAppendPayload(reporter.path, data, reporter, memberSize=self._specState.memberSize)
 				return None
 			size = self._specAppendOwn(data, reporter)
 		finally:
@@ -9123,17 +9123,18 @@ class TSVZedLite(MutableMapping):
 	def _specAppendOwn(self, data, reporter):
 		"""``_specAppendTo`` the kept part: through a descriptor of its own while the path names that file (opened without
 		creating), else through the kept ``fileObj``. A part that cannot be opened (made read-only, or gone) takes the
-		second way too."""
+		second way too. The part's path is the one ``reporter`` was made with: each look at _activePath is one at the
+		working directory, for a relative name."""
 		try:
-			own = open(self._activePath, 'r+b')
+			own = open(reporter.path, 'r+b')
 		except OSError:
 			own = None
 		if own is not None:
 			with own:  # (its close drops the lock whatever step a Ctrl-C cuts)
 				if os.path.sameopenfile(own.fileno(), self.fileObj.fileno()):  # (device and inode; raises for a closed Lite)
-					return _specAppendTo(own, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
+					return _specAppendTo(own, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
 		try:
-			return _specAppendTo(self.fileObj, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
+			return _specAppendTo(self.fileObj, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
 		except BaseException:  # (a Ctrl-C can cut the append's own unlock, and this file lives on: let go of its lock here)
 			_unlockFile(self.fileObj, _LOCK_KIND)
 			raise

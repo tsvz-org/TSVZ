@@ -22870,6 +22870,24 @@ def test_a_get_on_a_tsvzedlite_of_a_relative_path_looks_up_the_path_only_to_repo
 		assert 'TSVZ warning: ' + os.path.join(here, 'rel.tsvz') + ': invalid UTF-8' in capsys.readouterr().err
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('ext', ['tsvz', 'tsvz.gz'])
+def test_a_set_on_a_tsvzedlite_of_a_relative_path_looks_at_the_working_directory_once(home_and_away, monkeypatch, ext):
+	# (the append opens, locks and writes one path: each new look at _activePath is one at the working directory)
+	with contextlib.redirect_stdout(io.StringIO()):
+		with TSVZ.TSVZedLite('rel.' + ext, verbose=False) as t:
+			asked, real, me = [], os.stat, threading.get_ident()
+
+			def recorded(path, *args, **kwargs):
+				if path == os.curdir and threading.get_ident() == me:
+					asked.append(path)
+				return real(path, *args, **kwargs)
+			monkeypatch.setattr(os, 'stat', recorded)
+			t['a'] = ['a', 'A']
+			monkeypatch.setattr(os, 'stat', real)
+			assert asked == [os.curdir] and t['a'] == ['a', 'A']
+
+
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 @pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
 def test_a_store_of_an_absolute_path_asks_nothing_about_the_working_directory(tmp_path, monkeypatch, kind, ext):
