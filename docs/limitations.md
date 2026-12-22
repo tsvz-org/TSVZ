@@ -173,17 +173,19 @@ line below is that entry's history.
   `sys.exit()` inside the store's own commit (the file's lines `a b c c h`; the last copy wins and every read is right;
   5.16 waited for ever there); the user chose "Widen it (Recommended)".
 
-### A close() the program calls after a Ctrl-C waits for a read of another process's change
-- Kind: deferred
-- What the operator sees: a program that ends by `finally: t.close()` waits after its Ctrl-C until its store has read
-  another process's change (seconds for a store of a million rows); a second Ctrl-C ends the wait. The exit, and a
-  `with` block that a Ctrl-C or `sys.exit()` leaves, no longer wait for such a read (5.20), unless what they write reads
-  the file anyway (a rewrite they owe, a row for a compressed file, a one-column file's delete).
-- Why: `close()` takes in a change the writer thread has seen, and cannot tell that the program is ending.
-- Plan: decide whether `close()` needs that read at all. Without it, `close()`, the exit and the `with` block do the
-  same, and `__exit__`'s own case goes.
-- Revisit when: 5.21.
-- Noted: 2026-12-21, when 5.20 stopped the exit's own wait for that read; a deferral, not asked.
+### A Ctrl-C while the writer thread reads another process's change waits for that read
+- Kind: known limitation
+- What the operator sees: when another process has just changed a big store's file, the `TSVZed` reads it again. A Ctrl-C
+  during that read ends the program only once it is done, if a row or a rewrite is still to be written, or the store is in
+  a `with` block or being closed (a `.tsvz` store may then read twice). 1.5M rows on a busy machine: 11 to 19 s; with
+  nothing to write, 1 to 1.5 s. No row is lost. At the exit, a further Ctrl-C says what is being finished, and one more
+  abandons it with the queued rows.
+- Why: a stopped read leaves memory without the other process's change, and whatever still uses the store then works on
+  it: a waiting call, an exit handler, code after the `with` block. Finishing the read loses nothing.
+- Revisit when: someone waits on it in real use. First route: stop it for `.tsvz` stores only, whose file is never written
+  from memory.
+- Approved: chief's decision, 2026-12-22 (C1026), not the user's words: a known limitation, the exit as in 5.19. To undo,
+  the user says: "a Ctrl-C must end a big TSVZ read at once".
 
 ### A Ctrl-C caught inside a set, delete, pop or move can leave that one key apart
 - Kind: deferred

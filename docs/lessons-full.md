@@ -662,33 +662,12 @@ entries go last, in the same commit as the change:
   that is longer). Measure the empty wake before making the work in it cheaper. A waker tests one plain attribute, and the
   waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
 
-## 2026-12-21 TSVZ 5.20: at exit a store reads another process's change only where its last write needs it
-- Changed: when a program ends (its exit, or a `with` block that a Ctrl-C or `sys.exit()` leaves), a read of another
-  process's change that a `TSVZed`'s writer thread has under way stops, and the exit makes none of its own, unless it
-  still owes the file a rewrite from memory (`rewrite_on_exit`, or one that is due), which reads first. What is queued is
-  written as before; a read under way is finished where the commit would make it again (a row for a compressed file, a
-  one-column file's delete). A loose file that only holds superseded lines is let go of without waiting. Memory then lacks
-  the change, which only an exit handler that runs after TSVZ's, or a program that catches the exception outside the
-  block, could see. A `close()` the program calls itself still waits for a read under way; where it makes no rewrite, it
-  does not look for a change the writer thread has not yet seen.
-- Why we had to change: a Ctrl-C while the thread read a big store again waited for the whole read where the store had a
-  row queued, or was loose and held superseded lines, and in every `with` block; a `.tsvz` store then read the file a
-  second time itself. The limitations entry had measured only a store with nothing to write, whose exit waits for no
-  one: a second or two. The whole read is several times that.
-- Original design was wrong because: the exit ran `close()`'s steps, sync and then write, and the sync is for a memory
-  that goes on being used. At the exit nothing reads it any more.
-- Lesson: at the end of a program ask of each step whom it still serves: one that only refreshes state about to be thrown
-  away is stopped or left out, and only what the last writes need is waited for. A step the last write would make again is
-  finished, not stopped and made twice. And measure a wait in the states where something waits (a row queued, a dirty
-  store), not only in the one that lets go.
-
 ## 2026-12-21 TSVZ 5.20: a .tsvz commit appends to the highest part there is when it writes
 - Changed: a `TSVZed`'s commit appends to the highest-numbered part its `.tsvz` store has at that moment (spec §17.7),
   listing the directory each time, where it appended to the part the store had last read.
 - Why we had to change: another process can begin a higher part between two reads. A row appended below it loses to that
   part's row for the key, so a set or a delete was lost without a word: before 5.20 one made before the writer thread's
-  next look, 10 ms; with 5.20's longer idle waits up to 0.1 s; and at exit, where the read of the new part now stops, for
-  good.
+  next look, 10 ms, and with 5.20's longer idle waits up to 0.1 s.
 - Original design was wrong because: the part to write was kept from the last read, and only a later read corrected it;
   the write itself asked nothing.
 - Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
