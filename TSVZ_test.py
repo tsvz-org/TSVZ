@@ -267,9 +267,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.19)
-	assert TSVZ.version == '5.19'
-	assert TSVZ.__version__ == '5.19'
+	# (the scripts report the full form; pip and PyPI show it as 5.20)
+	assert TSVZ.version == '5.20'
+	assert TSVZ.__version__ == '5.20'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
