@@ -675,3 +675,16 @@ entries go last, in the same commit as the change:
 - Lesson: at the end of a program ask of each step whom it still serves: one that only refreshes state about to be thrown
   away is stopped or left out, and only what the last writes need is waited for. And measure a wait in the states where
   something waits (a row queued, a dirty store), not only in the one that lets go.
+
+## 2026-12-21 TSVZ 5.20: a .tsvz commit appends to the highest part there is when it writes
+- Changed: a `TSVZed`'s commit appends to the highest-numbered part its `.tsvz` store has at that moment (spec §17.7),
+  listing the directory again when the directory's time has moved, where it appended to the part the store had last read.
+- Why we had to change: another process can begin a higher part between two reads. A row appended below it loses to that
+  part's row for the key, so a set or a delete was lost without a word: before 5.20 one made before the writer thread's
+  next look, 10 ms; with 5.20's longer idle waits up to 0.1 s; and at exit, where the read of the new part now stops, for
+  good.
+- Original design was wrong because: the part to write was kept from the last read, and only a later read corrected it;
+  the write itself asked nothing.
+- Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
+  memory. A cache of it is checked against something a change moves (the directory's time), and is not trusted while that
+  time is too new to tell two changes apart.

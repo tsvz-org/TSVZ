@@ -2983,12 +2983,12 @@ def test_tsvzed_spec_keeps_queue_when_writes_fail(tmp_path, capsys):
 	d.mkdir()
 	p = str(d / 'f.tsvz')
 	t = TSVZ.TSVZed(p, append_check_delay=0.01)
-	t._activePath = str(d / 'missing-dir' / 'f.tsvz')  # every write now fails
+	t._appendPart = lambda: str(d / 'missing-dir' / 'f.tsvz')  # every write now fails
 	t['a'] = ['a', '1']
 	time.sleep(0.1)
 	assert _wait_for(lambda: len(t.appendQueue) == 1)
 	assert open(p, 'rb').read() == b''
-	t._activePath = p
+	del t._appendPart
 	assert _wait_for(lambda: not t.appendQueue)
 	t.close()
 	assert open(p, 'rb').read() == b'a\t1\n'
@@ -3083,12 +3083,12 @@ def test_tsvzed_spec_sync_keeps_memory_while_writes_fail(tmp_path):
 	t._wake.set()
 	t.appendThread.join(10)
 	assert not t.appendThread.is_alive()
-	t._activePath = str(d / 'nodir' / 'f.tsvz')
+	t._appendPart = lambda: str(d / 'nodir' / 'f.tsvz')
 	t['a'] = ['a', '1']
 	t.deSynced = True
 	assert t._specSync(True) is False
 	assert t['a'] == ['a', '1'] and t.deSynced
-	t._activePath = p
+	del t._appendPart
 	t.close()
 
 
@@ -22605,3 +22605,133 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 		if hook is not None:
 			threading.excepthook = hook
 	assert n > 40 and (stopped > 5) == (kind != 'one'), (n, stopped)  # (it went through the tick, and stopped reads)
+
+
+def _hold_the_writer_thread_in(t, name):
+	"""Makes ``t``'s writer thread wait as it comes to the method ``name``: returns an event set once it is there, and one
+	that lets it go on."""
+	inside, go, real = threading.Event(), threading.Event(), getattr(t, name)
+
+	def held(*args, **kwargs):
+		if threading.current_thread() is t.appendThread and not inside.is_set():
+			inside.set()
+			go.wait(30)
+		return real(*args, **kwargs)
+	setattr(t, name, held)
+	return inside, go
+
+
+def _leaving(t):
+	"""Begins ``t``'s exit on another thread and returns it once _atExit() has decided what it does with the store."""
+	decided = _the_exit_decided(t)
+	exit = threading.Thread(target=t._atExit, daemon=True)
+	exit.start()
+	deadline = time.monotonic() + 30
+	while not decided() and time.monotonic() < deadline:
+		time.sleep(0.0005)
+	assert decided()
+	return exit
+
+
+def _the_writer_thread_waits(t):
+	"""Once ``t``'s writer thread, which nothing wakes, is in its wait."""
+	deadline = time.monotonic() + 30
+	while not t._wake._waiters and time.monotonic() < deadline:
+		time.sleep(0.0005)
+	assert t._wake._waiters
+
+
+def _another_process_begins_a_part(p, content, n=1):
+	"""A writer that starts a part of its own (spec §17.7): ``p``.<n>, complete as it appears."""
+	with open(p + '-new', 'wb') as f:
+		f.write(content)
+	os.rename(p + '-new', '%s.%d' % (p, n))
+
+
+@pytest.mark.parametrize('when', ['running', 'exit'])
+@pytest.mark.parametrize('what', ['set', 'delete'])
+def test_a_commit_goes_to_a_part_another_process_has_begun(tmp_path, what, when):
+	# A commit appended to the part the store last read: a higher part's row for the key then won, and a set, or a delete,
+	# was lost. At exit, with the tick's read of the new part stopped, for good; in a running store, one made before the
+	# thread's next look.
+	p = str(tmp_path / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['k'] = ['k', '1']
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	_another_process_begins_a_part(p, b'k\tother\n')
+	if when == 'exit':
+		inside, go = _hold_the_writer_thread_in(t, '_specReload')
+		t._wake.set()
+		assert inside.wait(30)
+	if what == 'set':
+		t['k'] = ['k', 'mine']
+	else:
+		del t['k']
+	if when == 'exit':
+		exit = _leaving(t)
+		go.set()
+		exit.join(30)
+		assert not exit.is_alive() and t._workerDone.wait(30)
+	else:
+		t.commitAppendToFile()
+	try:
+		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False).get('k') == (['k', 'mine'] if what == 'set' else None)
+	finally:
+		t.close()
+
+
+def test_a_commit_keeps_to_the_part_last_read_when_the_directory_cannot_be_listed(tmp_path, monkeypatch):
+	# A listing that fails (no descriptor free) lists no numbered part, as a store of one file: the row goes where the
+	# last read says, not below the parts it holds.
+	p = str(tmp_path / 's.tsvz')
+	with open(p, 'wb') as f:
+		f.write(b'k\t0\n')
+	with open(p + '.1', 'wb') as f:
+		f.write(b'k\t1\n')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=False)
+
+	def listdir(path):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+	try:
+		assert t['k'] == ['k', '1']
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', listdir)
+			t['k'] = ['k', 'mine']
+			t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and _bytes(p) == b'k\t0\n'
+	finally:
+		t.close()
+
+
+def test_a_commit_lists_the_directory_only_when_its_time_has_moved_or_was_too_new_to_tell(tmp_path, monkeypatch):
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+	listed, real = [], TSVZ._storeParts
+
+	def storeParts(*args):
+		if sys._getframe(1).f_code.co_name == '_appendPart':
+			listed.append(1)
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_storeParts', storeParts)
+
+	def commit(n):
+		t['k%d' % n] = ['k%d' % n, '1']
+		t.commitAppendToFile()
+		return len(listed)
+	try:
+		old = time.time() - 100
+		os.utime(str(d), (old, old))
+		first = commit(0)
+		assert commit(1) == first == 1  # (the directory's time did not move)
+		_another_process_begins_a_part(p, b'x\t1\n')
+		assert commit(2) == 2 and b'k2\t1' in _bytes(p + '.1')
+		# That time is new: a part made now may leave it as it was (a coarse file system clock), and is still found.
+		moved = os.stat(str(d)).st_mtime_ns
+		_another_process_begins_a_part(p, b'y\t1\n', 2)
+		os.utime(str(d), ns=(moved, moved))
+		assert commit(3) == 3 and b'k3\t1' in _bytes(p + '.2')
+	finally:
+		t.close()

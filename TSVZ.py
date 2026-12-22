@@ -6901,6 +6901,21 @@ class TSVZed(OrderedDict):
 		finally:
 			self._endWrite()
 
+	def _appendPart(self):
+		"""(.tsvz) The part a commit appends to: the highest there is now (spec §17.7). Another process may have begun a
+		higher one since this store last read the directory, and a row appended below it loses to that part's. The directory
+		is listed again only when its time has moved, or was too new at the last listing to tell two changes apart
+		(_SERVE_RACY_SECONDS): a big directory takes longer to list than a commit takes. Where no numbered part is listed,
+		which a listing that failed says too, it is the part last read."""
+		dirMtime = _dirMtimeNs(self._fileName)  # (before the listing: a part made during it moves the time)
+		listed, part = self._listedPart
+		if listed != dirMtime:
+			part = _storeParts(self._fileName)[1]
+			if part == self._fileName:
+				part = self._activePath
+			self._listedPart = (None if time.time() - dirMtime / 1e9 < _SERVE_RACY_SECONDS else dirMtime, part)
+		return part
+
 	def _specCommitLocked(self, items=None):
 		"""Append ``items``, the queue's first len(items) records (None: the whole queue), to the active part; the caller
 		holds self.writeLock (a non-reentrant lock). True when they are on disk, or there were none.
@@ -6921,10 +6936,12 @@ class TSVZed(OrderedDict):
 		if not items:
 			return True
 		reporter = _Reporter(self._fileName, self.teeLogger)
+		part = self._activePath
 		try:
 			payload = _encodeText(''.join(item + '\n' for item in items), 'utf-8', self.errors)  # checked when set
+			part = self._appendPart()  # (not _activePath, which is the part this store last read)
 			# The exit abandoned the store while this waited for the lock: nothing is written (_unattended).
-			written = _specAppendPayload(self._activePath, payload, reporter, fsync=True,
+			written = _specAppendPayload(part, payload, reporter, fsync=True,
 										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended())
 			if written is None:
 				reporter.flush()
@@ -6941,7 +6958,7 @@ class TSVZed(OrderedDict):
 		except Exception as e:
 			if not self._writeFailing:
 				self._writeFailing = True
-				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {self._activePath}: {e}; will retry",'error')
+				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {part}: {e}; will retry",'error')
 				import traceback
 				self.__teePrintOrNot(traceback.format_exc(),'error')
 			reporter.flush()
@@ -7367,6 +7384,7 @@ memoryOnly:{self.memoryOnly}
 	_fileObjHeld = False  # get_file_obj() holds the file (writeLock and the file lock) until release_file_obj()
 	_parentHeldFile = False  # in a forked child: what the warning says when its parent or an ancestor held the file (get_file_obj) at a fork
 	_loadReader = None  # that load's reader of a loose file, whose file _stopLoad swaps for _STOPPED
+	_listedPart = (None, None)  # (.tsvz) the directory's time and the part a commit appends to, as _appendPart last listed it
 
 	def _refuse(self, where, error, explicit=False):
 		"""Remember that a rewrite was refused with ``error``; raise it for an ``explicit`` call, else report it once.
