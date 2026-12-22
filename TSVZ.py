@@ -3533,9 +3533,9 @@ def _legacyWidened(raw, header, encoding, delimiter, errors):
 	for line in raw[1:]:
 		kind, key, count, _ = _legacyLineKind(line.decode(enc, errors='replace'), len(header), False, delimiter)
 		if kind == 'delete':
-			valueless.add(key.rstrip())
+			valueless.add(key)
 		elif kind == 'row' and count <= len(header):
-			valueless.discard(key.rstrip())  # (a wider line clears nothing: 3.39's strict reader drops it at the header's count)
+			valueless.discard(key)  # (a wider line clears nothing: 3.39's strict reader drops it at the header's count)
 		out.append(line.rstrip(b'\r') + pad * (len(header) - count) if kind in ('row', 'defaults') and count < len(header) else line)
 	return False if valueless and _legacyFileWidth(raw, header, True, encoding, delimiter) == 1 else out
 

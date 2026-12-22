@@ -2307,6 +2307,19 @@ def test_bulk_input_of_a_legacy_file_is_read_as_its_reader_reads_it(tmp_path):
 	assert list(TSVZ.readTabularFile(copy)) == ['j']
 
 
+def test_a_file_is_not_widened_when_only_a_reader_that_right_strips_keys_would_keep_a_row(tmp_path, capsys):
+	# `a` has no value and a<LF> has one: at two columns `a` reads as a deletion, and 5.19 widened line 1, taking a<LF>'s
+	# value for a's (as a TSVZed reads the two).
+	p = str(tmp_path / 'n.tsv')
+	_touch(p, b'id\na\na<LF>\t1\n')
+	before = dict(TSVZ.readTabularFile(p, header='id', strict=False))
+	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, strict=False)
+	t.hardMapToFile()
+	t.close()
+	assert dict(TSVZ.readTabularFile(p, header='id', strict=False)) == before == {'a': ['a'], 'a\n': ['a\n', '1']}
+	assert 'line 1 is not widened' in capsys.readouterr().err
+
+
 @pytest.mark.parametrize('name', ['s.tsvz', 's.tsv'])
 @pytest.mark.parametrize('make', [lambda p: TSVZ.TSVZed(p, rewrite_on_load=False), TSVZ.TSVZedLite],
 						 ids=['TSVZed', 'TSVZedLite'])
