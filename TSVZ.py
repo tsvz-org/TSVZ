@@ -5445,8 +5445,12 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 	alone, so a multi-part store never gets tombstones for the keys of a torn
 	view. A path naming one part of a multi-part store is refused, and so is a
 	single file declaring a spec version newer than ``MAX_SPEC_VERSION``.
+	``fileName``: a name, or what a store keeps for its path (``_pathAtOpen``),
+	asked for at each attempt: a store whose directory was renamed meanwhile is
+	cleared where it is now, not another one given the old name.
 	"""
 	changing = 'clear skipped: the store kept changing while it was being cleared; nothing was written'
+	kept, fileName = fileName, _pathNow(fileName)
 	reporter = _Reporter(fileName, teeLogger)
 	attempt = None
 	cleared, seen = False, None
@@ -5461,9 +5465,10 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 			raise FileNotFoundError("Something catastrophic happened! File still not found after creation")
 		headerChecked = False
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
+			fileName = _pathNow(kept)
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
 			parts, stamp = _specSnapshot(fileName)
-			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False,
+			load = _specLoad(kept, delimiter, header=header, verifyHeader=False, strict=False,
 							 reporter=attempt, teeLogger=teeLogger, verbose=verbose)
 			if attempt.has('torn'):  # read again already: never clear the keys of a torn view
 				attempt.note('changing', None, changing)
@@ -7022,7 +7027,7 @@ class TSVZed(OrderedDict):
 					self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
 					self.deSynced = True
 					return self
-				cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
+				cleared, seen = _specClear(self._keptName, teeLogger=self.teeLogger, header=self.header,
 										   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
 				if seen is not None:
 					self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
@@ -9216,7 +9221,7 @@ class TSVZedLite(MutableMapping):
 		"""Clear the store. For .tsvz, raise OSError when the clear was refused (the reason is
 		reported as a warning); memory is reloaded from the store either way."""
 		if self._spec:
-			cleared = _specClearTabularFile(self._fileName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
+			cleared = _specClearTabularFile(self._keptName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
 											errors=self.errors)
 			if self.fileObj is not None:
 				self.fileObj.close()
@@ -10320,7 +10325,7 @@ class _ServeStore(object):
 			self.writer.barrier()
 			try:
 				if self.spec:
-					return _specClearTabularFile(self.path, teeLogger=log, header=self.header, verifyHeader=self.strict,
+					return _specClearTabularFile(self._keptPath, teeLogger=log, header=self.header, verifyHeader=self.strict,
 												 verbose=self.verbose, delimiter=self.delimiter) is not False
 				self._legacyHeaderNow(log)  # a strict mismatch is an error; else the file is left with the header given
 				return clearTabularFile(self.path, teeLogger=log, header=self.given, verifyHeader=False,

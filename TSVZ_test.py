@@ -22584,6 +22584,10 @@ def test_a_rename_of_the_directory_while_a_spec_store_is_read_loses_no_row(home_
 	def stored(path, rows):
 		_touch(path, gzip.compress(rows) if ext.endswith('gz') else rows)
 	stored(name, b'a\tA\nb\tB\n')
+	# (a directory in which nothing was made lately, as a job's own: a store looks for new parts only when it changes, so
+	# nothing reads an empty view again; and a TSVZed's writer, which would, is told not to)
+	os.utime(home, (time.time() - 3600,) * 2)
+	monitoring = {'monitor_external_changes': False} if kind == 'TSVZed' else {}
 	real = TSVZ._specLoadOnce
 
 	def read_then_rename(*args):
@@ -22597,9 +22601,9 @@ def test_a_rename_of_the_directory_while_a_spec_store_is_read_loses_no_row(home_
 	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
 		if when == 'open':
 			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_rename)
-			t = getattr(TSVZ, kind)(name)
+			t = getattr(TSVZ, kind)(name, **monitoring)
 		else:
-			t = getattr(TSVZ, kind)(name)
+			t = getattr(TSVZ, kind)(name, **monitoring)
 			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_rename)
 			t.reload()
 		assert os.path.isdir(moved)
@@ -22607,6 +22611,37 @@ def test_a_rename_of_the_directory_while_a_spec_store_is_read_loses_no_row(home_
 		t['c'] = ['c', 'C']
 		t.close()
 	assert sorted(TSVZ.readTabularFile(os.path.join(moved, name), verbose=False)) == ['a', 'b', 'c']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('after, taken', [('_specLoadOnce', False), ('_specLoadOnce', True), ('_specLoad', True)],
+						 ids=['while-read', 'while-read-name-taken', 'before-written-name-taken'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_clear_goes_with_a_renamed_directory_and_leaves_the_old_name_alone(home_and_away, monkeypatch, kind, after, taken):
+	# A .tsvz clear reads the store and then writes it, both by the path taken at its start: with the directory renamed
+	# meanwhile it was refused, and where another store had taken the old name, that one was emptied and the clear called
+	# done. 5.19 cleared the store itself.
+	home, away, go = home_and_away
+	name, moved, other = 'rel.tsvz', home + '.done', b'other\tO\n'
+	_touch(name, b'a\tA\nb\tB\n')
+	real = getattr(TSVZ, after)
+
+	def then_rename(*args, **kwargs):
+		result = real(*args, **kwargs)
+		if not os.path.exists(moved):
+			os.rename(home, moved)
+			if taken:
+				os.mkdir(home)
+				_touch(os.path.join(home, name), other)
+		return result
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		monkeypatch.setattr(TSVZ, after, then_rename)
+		(t.clear_file if kind == 'TSVZedLite' else t.clear)()
+		assert os.path.isdir(moved) and list(t.keys()) == []
+		t.close()
+	assert TSVZ.readTabularFile(os.path.join(moved, name), verbose=False) == {}
+	assert not taken or _bytes(os.path.join(home, name)) == other
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
@@ -22843,6 +22878,8 @@ def _back_jumps_out_of_the_table(source):
 		code = codes.pop()
 		codes.extend(const for const in code.co_consts if isinstance(const, type(code)))
 		functions.add(code.co_qualname)
+		if code.co_name == '<genexpr>':  # (a frame of its own: what is raised in it goes up through the call that drains it,
+			continue  # which the table covers, and it has no clean-up of its own to skip)
 		table = dis._parse_exception_table(code)
 		places, jumps, at = {}, [], None  # (an instruction with no place of its own is where the one before it is)
 		for instruction in dis.get_instructions(code):
