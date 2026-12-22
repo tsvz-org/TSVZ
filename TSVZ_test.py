@@ -4747,7 +4747,7 @@ def test_cli_prints_a_table_on_a_terminal(tmp_path):
 @pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')
 def test_get_terminal_size_reads_columns_from_stdin_when_stdout_is_piped():
 	"""`tsvz read --format table f | less` on a 200x40 terminal: os.get_terminal_size() fails on the
-	pipe, so the TIOCGWINSZ fallback reads stdin, whose winsize struct holds the rows before the columns."""
+	pipe, so stdin's terminal gives the size."""
 	import fcntl
 	import pty
 	import struct
@@ -4761,6 +4761,54 @@ def test_get_terminal_size_reads_columns_from_stdin_when_stdout_is_piped():
 		os.close(slave)
 		os.close(master)
 	assert out.split() == ['200', '40']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')
+def test_get_terminal_size_takes_what_stdouts_terminal_does_not_know_from_stdins():
+	# stdout a pty of 200 columns and no rows, stdin one of 100x40: the columns are stdout's, the rows stdin's.
+	import fcntl
+	import pty
+	import struct
+	import termios
+	environ = {name: value for name, value in os.environ.items() if name not in ('COLUMNS', 'LINES')}
+	outer, outslave = pty.openpty()
+	inner, inslave = pty.openpty()
+	try:
+		fcntl.ioctl(outslave, termios.TIOCSWINSZ, struct.pack('HHHH', 0, 200, 0, 0))
+		fcntl.ioctl(inslave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 100, 0, 0))
+		out = subprocess.run([sys.executable, '-c', 'import sys, TSVZ; sys.stderr.write("%d %d" % TSVZ.get_terminal_size())'],
+							 stdin=inslave, stdout=outslave, stderr=subprocess.PIPE, cwd=HERE, env=environ, universal_newlines=True, check=True).stderr
+	finally:
+		for fd in (outer, outslave, inner, inslave):
+			os.close(fd)
+	assert out == '200 40'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')
+@pytest.mark.parametrize('terminal', ['stdout', 'stdin'])
+@pytest.mark.parametrize('columns, rows, env, size', [
+	(0, 0, {}, '240 50'), (0, 0, {'COLUMNS': '100'}, '100 50'), (0, 0, {'COLUMNS': '100', 'LINES': '30'}, '100 30'),
+	(200, 0, {'COLUMNS': '100'}, '200 50'), (0, 40, {}, '240 40')])
+def test_get_terminal_size_takes_a_reported_0_as_unknown(terminal, columns, rows, env, size):
+	# A pty nobody set a size on reports 0x0 (`script` run by a job with no terminal gives one). Before Python 3.11
+	# shutil.get_terminal_size() hands a stdout's 0 on, and get_terminal_size() returned (0, 0): a table's cells were cut to its header's widths.
+	import fcntl
+	import pty
+	import struct
+	import termios
+	environ = {name: value for name, value in os.environ.items() if name not in ('COLUMNS', 'LINES')}
+	environ.update(env)
+	streams = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL}
+	master, slave = pty.openpty()
+	try:
+		fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+		streams[terminal] = slave
+		out = subprocess.run([sys.executable, '-c', 'import sys, TSVZ; sys.stderr.write("%d %d" % TSVZ.get_terminal_size())'],
+							 stderr=subprocess.PIPE, cwd=HERE, env=environ, universal_newlines=True, check=True, **streams).stderr
+	finally:
+		os.close(slave)
+		os.close(master)
+	assert out == size
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX locales')
@@ -5931,9 +5979,9 @@ def test_clients_ignore_untrusted_pointer_files(tmp_path):
 		status, out, err = _run('get', p, 'a')
 		assert (status, out) == (0, 'a\t1\n') and reason in err, reason
 	os.remove(p + '.serve')
-	os.symlink('/dev/zero', p + '.serve')
+	os.symlink('/dev/null', p + '.serve')  # (a device whose read ends at once, so a client that read it would end too)
 	status, out, err = _run('get', p, 'a')
-	assert (status, out) == (0, 'a\t1\n') and 'not a regular file' in err
+	assert (status, out) == (0, 'a\t1\n') and 'not a regular file (' in err  # (refused by its open: a link is not followed)
 	os.remove(p + '.serve')
 	os.mkfifo(p + '.serve')
 	r = subprocess.run([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'get', p, 'a'], stdout=subprocess.PIPE,
@@ -23220,18 +23268,20 @@ def test_a_second_release_file_obj_of_a_file_let_go_of_leaves_another_threads_wr
 	t.close()
 
 
-#: ARGV: TSVZ's directory, the file (.tsvz), NAME, HOW, NTH. A TSVZedLite holding a sets b; a KeyboardInterrupt is raised
-#: at the NTH call of TSVZ.NAME in that set's append (_seekRawStart: 1, the append's start, before the lock; 2, after the
-#: write; _unlockFile), once: HOW in, as the call begins; after, just after it returned; popped, for _unlockFile, with its
-#: _HELD entry gone and the lock not let go of yet. The program catches it and goes on. Printed, as JSON: whether the cut
-#: was made, another process's appendTabularFile of o ('returned' or 'hung', 10 s), the Lite's own clear_file() ('returned'
-#: or 'hung', 10 s; before any later set, whose own unlock through the same open file hid a lock left there in 5.17), and
-#: after a set of c, the Lite's c and len, and the file's keys.
+#: ARGV: TSVZ's directory, the file (.tsvz), NAME, HOW, NTH, [moved]. A TSVZedLite holding a sets b; a KeyboardInterrupt is
+#: raised at the NTH call of TSVZ.NAME in that set's append (_seekRawStart: 1, the append's start, before the lock; 2, after
+#: the write; _unlockFile), once: HOW in, as the call begins; after, just after it returned; popped, for _unlockFile, with its
+#: _HELD entry gone and the lock not let go of yet. The program catches it and goes on. With moved, the file is renamed before
+#: that set, so it goes through the part the Lite holds, and back after the other process's append. Printed, as JSON: whether
+#: the cut was made, another process's appendTabularFile of o ('returned' or 'hung', 10 s), the Lite's own clear_file()
+#: ('returned' or 'hung', 10 s; before any later set, whose own unlock through the same open file hid a lock left there in
+#: 5.17), and after a set of c, the Lite's c and len, and the file's keys.
 _A_CTRL_C_IN_A_LITES_TSVZ_APPEND = r"""
 import json, os, signal, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 p, name, how, nth = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+where = p + '.moved' if sys.argv[6:] else p
 class Hung(BaseException):
 	pass
 def alarm(sig, frame):
@@ -23239,6 +23289,7 @@ def alarm(sig, frame):
 signal.signal(signal.SIGALRM, alarm)
 t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
 t['a'] = ['a', '1']
+os.rename(p, where)  # (another process's doing; the same name, without moved)
 real = getattr(TSVZ, name)
 calls, cut = [0], [False]
 def cutting(*args, **kwargs):
@@ -23257,12 +23308,13 @@ try:
 except KeyboardInterrupt:
 	pass
 setattr(TSVZ, name, real)
-code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], verbose=False)\n' % (sys.argv[1], p)
+code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], verbose=False)\n' % (sys.argv[1], where)
 try:
 	subprocess.run([sys.executable, '-c', code], timeout=10, check=True)  # (10 s: the whole test takes under 4 s beside 128 CPU burners on 32 cores, 2026-11-13)
 	other = 'returned'
 except subprocess.TimeoutExpired:
 	other = 'hung'
+os.rename(where, p)  # (the path names the file the Lite holds again: its next write opens it for itself)
 signal.alarm(10)
 try:
 	t.clear_file()
@@ -23303,6 +23355,26 @@ def test_a_ctrl_c_a_tsvzedlite_catches_in_a_tsvz_write_leaves_its_file_unlocked(
 	assert c == [['c', '3'], 1, ['c']], done.stdout + done.stderr
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='SIGALRM; an open file is renamed on POSIX')
+@pytest.mark.parametrize('name, how, nth', [('_seekRawStart', 'in', 2), ('_unlockFile', 'popped', 1)],
+						 ids=['the-unlock-not-reached', 'the-unlock-cut'])
+def test_a_ctrl_c_a_tsvzedlite_catches_in_a_write_through_the_part_it_holds_leaves_it_unlocked(tmp_path, name, how, nth):
+	# Once another process renamed the part, a set goes through the file the Lite holds, which lives on: no close takes its
+	# lock off. A Ctrl-C that cut the append's unlock left it: others' appends to the renamed file waited, and the Lite's own
+	# next write waited for ever once the path named that file again (5.18 and 5.19).
+	p = str(tmp_path / 'l.tsvz')
+	script = tmp_path / 'cut.py'
+	script.write_text(_A_CTRL_C_IN_A_LITES_TSVZ_APPEND)
+	# 60 s: the run takes about a second; a lock left there takes 20 s to show (the script's own limits), only a wait for ever more.
+	done = subprocess.run([sys.executable, str(script), HERE, p, name, how, str(nth), 'moved'], stdout=subprocess.PIPE,
+						  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
+	assert done.returncode == 0 and lines, done.stdout + done.stderr
+	cut, other, cleared, c = json.loads(lines[0])
+	assert cut and (other, cleared) == ('returned', 'returned'), done.stdout + done.stderr
+	assert c == [['c', '3'], 1, ['c']], done.stdout + done.stderr
+
+
 def test_a_tsvzedlite_reads_its_rows_right_after_appending_over_an_uncommitted_tail(tmp_path):
 	# A Lite reads rows at their offsets through the part it keeps open, and appends through a descriptor of its own: the
 	# kept file drops what it read ahead after each append. Here its buffer held the uncommitted tail (bytes after the last
@@ -23326,23 +23398,9 @@ def test_a_tsvzedlite_reads_its_rows_right_after_appending_over_an_uncommitted_t
 
 
 def _lite_after(tmp_path, how):
-	"""A TSVZedLite of a .tsvz part that holds a, then HOW happens to the part's path (chdir: the part was opened by a
-	relative path and the program changes directory; rename, remove, replace: another process's doing; readonly: made 0444;
-	closed: the Lite is closed). Returns (the Lite, the part's path, the directory the part lives in, a place to look for new files)."""
-	home = tmp_path / 'home'
-	home.mkdir()
-	away = tmp_path / 'away'
-	away.mkdir()
-	p = str(home / 'rel.tsvz')
-	if how == 'chdir':
-		cwd = os.getcwd()
-		os.chdir(str(home))
-		try:
-			t = TSVZ.TSVZedLite('rel.tsvz', header='id\tv', verbose=False)
-			t['a'] = ['a', 'A']
-		finally:
-			os.chdir(cwd)
-		return t, p, home, away
+	"""A TSVZedLite of a .tsvz part that holds a, then HOW happens to the part's path (rename, remove, replace: another
+	process's doing; readonly: made 0444; closed: the Lite is closed). Returns (the Lite, the part's path)."""
+	p = str(tmp_path / 'part.tsvz')
 	t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
 	t['a'] = ['a', 'A']
 	if how == 'rename':
@@ -23356,7 +23414,7 @@ def _lite_after(tmp_path, how):
 		os.chmod(p, 0o444)
 	elif how == 'closed':
 		t.close()
-	return t, p, home, away
+	return t, p
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='an open file is renamed or removed on POSIX')
@@ -23367,7 +23425,7 @@ def test_a_tsvzedlite_whose_part_was_moved_away_sets_and_reads_through_the_part_
 	# replaced it), the set must still land where the reads look: the first 5.18 build appended to whatever the path named then
 	# (a new header-less file after a rename or a removal, the copy after a replace), and the read of the new key raised
 	# KeyError. 5.17 appended through the kept part, and so does this.
-	t, p, home, away = _lite_after(tmp_path, how)
+	t, p = _lite_after(tmp_path, how)
 	try:
 		t['b'] = ['b', 'B']
 		assert (t['b'], t['a']) == (['b', 'B'], ['a', 'A'])
@@ -23382,27 +23440,33 @@ def test_a_tsvzedlite_whose_part_was_moved_away_sets_and_reads_through_the_part_
 		assert _bytes(p) == b'#id\tv\na\tA\n'  # (the copy is unchanged: the row went to the old part)
 
 
-def test_a_tsvzedlite_whose_relative_path_changed_meaning_sets_and_reads_through_the_part_it_holds(tmp_path):
-	# The same without another process: the program opened the part by a relative path and changed directory. 5.17 kept
-	# working; the 5.18 build wrote b to a new header-less file in the new directory and then raised KeyError on t['b'].
-	t, p, home, away = _lite_after(tmp_path, 'chdir')
-	cwd = os.getcwd()
-	os.chdir(str(away))
-	try:
-		t['b'] = ['b', 'B']
-		assert (t['b'], t['a']) == (['b', 'B'], ['a', 'A'])
-		t.close()
-		assert os.listdir(str(away)) == []  # (nothing appeared where the program is now)
-	finally:
-		os.chdir(cwd)
-	assert _bytes(p) == b'#id\tv\na\tA\nb\tB\n'  # (the part the Lite holds)
+def test_a_tsvzedlite_of_a_relative_path_appends_through_its_own_descriptor_after_a_chdir(home_and_away, monkeypatch):
+	# From 5.20 an os.chdir() does not change what the path names, so the append still goes through a descriptor of its own,
+	# whose close drops the lock whatever a Ctrl-C cut. In 5.18 and 5.19 it went through the part the Lite keeps open (as 5.17's did: a
+	# caught Ctrl-C could leave the part append-locked until the Lite closed); the first 5.18 build wrote b to a new
+	# header-less file in the new directory and then raised KeyError on t['b'].
+	home, away, go = home_and_away
+	t = TSVZ.TSVZedLite('rel.tsvz', header='id\tv', verbose=False)
+	t['a'] = ['a', 'A']
+	go(away)
+	real, kept = TSVZ._specAppendTo, []
+
+	def appendTo(f, *args, **kwargs):
+		kept.append(f is t.fileObj)
+		return real(f, *args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_specAppendTo', appendTo)
+	t['b'] = ['b', 'B']
+	assert (t['b'], t['a'], kept) == (['b', 'B'], ['a', 'A'], [False])
+	t.close()
+	assert os.listdir(away) == []  # (nothing appeared where the program is now)
+	assert _bytes(os.path.join(home, 'rel.tsvz')) == b'#id\tv\na\tA\nb\tB\n'
 
 
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root writes a read-only file')
 def test_a_tsvzedlite_whose_part_was_made_read_only_still_sets_through_the_part_it_holds(tmp_path):
 	# The part was opened for writing before it was made read-only (a rotation, a chmod -w): opening it again for an append
 	# fails with PermissionError, as it did in the 5.18 build; the kept part, opened for writing, still takes the append.
-	t, p, home, away = _lite_after(tmp_path, 'readonly')
+	t, p = _lite_after(tmp_path, 'readonly')
 	try:
 		t['b'] = ['b', 'B']
 		assert (t['b'], t['a']) == (['b', 'B'], ['a', 'A'])
@@ -23413,7 +23477,7 @@ def test_a_tsvzedlite_whose_part_was_made_read_only_still_sets_through_the_part_
 
 def test_a_set_on_a_closed_tsvzedlite_raises_and_writes_nothing(tmp_path):
 	# 5.17 raised ValueError (its kept part is closed) with nothing written; the 5.18 build raised it after the row was in the file.
-	t, p, home, away = _lite_after(tmp_path, 'closed')
+	t, p = _lite_after(tmp_path, 'closed')
 	before = _bytes(p)
 	with pytest.raises(ValueError):
 		t['b'] = ['b', 'B']
@@ -25051,3 +25115,917 @@ def test_a_whole_write_a_program_asks_for_with_monitoring_off_writes_memory_over
 		assert capsys.readouterr().out.count('Overwriting external changes') == 1
 	finally:
 		t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.20: a store of a relative path stays with its file: os.chdir() does not move it, and a rename of the directory the program is
+# in takes it along, as in 5.19
+# --------------------------------------------------------------------------
+@pytest.fixture
+def home_and_away(tmp_path, monkeypatch):
+	"""Two directories; the program is in the first. ``go(directory)`` changes to another."""
+	home, away = tmp_path / 'home', tmp_path / 'away'
+	home.mkdir()
+	away.mkdir()
+	monkeypatch.chdir(str(home))
+	return str(home), str(away), lambda directory: monkeypatch.chdir(directory)
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'tsv.gz', 'tsvz.gz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_opened_by_a_relative_path_stays_with_its_file_after_a_chdir(home_and_away, kind, ext):
+	# Every write opened the path as it was given (5.19): after an os.chdir() a .tsv store wrote a whole new file in the new
+	# directory and the first file kept only the rows written before, a .tsvz store and a client put the later rows in a new
+	# file there, and the client no longer found the rows set before. A TSVZedLite's reload() and clear_file() did the same.
+	home, away, go = home_and_away
+	name, p = 'rel.' + ext, os.path.join(home, 'rel.' + ext)
+
+	def written():  # (a TSVZed's queued rows in the file; the others' writes are, once they return)
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		return sorted(TSVZ.readTabularFile(p, verbose=False))
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		t['a'] = ['a', 'A']
+		assert written() == ['a']
+		go(away)
+		t['b'] = ['b', 'B']
+		assert written() == ['a', 'b']
+		TSVZ.appendTabularFile(p, ['o', 'O'], verbose=False)  # (another writer's row, in the file it was opened from)
+		if kind != 'TSVZClient':
+			t.reload()
+		assert sorted(t.keys()) == ['a', 'b', 'o'] and t['a'] == ['a', 'A']
+		del t['a']
+		if kind == 'TSVZed':
+			t.rewrite(force=True)
+		assert written() == ['b', 'o']
+		t.clear()
+		assert written() == []
+		t['c'] = ['c', 'C']
+		assert written() == ['c']
+		t.close()
+	assert os.listdir(away) == []
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a directory this user may not enter (root enters any)')
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_stays_with_its_file_from_a_directory_that_cannot_be_looked_at(home_and_away, kind):
+	home, away, go = home_and_away
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)('rel.tsv') as t:
+			go(away)
+			os.chmod(away, 0)
+			try:
+				t['a'] = ['a', 'A']
+				if kind == 'TSVZed':
+					t.commitAppendToFile()
+				assert list(TSVZ.readTabularFile(os.path.join(home, 'rel.tsv'), verbose=False)) == ['a']
+				if kind == 'TSVZedLite':  # (its set writes through the file it holds, which takes no path; a reload does)
+					t.reload()
+					assert t['a'] == ['a', 'A']
+			finally:
+				os.chmod(away, 0o700)
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_client_of_a_relative_path_finds_its_handler_again_after_a_chdir(home_and_away, served):
+	# The connection ends (here its socket is shut down) and the client connects anew: it looked for the pointer file beside
+	# the path as given, so after a chdir it found none, and worked on a new file in the new directory (5.19).
+	home, away, go = home_and_away
+	served(os.path.join(home, 'rel.tsvz'))
+	with contextlib.redirect_stderr(io.StringIO()):
+		with TSVZ.TSVZClient('rel.tsvz') as client:
+			client['a'] = ['a', 'A']
+			go(away)
+			client._backend.sock.shutdown(2)  # (SHUT_RDWR)
+			assert client['a'] == ['a', 'A']
+			assert isinstance(client._backend, TSVZ._ServeConnection)
+	assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_tsvzedlites_switch_copy_and_pickle_keep_a_relative_paths_file_after_a_chdir(home_and_away, ext):
+	# (a pickle made before the chdir holds the name as given, as in 5.19: it is read in the directory it is loaded in)
+	import pickle
+	home, away, go = home_and_away
+	with contextlib.redirect_stderr(io.StringIO()):
+		t = TSVZ.TSVZedLite('first.' + ext, verbose=False)
+		t.switchFile('second.' + ext)
+		t['a'] = ['a', 'A']
+		assert os.name == 'nt' or t.__reduce__()[1][0] == 'second.' + ext
+		go(away)
+		t.reload()
+		assert t['a'] == ['a', 'A']
+		for other in (pickle.loads(pickle.dumps(t)), t.copy()):
+			assert other['a'] == ['a', 'A']
+			other.reload()
+			assert list(other) == ['a']
+			other.close()
+		t.close()
+	assert os.listdir(away) == [] and sorted(os.listdir(home)) == ['first.' + ext, 'second.' + ext]
+
+
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_is_named_as_given_until_the_program_leaves_its_directory(home_and_away, capsys, kind):
+	# A message and repr() name the path the store opens: the name as given, and from another directory the name behind the
+	# one it was given in. An absolute path is always named as given. (On Windows a relative one is absolute from the start.)
+	home, away, go = home_and_away
+	here = os.getcwd()  # (macOS: the temp directory is behind a symbolic link)
+	absolute = os.path.join(home, '..', 'home', 'abs.tsvz')
+	for given, behind in ((os.path.join('..', 'home', 'rel.tsvz'), os.path.join(here, '..', 'home', 'rel.tsvz')), (absolute, absolute)):
+		named = given
+		if os.name == 'nt':
+			named = behind = os.path.abspath(behind)
+		with getattr(TSVZ, kind)(given) as t:
+			for directory, name in ((home, named), (away, behind), (home, named)):
+				go(directory)
+				assert t._fileName == name and name.replace('\\', '\\\\' if kind == 'TSVZClient' else '\\') in repr(t)
+		_touch(given, b'a\tA\n' + b'tail')
+		capsys.readouterr()
+		with getattr(TSVZ, kind)(given) as t:
+			assert 'TSVZ warning: ' + named + ': ignored uncommitted bytes' in capsys.readouterr().err
+			if kind != 'TSVZClient':
+				go(away)
+				t.reload()
+				assert 'TSVZ warning: ' + behind + ': ignored uncommitted bytes' in capsys.readouterr().err
+				go(home)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='symbolic links')
+def test_a_relative_path_through_a_link_and_up_opens_the_file_the_system_names(home_and_away):
+	# link/../rel.tsv is beside the directory the link leads to; os.path.abspath() would name the one beside the link.
+	home, away, go = home_and_away
+	os.makedirs(os.path.join(away, 'in'))
+	os.symlink(os.path.join(away, 'in'), os.path.join(home, 'link'))
+	with contextlib.redirect_stdout(io.StringIO()):
+		with TSVZ.TSVZed(os.path.join('link', '..', 'rel.tsv')) as t:
+			t['a'] = ['a', 'A']
+			t.commitAppendToFile()
+			go(os.path.dirname(home))
+			t['b'] = ['b', 'B']
+	assert os.listdir(home) == ['link'] and sorted(os.listdir(away)) == ['in', 'rel.tsv']
+	assert sorted(TSVZ.readTabularFile(os.path.join(away, 'rel.tsv'), verbose=False)) == ['a', 'b']
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a directory this user may not enter (root enters any)')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_relative_path_still_opens_where_the_working_directorys_own_path_cannot_be_followed(home_and_away, ext):
+	# A program started in a directory below one its user may not enter (sudo -u from a private home directory): the name
+	# opens from where the program is, the absolute path does not. Once the program has left, a write is refused and reported:
+	# by the name, as in 5.19, it went to a new file in the other directory with no word said.
+	home, away, go = home_and_away
+	inner = os.path.join(home, 'inner')
+	os.mkdir(inner)
+	go(inner)
+	here, name = os.getcwd(), 'rel.' + ext
+	_touch(name, b'a\tA\n')
+	os.chmod(home, 0)
+	try:
+		with contextlib.redirect_stdout(io.StringIO()):
+			for kind in ('TSVZed', 'TSVZedLite', 'TSVZClient'):
+				with getattr(TSVZ, kind)(name) as t:
+					assert t['a'] == ['a', 'A']
+					t[kind] = [kind, '1']
+		assert _bytes(name) == b'a\tA\nTSVZed\t1\nTSVZedLite\t1\nTSVZClient\t1\n'
+		said = io.StringIO()
+		with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+			t, client = TSVZ.TSVZed(name), TSVZ.TSVZClient(name)
+			go(away)
+			t['b'] = ['b', 'B']
+			t.commitAppendToFile()
+			with pytest.raises(OSError):
+				client['c'] = ['c', 'C']
+			assert os.listdir(away) == []
+			assert os.path.join(here, name) in said.getvalue()
+			os.chmod(home, 0o700)  # (the right is back: the queued row goes to the store's own file)
+			t.close()
+			client.close()
+		assert os.listdir(away) == []
+		assert sorted(TSVZ.readTabularFile(os.path.join(inner, name), verbose=False)) == ['TSVZClient', 'TSVZed', 'TSVZedLite', 'a', 'b']
+	finally:
+		os.chmod(home, 0o700)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('been_away', [False, True], ids=['stayed', 'been-away'])
+@pytest.mark.parametrize('again', [False, True], ids=['renamed', 'made-again'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'tsv.gz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_follows_its_directory_through_a_rename(home_and_away, kind, ext, again, been_away):
+	# 5.19 opened the path as given, from the directory it stood in, which a rename takes along: the rows stayed in the file
+	# (moved with it). An absolute path taken at the open would lose them, or write them into another directory made at the old
+	# name; so would one kept from a read made in another directory, once the program is back.
+	home, away, go = home_and_away
+	name, moved = 'rel.' + ext, home + '.done'
+	p = os.path.join(moved, name)
+
+	def written():
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		return sorted(TSVZ.readTabularFile(p, verbose=False))
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		t['a'] = ['a', 'A']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		if been_away:
+			go(away)
+			assert t['a'] == ['a', 'A']
+			if kind != 'TSVZClient':
+				t.reload()
+			go(home)
+		os.rename(home, moved)
+		if again:
+			os.mkdir(home)
+		t['b'] = ['b', 'B']
+		assert written() == ['a', 'b']
+		if kind != 'TSVZClient':
+			t.reload()
+		assert sorted(t.keys()) == ['a', 'b'] and t['a'] == ['a', 'A']
+		if kind == 'TSVZedLite':
+			t.clear_file()
+		else:
+			t.clear()
+		if kind == 'TSVZed':
+			t.rewrite(force=True)
+		assert written() == []
+		t['c'] = ['c', 'C']
+		assert written() == ['c']
+		t.close()
+	assert os.listdir(moved) == [name] and os.listdir(away) == []
+	assert os.listdir(home) == [] if again else not os.path.exists(home)
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a directory this user may not enter (root enters any)')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_goes_on_where_its_directorys_path_can_no_longer_be_followed(home_and_away, kind, ext):
+	# A program that gives up the right to follow the path after it opened the store (setuid from below a private directory;
+	# here the directory is closed, as for that user): 5.19 went on through the directory it stood in.
+	home, away, go = home_and_away
+	inner = os.path.join(home, 'inner')
+	os.mkdir(inner)
+	go(inner)
+	name = 'rel.' + ext
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		t['a'] = ['a', 'A']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		os.chmod(home, 0)
+		try:
+			t['b'] = ['b', 'B']
+			if kind == 'TSVZed':
+				t.commitAppendToFile()
+			if kind != 'TSVZClient':
+				t.reload()
+			assert sorted(t.keys()) == ['a', 'b']
+			t.close()
+			assert sorted(TSVZ.readTabularFile(name, verbose=False)) == ['a', 'b']
+		finally:
+			os.chmod(home, 0o700)
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() != 0, reason='root: setuid() and chroot()')
+@pytest.mark.parametrize('how', ['setuid', 'chroot'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_goes_on_after_setuid_or_chroot(tmp_path, kind, ext, how):
+	# As 5.19, which opened the name from the directory it stood in: after setuid() away from a private parent, and after
+	# chroot() of the directory itself.
+	private = tmp_path / 'private'
+	home = private / 'home'
+	home.mkdir(parents=True)
+	name = 'rel.' + ext
+	_touch(str(home / name))
+	for path in (str(home), str(home / name)):
+		os.chown(path, 65534, 65534)
+	os.chmod(str(private), 0o700)
+	script = '''if True:
+	import contextlib, io, linecache, os, sys, traceback  # (imported before a chroot takes the library away)
+	sys.path.insert(0, sys.argv[1])
+	import TSVZ
+	kind, ext, how = sys.argv[2:]
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)('rel.' + ext)
+		t['a'] = ['a', 'A']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		if how == 'setuid':
+			os.setgid(65534)
+			os.setuid(65534)
+		else:
+			os.chroot('.')
+			os.chdir('/')
+		t['b'] = ['b', 'B']
+		if kind != 'TSVZClient':
+			if kind == 'TSVZed':
+				t.commitAppendToFile()
+			t.reload()
+		assert sorted(t.keys()) == ['a', 'b'], sorted(t.keys())
+		t.close()
+'''
+	r = subprocess.run([sys.executable, '-c', script, HERE, kind, ext, how], cwd=str(home), stdout=subprocess.PIPE,
+					   stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+	assert r.returncode == 0, r.stderr
+	assert sorted(TSVZ.readTabularFile(str(home / name), verbose=False)) == ['a', 'b']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('taken', [False, True], ids=['free', 'taken'])
+@pytest.mark.parametrize('ext', ['tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('kind, when', [('TSVZed', 'open'), ('TSVZed', 'reload'), ('TSVZedLite', 'open'),
+										 ('TSVZedLite', 'reload'), ('TSVZClient', 'open')])
+def test_a_rename_of_the_directory_while_a_spec_store_is_read_loses_no_row(home_and_away, monkeypatch, kind, when, ext, taken):
+	# 5.19 read from the directory it stood in, which the rename takes along, and so does this. An absolute path would not do: the
+	# read is done again when the part it read is gone, and by that path it finds nothing, so the store comes up empty with no word
+	# said and goes on showing that, or shows the rows of another store given the old name.
+	home, away, go = home_and_away
+	name, moved = 'rel.' + ext, home + '.done'
+
+	def stored(path, rows):
+		_touch(path, gzip.compress(rows) if ext.endswith('gz') else rows)
+	stored(name, b'a\tA\nb\tB\n')
+	# (a directory in which nothing was made lately, as a job's own: a store looks for new parts only when it changes, so
+	# nothing reads an empty view again; and a TSVZed's writer, which would, is told not to)
+	os.utime(home, (time.time() - 3600,) * 2)
+	monitoring = {'monitor_external_changes': False} if kind == 'TSVZed' else {}
+	real = TSVZ._specLoadOnce
+
+	def read_then_rename(*args):
+		load = real(*args)
+		if os.path.basename(args[0]) == name and not os.path.exists(moved):
+			os.rename(home, moved)
+			if taken:
+				os.mkdir(home)
+				stored(os.path.join(home, name), b'other\tO\n')
+		return load
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		if when == 'open':
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_rename)
+			t = getattr(TSVZ, kind)(name, **monitoring)
+		else:
+			t = getattr(TSVZ, kind)(name, **monitoring)
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_rename)
+			t.reload()
+		assert os.path.isdir(moved)
+		assert sorted(t.keys()) == ['a', 'b'] and t['a'] == ['a', 'A']
+		t['c'] = ['c', 'C']
+		t.close()
+	assert sorted(TSVZ.readTabularFile(os.path.join(moved, name), verbose=False)) == ['a', 'b', 'c']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('after, taken', [('_specLoadOnce', False), ('_specLoadOnce', True), ('_specLoad', True)],
+						 ids=['while-read', 'while-read-name-taken', 'before-written-name-taken'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_clear_goes_with_a_renamed_directory_and_leaves_the_old_name_alone(home_and_away, monkeypatch, kind, after, taken):
+	# 5.19 cleared the store it stood beside, and so does this. A .tsvz clear reads the store and then writes it: by an absolute
+	# path taken at its start it is refused once the directory is renamed, and where another store has taken the old name, it
+	# empties that one and calls the clear done.
+	home, away, go = home_and_away
+	name, moved, other = 'rel.tsvz', home + '.done', b'other\tO\n'
+	_touch(name, b'a\tA\nb\tB\n')
+	real = getattr(TSVZ, after)
+
+	def then_rename(*args, **kwargs):
+		result = real(*args, **kwargs)
+		if not os.path.exists(moved):
+			os.rename(home, moved)
+			if taken:
+				os.mkdir(home)
+				_touch(os.path.join(home, name), other)
+		return result
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		monkeypatch.setattr(TSVZ, after, then_rename)
+		(t.clear_file if kind == 'TSVZedLite' else t.clear)()
+		assert os.path.isdir(moved) and list(t.keys()) == []
+		t.close()
+	assert TSVZ.readTabularFile(os.path.join(moved, name), verbose=False) == {}
+	assert not taken or _bytes(os.path.join(home, name)) == other
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('taken', [False, True], ids=['name-free', 'name-taken'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_clear_of_a_store_with_parts_appends_its_tombstones_where_the_directory_is_now(home_and_away, monkeypatch, kind, taken):
+	# The clear of a store with parts appends tombstones to the part the read named: by an absolute path, after a rename, that is
+	# refused, or, where another store has taken the old name, writes them beside that one, deleting its keys of the same names.
+	home, away, go = home_and_away
+	name, moved, other = 'rel.tsvz', home + '.done', b'a\tother\n'
+	_touch(name, b'a\tA\n')
+	_touch(name + '.1', b'b\tB\n')
+	real = TSVZ._specLoad
+
+	def read_then_rename(*args, **kwargs):
+		load = real(*args, **kwargs)
+		if not os.path.exists(moved):
+			os.rename(home, moved)
+			if taken:
+				os.mkdir(home)
+				_touch(os.path.join(home, name), other)
+		return load
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		monkeypatch.setattr(TSVZ, '_specLoad', read_then_rename)
+		(t.clear_file if kind == 'TSVZedLite' else t.clear)()
+		assert os.path.isdir(moved) and list(t.keys()) == []
+		t.close()
+	assert TSVZ.readTabularFile(os.path.join(moved, name), verbose=False) == {}
+	assert not taken or (os.listdir(home), _bytes(os.path.join(home, name))) == ([name], other)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('taken', [False, True], ids=['free', 'taken'])
+@pytest.mark.parametrize('cut', ['before-the-part-is-opened', 'while-read', 'while-read-and-back'])
+@pytest.mark.parametrize('when', ['open', 'reload'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_read_while_another_thread_changes_directory_holds_its_own_rows(home_and_away, monkeypatch, kind, when, cut, taken):
+	# A .tsvz read cut by another thread's chdir is done again, by the path the file has then: by the name it was read by it may have
+	# found nothing, or another store. A view that stayed so, over the store's own file, let the program set a key it did not find,
+	# and the row in the file was replaced; and the constructor's defaults were written after the store's own. A strict store given
+	# a header raised over its own good file, and a reload that raised was not made again. (5.19 raised FileNotFoundError in a
+	# TSVZedLite's open; a TSVZed's view was as empty, but its rows went to the other directory.)
+	home, away, go = home_and_away
+	content = b'#k\tv\n#_defaults_#\ttheirs\nn\t41\n'
+	_touch('rel.tsvz', content)
+	if taken:  # (its unterminated last line is warned of where it is read, which says nothing of this store)
+		_touch(os.path.join(away, 'rel.tsvz'), b'other\tO\nta')
+	for directory in (home, away):  # (nothing made in them lately: a look at the directory finds no change)
+		os.utime(directory, (time.time() - 3600,) * 2)
+	real, mine, reads = TSVZ._specLoadOnce, ('rel.tsvz', os.path.join(os.getcwd(), 'rel.tsvz')), []
+
+	def read_and_chdir(*args):
+		if args[0] not in mine:  # (a store another test left open reads from its own thread)
+			return real(*args)
+		reads.append(args[0])
+		if cut == 'before-the-part-is-opened' and len(reads) == 1:
+			go(away)
+		load = real(*args)
+		if cut != 'before-the-part-is-opened' and len(reads) < 3:
+			go(away if len(reads) == 1 or cut == 'while-read' else home)
+		return load
+	said = io.StringIO()
+	with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+		if when == 'open':
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_and_chdir)
+		given = {'defaults': '#_defaults_#\tmine', 'header': 'k\tv', 'strict': True}
+		t = getattr(TSVZ, kind)('rel.tsvz', **({} if kind == 'TSVZClient' else given))
+		if when == 'reload':
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_and_chdir)
+			if kind == 'TSVZClient':
+				content = b'b\tB\n' + content
+				_touch('rel.tsvz', content)  # (another process's rewrite: the next request reads the whole file)
+			else:
+				t.reload()
+		assert 'n' in t  # (the first answer, too)
+		assert reads[:2] == list(mine) and (kind == 'TSVZClient' or len(reads) == 2)  # (no chdir cuts a read by the absolute path)
+		assert os.path.samefile(os.curdir, home if cut == 'while-read-and-back' else away)
+		assert sorted(t.keys()) == (['b', 'n'] if b'b\t' in content else ['n']) and t['n'] == ['n', '41']
+		t['c'] = ['c', 'C']
+		t.close()
+	assert 'uncommitted' not in said.getvalue() and 'ismatch' not in said.getvalue()
+	assert _bytes(os.path.join(home, 'rel.tsvz')) == content + b'c\tC\n'
+	assert os.listdir(away) == (['rel.tsvz'] if taken else [])
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('cut', ['before-the-part-is-opened', 'while-read'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_read_cut_by_a_chdir_each_time_ends_and_writes_nothing(home_and_away, monkeypatch, kind, cut):
+	# The directory changes in every read, and back before the next, so each is cut: the read ends after _SPEC_READS of them all the
+	# same, as beside a store that keeps changing, and is kept as possibly torn.
+	home, away, go = home_and_away
+	_touch('rel.tsvz', b'a\tA\n')
+	for directory in (home, away):
+		os.utime(directory, (time.time() - 3600,) * 2)
+	real, rewind, reads = TSVZ._specLoadOnce, TSVZ._Reporter.rewind, []
+
+	def read_and_leave(*args):
+		if args[0] != 'rel.tsvz':  # (a store another test left open reads from its own thread)
+			return real(*args)
+		reads.append(args[0])
+		assert len(reads) <= TSVZ._SPEC_READS  # (a loop without an end fails here)
+		if cut == 'before-the-part-is-opened':
+			go(away)
+		load = real(*args)
+		go(away)
+		return load
+
+	def back_then_rewind(reporter, mark):  # (between two reads)
+		if reporter.path == 'rel.tsvz':
+			go(home)
+		rewind(reporter, mark)
+	said = io.StringIO()
+	with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+		monkeypatch.setattr(TSVZ._Reporter, 'rewind', back_then_rewind)
+		monkeypatch.setattr(TSVZ, '_specLoadOnce', read_and_leave)
+		t = getattr(TSVZ, kind)('rel.tsvz')
+		assert len(reads) == TSVZ._SPEC_READS
+		monkeypatch.setattr(TSVZ, '_specLoadOnce', real)
+		go(home)
+		if cut == 'before-the-part-is-opened' and kind != 'TSVZClient':
+			t.reload()  # (no read found the part: the view is empty until it is read again; a client does that by itself)
+		assert list(t.keys()) == ['a']
+		t.close()
+	assert said.getvalue().count('may be torn') == 1
+	assert ('working directory kept changing' in said.getvalue()) == (cut == 'before-the-part-is-opened')
+	assert _bytes(os.path.join(home, 'rel.tsvz')) == b'a\tA\n' and os.listdir(away) == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+def test_a_client_whose_directory_was_renamed_reads_again_after_a_read_cut_by_a_chdir(home_and_away, monkeypatch):
+	# Once the directory is renamed its old path leads nowhere, so a read that another thread's chdir cut finds nothing by that path
+	# either. The client does not stay with it: it reads again at the next request.
+	home, away, go = home_and_away
+	moved, real, left = home + '.done', TSVZ._specLoadOnce, []
+	_touch('rel.tsvz', b'n\t41\n')
+	for directory in (home, away):  # (nothing made in them lately: a look at the directory finds no change)
+		os.utime(directory, (time.time() - 3600,) * 2)
+
+	def read_then_leave(*args):
+		load = real(*args)
+		if args[0] == 'rel.tsvz' and not left:
+			left.append(True)
+			go(away)
+		return load
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		c = TSVZ.TSVZClient('rel.tsvz')
+		assert list(c.keys()) == ['n']
+		os.rename(home, moved)
+		_touch('rel.tsvz', b'm\t1\nn\t41\n')  # (another process's rewrite: the next request reads the whole file)
+		monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_leave)
+		c.keys()
+		assert left
+		go(moved)
+		assert sorted(c.keys()) == ['m', 'n']
+		c.close()
+	assert os.listdir(away) == [] and not os.path.exists(home)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_client_that_connects_anew_and_a_copy_made_elsewhere_follow_the_directory_through_a_rename(home_and_away, ext):
+	# A client's handler gone (or the program forked) while the program is elsewhere: the engine it makes then was handed the path
+	# and bound it again from there, with no way back to the directory, so after a rename of that directory a set was refused, or
+	# went into another made at the old name (5.19 went on in the file). TSVZedLite.copy() the same: its reload() failed.
+	home, away, go = home_and_away
+	name, moved = 'rel.' + ext, home + '.done'
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		c = TSVZ.TSVZClient(name)
+		t = TSVZ.TSVZedLite(name, verbose=False)
+		go(away)
+		c._cut = True  # (as after a cut request: the next one connects anew)
+		assert len(c) == 0
+		other = t.copy()
+		go(home)
+		os.rename(home, moved)
+		c['k'] = ['k', 'K']
+		other.reload()
+		assert list(other) == ['k'] and list(c.keys()) == ['k']
+		c.close()
+		t.close()
+	assert sorted(TSVZ.readTabularFile(os.path.join(moved, name), verbose=False)) == ['k']
+	assert os.listdir(away) == [] and not os.path.exists(home)
+
+
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
+def test_a_store_of_a_relative_path_with_parts_appends_to_the_newest_after_a_chdir(home_and_away, kind):
+	home, away, go = home_and_away
+	_touch('rel.tsvz', b'a\told\n')
+	_touch('rel.tsvz.1', b'b\tB\n')
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)('rel.tsvz') as t:
+			go(away)
+			t['a'] = ['a', 'new']
+	go(home)
+	assert _bytes('rel.tsvz') == b'a\told\n' and _bytes('rel.tsvz.1') == b'b\tB\na\tnew\n'
+	assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
+def test_every_member_of_an_open_store_can_be_looked_at(tmp_path, kind, name):
+	# What a store does not have answers AttributeError, as in 5.19: a loose store has no part to append to, and a property that names
+	# one must not raise anything else, or inspect.getmembers() and a mock's spec= fail on every .tsv store.
+	import inspect
+	from unittest import mock
+	with contextlib.redirect_stdout(io.StringIO()):
+		with getattr(TSVZ, kind)(str(tmp_path / name)) as t:
+			assert '_fileName' in dict(inspect.getmembers(t))
+			mock.Mock(spec=t)
+
+
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_subclass_finds_no_path_before_the_constructor_has_set_one(tmp_path, kind):
+	# getattr(self, '_fileName', None) in a subclass's constructor, ahead of the base's, gives the default, as in 5.19.
+	seen = []
+
+	class Named(getattr(TSVZ, kind)):
+		def __init__(self, path):
+			seen.append(getattr(self, '_fileName', None))
+			super().__init__(path)
+	p = str(tmp_path / 's.tsv')
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with Named(p) as t:
+			assert seen == [None] and t._fileName == p
+
+
+def test_a_get_on_a_tsvzedlite_of_a_relative_path_looks_up_the_path_only_to_report(home_and_away, monkeypatch, capsys):
+	# The path is a look at the working directory: a read at an offset, whose cost that would double, asks for it only to name the
+	# file in a warning, which it seldom prints.
+	home, away, go = home_and_away
+	here = os.getcwd()
+	_touch('rel.tsvz', b'a\tA\nb\t\xff\n')
+	with TSVZ.TSVZedLite('rel.tsvz', verbose=False) as t:
+		go(away)
+		capsys.readouterr()
+		asked, real, me = [], os.stat, threading.get_ident()
+
+		def recorded(path, *args, **kwargs):
+			if threading.get_ident() == me:  # (a store another test left open looks from its own thread)
+				asked.append(path)
+			return real(path, *args, **kwargs)
+		monkeypatch.setattr(os, 'stat', recorded)
+		assert t['a'] == ['a', 'A'] and asked == []
+		monkeypatch.setattr(os, 'stat', real)
+		assert t['b'] == ['b', '\ufffd']
+		assert 'TSVZ warning: ' + os.path.join(here, 'rel.tsvz') + ': invalid UTF-8' in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('ext', ['tsvz', 'tsvz.gz'])
+def test_a_set_on_a_tsvzedlite_of_a_relative_path_looks_at_the_working_directory_once(home_and_away, monkeypatch, ext):
+	# (the append opens, locks and writes one path: each new look at _activePath is one at the working directory)
+	with contextlib.redirect_stdout(io.StringIO()):
+		with TSVZ.TSVZedLite('rel.' + ext, verbose=False) as t:
+			asked, real, me = [], os.stat, threading.get_ident()
+
+			def recorded(path, *args, **kwargs):
+				if path == os.curdir and threading.get_ident() == me:
+					asked.append(path)
+				return real(path, *args, **kwargs)
+			monkeypatch.setattr(os, 'stat', recorded)
+			t['a'] = ['a', 'A']
+			monkeypatch.setattr(os, 'stat', real)
+			assert asked == [os.curdir] and t['a'] == ['a', 'A']
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_an_absolute_path_asks_nothing_about_the_working_directory(tmp_path, monkeypatch, kind, ext):
+	# (which may be on a mount that hangs: 5.19 never asked). The calls are recorded, not refused: pytest asks too.
+	asked, real_stat, real_getcwd, me = [], os.stat, os.getcwd, threading.get_ident()
+
+	def getcwd():
+		if threading.get_ident() == me and sys._getframe(1).f_code.co_filename == TSVZ.__file__:
+			asked.append('getcwd')
+		return real_getcwd()
+
+	def stat_(path, *args, **kwargs):
+		if path == os.curdir and threading.get_ident() == me:
+			asked.append(path)
+		return real_stat(path, *args, **kwargs)
+	p = str(tmp_path / ('abs.' + ext))
+	monkeypatch.setattr(os, 'getcwd', getcwd)
+	monkeypatch.setattr(os, 'stat', stat_)
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)(p) as t:
+			t['a'] = ['a', 'A']
+			assert t['a'] == ['a', 'A']
+	monkeypatch.undo()
+	assert asked == []
+
+
+def _cafe_directory(tmp_path):
+	"""A new directory with a name an ASCII stream cannot take (bytes, so that any file system encoding makes it): its path."""
+	path = os.path.join(os.fsencode(str(tmp_path)), 'café'.encode('utf-8'))
+	os.mkdir(path)
+	return os.fsdecode(path)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='a directory name the stream cannot take')
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_new_store_is_made_where_stdout_cannot_take_its_directorys_name(tmp_path, kind):
+	# "Created <path>" goes to stdout: its fallback repeated the print that had just failed, so the constructor raised (5.19).
+	p = os.path.join(_cafe_directory(tmp_path), 'new.tsv')
+	raw = io.BytesIO()
+	stream = io.TextIOWrapper(raw, encoding='ascii', write_through=True)  # (kept: a wrapper that is let go closes raw)
+	with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)(p) as t:
+			t['a'] = ['a', 'A']
+	assert b'Created ' in raw.getvalue() and b'caf\\' in raw.getvalue()
+	assert sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='a directory name the stream cannot take')
+def test_a_failed_write_that_stdout_cannot_name_does_not_end_the_writer_thread(tmp_path):
+	p = os.path.join(_cafe_directory(tmp_path), 's.tsv')
+	_touch(p, b'a\tA\n')  # (made here, so that the constructor has nothing to print: the failed write is what prints)
+	raw = io.BytesIO()
+	stream = io.TextIOWrapper(raw, encoding='ascii', write_through=True)
+	with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+		with TSVZ.TSVZed(p, append_check_delay=0.01) as t:
+			os.remove(p)
+			os.mkdir(p)  # (every write now fails, and says where)
+			t['b'] = ['b', 'B']
+			assert _wait_for(lambda: b'Failed to' in raw.getvalue() or not t.appendThread.is_alive())
+			assert b'Failed to' in raw.getvalue() and t.appendThread.is_alive()
+			os.rmdir(p)
+			assert _wait_for(lambda: not t.appendQueue, 10)
+	# (b only: a commit that looked just before the rmdir appends to a new file, as 5.19's would, and a is not in it)
+	assert 'b' in TSVZ.readTabularFile(p, verbose=False)
+
+
+def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, monkeypatch):
+	# An empty name stays empty (behind the working directory it would name that directory), and a removed working
+	# directory, where os.getcwd() raises, is no error of the store's.
+	monkeypatch.chdir(str(tmp_path))
+
+	def keeps(name, then=None):
+		with TSVZ.TSVZed(name, createIfNotExist=False) as t:
+			t.memoryOnly = True
+			t['a'] = ['a', 'A']
+			if then:
+				monkeypatch.chdir(then)
+			assert (t._fileName, dict(t)) == (name, {'a': ['a', 'A']})
+	with contextlib.redirect_stdout(io.StringIO()):
+		keeps('', str(tmp_path.parent))  # (left from a directory that has a path: the name must not be put behind it)
+		if os.name == 'posix':
+			gone = tmp_path / 'gone'
+			gone.mkdir()
+			monkeypatch.chdir(str(gone))
+			gone.rmdir()
+			keeps('')
+			keeps('rel.tsv')
+
+
+# --------------------------------------------------------------------------
+# 5.20: from Python 3.12 the exception table can leave out a loop's back jump inside a try or with body, where a Ctrl-C can
+# skip the body's clean-up (a real one did on 3.13 in 5.19's append and put-back loops, not on 3.12, which looks the clause up
+# at the instruction before the loop's top): such a loop goes into a function of its own, or is listed here with why it does
+# no harm
+# --------------------------------------------------------------------------
+_ON_THE_WRITER_THREAD = ('runs on the writer thread, which takes no signal (after close() or in a forked child: the known '
+						 'limitation "A second Ctrl-C inside a set\'s clean-up, or a Ctrl-C in a write made after close() or in a '
+						 'forked child, can leave a lock held")')
+_ONLY_READS = ('leaves the file it reads open until the traceback goes, with no lock on it, as a Ctrl-C at a covered step of a '
+			   '.tsvz read can too')
+_ONLY_WARNS = 'its finally clause only prints the warnings of the read that was cut'
+_BACK_JUMPS_THAT_DO_NO_HARM = {
+	'TSVZed._applyAppended': _ON_THE_WRITER_THREAD,
+	'TSVZed._clearFile.<locals>.emptied': _ON_THE_WRITER_THREAD,
+	'TSVZed._dropQueued': _ON_THE_WRITER_THREAD,
+	'TSVZed._readFrom': _ON_THE_WRITER_THREAD,
+	'TSVZed._readWidened': _ON_THE_WRITER_THREAD,
+	'TSVZed._remadeLines': _ON_THE_WRITER_THREAD,
+	'TSVZed._snapshotForRewrite': _ON_THE_WRITER_THREAD,
+	'_ServeConnection.request': 'the client drops a connection whose request was cut, and its lock with it (TSVZClient._request)',
+	'_ServeStore.sync': ("_serveRespond lets go of the store's lock on the way out of a Ctrl-C (a command line's own request "
+						 "ends with the command)"),
+	'_gzipUnpad': 'its except clause is for zlib.error, which no signal raises',
+	'_iterPartLines': _ONLY_READS,
+	'_read_last_valid_line_forward': _ONLY_READS,
+	'_snapshotLines': _ONLY_READS,
+	'_specCheckHeader': _ONLY_READS,
+	'_specClear': _ONLY_WARNS,
+	'_specFirstLines': _ONLY_READS,
+	'_specScrub': _ONLY_WARNS,
+	'read_last_valid_line': _ONLY_READS,
+	'openFileAsCompressed': 'no file is open yet as it looks at the mode',
+}
+
+
+def _back_jumps_out_of_the_table(source):
+	"""``({function: [line, ...]}, functions)``: where the loops of ``source`` that are inside a try or with body of their own
+	function jump back at an instruction the exception table does not cover, as this Python compiles them, and the name of
+	every function. (The table covers a call, so a loop in a function called from the body is left out.)"""
+	import ast
+	loops = []  # (where it begins, where it ends, whether a try or with body of its function is around it)
+
+	def walk(node, inside):
+		if isinstance(node, (ast.FunctionDef, ast.Lambda, ast.ClassDef, ast.GeneratorExp)):
+			inside = False
+		if isinstance(node, (ast.For, ast.While, ast.ListComp, ast.SetComp, ast.DictComp)):
+			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
+		if (isinstance(node, ast.Call) and getattr(node.func, 'id', None) in ('any', 'all', 'tuple', 'list', 'set') and node.args
+				and isinstance(node.args[0], ast.GeneratorExp)):  # (from Python 3.14 compiled in place, as a loop of this function)
+			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
+		for name, value in ast.iter_fields(node):
+			guarded = (isinstance(node, (ast.Try, ast.With)) and name == 'body'
+					   or isinstance(node, ast.Try) and name in ('handlers', 'orelse') and bool(node.finalbody))
+			for child in value if isinstance(value, list) else [value]:
+				if isinstance(child, ast.AST):
+					walk(child, inside or guarded)
+	walk(ast.parse(source), False)
+	found, functions, codes = {}, set(), [compile(source, 'source', 'exec')]
+	while codes:
+		code = codes.pop()
+		codes.extend(const for const in code.co_consts if isinstance(const, type(code)))
+		functions.add(code.co_qualname)
+		if code.co_name == '<genexpr>':  # (a frame of its own: what is raised in it goes up through the call that drains it,
+			continue  # which the table covers, and it has no clean-up of its own to skip)
+		table = dis._parse_exception_table(code)
+		places, jumps, at = {}, [], None  # (an instruction with no place of its own is where the one before it is)
+		for instruction in dis.get_instructions(code):
+			p = instruction.positions
+			at = places[instruction.offset] = (p.lineno, p.col_offset) if p and p.lineno and p.col_offset is not None else at
+			if (instruction.opname == 'JUMP_BACKWARD'  # (JUMP_BACKWARD_NO_INTERRUPT takes no signal)
+					and not any(entry.start <= instruction.offset < entry.end for entry in table)):
+				jumps.append(instruction)
+		for jump in jumps:
+			at, to = places[jump.offset], places[jump.argval]
+			around = [loop for loop in loops if at and to and loop[0] <= min(at, to) and max(at, to) < loop[1]]
+			if around and max(around)[2]:
+				found.setdefault(code.co_qualname, []).append(at[0])
+	return found, functions
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='up to Python 3.11 the exception table covers every back jump')
+def test_a_loop_inside_a_clean_up_jumps_back_inside_the_exception_table_or_does_no_harm():
+	# (the first two loops are found on every Python from 3.12 to 3.15, drains from 3.14; by_continue and around are covered,
+	# or in no body)
+	sample = '\n'.join([
+		'def ended_by_an_if(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif x:', '\t\t\t\tprint(x)',
+		'def filtered(v):', '\ttry:', '\t\treturn [x for x in v if x]', '\tfinally:', '\t\tprint()',
+		'def by_continue(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif not x:', '\t\t\t\tcontinue', '\t\t\tprint(x)',
+		'def around(v, lock):', '\tfor x in v:', '\t\twith lock:', '\t\t\tprint(x)', '\t\tif x:', '\t\t\tprint(x)',
+		'def drains(v, lock):', '\twith lock:', '\t\treturn any(x for x in v)'])
+	inlined = {'drains': [25]} if sys.version_info >= (3, 14) else {}  # (from 3.14 any() over a generator is a loop of drains)
+	assert _back_jumps_out_of_the_table(sample)[0] == dict({'ended_by_an_if': [4], 'filtered': [8]}, **inlined)
+	with open(TSVZ.__file__, encoding='utf-8') as f:
+		found, functions = _back_jumps_out_of_the_table(f.read())
+	assert {name: lines for name, lines in found.items() if name not in _BACK_JUMPS_THAT_DO_NO_HARM} == {}
+	assert not set(_BACK_JUMPS_THAT_DO_NO_HARM) - functions
+
+
+@contextlib.contextmanager
+def _a_ctrl_c_as_a_short_write_goes_on(monkeypatch):
+	"""os.write takes three bytes at a time (as where a disk is full), and a KeyboardInterrupt is raised at the first back jump
+	TSVZ's code makes in this thread after one: a real signal lands there. Yields ``(wrote, made)``, the lengths written and the
+	function that jumped back."""
+	real, wrote, made = os.write, [], []
+	me, backward = threading.get_ident(), dis.opmap['JUMP_BACKWARD']
+
+	def write(fd, data):
+		if threading.get_ident() != me:  # (a store another test left open writes from its own thread)
+			return real(fd, data)
+		wrote.append(real(fd, bytes(data)[:3]))
+		return wrote[-1]
+
+	def jump(code, offset):
+		if (wrote and not made and code.co_filename == TSVZ.__file__ and threading.get_ident() == me
+				and code.co_code[offset] == backward):
+			made.append(code.co_name)
+			raise KeyboardInterrupt
+	monitoring = sys.monitoring
+	monkeypatch.setattr(TSVZ.os, 'write', write)
+	monitoring.use_tool_id(4, 'test')
+	monitoring.register_callback(4, monitoring.events.INSTRUCTION, jump)
+	monitoring.set_events(4, monitoring.events.INSTRUCTION)
+	try:
+		yield wrote, made
+	finally:
+		monitoring.set_events(4, 0)
+		monitoring.register_callback(4, monitoring.events.INSTRUCTION, None)
+		monitoring.free_tool_id(4)
+		monkeypatch.undo()
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='sys.monitoring (3.12+), where the exception table has the hole')
+@pytest.mark.parametrize('door', ['append', 'lite'])
+def test_a_ctrl_c_between_the_parts_of_a_short_append_cuts_the_row_off_again(tmp_path, monkeypatch, door):
+	# os.write took part of the row, and the Ctrl-C landed at the loop's jump back for the rest: on 3.13 the clause that cuts
+	# that part off again was skipped, and the file kept a torn row (5.19). The helper raises at the jump itself, which finds
+	# the hole on 3.12 too, where a real signal is looked up one instruction before the loop's top and does no harm.
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\tA\n')
+	t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
+	with pytest.raises(KeyboardInterrupt), _a_ctrl_c_as_a_short_write_goes_on(monkeypatch) as (wrote, made):
+		if door == 'lite':
+			t['b'] = ['b', 'a long value']
+		else:
+			TSVZ.appendTabularFile(p, ['b', 'a long value'], header='id\tv', verbose=False)
+	t.close()
+	assert _bytes(p) == b'id\tv\na\tA\n'
+	assert wrote == [3] and made
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='sys.monitoring (3.12+), where the exception table has the hole')
+def test_a_second_ctrl_c_as_a_cut_rewrite_puts_the_old_bytes_back_leaves_no_lock(tmp_path, monkeypatch):
+	# The first Ctrl-C cut the rewrite; the second lands at the jump back of the loop that puts the old bytes back. On 3.13 it
+	# skipped the unlock and the close too (5.19): the file stayed locked while the traceback lived, so a write of the
+	# program's own except clause waited for ever.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\tthe old bytes\n')
+
+	def cut(fd, data):
+		os.write(fd, data)
+		raise KeyboardInterrupt
+	with pytest.raises(KeyboardInterrupt) as raised, _a_ctrl_c_as_a_short_write_goes_on(monkeypatch) as (wrote, made):
+		monkeypatch.setattr(TSVZ, '_writeFrom0', cut)
+		TSVZ._specRewriteInPlace(p, b'b\tthe new bytes\n')
+	assert raised.tb is not None and TSVZ._fileIdentity(os.stat(p)) not in TSVZ._heldHere()
+	assert not TSVZ._pathLock(p)._is_owned()
+	assert wrote == [3, 3] and made

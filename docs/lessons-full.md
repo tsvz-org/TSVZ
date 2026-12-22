@@ -800,3 +800,37 @@ entries go last, in the same commit as the change:
 - Lesson: a call that will not write what it holds says so once, with what would. Writing it there was no better: a loop that
   empties a closed store in memory would have emptied its file. Telling about a piece of work is never part of the work: when
   no one can be told, the work goes on.
+
+## 2026-12-22 TSVZ 5.20: a store of a relative path stays with its file after an os.chdir()
+- Changed: a `TSVZed`, a `TSVZedLite` (its `switchFile()` too) and a `TSVZClient` that are given a relative path keep,
+  beside the name, the path of the directory it was given in and that directory's identity (its device and inode).
+  While the program is in that directory they use the name as given, as 5.19 did; from anywhere else, the name behind the
+  directory's path. Messages, `repr()`, `str()` and a `TSVZedLite`'s pickle say the same: the name as given, and the
+  absolute path once the program has left. On Windows every path goes through `os.path.abspath()`, once.
+- Why we had to change: each open used the path as given, so after an `os.chdir()` the store went on in another
+  directory. A `.tsv` `TSVZed` wrote a whole new file there and the first file kept only the rows written before; a
+  `.tsvz` `TSVZed` and a client put the later rows in a new file there, and the client no longer found the earlier ones.
+  A `TSVZedLite`'s `reload()` and `clear_file()` went there too (a compressed one's sets as well; a plain one's stayed
+  in the file it held open). A client whose connection ended after the `chdir()` no longer found its handler either.
+  Nothing said so.
+- Original design was wrong because: a relative path means something only together with a working directory, which is
+  the process's and changes under the object. The store kept half of its file's name.
+- Not an absolute path from the open on, as the first builds of this had it. While the program is in the directory the
+  system resolves the given name in one step, so a rename of the directory, or a `setuid()` or `chroot()` after which its
+  path cannot be followed, changes nothing. A path put in the name's place goes stale there: rows were lost, or written
+  into another directory made at the old name, and a `.tsvz` clear could empty another store that had taken it. Taking
+  the path again at each use left the moments inside a read, a clear and a write, one fix each.
+- Not `os.path.abspath()`: it takes a `..` out with the symbolic link before it, by the text, where the system goes to
+  the parent of the link's target, so `link/../f` would name another file than the one the store was opened on. The name
+  stays whole behind the directory. Where the directory has no path at the open (removed), the name is kept alone, as
+  in 5.19.
+- Once the file stays put, a read that went elsewhere is worse than before: the view is another file's and the writes
+  are this one's. So a `.tsvz` read asks for the path anew each time it is made, and is made again when that changed, in
+  the loop that already reads a changing store again. That loop saw a cut only when a part it had listed was gone, and
+  then read again by the same name; a compare put around it, in three places, missed the reads that raised and those cut
+  away and back.
+- Left: another thread's `os.chdir()` between the look at the working directory and the open, and a directory renamed
+  once the program has left it (docs/limitations.md).
+- Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the
+  other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place. A new
+  reason to do something again belongs in the loop that already does it again, not in one around it.

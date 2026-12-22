@@ -140,34 +140,6 @@ line below is that entry's history.
 - Approved: chief's decision, 2026-12-22 (C1026), not the user's words: a known limitation, the exit as in 5.19. To undo,
   the user says: "a Ctrl-C must end a big TSVZ read at once".
 
-### A Ctrl-C at a loop's back jump inside a try or with block can skip its clean-up on Python 3.12 to 3.14, in loops 5.15 did not move
-- Kind: deferred
-- What the operator sees: Python 3.12 to 3.14 leave a loop's back jump (and the test before it) inside a `try` or `with`
-  body out of the exception table, so a KeyboardInterrupt raised there skips the block's exit and every `except` clause
-  around it. A real signal lands at a back jump. 5.15 moved the two loops that held a lock or a take-back there
-  (`move_to_end`'s, gone in 5.20, and `_call`'s wait for the writer thread) into methods of their own, whose calls the
-  table covers.
-  A static scan of TSVZ.py (the 5.15 review's, an exception-table check: each back jump, call and resume inside a
-  `try` or `with` body of a function that the table does not cover) lists 32 more such back jumps on Python 3.12.15 and
-  36 on 3.14.8 (and 6 `JUMP_BACKWARD_NO_INTERRUPT` in a `with` statement's own exit on 3.14, where no signal is taken).
-  By the review's reading, those a main thread of an open store reaches are:
-  - `_appendOpen`'s `while view:` (3.12 and 3.13): a partial append's truncate is skipped;
-  - `_specRewriteInPlace`'s put-back loop, on a second Ctrl-C;
-  - `_iterPartLines`: the file stays open until the traceback goes;
-  - `_ServeConnection.request`'s reply loop (3.14): harmless now, since a cut request drops the connection.
-
-  The rest run on the writer thread, or after `close()` (the Ctrl-C there is "A second Ctrl-C inside a set's clean-up"
-  below). None is worse than 5.14. A step sweep cannot reach a loop that iterates only in rare conditions, which is
-  why 5.15's sweep missed `_call`'s.
-- Why: each loop has its own clean-up, and its own test, so moving them all is a release's work; a check that finds the
-  new ones as they are written has to come first.
-- Plan (5.20): a static exception-table check in the suite (Python 3.12+), listing the uncovered back jumps in
-  functions the main thread of an open store runs; move each loop of those into a method, and write down the rest.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: a release's work by its own Why (the static check first, then each loop with its own
-  test); with the 5.19 Ctrl-C group; none is worse than 5.14.
-- Noted: 2026-11-11, found by the 5.15 review; a deferral, not asked.
-
 ### What is set or deleted after close() is not written by a second close() or the exit
 - Kind: known limitation
 - What the operator sees: rows set or deleted in a `TSVZed` after `close()` are in memory and in the store's queue, and
@@ -525,20 +497,22 @@ line below is that entry's history.
 - Approved: chief's decision C1041, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must survive a signal at
   any instant in a closed store and a compressed hold".
 
-### A store opened by a relative path follows the path after os.chdir()
-- Kind: deferred
-- What the operator sees: a program opens `TSVZed('rel.tsv')` or a `TSVZClient` with no handler by a relative path,
-  calls `os.chdir()`, and goes on writing. A `.tsv` store writes a whole new file in the new directory, and the first
-  file keeps only the rows written before; a `.tsvz` store and a client put the later rows in a new file there, and
-  the client no longer finds the rows set before. The same in 5.17 (run on 5.17 and 5.18, Python 3.14). A
-  `TSVZedLite`'s sets and reads go on in the file it keeps open; its `clear_file()` and `reload()` follow the path (run).
-  There a Ctrl-C caught in a set can still leave that file append-locked until the Lite closes, as in 5.17 (it appends
-  through its open file once the path names another).
-- Why: every write opens the path as it was given. Found by the 5.18 final review; not worse than 5.17.
-- Plan (5.20): each class takes `os.path.abspath(fileName)` once, at open, for every later open of the file; decide
-  what `_fileName` shows and what a pickle carries.
-- Revisit when: 5.20.
-- Noted: 2026-11-13, found by the 5.18 final review; a deferral, not asked.
+### A store of a relative path can miss its file while another thread changes directory, or once its directory is renamed and the program has left it
+- Kind: known limitation
+- What the operator sees: a program opens a store by a relative path. If another thread calls `os.chdir()` in the
+  instant a write opens the file, that row can land in a new file in the other directory, with no message (a client
+  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). If the thread leaves in the
+  instant an open or a reload looks for the file, the store can come up empty, or show the other directory's store of
+  that name, until it is read again (a client with no handler: once a file is made or removed in its directory). A strict
+  store can raise "Header mismatch" or `FileNotFoundError` there instead, and one being made in that instant can start
+  without its header line. Beside a thread that changes directory without pause, 46 of 720 opens of a 60,000-row store
+  came up wrong (5.19: 247). A row the program then sets because it found none replaces the one in the file. If the
+  directory is renamed and the program is no longer in it, writes fail and are reported, or go to the old name if a
+  directory was made there again.
+- Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
+  passed through every open. 5.19 was wrong in both cases after any `os.chdir()`.
+- Revisit when: someone hits it. An absolute path avoids the first case.
+- Approved: chief's decision C1028, 2026-12-22 (not the user's words; the user may reverse it): a known limitation.
 
 ### A parent that forks and ends by os._exit does not write the rows it queued last
 - Kind: known limitation

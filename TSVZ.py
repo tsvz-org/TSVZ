@@ -414,11 +414,13 @@ def _closeStreamsToDaemons(wait=None):
 
 
 def _printOrDrop(*args, **kwargs):
-	"""print(), but a message that no stream takes (a daemon closed them) is dropped: it ends no write and no close()."""
-	try:
-		print(*args, **kwargs)
-	except Exception:
-		pass
+	"""print(), but a message ends no write and no close(): one the stream cannot encode (a directory's name in a path) is
+	escaped, and one no stream takes (a daemon closed them) is dropped."""
+	with contextlib.suppress(Exception):
+		try:
+			print(*args, **kwargs)
+		except UnicodeEncodeError:
+			print(*(str(arg).encode('ascii', 'backslashreplace').decode() for arg in args), **kwargs)
 
 
 def eprint(*args, **kwargs):
@@ -793,7 +795,10 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 	
 def get_terminal_size():
 	'''
-	Get the terminal size
+	Get the terminal size: stdout's terminal, else stdin's (tsvz read f | less), else COLUMNS and LINES, else 240x50.
+
+	A terminal that reports 0 columns or rows does not know that number (a pty nobody set a size on): it comes from
+	the next of these.
 
 	@params:
 		None
@@ -801,25 +806,17 @@ def get_terminal_size():
 	@returns:
 		(int,int): the number of columns and rows of the terminal
 	'''
-	try:
-		import os
-		_tsize = os.get_terminal_size()
-		if not (_tsize[0] and _tsize[1]):
-			raise OSError('the terminal has no size set')
-	except Exception:
+	columns = rows = 0
+	for fd in (1, 0):
 		try:
-			import fcntl
-			import struct
-			import termios
-			packed = fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack('HHHH', 0, 0, 0, 0))
-			rows, columns = struct.unpack('HHHH', packed)[:2]
-			if not (rows and columns):
-				raise OSError('the terminal has no size set')
-			_tsize = (columns, rows)
+			size = os.get_terminal_size(fd)
 		except Exception:
-			import shutil
-			_tsize = shutil.get_terminal_size(fallback=(240, 50))
-	return _tsize
+			continue
+		columns, rows = columns or size[0], rows or size[1]
+	if not (columns and rows):
+		size = shutil.get_terminal_size(fallback=(240, 50))  # (before Python 3.11 a terminal's 0 comes back as it is)
+		columns, rows = columns or size[0] or 240, rows or size[1] or 50
+	return os.terminal_size((columns, rows))
 
 def pretty_format_table(data, delimiter="\t", header=None, full=False):
 	"""Format ``data`` as a text table fitted to the terminal; ``full`` keeps every cell whole.
@@ -1164,6 +1161,42 @@ def _parsePartName(path):
 def _isSpecPath(path):
 	"""True when ``path`` names a tsvz-spec-v1 file (``.tsvz``/``.csvz``/``.nsvz``/``.psvz``)."""
 	return _parsePartName(path).ext in STRICT_EXTENSIONS
+
+
+@property
+def _keptPath(self):
+	"""The path of the file an object keeps (its _fileName, or a _ServeStore's path), which an os.chdir() does not move
+	(5.20). While the process is in the directory a relative name was given in, it is that name, which the system resolves in
+	one step: a rename of the directory takes the file along. Anywhere else it is the path the file had there."""
+	name, home, path = self._keptName
+	try:
+		return name if home is None or os.path.samestat(os.stat(os.curdir), home) else path
+	except OSError:  # (no name opens from a working directory that cannot be looked at)
+		return path
+
+
+@_keptPath.setter
+def _keptPath(self, name):
+	kept = name, None, None  # (alone: an absolute or empty name, or one from a removed directory, which has no path)
+	if name and os.name == 'nt':  # (a name can be relative to a drive too; no directory a process is in is renamed there)
+		kept = os.path.abspath(name), None, None
+	elif name and not os.path.isabs(name):
+		with contextlib.suppress(OSError):  # (removed; not abspath() below: a '..' after a link is the link's target's)
+			kept = name, os.stat(os.curdir), os.path.join(os.getcwd(), name)
+	self._keptName = kept
+
+
+@property
+def _keptPart(self):
+	"""The part a .tsvz store appends to (its _activePath): in the directory its _fileName has at this moment."""
+	if self._keptName[1] is None:
+		return self._keptActive
+	return os.path.join(os.path.dirname(self._fileName), os.path.basename(self._keptActive))
+
+
+@_keptPart.setter
+def _keptPart(self, path):
+	self._keptActive = path
 
 
 _REFUSED_RETRY_SECONDS = 1.0  # shortest wait before a refused rewrite is tried again (rewrite_interval when longer);
@@ -1578,15 +1611,18 @@ def _tryLockFile(f):
 		raise  # e.g. ENOLCK: this file system cannot lock
 
 
-def _unlockFile(f):
-	"""Release the whole-file lock _lockFile took on ``f``, the way it was taken; nothing when TSVZ holds none on it."""
+def _unlockFile(f, kind=None):
+	"""Release the whole-file lock _lockFile took on ``f``, the way it was taken; nothing when TSVZ holds none on it, unless
+	``kind`` says how to let go of one all the same (a Ctrl-C can cut an unlock after it forgot the lock and before it let
+	go of it)."""
 	try:
 		if os.name == 'posix':
 			fd = f.fileno()
 			entry = _HELD.pop(fd, None)
-			if entry is None:
+			if entry is not None:
+				kind = entry[0]
+			if kind is None:
 				return
-			kind = entry[0]
 			if kind == 'ofd':
 				_ofdLock(f, fcntl.F_UNLCK)
 			elif kind == 'flock':
@@ -1651,6 +1687,17 @@ def _fileHoldsNothing(fileName):
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
+def _writeAll(fd, data):
+	"""Write all of ``data`` where ``fd`` stands, unbuffered: os.write may take only part of it.
+
+	A function of its own for its loop (5.20): the exception table can leave out the back jump of a loop inside a ``try``
+	or ``with`` body, where a Ctrl-C then skips that body's clean-up (Python 3.13; 3.12 leaves the jump out too but looks
+	the clause up one instruction before the loop's top, which was inside here). The table covers a call."""
+	view = memoryview(data)
+	while view:
+		view = view[os.write(fd, view):]
+
+
 def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', reporter=None, fsync=False, memberSize=None,
 				written=None):
 	"""Append ``payload`` (whole lines, each ending in b'\\n') to the open file ``f``: the one write of every append
@@ -1703,9 +1750,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	start = f.seek(0, os.SEEK_END)
 	try:
 		try:
-			view = memoryview(data)
-			while view:
-				view = view[os.write(fd, view):]
+			_writeAll(fd, data)
 		except BaseException:
 			try:
 				if os.fstat(fd).st_size <= start + len(data):  # only its own bytes: nothing written after them
@@ -4676,8 +4721,8 @@ def _specUnsteady(parts, infos):
 _specClock = time.monotonic
 
 
-def _specSteadyRead(read, reporter):
-	"""Return what ``read(again)`` returns, done again while the store changed under it (spec §19.8).
+def _specSteadyRead(read, reporter, now=lambda: None):
+	"""Return what ``read(again, path)`` returns, done again while the store changed under it (spec §19.8).
 
 	Readers take no lock, so a part rewritten in place while it is read (a
 	scrub) gives a torn view. ``read`` replays the store and returns ``(result,
@@ -4685,14 +4730,21 @@ def _specSteadyRead(read, reporter):
 	``_specUnsteady`` finds a part changed, the events the read noted on
 	``reporter`` are forgotten and it is done again, up to ``_SPEC_READS``
 	times in all. The last read is then kept, noted 'torn': an incomplete read,
-	which nothing is written on the strength of.
+	which nothing is written on the strength of. ``path`` is what ``now()`` gives
+	before each read: the path then of a store opened by a relative one
+	(``_keptPath``). A read by a relative ``path`` that changed while it ran
+	(another thread's ``os.chdir()``) may have found no part, or another
+	store's, so it is done again too.
 	"""
 	mark = reporter.mark()
 	for attempt in range(_SPEC_READS):
 		if attempt:
 			reporter.rewind(mark)  # only the read kept reports its tolerance events
-		result, parts, infos = read(bool(attempt))
+		path = now()
+		result, parts, infos = read(bool(attempt), path)
 		changed = _specUnsteady(parts, infos)
+		if changed is None and now() != path and not os.path.isabs(path):
+			changed = 'the working directory kept changing while it was read'
 		if changed is None:
 			return result
 	reporter.note('torn', None, '{} ({} reads); the read may be torn'.format(changed, _SPEC_READS))
@@ -4708,7 +4760,7 @@ def _specVerify(fileName, delimiter, reporter):
 	algorithm this Python lacks is reported, since it cannot be verified. A
 	read the store changed under is done again (``_specSteadyRead``).
 	"""
-	def read(again):
+	def read(again, path):
 		state = _SpecState()
 		parts, _ = _storeParts(fileName, reporter)
 		infos = []
@@ -4740,7 +4792,7 @@ class _SpecLoad(object):
 
 def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, defaults=None,
 			  correctColumnNum=-1, storeOffset=False, taskDic=None, reporter=None, teeLogger=None,
-			  verbose=False):
+			  verbose=False, now=lambda: None):
 	"""Replay the store ``fileName`` names into ``taskDic`` (design §4).
 
 	``defaults`` is the normalised ``['#_defaults_#', ...]`` preamble. Rows are
@@ -4749,20 +4801,20 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 	3.39 (``strict`` raises ``ValueError`` on a mismatch) against the first
 	line of part 0 that is neither a marker nor blank. A read the store changed
 	under is done again into ``taskDic`` as the caller passed it
-	(``_specSteadyRead``).
+	(``_specSteadyRead``), by the path ``now()`` gives then, where it is given.
 	"""
 	if reporter is None:
 		reporter = _Reporter(fileName, teeLogger)
 	given = list(taskDic.items()) if taskDic else []
 
-	def read(again):
+	def read(again, path):
 		if again and taskDic is not None:
 			taskDic.clear()
 			taskDic.update(given)
-		load = _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
+		load = _specLoadOnce(path or fileName, delimiter, header, verifyHeader, strict, defaults, correctColumnNum,
 							 storeOffset, taskDic, reporter, teeLogger, verbose)
 		return load, load.parts, load.infos
-	load = _specSteadyRead(read, reporter)
+	load = _specSteadyRead(read, reporter, now)
 	if load.headerChecked is not None:  # judged silently in each read; said, or raised on, once
 		_lineContainHeader(header, load.headerChecked, verbose=verbose, teeLogger=teeLogger, strict=strict,
 						   delimiter=delimiter)
@@ -4804,8 +4856,7 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 					if width == -1:
 						width = len(header)
 				elif strict:
-					_lineContainHeader(header, candidate, verbose=verbose, teeLogger=teeLogger, strict=True,
-									   delimiter=delimiter)  # raises: the store's own header line is not torn
+					break  # (_specLoad raises on it, unless the read is done again)
 		if record is None:
 			if verbose and text.startswith('#_'):
 				f0 = text.split(delimiter, 1)[0]
@@ -5177,9 +5228,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None)
 						# reservation lengthened): the write left what it did not overwrite as it was.
 						try:
 							os.lseek(fd, 0, os.SEEK_SET)
-							view = memoryview(old)
-							while view:
-								view = view[os.write(fd, view):]
+							_writeAll(fd, old)
 							os.ftruncate(fd, size)
 							os.fsync(fd)
 						except OSError as undo:
@@ -5231,9 +5280,7 @@ def _readFrom0(fd, length):
 def _writeFrom0(fd, data):
 	"""Write ``data`` over the file from offset 0 and cut the file there (unbuffered)."""
 	os.lseek(fd, 0, os.SEEK_SET)
-	view = memoryview(data)
-	while view:
-		view = view[os.write(fd, view):]
+	_writeAll(fd, data)
 	os.ftruncate(fd, len(data))
 
 
@@ -6080,7 +6127,8 @@ class TSVZed(OrderedDict):
 	Parameters
 	----------
 	fileName : str
-		Path to the TSV file to be managed.
+		Path to the TSV file to be managed. A store opened by a relative one stays with its file after a later os.chdir() (5.20);
+		give an absolute one if other threads change directory.
 	teeLogger : object, optional
 		Logger object with a teelog method for logging messages. If None, uses print.
 	header : str, optional
@@ -6235,6 +6283,8 @@ class TSVZed(OrderedDict):
 	>>> tsv['key3'] = 'key3\tBob\t300'
 	>>> tsv.close()
 	"""
+	_fileName, _activePath = _keptPath, _keptPart
+
 	def __teePrintOrNot(self,message,level = 'info'):
 		def write():
 			try:
@@ -6313,7 +6363,7 @@ class TSVZed(OrderedDict):
 							  teeLogger)
 			self._specState = _SpecState(self.defaults)
 			self._parts = []
-			self._activePath = fileName
+			self._activePath = self._fileName
 			self._dirMtimeNs = _dirMtimeNs(fileName)
 			self._writeFailing = False
 			self._specLoaded = False
@@ -6429,7 +6479,7 @@ class TSVZed(OrderedDict):
 									self.strict, self.teeLogger, self.delimiter, self.errors):
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
-									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose)
+									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
 				unreadable = reporter.incomplete()
 				torn = reporter.has('torn')
 			finally:
@@ -6859,8 +6909,9 @@ class TSVZed(OrderedDict):
 		is listed at every commit, as `tsvz serve` lists it at every batch: its time does not vouch for an earlier listing
 		(a pooled file system shows one branch's, which a file made on another does not move). Where no numbered part is
 		listed, which a listing that failed says too, it is the part last read."""
-		part = _storeParts(self._fileName)[1]
-		return self._activePath if part == self._fileName else part
+		path = self._fileName  # (once: another thread's os.chdir() can change it)
+		part = _storeParts(path)[1]
+		return self._activePath if part == path else part
 
 	def _specCommitLocked(self, items=None):
 		"""Append ``items``, the queue's first len(items) records (None: the whole queue), to the active part; the caller
@@ -8810,7 +8861,7 @@ class TSVZedLite(MutableMapping):
 	Parameters
 	----------
 	fileName : str
-		Path to the Tabular file to read from or create.
+		Path to the Tabular file to read from or create; a relative one (switchFile()'s too) as TSVZed takes it.
 	header : str, optional
 		Header row for the file. Can be a delimited string or empty string (default: '').
 	createIfNotExist : bool, optional
@@ -8873,6 +8924,7 @@ class TSVZedLite(MutableMapping):
 	collections.abc.MutableMapping : The abstract base class that this class implements.
 	"""
 	_appendWidth = 0  # what a row it appends is padded to, from line 1 (_legacyAppendWidth)
+	_fileName, _activePath = _keptPath, _keptPart
 
 	#['__new__', '__repr__', '__hash__', '__lt__', '__le__', '__eq__', '__ne__', '__gt__', '__ge__', '__iter__', '__init__',
 	#  '__or__', '__ror__', '__ior__', '__len__', '__getitem__', '__setitem__', '__delitem__', '__contains__', '__sizeof__',
@@ -8996,7 +9048,7 @@ class TSVZedLite(MutableMapping):
 			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 							 strict=self.strict, defaults=self._constructorDefaults,
 							 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
-							 reporter=reporter, verbose=self.verbose)
+							 reporter=reporter, verbose=self.verbose, now=lambda: self._fileName)
 			unreadable = reporter.incomplete()
 		finally:
 			reporter.flush()
@@ -9028,11 +9080,13 @@ class TSVZedLite(MutableMapping):
 		index = bisect.bisect_right(self._transOffsets, pos) - 1
 		rowState = self._transStates[index] if index >= 0 else self._specState.rowState
 		state = _SpecState.fromRowState(rowState)
-		reporter = _Reporter(self._fileName)
+		reporter = _Reporter(None)
 		record = None
 		if raw.endswith(b'\n'):
 			record = _specProcessRecord(_decodeLine(raw, reporter, f'offset {pos}'), state, self.delimiter, reporter, None)
-		reporter.flush()
+		if reporter._events:
+			reporter.path = self._fileName  # (asked for only here: a look at the working directory, at every get)
+			reporter.flush()
 		segments = []
 		if record and record[1] is not None:
 			segments = record[1]
@@ -9096,13 +9150,13 @@ class TSVZedLite(MutableMapping):
 		clean-up still drops it (5.18; through the kept fileObj, which lives on, 5.17 left the part append-locked until the
 		Lite closed, and its own clear_file() and other processes' appends waited). It does so only while the path still names
 		the file the Lite keeps open, since a row's offset is read through that file (_specAppendOwn): once the path names
-		another (an os.chdir() away from a relative path, a rename, a removal or a replace) the append goes through the kept
+		another (a rename, a removal or a replace; not an os.chdir(), from 5.20) the append goes through the kept
 		file, as 5.17's did. The kept fileObj drops what it read ahead."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
 		try:
 			if self.fileObj is None:
-				_specAppendPayload(self._activePath, data, reporter, memberSize=self._specState.memberSize)
+				_specAppendPayload(reporter.path, data, reporter, memberSize=self._specState.memberSize)
 				return None
 			size = self._specAppendOwn(data, reporter)
 		finally:
@@ -9119,16 +9173,21 @@ class TSVZedLite(MutableMapping):
 	def _specAppendOwn(self, data, reporter):
 		"""``_specAppendTo`` the kept part: through a descriptor of its own while the path names that file (opened without
 		creating), else through the kept ``fileObj``. A part that cannot be opened (made read-only, or gone) takes the
-		second way too."""
+		second way too. The part's path is the one ``reporter`` was made with: each look at _activePath is one at the
+		working directory, for a relative name."""
 		try:
-			own = open(self._activePath, 'r+b')
+			own = open(reporter.path, 'r+b')
 		except OSError:
 			own = None
 		if own is not None:
 			with own:  # (its close drops the lock whatever step a Ctrl-C cuts)
 				if os.path.sameopenfile(own.fileno(), self.fileObj.fileno()):  # (device and inode; raises for a closed Lite)
-					return _specAppendTo(own, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
-		return _specAppendTo(self.fileObj, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
+					return _specAppendTo(own, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
+		try:
+			return _specAppendTo(self.fileObj, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
+		except BaseException:  # (a Ctrl-C can cut the append's own unlock, and this file lives on: let go of its lock here)
+			_unlockFile(self.fileObj, _LOCK_KIND)
+			raise
 
 	def setDefaults(self,defaults):
 		defaults = _normalizeDefaults(defaults, self.delimiter)
@@ -9223,7 +9282,7 @@ class TSVZedLite(MutableMapping):
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(newFileName).ext]
 			self._specState = _SpecState(self._constructorDefaults)
 			self._transOffsets, self._transStates = [], []
-			self._activePath = newFileName
+			self._activePath = self._fileName
 			self._pendingDefaults = False
 			self.reload()
 			self.fileObj = None if self._inMemoryRows else open(self._activePath, 'r+b')
@@ -9562,6 +9621,7 @@ file_descriptor:{self.fileObj.fileno() if self.fileObj is not None else None}
 			self.fileObj,
 			self.errors,
 		)
+		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
 		Changes in one will affect the other.
@@ -9783,9 +9843,13 @@ class _ServeStore(object):
 	read at the first request that needs it, not here.
 	"""
 
+	path = _keptPath
+
 	def __init__(self, fileName, delimiter=..., header='', defaults=None, strict=False, teeLogger=None,
-				 verbose=False, create=False, createDefaults=None, lazy=False):
+				 verbose=False, create=False, createDefaults=None, lazy=False, kept=None):
 		self.path = fileName
+		if kept is not None:  # (a client's engine: the name as the client keeps it, not bound again from the directory of now)
+			self._keptName = kept
 		self.spec = _isSpecPath(fileName)
 		if self.spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(fileName).ext]
@@ -9837,6 +9901,8 @@ class _ServeStore(object):
 				raise
 			finally:
 				reporter.flush()
+			if reporter.path != self.path:  # (another thread changed directory meanwhile: what was read may be another file)
+				self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
 		"""The header in effect for a loose file whose first line is ``line``: the one rule of ``--x-header``.
@@ -9888,7 +9954,7 @@ class _ServeStore(object):
 		before = self._stamps(self.parts)
 		load = _specLoad(self.path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
 						 strict=self.strict, taskDic=self.mapping(), reporter=reporter, teeLogger=log,
-						 verbose=self.verbose)
+						 verbose=self.verbose, now=lambda: self.path)
 		self.data, self.state, self.width = load.data, load.state, load.correctColumnNum
 		if load.parts != self.parts or reporter.has('torn'):
 			# The part list changed while it was read, or the read may be torn: the next sync reads it again.
@@ -11087,6 +11153,7 @@ class TSVZClient(MutableMapping):
 	  right-stripped, the key goes first).
 	- ``sync=True`` acknowledges every write only after it is on disk.
 	- ``timeout``: seconds to wait for each answer (None: no limit).
+	- ``fileName``: a relative path is taken as ``TSVZed`` takes it.
 	- ``errors``: 'strict' (the default) raises a ``ValueError`` (``TSVZEncodeError``) for a write whose
 	  key or value cannot be encoded as UTF-8 (a lone surrogate from a non-UTF-8 file name), before
 	  anything is sent; 'replace' writes '?' for it. Any codec error handler is taken (a name that is
@@ -11098,6 +11165,8 @@ class TSVZClient(MutableMapping):
 	  the key is the one a write of it stores (``'k?'`` for ``replace``). ``setdefault`` of a live key
 	  returns its row whatever the default holds.
 	"""
+
+	_fileName = _keptPath
 
 	def __init__(self, fileName, sync=False, timeout=None, teeLogger=None, errors='strict'):
 		self._errors = _checkErrors(errors)
@@ -11136,7 +11205,7 @@ class TSVZClient(MutableMapping):
 				reason = 'its handler cannot be used ({})'.format(e)
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
-		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True))
+		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True, kept=self._keptName))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""
