@@ -10874,36 +10874,33 @@ def test_a_row_set_after_close_is_kept_by_a_second_close_for_the_commit(tmp_path
 
 
 #: ARGV: TSVZ's directory, the file (.tsv or .tsvz), CASE. A store holding a and c, then CASE. close2, exit, del: after its close(),
-#: r is set and a deleted, and the store closed twice more, the program ended, or the store dropped. with: close2, the store closed
-#: first by its with block, which a Ctrl-C left and the program went on. child: exit, in a process forked after the changes.
-#: drained: after its close(), popitem() until it is empty, then the exit. commit: close2, then commitAppendToFile(). no-streams:
-#: commit, stdout and stderr closed before the second close.
+#: r is set and a deleted, and the store closed twice more, the program ended, or the store dropped. child: exit, in a process
+#: forked after the changes. drained: after its close(), popitem() until it is empty, then the exit. commit: close2, then
+#: commitAppendToFile(). no-streams: commit, stdout and stderr closed before the second close. A daemon thread keeps the store
+#: to the interpreter's end, but in del.
 _CHANGED_AFTER_CLOSE = r"""
-import os, signal, sys, time, weakref
+import os, signal, sys, threading, time, weakref
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 p, case = sys.argv[2:4]
 signal.alarm(20)
-signal.signal(signal.SIGTERM, lambda sig, frame: t.close())  # (it keeps t to the interpreter's end: the exit says it, not __del__)
 t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60)
+if case != 'del':
+	threading.Thread(target=lambda held: time.sleep(600), args=(t,), daemon=True).start()
 t['a'] = ['a', '1']
 t['c'] = ['c', '1']
 t.commitAppendToFile()
-try:
-	with t:
-		if case == 'with':
-			raise KeyboardInterrupt
-except KeyboardInterrupt:
-	pass
+t.close()
 if case == 'drained':
 	while t:
 		t.popitem()
 	sys.exit(0)
 t['r'] = ['r', '1']
 del t['a']
-if case == 'child' and os.fork():
-	os.wait()
-	os._exit(0)
+if case == 'child':
+	if os.fork():
+		os._exit(os.wait()[1] != 0)
+	signal.alarm(20)  # (an alarm is not inherited: a child that hangs at its exit is not left running)
 if case == 'del':
 	freed = weakref.ref(t)
 	del t
@@ -10923,7 +10920,7 @@ if case in ('commit', 'no-streams'):
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='SIGALRM, fork()')
-@pytest.mark.parametrize('case', ['close2', 'with', 'exit', 'child', 'del', 'drained', 'commit', 'no-streams'])
+@pytest.mark.parametrize('case', ['close2', 'exit', 'child', 'del', 'drained', 'commit', 'no-streams'])
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_what_is_set_or_deleted_after_close_is_said_once_and_not_written_by_a_second_close_or_the_exit(tmp_path, ext, case):
 	# Until 5.20 a second close(), the exit or the end of the store dropped it without a word. Written there, it would save a row

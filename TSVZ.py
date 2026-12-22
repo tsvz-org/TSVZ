@@ -5922,11 +5922,11 @@ def _stopLiveStoresAgain():
 
 
 def _sayNotWritten():
-	"""Runs at exit once the stores are stopped: each closed one says what waits in its queue (stopAppendThread). Left to
-	__del__, a store that a signal handler or a daemon thread keeps to the interpreter's end said nothing."""
+	"""Runs at exit once the stores are stopped: each closed one says what waits in its queue (stopAppendThread). __del__
+	alone says nothing for a store a daemon thread keeps to the interpreter's end, nor on 3.6 with stderr in a pipe."""
 	for store in list(_STORES.values()):
 		if store._closed and not store._letGo:
-			store.close()
+			store.stopAppendThread()  # (not close(), which a subclass may have made its own and the exit has run once)
 
 
 atexit.register(_sayNotWritten)
