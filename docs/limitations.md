@@ -1451,6 +1451,17 @@ line below is that entry's history.
   2026-11-09, the user chose "Widen it, keep the fix (Recommended)". Every strict reader before 5.5 (4.1 to 5.4) named in
   this entry: 2026-11-10, the user chose "Name them in the entry (Recommended)".
 
+### A TSVZClient's set writes the key without its line break, even where the file holds the key with it
+- Kind: known limitation
+- What the operator sees: where a file holds `a<LF>` (from `tsvz set`, or an append function given an unstripped line), a
+  client's `c['a\n'] = v` sets `a`, adding or overwriting it, and `a<LF>` keeps its value, as in 5.19. So
+  `for k in c: c[k] = v` misses that row. In a `.tsvz` file `c['a\n']` then still reads `a<LF>`. A `del c['a\n']` then
+  takes `a<LF>` first, and `a` only when run again. `TSVZedLite`, and a `TSVZed` on a `.tsvz` file, set `a<LF>`.
+- Why: to know, each set would first have to look at the store, which on a compressed file reads all of it, in the one use
+  likely to pass such keys: a loop over a file's lines, which means `a`.
+- Revisit when: a handler follows its own writes to a compressed file, or a user meets it.
+- Approved: chief's decision, 2026-12-22.
+
 ### pip 9 cannot upgrade from or uninstall 5.5 and earlier
 - Kind: known limitation
 - What the operator sees: With pip 9, the pip of EL7 and EL8 (`pip3 --version`), upgrading from 5.5 (5.05) or earlier and `pip3 uninstall TSVZ` of those releases stop with `configparser.DuplicateOptionError: ... option 'tsvz' in section 'console_scripts' already exists`, and nothing changes: the installed release keeps working. Run `pip3 install -U pip` once, then upgrade or uninstall. With `--user` the same happens, except that `pip3 install --user -U TSVZ` with no version does not stop: it installs the new release, which works, and leaves the old release's metadata behind. `pip3 list` then shows the old release after `pip3 uninstall TSVZ`, and the next uninstall stops with that error. To avoid this, run `pip3 install --user -U pip` once first. If it has already happened, run that, run `pip3 uninstall TSVZ` until it says TSVZ is not installed, and install again.

@@ -646,14 +646,15 @@ entries go last, in the same commit as the change:
 ## 2026-12-21 TSVZ 5.20: one rule names a key
 - Changed: every lookup and delete, and every set by a class, names its key through `_keyNames`: the live key a reader
   makes of the key once it is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end,
-  decoded), else the key right-stripped, which is what a class's set stores. It covers `TSVZed`, `TSVZedLite` and
-  `TSVZClient` in any store, and the command line and a handler in a legacy file. A `delete` by the command or a handler
-  takes the first of the two only, and `tsvz set` writes its key as given. In a `.tsvz` store the command line's name is
-  the spec's alone (§20.2.7). So, in a `.tsv` file of `a` and `a<LF>` (the third point holds in a `.tsvz` file too):
-  - `tsvz get`, `has`, `pop`, `setdefault`, and a `TSVZClient`'s lookups and `pop`, name `a<LF>` for `'a\n'`; before,
-    they named `a`.
+  decoded), else the key right-stripped, which is what a class's set stores. It covers `TSVZed` and `TSVZedLite` in any
+  store, a `TSVZClient`'s `del` (in a `.tsvz` store its lookups and `pop` too), and the command line and a handler in a
+  legacy file. A `TSVZClient`'s set, and in a legacy file its lookups and `pop`, always right-strip the key, as before. A
+  `delete` by the command or a handler takes the first of the two only, and `tsvz set` writes its key as given. In a
+  `.tsvz` store the command line's name is the spec's alone (§20.2.7). So, in a `.tsv` file of `a` and `a<LF>` (the third
+  point holds in a `.tsvz` file too):
+  - `tsvz get`, `has`, `pop` and `setdefault` name `a<LF>` for `'a\n'`; before, they named `a`.
   - a delete in a one-column file takes the named key's lines out; before, it took out both keys' lines.
-  - a set through `TSVZedLite`, `TSVZClient` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
+  - a set through `TSVZedLite` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
 
   Where only `a` is live, `tsvz delete` of `'a\n'` deletes nothing, as before at two columns (in a one-column file it
   deleted `a`). A `TSVZClient` of a `.tsvz` store given `'a\n'` where only `a` is live now reads, pops and deletes `a`, as
@@ -667,10 +668,15 @@ entries go last, in the same commit as the change:
   Each caller then patched its own copy (the live key first, the line's key stripped too, no strip at all).
 - What stays, since changing it would rename keys in programs that work today: a class's set still right-strips a key that
   is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
+- Why a `TSVZClient`'s set stays outside the rule: only a look at the store tells whether `a<LF>` is live, and after a
+  write to a compressed file that look reads all of it (0.2 to 0.4 s at 100,000 rows). A client that looked before each set
+  took minutes over a loop of a file's unstripped lines, the likely source of such keys, which means `a` anyway. Its `del`
+  looks, or it would miss the row that its own set wrote.
 - Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
   back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
   A delete's fallback is for those whose set strips the key, the classes. `tsvz set` writes its key as given, so
-  `tsvz delete` has none: run again, it would take a row nobody named.
+  `tsvz delete` has none: run again, it would take a row nobody named. Where the rule costs a look at the store, only the
+  call that would otherwise miss its own row looks, never every write; measure that look in a loop, on the slowest store.
 
 ## 2026-12-21 TSVZ 5.20: bulk input is read by the rule of the file it goes into
 - Changed: `tsvz set FILE -` and `delete FILE -` on a legacy file read their lines as its reader reads the file's own: a
