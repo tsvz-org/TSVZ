@@ -1390,6 +1390,19 @@ def _warnOnce(owner, kind, path, detail, teeLogger=None):
 	_warn('TSVZ warning: {}: {}'.format(path, detail), teeLogger)
 
 
+_saidNoGil = False  # _warnNoGil's warning was given
+
+
+def _warnNoGil(teeLogger=None):
+	"""As a store is opened: warn, once a process, of a Python running without its global lock (from 3.13, a free-threaded
+	build's default). A change of a store is one step only under that lock (_StoreLock), so it is not supported."""
+	global _saidNoGil
+	if not _saidNoGil and not getattr(sys, '_is_gil_enabled', lambda: True)():
+		_saidNoGil = True
+		_warn('TSVZ warning: this Python runs without its global lock, which TSVZ does not support: a change can be lost, and a '
+			  'write can fail. PYTHON_GIL=1 in its environment turns the lock on', teeLogger)
+
+
 _PATH_LOCKS = {}
 
 
@@ -5726,7 +5739,7 @@ class _Flag(object):
 	it did not reach to wake at their timeout, as threading.Event's set() does when it is cut off before notify_all().
 
 	It relies on the GIL: set()'s copy of the waiters is one step against another thread's append or remove. A
-	free-threaded build (which setup.py does not claim) could raise "deque mutated during iteration" there."""
+	Python running without it (not supported: _warnNoGil) could raise "deque mutated during iteration" there."""
 	__slots__ = ('_on', '_waiters')
 
 	def __init__(self):
@@ -5835,7 +5848,7 @@ class _StoreLock(_SectionLock):
 	only where they change what rows are shaped by. (Not popitem(): after a section its key may no longer be at that end,
 	so it looks for the key there again, with a new gate.)
 
-	(One C call is one step only under the interpreter's lock: not on a free-threaded build, which setup.py does not claim.)"""
+	(One C call is one step only under the interpreter's global lock: a Python running without it is not supported, _warnNoGil.)"""
 	__slots__ = ('gate', 'mark')  # gate: the open gate, None while it is shut; mark: what each gate not yet shut looks for in it
 
 	def __init__(self):
@@ -6312,6 +6325,7 @@ class TSVZed(OrderedDict):
 		self._fileName = fileName
 		self.teeLogger = teeLogger
 		self.errors = _checkErrors(errors)
+		_warnNoGil(teeLogger)
 		if self._spec:
 			reporter = _Reporter(fileName, teeLogger)
 			self.delimiter, encoding = _specOptions(fileName, delimiter, encoding, reporter)
@@ -8941,6 +8955,7 @@ class TSVZedLite(MutableMapping):
 		self.strict = strict
 		self._fileName = fileName
 		self.errors = _checkErrors(errors)
+		_warnNoGil()
 		if self._spec:
 			reporter = _Reporter(fileName)
 			self.delimiter, encoding = _specOptions(fileName, delimiter, encoding, reporter)
@@ -11174,6 +11189,7 @@ class TSVZClient(MutableMapping):
 		self._sync = sync
 		self._timeout = timeout
 		self.teeLogger = teeLogger
+		_warnNoGil(teeLogger)
 		self._spec = _isSpecPath(fileName)
 		self.delimiter = get_delimiter(..., file_name=fileName)
 		self._backend = None
@@ -11998,6 +12014,7 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 		return 1
 	restore = _serveSignals()  # before the pointer file announces this handler
 	try:
+		_warnNoGil(logger)
 		store = _ServeStore(args.store, delimiter=delimiter, header=args.header, createDefaults=args.defaults,
 							strict=args.strict, teeLogger=logger, verbose=args.verbose, create=True)
 		handle.start(store)

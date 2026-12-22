@@ -11025,6 +11025,25 @@ def test_a_message_no_stream_takes_ends_no_write(tmp_path, ext):
 	assert list(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['b', 'c']
 
 
+@pytest.mark.parametrize('lock', ['off', 'on', 'an older Python'])
+@pytest.mark.parametrize('door', ['TSVZed', 'TSVZedLite', 'TSVZClient', pytest.param('serve', marks=pytest.mark.skipif(
+	not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets'))])
+def test_a_python_without_its_global_lock_is_warned_of_once_as_a_store_is_opened(tmp_path, monkeypatch, capsys, door, lock):
+	# A store's change is one step only under that lock (5.20). sys._is_gil_enabled() is Python 3.13's: a stand-in for it here.
+	monkeypatch.setattr(TSVZ, '_saidNoGil', False)
+	if lock == 'an older Python':
+		monkeypatch.delattr(sys, '_is_gil_enabled', raising=False)
+	else:
+		monkeypatch.setattr(sys, '_is_gil_enabled', lambda: lock == 'on', raising=False)
+	for name in 's.tsv', 's.tsvz':
+		p = str(tmp_path / name)
+		if door == 'serve':
+			assert TSVZ._cliMain(['serve', p, '--x-idle-timeout', '0.05']) == 0
+		else:
+			getattr(TSVZ, door)(p).close()
+	assert capsys.readouterr().err.count('runs without its global lock') == (lock == 'off')
+
+
 @pytest.mark.parametrize('error', [ValueError, KeyboardInterrupt])
 @pytest.mark.parametrize('rows', [0, 1])
 @pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])
