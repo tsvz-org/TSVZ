@@ -14642,18 +14642,21 @@ def test_set_defaults_during_the_read_of_an_appended_defaults_line_stays(tmp_pat
 
 def test_a_rewrite_whose_stand_in_key_a_caller_deletes_meanwhile_takes_its_lines_out_too(tmp_path, monkeypatch, capsys):
 	# 5.6 moved c's line up and then read c's row from memory, where a caller deleting c between the two made the rewrite
-	# fail. Now c stands in for a, and c deleted from memory while the rewrite runs is a key the lines hold that memory
-	# does not: its lines go too, the stand-in with them, and b's key stands in.
+	# fail. Now c stands in for a, the rewrite writes memory as it listed it (5.20), and the delete of c, queued, takes c's
+	# lines out at the next commit, the stand-in with them: b's key stands in.
 	p = str(tmp_path / 'u.tsv')
 	_touch(p, b'a\nb\t1\nc\n')
 	t = TSVZ.TSVZed(p, rewrite_on_load=False, append_check_delay=60, verbose=False)
+	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's first tick is over: the rewrite below makes the delete of a)
 	real = TSVZ._legacyDropLines
 	calls = []
 
 	def drop(*args):
 		out = real(*args)
-		if not calls and dict.__contains__(t, 'c'):
-			OrderedDict.__delitem__(t, 'c')  # a caller deleting c meanwhile
+		if not calls:
+			other = threading.Thread(target=t.__delitem__, args=('c',), daemon=True)  # a caller deleting c meanwhile
+			other.start()
+			other.join(10)
 		calls.append(out)
 		return out
 	monkeypatch.setattr(TSVZ, '_legacyDropLines', drop)
@@ -18985,7 +18988,7 @@ for i in range(50):
 	t['k%d' % i] = ['k%d' % i, '0']
 t.commitAppendToFile()
 time.sleep(0.2)  # (the writer thread now waits out its 60 s)
-queue, landings, apart = t.appendQueue, [0], []
+queue, landings, apart, stopped = t.appendQueue, [0], [], []
 
 
 class Trash(object):
@@ -19011,7 +19014,8 @@ def look(sig, frame):
 	last = list(t)[-1]
 	if last.startswith('n') and last not in [cells(line)[0] for line in list(queue)[-3:]]:
 		apart.append(last)
-	signal.setitimer(signal.ITIMER_REAL, random.uniform(15e-6, 60e-6))
+	if not stopped:  # (an alarm pending as the timer is stopped runs this after: armed there, the next one killed the child)
+		signal.setitimer(signal.ITIMER_REAL, random.uniform(15e-6, 60e-6))
 
 
 signal.signal(signal.SIGALRM, look)
@@ -19031,6 +19035,7 @@ while landings[0] < 1000 and time.monotonic() < end:
 	t[k] = [k, str(-i)]
 	if not spec:
 		t.move_to_end(k)
+stopped.append(1)
 signal.setitimer(signal.ITIMER_REAL, 0)
 print(landings[0], len(apart), apart[:3])
 queue.clear()
