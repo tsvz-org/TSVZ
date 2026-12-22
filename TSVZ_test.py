@@ -22685,6 +22685,37 @@ def test_a_clear_of_a_store_with_parts_appends_its_tombstones_where_the_director
 	assert not taken or (os.listdir(home), _bytes(os.path.join(home, name))) == ([name], other)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('taken', [False, True], ids=['free', 'taken'])
+def test_a_client_reads_its_file_again_after_a_chdir_in_the_middle_of_a_read(home_and_away, monkeypatch, taken):
+	# Another thread changes directory while a client with no handler reads its store: the read is done again by a name that means
+	# the other directory now, and finds nothing there, or a store of the same name. In 5.19 it went on in that one; the view must
+	# not stay so, or the client's own later sets, which go to its file, never show.
+	home, away, go = home_and_away
+	_touch('rel.tsvz', b'a\tA\n')
+	if taken:
+		_touch(os.path.join(away, 'rel.tsvz'), b'other\tO\n')
+	for directory in (home, away):  # (nothing made in them lately: a look at the directory finds no change)
+		os.utime(directory, (time.time() - 3600,) * 2)
+	real = TSVZ._specLoadOnce
+
+	def read_then_chdir(*args):
+		load = real(*args)
+		if args[0] == 'rel.tsvz':  # (once: from the other directory the client names its file by the absolute path)
+			go(away)
+		return load
+	with contextlib.redirect_stderr(io.StringIO()):
+		with TSVZ.TSVZClient('rel.tsvz') as t:
+			assert list(t.keys()) == ['a']
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_chdir)
+			_touch('rel.tsvz', b'b\tB\na\tA\n')  # (another process's rewrite: the client reads the whole file)
+			t.keys()  # (this answer can be the other directory's)
+			assert os.path.samefile(os.curdir, away) and sorted(t.keys()) == ['a', 'b']
+			t['c'] = ['c', 'C']
+			assert t['c'] == ['c', 'C']
+	assert sorted(TSVZ.readTabularFile(os.path.join(home, 'rel.tsvz'), verbose=False)) == ['a', 'b', 'c']
+
+
 @pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
 def test_a_store_of_a_relative_path_with_parts_appends_to_the_newest_after_a_chdir(home_and_away, kind):
 	home, away, go = home_and_away

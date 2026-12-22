@@ -9841,6 +9841,8 @@ class _ServeStore(object):
 				raise
 			finally:
 				reporter.flush()
+			if reporter.path != self.path:  # (another thread changed directory meanwhile: what was read may be another file)
+				self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
 		"""The header in effect for a loose file whose first line is ``line``: the one rule of ``--x-header``.
