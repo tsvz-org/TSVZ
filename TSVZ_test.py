@@ -2254,6 +2254,86 @@ def test_a_set_never_names_a_live_key_a_reader_would_strip(tmp_path):
 		assert dict(TSVZ.readTabularFile(p)) == {'k ': ['k ', 'v1'], 'k': ['k', 'v2']}
 
 
+def test_a_set_names_a_key_ending_in_a_blank_while_stripping_is_off(tmp_path):
+	# No reader strips `k `, so a set of it sets it, by every class; a TSVZClient added a second row `k`.
+	for make in _NAMING_CLASSES:
+		for op in ('set', 'each', 'update'):
+			p = str(tmp_path / (make + op + '.tsvz'))
+			_touch(p, b'#_strip_trailing_whites_#\tfalse\nk \tv1\n')
+			t = _NAMING_CLASSES[make](p)
+			if op == 'set':
+				t['k '] = ['v2']
+			elif op == 'each':
+				for key in list(t.keys()):
+					t[key] = ['v2']
+			else:
+				t.update({'k ': ['v2']})
+			t.close()
+			assert dict(TSVZ.readTabularFile(p)) == {'k ': ['k ', 'v2']}, (make, op)
+
+
+def _record_requests(monkeypatch, client):
+	"""The fields of every request that ``client`` sends from here on."""
+	sent = []
+	real = client._request
+
+	def request(fields, write=False, bulk=None, retry=True):
+		sent.append(fields)
+		return real(fields, write=write, bulk=bulk, retry=retry)
+	monkeypatch.setattr(client, '_request', request)
+	return sent
+
+
+def test_a_client_of_a_legacy_file_sends_a_lookup_or_a_delete_as_given(tmp_path, monkeypatch):
+	# The handler names the key by the one rule itself, under its lock: one request, atomic, and a 5.19 handler still
+	# running after an upgrade answers as it did to a 5.19 client.
+	p = _naming_store(str(tmp_path / 's.tsv'), ['a', 'a\n', 'b'])
+	with TSVZ.TSVZClient(p) as c:
+		sent = _record_requests(monkeypatch, c)
+		for way in (c.__getitem__, c.get, c.__contains__, c.pop, c.__delitem__):
+			del sent[:]
+			way('a\n')
+			assert [fields[1:] for fields in sent] == [['a<LF>']], way.__name__
+
+
+def test_a_client_update_looks_up_only_the_keys_ending_in_whitespace(tmp_path, monkeypatch):
+	# It asked for every key of the store when one key ended so.
+	for ext in ('.tsv', '.tsvz'):
+		p = _naming_store(str(tmp_path / ('u' + ext)), ['a\n', 'b'])
+		with TSVZ.TSVZClient(p) as c:
+			sent = _record_requests(monkeypatch, c)
+			c.update({'a\n': ['1'], 'b': ['2'], 'c ': ['3']})
+		assert [fields[0] for fields in sent] == ['get', 'get', 'set'], ext
+		assert dict(TSVZ.readTabularFile(p)) == {'a\n': ['a\n', '1'], 'b': ['b', '2'], 'c': ['c', '3']}, ext
+
+
+def test_a_client_names_no_stripped_key_in_a_store_read_up_to_damage(tmp_path):
+	# Its `get` answers status 1, not "missing", so `k ` is sent as given and the delete is refused, as `tsvz delete`
+	# refuses it. The client sent `k`, whose tombstone needs no read.
+	p = str(tmp_path / 'd.tsvz')
+	original = b'#_on_corruption_#\tstop\nk\t1\n\x00\x00c\t3\n'
+	_touch(p, original)
+	with TSVZ.TSVZClient(p) as c:
+		with pytest.raises(OSError):
+			del c['k ']
+	assert _bytes(p) == original
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root reads a file of mode 000')
+def test_a_client_names_no_stripped_key_when_a_part_cannot_be_read(tmp_path):
+	# With `a` and a<LF> live, `del c['a\n']` deleted `a`, and `c['a\n']` gave its row.
+	for n, (key, written) in enumerate((('a\n', b'a<LF>'), ('a\t', b'a<sep>'))):
+		p = str(tmp_path / '{}.tsvz'.format(n))
+		content = b'a\t1\n' + written + b'\t2\n'
+		_touch(p + '.1', b'z\t1\n')
+		os.chmod(p + '.1', 0)
+		_touch(p + '.2', content)
+		with TSVZ.TSVZClient(p) as c:
+			assert c[key] == [key, '2']
+			del c[key]
+		assert _bytes(p + '.2') == content + written + b'\n'
+
+
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 def test_a_served_client_names_keys_as_a_local_one(tmp_path, served, ext):

@@ -11054,8 +11054,11 @@ _UNCONNECTED = _Unconnected()
 class TSVZClient(MutableMapping):
 	"""A store kept by ``tsvz serve`` (spec §21), as a mapping with ``TSVZed``'s semantics.
 
-	Every operation is one request to the handler that the store's pointer
-	file names, so many processes share one loaded store and one writer.
+	Every operation asks the handler that the store's pointer file names, so
+	many processes share one loaded store and one writer. It is one request,
+	but a set of a key that ends in whitespace (in a ``.tsvz`` store, any
+	operation on one) first asks which live key it names, so another writer can
+	come between.
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
 	does not share the loaded store.
@@ -11179,15 +11182,17 @@ class TSVZClient(MutableMapping):
 		return _setCells(key, value, self.delimiter, self._keyToSet)[1]
 
 	def _keyToSet(self, key):
-		"""As TSVZed's, asked of the handler."""
+		"""As TSVZed's, asked of the handler: the live key it names, else ``key`` right-stripped."""
 		key, absent = self._encodable(key)
-		name = None if absent else self._liveKey(key)
-		return key.rstrip() if name is None else _keyAsRead(name, self.delimiter, True if self._spec else None)
+		return (None if absent else self._liveKey(key)) or key.rstrip()
 
 	def _liveKey(self, key):
-		"""The live key that a handler names for ``key``, else None."""
+		"""The live key that a handler names for ``key``; '' when it answers that there is none, None when it cannot say
+		(part of the store could not be read, or there is no store)."""
 		lines, status, _ = self._request(['get', _serveEncode(key)])
-		return _serveDecodeLine(lines[0])[0] if status == 0 and lines else None
+		if status == 0 and lines:
+			return _serveDecodeLine(lines[0])[0]
+		return '' if status == 3 else None
 
 	@staticmethod
 	def _fields(cells):
@@ -11217,11 +11222,14 @@ class TSVZClient(MutableMapping):
 		return key, False
 
 	def _named(self, key):
-		"""_encodable(key) with the key that ``key`` names, as ``TSVZed`` names it (_keyNames): a handler names one by the
-		spec alone in a .tsvz store (§20.2.7), and would miss the key right-stripped that a set of ``key`` stored."""
+		"""_encodable(key) with, in a .tsvz store, the key that ``key`` names, as ``TSVZed`` names it (_keyNames): a
+		handler names one there by the spec alone (§20.2.7), and would miss the key right-stripped that a set of ``key``
+		stored. A legacy file's handler names it by that rule itself, under its lock, so ``key`` is sent as given."""
 		key, absent = self._encodable(key)
-		if not absent and key[-1:].isspace():
-			key = self._liveKey(key) or key.rstrip() or key
+		if self._spec and not absent and key[-1:].isspace():
+			name = self._liveKey(key)
+			if name is not None:  # (a handler that cannot say gets ``key`` as given: the stripped one may be another row)
+				key = name or key.rstrip() or key
 		return key, absent
 
 	def __getitem__(self, key):
@@ -11332,14 +11340,12 @@ class TSVZClient(MutableMapping):
 		return _serveDecodeLine(lines[0]) if lines else None
 
 	def update(self, other=(), **kwds):
-		"""Set many keys with one request (one batch append), after one for the live keys when a key ends in whitespace."""
+		"""Set many keys with one request (one batch append); a key that ends in whitespace is looked up first."""
 		pairs = list(other.items()) if hasattr(other, 'items') else list(other)
 		pairs += list(kwds.items())
 		bulk = []
-		live = set(self.keys()) if any(str(key)[-1:].isspace() for key, value in pairs) else ()
 		for key, value in pairs:
-			cells = _setCells(key, value, self.delimiter, lambda given: _namedKey(
-				_keyNames(given, self.delimiter, True if self._spec else None), live))[1]
+			cells = self._cells(key, value)
 			if cells[0]:
 				bulk.append(_serveRecordLine(cells, bool(_MARKER_RE.match(cells[0]))))
 		if bulk:
