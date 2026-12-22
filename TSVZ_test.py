@@ -8361,7 +8361,7 @@ def test_tsvzed_legacy_background_writer_follows_a_removed_file_it_could_not_mak
 	monkeypatch.setattr(TSVZ, '_openUntruncated', denied)
 	os.remove(p)
 	t.clear_file()  # cannot make it again
-	assert t.deSynced and t._failing('rewrite')
+	assert t.deSynced and 'rewrite' in t._failures  # (on record until it works; held back for 0.1 s only)
 	with open(p, 'wb') as g:  # another process makes it again
 		g.write(b'key\tval\next\tB\n')
 	monkeypatch.setattr(TSVZ, '_openUntruncated', real)
@@ -9245,7 +9245,7 @@ def test_tsvzed_legacy_append_whose_sync_fails_keeps_its_rows_queued(tmp_path, m
 	t.commitAppendToFile()
 	monkeypatch.undo()
 	assert 'Input/output error' in capsys.readouterr().out
-	assert list(t.appendQueue) == [['b', '2']] and t._failing('append') and not t.writeLock.locked()
+	assert list(t.appendQueue) == [['b', '2']] and 'append' in t._failures and not t.writeLock.locked()
 	t.close()
 	assert _back(p) == {'a': ['a', '1'], 'b': ['b', '2']}
 
