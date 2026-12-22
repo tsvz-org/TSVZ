@@ -21221,7 +21221,11 @@ except KeyboardInterrupt:
 	out = 'KeyboardInterrupt'
 if name not in ('entry', 'gap'):
 	setattr(TSVZ, name, real)
-writeLock, held = t.writeLock.locked(), t._fileObjHeld
+# (Left held, not held just now: the writer thread's look at the file after the commit above can come as late as here, and
+# holds writeLock for its read. Asked with locked(), the test failed so in up to 1 run in 6 on a busy machine, on 3.14.)
+writeLock, held = not t.writeLock.acquire(timeout=3 if name in ('entry', 'gap') else 10), t._fileObjHeld
+if not writeLock:
+	t.writeLock.release()
 code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], header="id\\tv", verbose=False)\n' % (
 	sys.argv[1], p)
 other = 'not tried'
