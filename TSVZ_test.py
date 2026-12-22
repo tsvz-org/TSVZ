@@ -22810,6 +22810,46 @@ def test_a_one_column_delete_queued_at_exit_is_made_and_keeps_another_processs_k
 	assert sorted(TSVZ.readTabularFile(p, header='id', verbose=False)) == ['a', 'c', 'other']
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_the_exit_stops_taking_in_what_another_process_appended(tmp_path, monkeypatch, ext):
+	# A loose file another process appended to is read from where the store left it: that read stops too (until now a row
+	# queued at the Ctrl-C waited for all of what was appended).
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)
+	inside, go, real, taken = threading.Event(), threading.Event(), TSVZ._legacyReadLoop, []
+
+	def loop(*args):
+		if threading.current_thread() is t.appendThread and not inside.is_set():
+			inside.set()
+			go.wait(30)
+		return real(*args)
+	applied = t._applyAppended
+
+	def noted(*args):
+		try:
+			taken.append(applied(*args))
+		except TSVZ._LoadStopped:
+			taken.append('stopped')
+			raise
+		return taken[-1]
+	t._applyAppended = noted
+	monkeypatch.setattr(TSVZ, '_legacyReadLoop', loop)
+	t._wake.set()
+	assert inside.wait(30)
+	t['q'] = ['q', '1']  # (as a program sets one while it handles the Ctrl-C)
+	exit = _leaving(t)
+	go.set()
+	exit.join(30)
+	assert not exit.is_alive() and t._workerDone.wait(30)
+	monkeypatch.undo()
+	assert taken == ['stopped'] and 'other' not in t
+	assert sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['a', 'other', 'q']
+
+
 def _another_process_begins_a_part(p, content, n=1):
 	"""A writer that starts a part of its own (spec §17.7): ``p``.<n>, complete as it appears."""
 	with open(p + '-new', 'wb') as f:

@@ -7901,7 +7901,10 @@ memoryOnly:{self.memoryOnly}
 			defaults = list(self.defaults)
 			given = self._givenDefaults
 			changes = _TSVZedMerge(self, self.correctColumnNum, list(defaults))
-			width = _legacyReadLoop(io.BytesIO(rest), '', changes, self.correctColumnNum, 0,
+			appended = io.BytesIO(rest)
+			if self._stoppableJob() is not None:  # (applied only once all of it is parsed: a stop here changes nothing)
+				appended = self._stoppable(_HashingReader(appended))
+			width = _legacyReadLoop(appended, '', changes, self.correctColumnNum, 0,
 									self.strict and not self._followedWidening,  # (as the whole read took this file)
 									self.delimiter, changes.defaults, False, self.encoding, reporter)[0]
 		finally:
@@ -7947,12 +7950,7 @@ memoryOnly:{self.memoryOnly}
 		lineOne = [None]  # (the line 1 the read met: what every row appended is padded to, _legacyAppendWidth)
 		if f is not None:
 			codec = _fileCodec(self._fileName)
-			reader = _HashingReader(f)
-			job = self._stoppableJob()
-			if job is not None:  # (a load that can be stopped: _stopLoad swaps the reader's file for _STOPPED)
-				self._loadReader = reader
-				if job[5]:
-					raise _LoadStopped
+			reader = self._stoppable(_HashingReader(f))
 			reporter = _Reporter(self._fileName, self.teeLogger)
 			try:
 				f.seek(0)
@@ -8150,6 +8148,16 @@ memoryOnly:{self.memoryOnly}
 		A read another thread makes meanwhile (a reload() on a store the exit let go of, in an exit handler that runs after
 		TSVZ's) has no waiter to leave it, and reads to its end."""
 		return self._loadJob if threading.current_thread() is self.appendThread else None
+
+	def _stoppable(self, reader):
+		"""``reader`` (a _HashingReader), made the one a stop of this thread's load reaches (_stopLoad swaps its file for
+		_STOPPED); _LoadStopped when that load is already marked."""
+		job = self._stoppableJob()
+		if job is not None:
+			self._loadReader = reader
+			if job[5]:
+				raise _LoadStopped
+		return reader
 
 	def _stopLoad(self, job):
 		"""Stop ``job`` at its next read when it is a load, begun or not (a write job has nothing that looks at the mark)."""
