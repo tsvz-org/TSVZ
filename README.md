@@ -200,7 +200,9 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 
 `TSVZClient` has `TSVZed`'s semantics for reading and setting keys, `del`, `in`,
 `len`, iteration, `pop`, `popitem`, `setdefault`, `update`, `clear` and
-`setDefaults`. Its writes return once they are written (raising `OSError` if they
+`setDefaults`, but for one thing: its set always right-strips the key, also where the
+file holds a row whose key ends in a line break ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
+Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
 program exits. A client used in a child that `fork()` made connects anew (or opens its

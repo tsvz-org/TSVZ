@@ -1456,7 +1456,10 @@ line below is that entry's history.
 - What the operator sees: where a file holds `a<LF>` (from `tsvz set`, or an append function given an unstripped line), a
   client's `c['a\n'] = v` sets `a`, adding or overwriting it, and `a<LF>` keeps its value, as in 5.19. So
   `for k in c: c[k] = v` misses that row. In a `.tsvz` file `c['a\n']` then still reads `a<LF>`. A `del c['a\n']` then
-  takes `a<LF>` first, and `a` only when run again. `TSVZedLite`, and a `TSVZed` on a `.tsvz` file, set `a<LF>`.
+  takes `a<LF>` first, and `a` only when run again. In a `.tsv` file the client's `c['a\n']`, `in`, `get` and `pop` look up
+  `a` too, though `keys()` lists `a<LF>`: with no row `a`, `dict(c)` raises `KeyError`, as in 5.19. The same goes for a key
+  that ends in a tab, in a tab-delimited file, and for the set of a row `a ` in a `.tsvz` file whose stripping is off.
+  `TSVZedLite`, and a `TSVZed` on a `.tsvz` file, set `a<LF>`.
 - Why: to know, each set would first have to look at the store, which on a compressed file reads all of it, in the one use
   likely to pass such keys: a loop over a file's lines, which means `a`.
 - Revisit when: a handler follows its own writes to a compressed file, or a user meets it.

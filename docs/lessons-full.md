@@ -644,7 +644,7 @@ entries go last, in the same commit as the change:
   returns nothing, never another method's result, whose truth would then decide.
 
 ## 2026-12-21 TSVZ 5.20: one rule names a key
-- Changed: every lookup and delete, and every set by a class, names its key through `_keyNames`: the live key a reader
+- Changed: a requested key is named through `_keyNames`: the live key a reader
   makes of the key once it is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end,
   decoded), else the key right-stripped, which is what a class's set stores. It covers `TSVZed` and `TSVZedLite` in any
   store, a `TSVZClient`'s `del` (in a `.tsvz` store its lookups and `pop` too), and the command line and a handler in a
@@ -670,7 +670,7 @@ entries go last, in the same commit as the change:
   is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
 - Why a `TSVZClient`'s set stays outside the rule: only a look at the store tells whether `a<LF>` is live, and after a
   write to a compressed file that look reads all of it (0.2 to 0.4 s at 100,000 rows). A client that looked before each set
-  took minutes over a loop of a file's unstripped lines, the likely source of such keys, which means `a` anyway. Its `del`
+  would have taken minutes over a loop of a file's unstripped lines, the likely source of such keys, which means `a` anyway. Its `del`
   looks, or it would miss the row that its own set wrote.
 - Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
   back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
