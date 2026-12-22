@@ -783,7 +783,10 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 	
 def get_terminal_size():
 	'''
-	Get the terminal size
+	Get the terminal size: stdout's terminal, else stdin's (tsvz read f | less), else COLUMNS and LINES, else 240x50.
+
+	A terminal that reports 0 columns or rows does not know that number (a pty nobody set a size on): it comes from
+	the next of these.
 
 	@params:
 		None
@@ -791,25 +794,24 @@ def get_terminal_size():
 	@returns:
 		(int,int): the number of columns and rows of the terminal
 	'''
+	columns = rows = 0
 	try:
-		import os
-		_tsize = os.get_terminal_size()
-		if not (_tsize[0] and _tsize[1]):
-			raise OSError('the terminal has no size set')
+		columns, rows = os.get_terminal_size()
 	except Exception:
+		pass
+	if not (columns and rows):
 		try:
-			import fcntl
 			import struct
 			import termios
 			packed = fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack('HHHH', 0, 0, 0, 0))
-			rows, columns = struct.unpack('HHHH', packed)[:2]
-			if not (rows and columns):
-				raise OSError('the terminal has no size set')
-			_tsize = (columns, rows)
+			stdinRows, stdinColumns = struct.unpack('HHHH', packed)[:2]
+			columns, rows = columns or stdinColumns, rows or stdinRows
 		except Exception:
-			import shutil
-			_tsize = shutil.get_terminal_size(fallback=(240, 50))
-	return _tsize
+			pass
+	if not (columns and rows):
+		size = shutil.get_terminal_size(fallback=(240, 50))  # (before Python 3.11 a terminal's 0 comes back as it is)
+		columns, rows = columns or size[0] or 240, rows or size[1] or 50
+	return os.terminal_size((columns, rows))
 
 def pretty_format_table(data, delimiter="\t", header=None, full=False):
 	"""Format ``data`` as a text table fitted to the terminal; ``full`` keeps every cell whole.

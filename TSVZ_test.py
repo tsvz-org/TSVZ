@@ -4333,6 +4333,33 @@ def test_get_terminal_size_reads_columns_from_stdin_when_stdout_is_piped():
 	assert out.split() == ['200', '40']
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='needs a pseudo-terminal')
+@pytest.mark.parametrize('terminal', ['stdout', 'stdin'])
+@pytest.mark.parametrize('columns, rows, env, size', [
+	(0, 0, {}, '240 50'), (0, 0, {'COLUMNS': '100'}, '100 50'), (0, 0, {'COLUMNS': '100', 'LINES': '30'}, '100 30'),
+	(200, 0, {'COLUMNS': '100'}, '200 50'), (0, 40, {}, '240 40')])
+def test_get_terminal_size_takes_a_reported_0_as_unknown(terminal, columns, rows, env, size):
+	# A pty nobody set a size on reports 0x0 (`script` run by a job with no terminal gives one). Before Python 3.11
+	# shutil.get_terminal_size() hands a stdout's 0 on, and get_terminal_size() returned (0, 0): a table's cells were cut to its header's widths.
+	import fcntl
+	import pty
+	import struct
+	import termios
+	environ = {name: value for name, value in os.environ.items() if name not in ('COLUMNS', 'LINES')}
+	environ.update(env)
+	streams = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL}
+	master, slave = pty.openpty()
+	try:
+		fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+		streams[terminal] = slave
+		out = subprocess.run([sys.executable, '-c', 'import sys, TSVZ; sys.stderr.write("%d %d" % TSVZ.get_terminal_size())'],
+							 stderr=subprocess.PIPE, cwd=HERE, env=environ, universal_newlines=True, check=True, **streams).stderr
+	finally:
+		os.close(slave)
+		os.close(master)
+	assert out == size
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX locales')
 def test_cli_non_ascii_under_the_c_locale(tmp_path):
 	"""Review focus 1: UTF-8 arguments, files and output survive LANG=C (ASCII argv and stdio on Python 3.6).
