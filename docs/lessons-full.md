@@ -644,34 +644,46 @@ entries go last, in the same commit as the change:
   returns nothing, never another method's result, whose truth would then decide.
 
 ## 2026-12-21 TSVZ 5.20: one rule names a key
-- Changed: every lookup, set and delete names its key through `_keyNames`: the live key a reader makes of the key once it
-  is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end, decoded), else the key
-  right-stripped, which is what a class's set stores. It covers `TSVZed`, `TSVZedLite` and `TSVZClient` in any store, and
-  the command line and a handler in a legacy file. In a `.tsvz` store the command line's name is the spec's alone (§20.2.7).
-  So, in a file of `a` and `a<LF>`:
-  - `tsvz get`, `has`, `pop`, `setdefault` and a `TSVZClient` given `'a\n'` name `a<LF>`; before, they named `a`.
+- Changed: a requested key is named through `_keyNames`: the live key a reader
+  makes of the key once it is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end,
+  decoded), else the key right-stripped, which is what a class's set stores. It covers `TSVZed` and `TSVZedLite` in any
+  store, a `TSVZClient`'s `del` (in a `.tsvz` store its lookups and `pop` too), and the command line and a handler in a
+  legacy file. A `TSVZClient`'s set, and in a legacy file its lookups and `pop`, always right-strip the key, as before. A
+  `delete` by the command or a handler takes the first of the two only, and `tsvz set` writes its key as given. In a
+  `.tsvz` store the command line's name is the spec's alone (§20.2.7). So, in a `.tsv` file of `a` and `a<LF>` (the third
+  point holds in a `.tsvz` file too):
+  - `tsvz get`, `has`, `pop` and `setdefault` name `a<LF>` for `'a\n'`; before, they named `a`.
   - a delete in a one-column file takes the named key's lines out; before, it took out both keys' lines.
-  - a set through `TSVZedLite`, `TSVZClient` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
+  - a set through `TSVZedLite` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
 
-  Where only `a` is live, `tsvz delete` of `'a\n'` deletes `a`, as `pop` and the one-column delete did; before, at two
-  columns, it wrote a line that deleted nothing. A `TSVZClient` of a `.tsvz` store finds the key its own set of `'a\n'`
-  stored. `tsvz setdefault` of a missing `'a\n'` prints the row it wrote. `</sep/>` names `<sep>`, as a reader reads it.
+  Where only `a` is live, `tsvz delete` of `'a\n'` deletes nothing, as before at two columns (in a one-column file it
+  deleted `a`). A `TSVZClient` of a `.tsvz` store given `'a\n'` where only `a` is live now reads, pops and deletes `a`, as
+  the classes do; before, it found nothing, even right after its own set of `'a\n'`. A `TSVZClient` of a `.tsv` file
+  deletes `a` there too, asking first which key it means; before, it did so in a one-column file only, so at two columns
+  the row that its own set of `'a\n'` wrote stayed. `tsvz setdefault` of a missing `'a\n'` prints the row it wrote.
 - Why we had to change: each command had its own short form of the rule, so a key that `keys` listed could be missed by
   `get`, popped as another key, or deleted together with it, and `for k in t: t[k] = v` added a row beside the one it meant.
 - Original design was wrong because: `key.rstrip()` describes the reader's rule but is not it. A reader trims the encoded
-  cell, where a line break is `<LF>`, so the two differ on just the keys that end in a line break or the delimiter. Each
-  caller then patched its own copy (the live key first, the line's key stripped too, no strip at all).
+  cell, where a line break is `<LF>`, so the two differ on keys such as those that end in a line break or the delimiter.
+  Each caller then patched its own copy (the live key first, the line's key stripped too, no strip at all).
 - What stays, since changing it would rename keys in programs that work today: a class's set still right-strips a key that
   is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
+- Why a `TSVZClient`'s set stays outside the rule: only a look at the store tells whether `a<LF>` is live, and after a
+  write to a compressed file that look reads all of it (0.2 to 0.4 s at 100,000 rows). A client that looked before each set
+  would have taken minutes over a loop of a file's unstripped lines, the likely source of such keys, which means `a` anyway. Its `del`
+  looks, or it would miss the row that its own set wrote.
 - Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
   back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
+  A delete's fallback is for those whose set strips the key, the classes. `tsvz set` writes its key as given, so
+  `tsvz delete` has none: run again, it would take a row nobody named. Where the rule costs a look at the store, only the
+  call that would otherwise miss its own row looks, never every write; measure that look in a loop, on the slowest store.
 
 ## 2026-12-21 TSVZ 5.20: bulk input is read by the rule of the file it goes into
 - Changed: `tsvz set FILE -` and `delete FILE -` on a legacy file read their lines as its reader reads the file's own: a
   line that begins with `#` is a comment, unless it begins with `#_defaults_#`. Before, any line whose first field was
   shaped like a marker (`#_checksum_sha256_#`) was a record, and `#_defaults_#x`, a row to a reader, was skipped.
-- Why we had to change: the marker line went into the file as a comment, and every row of the batch was padded to its cell
-  count, so a file read back wider than it was given.
+- Why we had to change: the marker line went into the file as a comment, and one with more cells than the rows padded every
+  row of the batch to its count, so a file read back wider than it was given.
 - Original design was wrong because: the bulk parser was written for `.tsvz`, where markers exist, and the legacy branch
   shared its first test.
 - Lesson: judge a line by the rule of the format it goes into, never by a sibling format's that shares the code.

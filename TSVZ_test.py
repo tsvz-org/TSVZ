@@ -2097,8 +2097,8 @@ def test_classes_name_the_live_key_equal_to_a_requested_key(tmp_path, make):
 
 
 def test_client_does_not_resend_a_delete_that_could_name_another_key(tmp_path, monkeypatch):
-	# Spec §20.2.7: once k<space> is deleted, a resent `delete 'k '` would name, and delete, k. In a legacy file so would
-	# a resent delete of k<sep> (_keyNames), which a .tsvz handler takes for that key alone.
+	# Spec §20.2.7: once k<space> is deleted, a resent `delete 'k '` would name, and delete, k. A legacy file's delete
+	# names its key by the key alone, so it is resent (as is k<sep> in a .tsvz, which names that key alone).
 	sent = []
 	for name, content in (('s.tsvz', b'#_strip_trailing_whites_#\tfalse\nk \tv\n#_strip_trailing_whites_#\ttrue\nk<sep>\tv\nk\tv\n'),
 						  ('s.tsv', b'k<sep>\tv\nk\tv\n')):
@@ -2115,13 +2115,15 @@ def test_client_does_not_resend_a_delete_that_could_name_another_key(tmp_path, m
 			del c['k ']
 		del c['k\t']
 		del c['k']
+		del c['k ']
 		assert len(c) == 0
 		c.close()
-	assert sent == [('k ', False), ('k<sep>', True), ('k', True), ('k<sep>', False), ('k', True)]
+	assert sent == [('k ', False), ('k<sep>', True), ('k', True), ('k', True), ('k<sep>', True), ('k', True), ('k', True)]
 
 
 # 5.20: one rule names a requested key (_keyNames): the live key a reader makes of it once it is written (its encoded
 # form without the whitespace a reader takes off its end, decoded), else the key right-stripped, which the classes set.
+# A legacy file's delete by the command or a server takes the first of the two only, a TSVZClient's lookups there the second.
 _NAMING_CLASSES = {
 	'TSVZed': lambda p: TSVZ.TSVZed(p, rewrite_on_load=False, verbose=False, strict=False),
 	'TSVZedLite': lambda p: TSVZ.TSVZedLite(p, strict=False),
@@ -2165,13 +2167,20 @@ def _name_by(way, p, key):
 # (a TSVZed right-strips the keys it reads from a legacy file: a<LF> is a to it. In a .tsvz store spec §20.2.7 names a KEY.)
 @pytest.mark.parametrize('ext, columns, way', [
 	(ext, columns, way) for ext, columns in (('.tsv', 2), ('.tsv', 1), ('.tsvz', 2)) for way in _NAMING_WAYS
-	if not way.startswith('TSVZed ' if ext == '.tsv' else 'tsvz ')])
+	if not (ext == '.tsvz' and way.startswith('tsvz '))])
 def test_every_way_names_the_live_key_a_reader_makes_of_a_requested_one(tmp_path, ext, columns, way):
 	# 5.19: a legacy file's get, has, pop and setdefault named `a` where the file held both, delete named a<LF> at two
 	# columns and took both keys' lines out at one; a TSVZClient of a .tsvz missed the key that its own set had stored.
-	op = way.split(' ', 1)[1]
+	who, op = way.split(' ', 1)
+	# (the command's and a server's delete never fall back to the stripped key: with no a<LF> there they delete nothing)
+	alone = way.startswith('tsvz delete')
 	for key, name in (('a\n', 'a\n'), ('a\n ', 'a\n'), ('a\t', 'a\t')):
-		for held, named in ((['a', name, 'b'], name), (['a', 'b'], 'a')):
+		cases = [(['a', name, 'b'], name), ([name, 'b'], name), (['a', 'b'], None if alone else 'a')]
+		if who == 'TSVZed' and ext == '.tsv':
+			cases = [(['a', 'b'], 'a')]
+		elif who == 'TSVZClient' and ext == '.tsv' and op != 'del':  # (right-stripped, as its set does)
+			cases = [(['a', name, 'b'], 'a'), (['a', 'b'], 'a')]
+		for held, named in cases:
 			p = _naming_store(str(tmp_path / ('n' + ext)), held, columns)
 			before = _bytes(p)
 			found = _name_by(way, p, key)
@@ -2185,32 +2194,52 @@ def test_every_way_names_the_live_key_a_reader_makes_of_a_requested_one(tmp_path
 def test_a_key_no_row_answers_to_is_missing_by_every_way(tmp_path):
 	for ext in ('.tsv', '.tsvz'):
 		for way in _NAMING_WAYS:
-			if way.endswith(('setdefault', '[]')) or (ext == '.tsvz' and way.startswith('tsvz ')):
+			who, op = way.split(' ', 1)
+			# (a missing key of a .tsvz reads as the defaults by [], and its command line follows the spec)
+			if op == 'setdefault' or (ext == '.tsvz' and (who == 'tsvz' or op == '[]')):
 				continue
 			for key in ('c\n', ' ', '\n'):
 				p = _naming_store(str(tmp_path / ('m' + ext)), ['a', 'b'])
-				with contextlib.suppress(KeyError):  # (a class's pop)
-					assert not _name_by(way, p, key)
+				# (a class's [] and pop raise KeyError for a missing key; nothing else may)
+				raises = pytest.raises(KeyError) if who != 'tsvz' and op in ('[]', 'pop') else contextlib.suppress()
+				with raises:
+					assert not _name_by(way, p, key), (ext, way, key)
 				assert list(TSVZ.readTabularFile(p)) == ['a', 'b'], (ext, way, key)
 
 
-def test_a_delete_of_a_key_of_only_whitespace_writes_nothing(tmp_path):
+@pytest.mark.parametrize('columns', [2, 1])
+def test_a_delete_run_again_takes_no_other_row(tmp_path, columns):
+	# The command's and a server's delete of 'a\n' take a<LF> and, run again, nothing: falling back to the stripped key, the
+	# second run took `a` (5.19 left `a` at two columns).
+	for way in ('tsvz delete', 'tsvz delete -'):
+		p = _naming_store(str(tmp_path / 'r.tsv'), ['a', 'a\n', 'b'], columns)
+		for _ in range(2):
+			_name_by(way, p, 'a\n')
+			assert list(TSVZ.readTabularFile(p)) == ['a', 'b'], way
+
+
+def test_a_delete_of_a_key_of_only_blanks_writes_nothing(tmp_path):
+	# A reader makes no key of blanks. A line break alone is a key to it (<LF>), as every key that ends in one is.
 	p = _naming_store(str(tmp_path / 'w.tsv'), ['a'])
 	before = _bytes(p)
-	assert _run('delete', p, ' ', '\n')[0] == 0 and _bytes(p) == before
+	assert _run('delete', p, ' ', ' \r')[0] == 0 and _bytes(p) == before
 	assert _run('delete', p, ' ', 'a')[0] == 0 and dict(TSVZ.readTabularFile(p)) == {}
+	p = _naming_store(str(tmp_path / 'n.tsv'), ['a', '\n'])
+	assert _run('delete', p, '\n')[0] == 0 and list(TSVZ.readTabularFile(p)) == ['a']
 
 
 def test_a_one_column_delete_takes_only_the_named_keys_lines(tmp_path):
 	# 5.19 took the lines of a<LF> out with those of a, whichever was asked, and a TSVZedLite lost the other from memory.
-	for name, delete in (('cli', lambda p, key: _run('delete', p, key)),
-						 ('lite', lambda p, key: _NAMING_CLASSES['TSVZedLite'](p).__delitem__(key)),
-						 ('client', lambda p, key: _NAMING_CLASSES['TSVZClient'](p).__delitem__(key))):
-		for key, kept in (('a', b'a<LF>\nb\n'), ('a\n', b'a\nb\n'), ('a ', b'a<LF>\nb\n')):
+	# (alone: what delete 'a\n' leaves of a file with no a<LF>; a class's falls back to `a`, the command and a server do not)
+	for name, delete, alone in (('cli', lambda p, key: _run('delete', p, key), b'a\nb\n'),
+								('lite', lambda p, key: _NAMING_CLASSES['TSVZedLite'](p).__delitem__(key), b'b\n'),
+								('client', lambda p, key: _NAMING_CLASSES['TSVZClient'](p).__delitem__(key), b'b\n')):
+		for key, content, kept in (('a', b'a\na<LF>\nb\n', b'a<LF>\nb\n'), ('a\n', b'a\na<LF>\nb\n', b'a\nb\n'),
+								   ('a ', b'a\na<LF>\nb\n', b'a<LF>\nb\n'), ('a\n', b'a\nb\n', alone)):
 			p = str(tmp_path / (name + '.tsv'))
-			_touch(p, b'a\na<LF>\nb\n')
+			_touch(p, content)
 			delete(p, key)
-			assert _bytes(p) == kept, (name, key)
+			assert _bytes(p) == kept, (name, key, content)
 	# A TSVZed reads both lines as a, so both go, or the key would come back.
 	_touch(p, b'a\na<LF>\nb\n')
 	t = _NAMING_CLASSES['TSVZed'](p)
@@ -2220,8 +2249,8 @@ def test_a_one_column_delete_takes_only_the_named_keys_lines(tmp_path):
 	assert _bytes(p) == b'b\n'
 
 
-@pytest.mark.parametrize('ext, make', [
-	(ext, make) for ext in ('.tsv', '.tsvz') for make in _NAMING_CLASSES if (ext, make) != ('.tsv', 'TSVZed')])
+# (a TSVZClient's set always right-strips its key: test_a_client_set_and_update_...)
+@pytest.mark.parametrize('ext, make', [('.tsv', 'TSVZedLite'), ('.tsvz', 'TSVZed'), ('.tsvz', 'TSVZedLite')])
 def test_a_set_names_its_key_as_a_lookup_does(tmp_path, ext, make):
 	# 5.19 right-stripped the key of every set: `for k in t: t[k] = v` added a row `a` and left a<LF> as it was, and a get of
 	# the key just set gave its old row. Where no such key is live a set still right-strips it.
@@ -2243,6 +2272,21 @@ def test_a_set_names_its_key_as_a_lookup_does(tmp_path, ext, make):
 	assert dict(TSVZ.readTabularFile(p)) == {'b': ['b', 'w'], 'c': ['c', 'y'], 'd': ['d', 'v']}
 
 
+@pytest.mark.parametrize('ext, make', [('.tsv', 'TSVZedLite'), ('.tsvz', 'TSVZed'), ('.tsvz', 'TSVZedLite')])
+def test_a_set_with_no_values_deletes_the_key_a_class_names(tmp_path, ext, make):
+	# A set of a lone key is a delete: it takes a live a<LF> for 'a\n' (5.19 took `a`), and `a` once no a<LF> is live.
+	p = _naming_store(str(tmp_path / ('e' + ext)), ['a', 'a\n', 'b'])
+	t = _NAMING_CLASSES[make](p)
+	try:
+		t['a\n'] = []
+		assert list(t.keys()) == ['a', 'b']
+		t['a\n'] = []
+		assert list(t.keys()) == ['b']
+	finally:
+		t.close()
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
 def test_a_set_never_names_a_live_key_a_reader_would_strip(tmp_path):
 	# Spec §9.6: `k ` was written while stripping was off; a set of it writes a line a reader strips, so it sets k.
 	for make in _NAMING_CLASSES:
@@ -2255,6 +2299,170 @@ def test_a_set_never_names_a_live_key_a_reader_would_strip(tmp_path):
 		assert dict(TSVZ.readTabularFile(p)) == {'k ': ['k ', 'v1'], 'k': ['k', 'v2']}
 
 
+def test_a_set_names_a_key_ending_in_a_blank_while_stripping_is_off(tmp_path):
+	# No reader strips `k `, so a set of it sets it.
+	for make in ('TSVZed', 'TSVZedLite'):
+		for op in ('set', 'each', 'update'):
+			p = str(tmp_path / (make + op + '.tsvz'))
+			_touch(p, b'#_strip_trailing_whites_#\tfalse\nk \tv1\n')
+			t = _NAMING_CLASSES[make](p)
+			if op == 'set':
+				t['k '] = ['v2']
+			elif op == 'each':
+				for key in list(t.keys()):
+					t[key] = ['v2']
+			else:
+				t.update({'k ': ['v2']})
+			t.close()
+			assert dict(TSVZ.readTabularFile(p)) == {'k ': ['k ', 'v2']}, (make, op)
+
+
+def _record_requests(monkeypatch, client):
+	"""The fields of every request that ``client`` sends from here on."""
+	sent = []
+	real = client._request
+
+	def request(fields, write=False, bulk=None, retry=True):
+		sent.append(fields)
+		return real(fields, write=write, bulk=bulk, retry=retry)
+	monkeypatch.setattr(client, '_request', request)
+	return sent
+
+
+def test_a_client_of_a_legacy_file_asks_which_key_it_means_only_before_a_del(tmp_path, monkeypatch):
+	# A lookup or a pop is one request, of the key that a set stores. The handler's delete never takes that one for 'a\n', so
+	# a del asks first which is live and sends its name; `b ` is b to every reader, so there is nothing to ask.
+	p = _naming_store(str(tmp_path / 's.tsv'), ['a', 'a\n', 'b', 'c'])
+	with TSVZ.TSVZClient(p) as c:
+		sent = _record_requests(monkeypatch, c)
+		for way in (c.__getitem__, c.get, c.__contains__, c.pop):
+			del sent[:]
+			way('a\n')
+			assert [fields[1:] for fields in sent] == [['a']], way.__name__
+		del sent[:]
+		del c['a\n'], c['b '], c['c\n']
+		assert sent == [['get', 'a<LF>'], ['delete', 'a<LF>'], ['delete', 'b'], ['get', 'c<LF>'], ['delete', 'c']]
+		assert len(c) == 0
+
+
+def test_a_client_set_and_get_of_one_spelling_meet_in_a_legacy_file_that_holds_the_key_as_given(tmp_path):
+	# As in 5.19: had only the set right-stripped the key, a counter kept under it would read a<LF>'s row and never move.
+	p = _naming_store(str(tmp_path / 'm.tsv'), ['a\n', 'b'])
+	with TSVZ.TSVZClient(p) as c:
+		assert 'a\n' not in c
+		c['a\n'] = ['0']
+		for _ in range(3):
+			c['a\n'] = [str(int(c['a\n'][1]) + 1)]
+		assert c['a\n'] == ['a', '3'] and 'a\n' in c and c.setdefault('a\n', ['x']) == ['a', '3']
+	assert dict(TSVZ.readTabularFile(p)) == {'a\n': ['a\n', "of 'a\\n'"], 'b': ['b', "of 'b'"], 'a': ['a', '3']}
+
+
+@pytest.mark.parametrize('columns', [2, 1])
+def test_a_client_deletes_the_rows_named_by_the_lines_of_a_file(tmp_path, columns):
+	# `for line in f: del c[line]`: 5.19 deleted nothing from a file whose rows have values.
+	p = _naming_store(str(tmp_path / 'hosts.tsv'), ['host1', 'host2', 'host3'], columns)
+	with TSVZ.TSVZClient(p) as c:
+		for line in io.StringIO('host1\nhost2\n'):
+			del c[line]
+	assert list(TSVZ.readTabularFile(p)) == ['host3']
+
+
+@pytest.mark.parametrize('ext, columns', [('.tsv', 2), ('.tsv', 1), ('.tsvz', 2)])
+@pytest.mark.parametrize('key', ['n\n', 'n\t', 'n '])
+def test_a_client_reads_and_deletes_what_its_own_set_wrote_by_the_same_spelling(tmp_path, ext, columns, key):
+	# A set strips the key, so a lookup and the del of it must reach the stripped one.
+	p = _naming_store(str(tmp_path / ('s' + ext)), ['b'], columns)
+	with TSVZ.TSVZClient(p) as c:
+		c[key] = [] if columns == 1 else ['v']
+		assert 'n' in c and key in c and c[key] == c.get(key) == c['n']
+		del c[key]
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
+@pytest.mark.parametrize('ext, columns', [('.tsv', 1), ('.tsv', 2), ('.tsvz', 2)])
+def test_a_client_del_after_its_set_takes_the_key_as_given_first_where_the_file_holds_it(tmp_path, ext, columns):
+	# docs/limitations.md: the set writes `a` beside a<LF>, and the del takes a<LF>, then `a` when run again. (In a
+	# one-column file 5.19's one del took both lines out.)
+	p = _naming_store(str(tmp_path / ('f' + ext)), ['a\n', 'b'], columns)
+	with TSVZ.TSVZClient(p) as c:
+		c['a\n'] = [] if columns == 1 else ['v']
+		assert c.keys() == ['a\n', 'b', 'a']
+		del c['a\n']
+		assert c.keys() == ['b', 'a'] and 'a\n' in c
+		del c['a\n']
+		assert c.keys() == ['b'] and 'a\n' not in c
+
+
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+def test_a_client_del_outlives_a_handler_lost_between_its_two_requests(tmp_path, served, monkeypatch):
+	p = _naming_store(str(tmp_path / 'l.tsv'), ['a', 'b'])
+	handle = served(p)
+	with TSVZ.TSVZClient(p) as c:
+		assert 'served' in repr(c)
+		real = c._request
+
+		def request(fields, **options):
+			answer = real(fields, **options)
+			if fields[0] == 'get':  # the handler goes once the name is known
+				handle.stop()
+				handle.thread.join(10)
+				handle.close()
+			return answer
+		monkeypatch.setattr(c, '_request', request)
+		del c['a\n']
+		assert 'local' in repr(c)
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
+def test_a_client_del_of_a_key_a_519_handler_calls_missing_is_sent_as_given(tmp_path, monkeypatch):
+	# A handler not restarted after the upgrade right-strips the key of a get, and takes the key of a delete as given: with
+	# a<LF> alone it answers "missing" to the one and deletes the row for the other. (Its naming of a get is faked here.)
+	monkeypatch.setattr(TSVZ._ServeStore, 'resolve', lambda self, key: key.rstrip())
+	p = _naming_store(str(tmp_path / 'o.tsv'), ['a\n', 'b'])
+	with TSVZ.TSVZClient(p) as c:
+		del c['a\n']
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+def test_a_client_set_and_update_send_one_request_with_the_key_right_stripped(tmp_path, monkeypatch, ext):
+	# A client that asked first whether a<LF> is live had a compressed file read whole again before every set of a loop.
+	p = _naming_store(str(tmp_path / ('u' + ext)), ['a\n', 'b'])
+	with TSVZ.TSVZClient(p) as c:
+		sent = _record_requests(monkeypatch, c)
+		c['a\n'] = ['1']
+		c.update({'b\n': ['2'], 'c ': ['3']})
+	assert sent == [['set', 'a', '1'], ['set', '-']]
+	assert dict(TSVZ.readTabularFile(p)) == {'a\n': ['a\n', "of 'a\\n'"], 'a': ['a', '1'], 'b': ['b', '2'], 'c': ['c', '3']}
+
+
+def test_a_client_names_no_stripped_key_in_a_store_read_up_to_damage(tmp_path):
+	# Its `get` answers status 1, not "missing", so `k ` is sent as given and the delete is refused, as `tsvz delete`
+	# refuses it. The client sent `k`, whose tombstone needs no read.
+	p = str(tmp_path / 'd.tsvz')
+	original = b'#_on_corruption_#\tstop\nk\t1\n\x00\x00c\t3\n'
+	_touch(p, original)
+	with TSVZ.TSVZClient(p) as c:
+		with pytest.raises(OSError):
+			del c['k ']
+	assert _bytes(p) == original
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root reads a file of mode 000')
+def test_a_client_names_no_stripped_key_when_a_part_cannot_be_read(tmp_path):
+	# With `a` and a<LF> live, `del c['a\n']` deleted `a`, and `c['a\n']` gave its row.
+	for n, (key, written) in enumerate((('a\n', b'a<LF>'), ('a\t', b'a<sep>'))):
+		p = str(tmp_path / '{}.tsvz'.format(n))
+		content = b'a\t1\n' + written + b'\t2\n'
+		_touch(p + '.1', b'z\t1\n')
+		os.chmod(p + '.1', 0)
+		_touch(p + '.2', content)
+		with TSVZ.TSVZClient(p) as c:
+			assert c[key] == [key, '2']
+			del c[key]
+		assert _bytes(p + '.2') == content + written + b'\n'
+
+
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 def test_a_served_client_names_keys_as_a_local_one(tmp_path, served, ext):
@@ -2262,12 +2470,16 @@ def test_a_served_client_names_keys_as_a_local_one(tmp_path, served, ext):
 	served(p)
 	with TSVZ.TSVZClient(p) as c:
 		assert 'served' in repr(c)
-		assert c['a\n'][0] == 'a\n' and c['b\n'][0] == 'b' and 'c\n' not in c
+		assert c['b\n'][0] == 'b' and 'c\n' not in c
 		c['a\n'], c['c\n'] = ['1'], ['2']
-		assert c['a'] == ['a', "of 'a'"] and c['a\n'] == ['a\n', '1'] and c['c\n'] == ['c', '2']
-		assert c.pop('a\n') == ['a\n', '1'] and c.pop('a\n') == ['a', "of 'a'"]
+		assert c['a'] == ['a', '1'] and c['c\n'] == ['c', '2']
+		# (both a and a<LF> are live: a .tsvz client's lookup takes a<LF> then, as every client's del does)
+		assert c['a\n'] == (['a', '1'] if ext == '.tsv' else ['a\n', "of 'a\\n'"])
+		del c['a\n']
+		assert c.keys() == ['a', 'b', 'c']
+		assert c.pop('a\n') == ['a', '1'] and c.pop('a\n', None) is None
 		del c['b\n'], c['\n'], c[' ']
-		assert c.keys() == ['c']
+		assert c.keys() == ['c']  # (a del names b, as the classes do)
 
 
 def test_cli_setdefault_prints_the_row_it_wrote_for_a_key_ending_in_a_line_break(tmp_path):
@@ -2278,19 +2490,23 @@ def test_cli_setdefault_prints_the_row_it_wrote_for_a_key_ending_in_a_line_break
 	assert _bytes(p) == b"b\tof 'b'\na<LF>\tv\n"
 
 
-def test_a_reserved_token_names_the_key_a_reader_makes_of_it(tmp_path, capsys):
-	# </sep/> is read back as <sep> (with a warning when it is written): a lookup says nothing.
-	for way in _NAMING_WAYS:
-		p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'])
-		capsys.readouterr()
-		found = _name_by(way, p, '</sep/>')
-		if way.endswith((' in', ' has')):
-			assert found is True, way
-		elif not way.endswith((' del', ' delete', ' delete -')):
-			assert found == '<sep>', way
-		else:
-			assert list(TSVZ.readTabularFile(p)) == ['b'], way
-		assert 'is a reserved token' not in capsys.readouterr().err, way
+def test_a_key_holding_a_reserved_token_is_taken_as_given(tmp_path):
+	# A reader reads </sep/> back as <sep>, and a plain requested key is not read that way (as in 5.19): a one-column delete
+	# of it leaves <sep>'s line. One that ends in whitespace is named first by what a reader makes of it; no row here
+	# answers to that, so `del t['</sep/>\n']` removes nothing and raises no KeyError.
+	for way in ('tsvz delete', 'TSVZedLite del', 'TSVZClient del'):
+		p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'], columns=1)
+		_name_by(way, p, '</sep/>')
+		assert _bytes(p) == b'b\n</sep/>\n', way
+	for make in ('TSVZed', 'TSVZedLite'):
+		for key in ('</sep/>', '</sep/>\n', '</sep/>\t'):
+			p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'])
+			t = _NAMING_CLASSES[make](p)
+			assert key not in t and t.get(key) is None, (make, key)
+			del t[key]
+			assert list(t) == ['b', '<sep>'], (make, key)
+			t.close()
+			assert list(TSVZ.readTabularFile(p)) == ['b', '<sep>'], (make, key)
 
 
 def test_bulk_input_of_a_legacy_file_is_read_as_its_reader_reads_it(tmp_path):
@@ -8236,7 +8452,7 @@ def test_tsvzed_legacy_background_writer_follows_a_removed_file_it_could_not_mak
 	monkeypatch.setattr(TSVZ, '_openUntruncated', denied)
 	os.remove(p)
 	t.clear_file()  # cannot make it again
-	assert t.deSynced and t._failing('rewrite')
+	assert t.deSynced and 'rewrite' in t._failures  # (on record until it works; held back for 0.1 s only)
 	with open(p, 'wb') as g:  # another process makes it again
 		g.write(b'key\tval\next\tB\n')
 	monkeypatch.setattr(TSVZ, '_openUntruncated', real)
@@ -9120,7 +9336,7 @@ def test_tsvzed_legacy_append_whose_sync_fails_keeps_its_rows_queued(tmp_path, m
 	t.commitAppendToFile()
 	monkeypatch.undo()
 	assert 'Input/output error' in capsys.readouterr().out
-	assert list(t.appendQueue) == [['b', '2']] and t._failing('append') and not t.writeLock.locked()
+	assert list(t.appendQueue) == [['b', '2']] and 'append' in t._failures and not t.writeLock.locked()
 	t.close()
 	assert _back(p) == {'a': ['a', '1'], 'b': ['b', '2']}
 
