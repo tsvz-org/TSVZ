@@ -37,9 +37,9 @@ compressed member can lose every record in it (spec §16.4.2).
 `*TSV` aliases) work on both dialects. `t.dialect` tells you which one a store
 uses. A `TSVZed`, `TSVZedLite` or `TSVZClient` opened by a relative path stays
 with that file: a later `os.chdir()` does not move it, and a rename of the
-directory takes it along (not when the program changes directory after the rename
-and before the store next looks, or opened it where the directory's own path
-cannot be followed: the name then stays relative).
+directory takes it along (unless the program changes directory after the rename,
+before the store next looks). Where the directory's own path cannot be followed
+at the open, the name stays relative.
 
 ## Quick start
 
