@@ -2277,19 +2277,22 @@ def test_cli_setdefault_prints_the_row_it_wrote_for_a_key_ending_in_a_line_break
 	assert _bytes(p) == b"b\tof 'b'\na<LF>\tv\n"
 
 
-def test_a_reserved_token_names_the_key_a_reader_makes_of_it(tmp_path, capsys):
-	# </sep/> is read back as <sep> (with a warning when it is written): a lookup says nothing.
-	for way in _NAMING_WAYS:
-		p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'])
-		capsys.readouterr()
-		found = _name_by(way, p, '</sep/>')
-		if way.endswith((' in', ' has')):
-			assert found is True, way
-		elif not way.endswith((' del', ' delete', ' delete -')):
-			assert found == '<sep>', way
-		else:
-			assert list(TSVZ.readTabularFile(p)) == ['b'], way
-		assert 'is a reserved token' not in capsys.readouterr().err, way
+def test_a_key_holding_a_reserved_token_is_taken_as_given(tmp_path):
+	# A reader reads </sep/> back as <sep>, and a requested key is not read that way (as in 5.19): a one-column delete of it
+	# leaves <sep>'s line, and `del t['</sep/>\n']`, named once, raises no KeyError.
+	for way in ('tsvz delete', 'TSVZedLite del', 'TSVZClient del'):
+		p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'], columns=1)
+		_name_by(way, p, '</sep/>')
+		assert _bytes(p) == b'b\n</sep/>\n', way
+	for make in ('TSVZed', 'TSVZedLite'):
+		for key in ('</sep/>', '</sep/>\n', '</sep/>\t'):
+			p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'])
+			t = _NAMING_CLASSES[make](p)
+			assert key not in t and t.get(key) is None, (make, key)
+			del t[key]
+			assert list(t) == ['b', '<sep>'], (make, key)
+			t.close()
+			assert list(TSVZ.readTabularFile(p)) == ['b', '<sep>'], (make, key)
 
 
 def test_bulk_input_of_a_legacy_file_is_read_as_its_reader_reads_it(tmp_path):

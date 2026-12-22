@@ -2019,7 +2019,7 @@ _sanitize_replacements = {
 }
 _inverse_sanitize_replacements = {v: k for k, v in _sanitize_replacements.items()}
 
-def _sanitize(data,delimiter = ...,warn = True):
+def _sanitize(data,delimiter = ...):
 	if not data:
 		return data
 	delimiter = get_delimiter(delimiter)
@@ -2027,9 +2027,14 @@ def _sanitize(data,delimiter = ...,warn = True):
 		tok = m.group(0)
 		if tok == delimiter:
 			return "<sep>"
-		if warn and tok in ("</sep/>", "</LF/>"):
-			eprint(f"Warning: '{tok}' is a reserved token and is invalid as field data; "
-				   f"it will be read back as the literal '{_inverse_sanitize_replacements[tok]}'.")
+		if tok == "</sep/>":
+			eprint("Warning: '</sep/>' is a reserved token and is invalid as field data; "
+				   "it will be read back as the literal '<sep>'.")
+			return tok
+		if tok == "</LF/>":
+			eprint("Warning: '</LF/>' is a reserved token and is invalid as field data; "
+				   "it will be read back as the literal '<LF>'.")
+			return tok
 		return _sanitize_replacements.get(tok, tok)
 	pattern = _get_sanitization_re(delimiter)
 	if isinstance(data,str):
@@ -3501,8 +3506,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		if not raw:
 			return None
 		fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
-		kept = _legacyDropLines(raw, dict.fromkeys((_keyAsRead(key, delimiter) for key in keys), len(raw)),
-								consumed and not lineOneIsRow, fromLines, delimiter, encoding, lineOneIsRow, True)
+		kept = _legacyDropLines(raw, dict.fromkeys(keys, len(raw)), consumed and not lineOneIsRow,
+								fromLines, delimiter, encoding, lineOneIsRow, True)
 		return None if kept == raw else b''.join(line + b'\n' for line in kept)
 	if not os.path.isfile(fileName):
 		return False
@@ -3767,13 +3772,13 @@ def _keyAsRead(key, delimiter, strip=None):
 	takes off its end, decoded. In a legacy file (``strip`` None) a line break or a delimiter at the end is written
 	``<LF>`` or ``<sep>`` and stays, and a blank goes. ``strip``: the stripping of a .tsvz store."""
 	if strip is None:
-		return _legacyCells(_legacyLineBody(_sanitize(key, delimiter, warn=False)), delimiter)[0]
+		return _legacyCells(_legacyLineBody(_sanitize(key, delimiter)), delimiter)[0]
 	return _specDecodeField(_specEncodeField(key, delimiter, isKey=True).rstrip(' \t'), delimiter) if strip else key
 
 
 def _plainKey(key):
-	"""Whether ``key`` can only name itself (_keyNames): a reader makes of it, once it is written, the key it is."""
-	return '<' not in key and key == key.rstrip()
+	"""Whether ``key`` names itself alone (_keyNames): it ends in no whitespace."""
+	return key == key.rstrip()
 
 
 def _keyNames(key, delimiter, strip=None):
