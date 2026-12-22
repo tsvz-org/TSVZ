@@ -22345,6 +22345,9 @@ def test_a_store_of_a_relative_path_stays_with_its_file_from_a_directory_that_ca
 				if kind == 'TSVZed':
 					t.commitAppendToFile()
 				assert list(TSVZ.readTabularFile(os.path.join(home, 'rel.tsv'), verbose=False)) == ['a']
+				if kind == 'TSVZedLite':  # (its set writes through the file it holds, which takes no path; a reload does)
+					t.reload()
+					assert t['a'] == ['a', 'A']
 			finally:
 				os.chmod(away, 0o700)
 
@@ -23064,6 +23067,8 @@ def _a_ctrl_c_as_a_short_write_goes_on(monkeypatch):
 	me, backward = threading.get_ident(), dis.opmap['JUMP_BACKWARD']
 
 	def write(fd, data):
+		if threading.get_ident() != me:  # (a store another test left open writes from its own thread)
+			return real(fd, data)
 		wrote.append(real(fd, bytes(data)[:3]))
 		return wrote[-1]
 
