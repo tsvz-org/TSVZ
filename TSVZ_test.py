@@ -18337,6 +18337,30 @@ def test_popitem_takes_no_key_that_is_at_the_end_only_part_way_through_a_reload(
 	t.close()
 
 
+def test_a_rewrite_writes_the_defaults_it_listed_with_the_queue(tmp_path, monkeypatch):
+	# Defaults set after the listing went into the file ahead of a row queued before them, whose empty cell every reader then
+	# filled with them.
+	p = str(tmp_path / 'd.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	t.commitAppendToFile()
+	real, ran = t._readLines, []
+
+	def readLines(*args):  # (after the listing)
+		if not ran:
+			ran.append(1)
+			t['b'] = ['b', '1', '']
+			t[TSVZ.DEFAULTS_INDICATOR_KEY] = [TSVZ.DEFAULTS_INDICATOR_KEY, '', 'D']
+		return real(*args)
+	monkeypatch.setattr(t, '_readLines', readLines)
+	t.rewrite(force=True)
+	assert ran == [1]
+	t.commitAppendToFile()
+	memory = dict(t)
+	t.close()
+	assert memory['b'] == ['b', '1', ''] and dict(TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False)) == memory
+
+
 def test_a_gate_is_dead_once_a_section_came_or_another_one_replaced_it():
 	# A change is made only through a gate still open, or it could be made from what it looked at before a section (a reload's
 	# swap of memory): one replaced must not open again with the new one.
