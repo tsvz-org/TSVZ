@@ -666,9 +666,10 @@ entries go last, in the same commit as the change:
   a compressed loose file. What is queued is written as before. Memory then lacks that change, which only an exit handler
   that runs after TSVZ's, or a program that catches the exception outside the block, could see. A `close()` the program
   calls itself still leaves memory as the file is.
-- Why we had to change: a Ctrl-C while the thread read a big store again waited for the whole read; with a row queued, or
-  superseded lines in the file, the exit then read the file a second time itself. The entry had measured only a store
-  with nothing to write, whose exit waits for no one: a second or two. With a row to write it is the whole read.
+- Why we had to change: a Ctrl-C while the thread read a big store again waited for the whole read where the store had a
+  row queued, or was loose and held superseded lines, and in every `with` block; a `.tsvz` store then read the file a
+  second time itself. The limitations entry had measured only a store with nothing to write, whose exit waits for no
+  one: a second or two. The whole read is several times that.
 - Original design was wrong because: the exit ran `close()`'s steps, sync and then write, and the sync is for a memory
   that goes on being used. At the exit nothing reads it any more.
 - Lesson: at the end of a program ask of each step whom it still serves: one that only refreshes state about to be thrown

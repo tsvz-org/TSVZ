@@ -22443,9 +22443,10 @@ def _the_exit_decided(t):
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
 def test_the_exit_stops_a_read_of_another_processs_change_and_writes_what_is_queued(tmp_path, monkeypatch, ext, state, how):
 	# The writer thread's tick read the file again after another process's change, and a program that a Ctrl-C ended in
-	# that moment waited for the whole read (a big store: seconds), and then, with a row to write or superseded lines in the file,
-	# for a second one of the exit's own. Memory ends with the program, so the read stops, in a with block that a Ctrl-C
-	# leaves too. Where the exit rewrites the file, it reads it first; close() leaves memory as the file is.
+	# that moment waited for the whole read (a big store: seconds) where the store had a row to write, was loose with
+	# superseded lines, or was closed by its with block; a .tsvz store then read the file a second time itself. Memory ends
+	# with the program, so the read stops. Where the exit rewrites the file, it reads it first; close() leaves memory as the
+	# file is.
 	if state == 'rewrite' and ext == 'tsvz':
 		pytest.skip('a .tsvz store is never rewritten')
 	p = str(tmp_path / ('s.' + ext))

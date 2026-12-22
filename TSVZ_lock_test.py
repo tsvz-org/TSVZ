@@ -825,7 +825,7 @@ else:
 @pytest.mark.parametrize('how', ['exit', 'with'])
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_ctrl_c_while_the_writer_thread_reads_another_processs_change_ends_the_program_with_its_last_row_written(tmp_path, ext, how):
-	# Until 5.20 the program lived on until the read was over (and, with a row to write, for a second read of the exit's own).
+	# Until 5.20 the program, with a row to write, lived on until the read was over (a .tsvz store then read the file again).
 	p = _tsv(tmp_path, 1200, 'f.' + ext)
 	store = _child(SLOW_FOLLOW, p, how, env=dict(os.environ, PYTHONUNBUFFERED='1'))
 	try:
