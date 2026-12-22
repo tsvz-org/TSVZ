@@ -646,9 +646,10 @@ entries go last, in the same commit as the change:
 ## 2026-12-21 TSVZ 5.20: an idle store looks for another process's change less often
 - Changed: a `TSVZed` with nothing to do waits one hundredth of the time since it last had something to do (a row set, a
   call that runs on its writer thread, another process's change) between two looks at its file, never less than
-  `append_check_delay` (10 ms) and never more than 10 of them or 0.1 s, where every look came one delay after the last. So
-  a store used in the last second looks as often as before, and one idle for 10 s or more looks ten times a second. A
-  queued row wakes the writer thread and is written when the tick was due at `append_check_delay`, as before.
+  `append_check_delay` (10 ms), and never stretched past 10 of them or 0.1 s, where every look came one delay after the
+  last. So a store that had something to do in the last second looks as often as before (reading rows is not something to
+  do), and one idle for 10 s or more looks ten times a second. A queued row wakes the writer thread and is written when
+  the tick was due at `append_check_delay`, as before.
 - Why we had to change: an open store nobody used cost 3 to 4 ms of CPU a second, for ever; a server with nine of them
   spent 3.3% of a core on it.
 - Original design was wrong because: one number, the writer thread's fixed tick, answered three questions: how late a row
@@ -657,9 +658,9 @@ entries go last, in the same commit as the change:
   not the work done in it: a cheaper tick would have saved under half.
 - Lesson: work a program hands over itself wakes the thread that does it; only what nothing can announce (another
   process's change) is polled for, and the poll slows down while it finds nothing. It slows down slowly, at a small share
-  of the idle time: a program that waits for another process to change a file and then uses it sees that change no later
-  than that share of its wait. Measure the empty wake before making the work in it cheaper. A waker tests one plain
-  attribute, and the waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
+  of the idle time, so a change is seen late by at most that share of the time the store had sat idle (or one delay, where
+  that is longer). Measure the empty wake before making the work in it cheaper. A waker tests one plain attribute, and the
+  waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
 
 ## 2026-12-21 TSVZ 5.20: at exit a store reads another process's change only where its last write needs it
 - Changed: when a program ends (its exit, or a `with` block that a Ctrl-C or `sys.exit()` leaves), a read of another
