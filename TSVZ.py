@@ -7376,16 +7376,18 @@ memoryOnly:{self.memoryOnly}
 		of drop items' keys left out (_legacyDropLines), compacted as a scrub compacts them (_legacyCompact), but for a
 		commit's (``commit``): it widens nothing. A file to
 		be made again: only what keeps its reading (_remadeLines); memory holds what was queued. Then, either way, what
-		memory holds that those lines do not say (_RewriteRows, a flat snapshot checked before anything is written: a
-		TSVZEncodeError changes nothing): rows that read otherwise (changed in place, put in memory straight, every row
-		of a file made again), deletion lines of keys memory no longer holds (in a one-column file, those keys' lines
-		left out too), and the store's defaults when the lines do not end with them."""
+		memory held as the queue was looked at that those lines do not say (_RewriteRows, a flat snapshot checked before
+		anything is written: a TSVZEncodeError changes nothing): rows that read otherwise (changed in place, put in memory
+		straight, every row of a file made again), deletion lines of keys memory did not hold (in a one-column file, those
+		keys' lines left out too), and the store's defaults when the lines do not end with them. A change made since is
+		queued, and its lines come after these (5.20: a new key written here too kept its place here, ahead of a key that the
+		queue deletes and sets again)."""
 		delimiter, encoding, errors = self.delimiter, self.encoding, self.errors
 		enc = encoding or 'utf8'
 		raw = self._fileLines(f)
 		remade = raw is None
-		with self._memLock:
-			queued = list(self.appendQueue)
+		# (the queue, and memory in its order: listed in one C call, so that a change is in both or in neither, as _StoreLock says)
+		queued, held = next(zip(map(list, (self.appendQueue,)), map(dict, map(OrderedDict.items, (self,)))))
 		dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
 		if remade:
 			raw, queuedLines = self._remadeLines(f), ()
@@ -7441,10 +7443,8 @@ memoryOnly:{self.memoryOnly}
 			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
 			del raw
 			flags, diffWidth = self._readLines(kept, consumed, start, strict)
-			with self._memLock:
-				values = [row for key, row in OrderedDict.items(self) if flags.get(key) is not True and not str(key).startswith('#')]
-				gone = [key for key, flag in flags.items() if flag is not None and not dict.__contains__(self, key)]
-				want = list(self.defaults)
+			values = [row for key, row in held.items() if flags.get(key) is not True and not str(key).startswith('#')]
+			gone = [key for key, flag in flags.items() if flag is not None and key not in held]
 			if not gone or diffWidth > 1:
 				break
 			if self.correctColumnNum > 1:
@@ -7453,7 +7453,8 @@ memoryOnly:{self.memoryOnly}
 				break
 			# A lone key is a row in a one-column file: a line cannot delete there. Their lines go instead.
 			raw, dropAt = kept, dict.fromkeys(gone, len(kept))
-		del flags
+		del flags, held
+		want = list(self.defaults)
 		# (no one-cell line is left: the file now reads at another count, and a reopen would read every row at it, so
 		# memory reads the file again once it is written, as it does for a widened line 1)
 		readAgain = bool(dropAt) and self.correctColumnNum == 1 and diffWidth > 1

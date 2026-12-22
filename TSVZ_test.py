@@ -14159,6 +14159,37 @@ def test_move_to_end_order_is_written_when_the_rewrite_takes_its_rows_again(tmp_
 	t.close()
 
 
+@pytest.mark.parametrize('state', ['whole', 'removed'])
+@pytest.mark.parametrize('change', [
+	lambda t: (t.__delitem__('b'), t.__setitem__('b', ['b', '1']), t.__setitem__('x', ['x', '1'])),
+	lambda t: (t.__setitem__('a', ['a', '9']), t.__setitem__('x', ['x', '1'])),
+	lambda t: (t.__setitem__('x', ['x', '1']), t.__delitem__('x'), t.__delitem__('a')),
+], ids=['a-key-set-again-then-a-new-one', 'a-held-key-and-a-new-one', 'keys-deleted'])
+def test_rows_changed_while_a_rewrite_is_made_ready_are_in_the_file_in_memorys_order(tmp_path, monkeypatch, state, change):
+	# The rewrite wrote memory's rows as they were when it looked, after it looked at the queue: a new key set in between was
+	# written by it and by its own line, and a key deleted and set again before it then came after it in the file (62 of 4,800
+	# rounds of three threads beside rewrites). It writes memory as it was with the queue it takes in; the queue says the rest.
+	p = str(tmp_path / 'r.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t1\nc\t1\n')
+	t = _stopped(p, header='id\tv')  # (no writer thread, whose tick would commit the changes at once)
+	if state == 'removed':
+		os.remove(p)  # (made again from memory)
+	real, ran = t._readLines, []
+
+	def readLines(*args):  # (the rewrite's read of the lines it has so far)
+		done = real(*args)
+		if not ran:
+			ran.append(1)
+			change(t)
+		return done
+	monkeypatch.setattr(t, '_readLines', readLines)
+	t.hardMapToFile()
+	assert ran == [1] and list(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['a', 'b', 'c']
+	t.commitAppendToFile()
+	memory = list(t.items())
+	assert list(TSVZ.readTabularFile(p, header='id\tv', verbose=False).items()) == memory
+
+
 def test_a_row_memory_adds_with_empty_cells_does_not_read_filled_by_the_files_defaults(tmp_path):
 	# (fuzzer, invariant m) b, read before the file's defaults lines, changed in place, was appended after them: its
 	# empty cells read as their values. It now goes between a reset and the same defaults again.
