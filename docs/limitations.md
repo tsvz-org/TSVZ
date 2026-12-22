@@ -221,33 +221,6 @@ line below is that entry's history.
 - Noted: 2026-11-10, found by the 5.15 plan; a deferral, not asked. The two-signal case and the move to the
   beginning's several keys were added 2026-11-11, from the 5.15 review.
 
-### A Ctrl-C at a loop's back jump inside a try or with block can skip its clean-up on Python 3.12 to 3.14, in loops 5.15 did not move
-- Kind: deferred
-- What the operator sees: Python 3.12 to 3.14 leave a loop's back jump (and the test before it) inside a `try` or `with`
-  body out of the exception table, so a KeyboardInterrupt raised there skips the block's exit and every `except` clause
-  around it. A real signal lands at a back jump. 5.15 moved the two loops that held a lock or a take-back there
-  (`move_to_end`'s, and `_call`'s wait for the writer thread) into methods of their own, whose calls the table covers.
-  A static scan of TSVZ.py (the 5.15 review's, an exception-table check: each back jump, call and resume inside a
-  `try` or `with` body of a function that the table does not cover) lists 32 more such back jumps on Python 3.12.15 and
-  36 on 3.14.8 (and 6 `JUMP_BACKWARD_NO_INTERRUPT` in a `with` statement's own exit on 3.14, where no signal is taken).
-  By the review's reading, those a main thread of an open store reaches are:
-  - `_appendOpen`'s `while view:` (3.12 and 3.13): a partial append's truncate is skipped;
-  - `_specRewriteInPlace`'s put-back loop, on a second Ctrl-C;
-  - `_iterPartLines`: the file stays open until the traceback goes;
-  - `_ServeConnection.request`'s reply loop (3.14): harmless now, since a cut request drops the connection.
-
-  The rest run on the writer thread, or after `close()` (the Ctrl-C there is "A second Ctrl-C inside a set's clean-up"
-  below). None is worse than 5.14. A step sweep cannot reach a loop that iterates only in rare conditions, which is
-  why 5.15's sweep missed `_call`'s.
-- Why: each loop has its own clean-up, and its own test, so moving them all is a release's work; a check that finds the
-  new ones as they are written has to come first.
-- Plan (5.20): a static exception-table check in the suite (Python 3.12+), listing the uncovered back jumps in
-  functions the main thread of an open store runs; move each loop of those into a method, and write down the rest.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: a release's work by its own Why (the static check first, then each loop with its own
-  test); with the 5.19 Ctrl-C group; none is worse than 5.14.
-- Noted: 2026-11-11, found by the 5.15 review; a deferral, not asked.
-
 ### A signal handler's change of the store inside popitem or move_to_end can make it raise the wrong exception
 - Kind: deferred
 - What the operator sees: a program whose signal handler changes a store while its main thread calls `popitem()` or

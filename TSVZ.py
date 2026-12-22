@@ -1655,6 +1655,16 @@ def _fileHoldsNothing(fileName):
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
+def _writeAll(fd, data):
+	"""Write all of ``data`` where ``fd`` stands, unbuffered: os.write may take only part of it.
+
+	A function of its own for its loop (5.20): from Python 3.12 a loop inside a ``try`` or ``with`` body can jump back
+	outside the exception table, where a Ctrl-C skips that body's clean-up. The table covers a call."""
+	view = memoryview(data)
+	while view:
+		view = view[os.write(fd, view):]
+
+
 def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', reporter=None, fsync=False, memberSize=None,
 				written=None):
 	"""Append ``payload`` (whole lines, each ending in b'\\n') to the open file ``f``: the one write of every append
@@ -1707,9 +1717,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	start = f.seek(0, os.SEEK_END)
 	try:
 		try:
-			view = memoryview(data)
-			while view:
-				view = view[os.write(fd, view):]
+			_writeAll(fd, data)
 		except BaseException:
 			try:
 				if os.fstat(fd).st_size <= start + len(data):  # only its own bytes: nothing written after them
@@ -5139,9 +5147,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None)
 						# reservation lengthened): the write left what it did not overwrite as it was.
 						try:
 							os.lseek(fd, 0, os.SEEK_SET)
-							view = memoryview(old)
-							while view:
-								view = view[os.write(fd, view):]
+							_writeAll(fd, old)
 							os.ftruncate(fd, size)
 							os.fsync(fd)
 						except OSError as undo:
@@ -5193,9 +5199,7 @@ def _readFrom0(fd, length):
 def _writeFrom0(fd, data):
 	"""Write ``data`` over the file from offset 0 and cut the file there (unbuffered)."""
 	os.lseek(fd, 0, os.SEEK_SET)
-	view = memoryview(data)
-	while view:
-		view = view[os.write(fd, view):]
+	_writeAll(fd, data)
 	os.ftruncate(fd, len(data))
 
 

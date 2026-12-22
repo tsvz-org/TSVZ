@@ -22383,3 +22383,155 @@ def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, mo
 				t.memoryOnly = True
 				t['a'] = ['a', 'A']
 				assert (t._fileName, dict(t)) == (name, {'a': ['a', 'A']})
+
+
+# --------------------------------------------------------------------------
+# 5.20: from Python 3.12 a loop inside a try or with body can jump back outside the exception table, and a Ctrl-C there
+# skips the body's clean-up: such a loop goes into a function of its own, or is listed here with why it does no harm
+# --------------------------------------------------------------------------
+_ON_THE_WRITER_THREAD = ('runs on the writer thread, which takes no signal (after close() or in a forked child: the known '
+						 'limitation "A write after close(), or in a forked child, can be cut by a Ctrl-C")')
+_ONLY_READS = ('leaves the file it reads open until the traceback goes, with no lock on it, as a Ctrl-C at a covered step of a '
+			   '.tsvz read can too')
+_ONLY_WARNS = 'its finally clause only prints the warnings of the read that was cut'
+_BACK_JUMPS_THAT_DO_NO_HARM = {
+	'TSVZed._applyAppended': _ON_THE_WRITER_THREAD,
+	'TSVZed._clearFile.<locals>.emptied': _ON_THE_WRITER_THREAD,
+	'TSVZed._readFrom': _ON_THE_WRITER_THREAD,
+	'TSVZed._readWidened': _ON_THE_WRITER_THREAD,
+	'TSVZed._snapshotForRewrite': _ON_THE_WRITER_THREAD,
+	'_ServeConnection.request': 'the client drops a connection whose request was cut, and its lock with it (TSVZClient._request)',
+	'_ServeStore.sync': "_serveRespond lets go of the store's lock on the way out of a Ctrl-C",
+	'_gzipUnpad': 'its except clause is for zlib.error, which no signal raises',
+	'_iterPartLines': _ONLY_READS,
+	'_read_last_valid_line_forward': _ONLY_READS,
+	'_snapshotLines': _ONLY_READS,
+	'_specCheckHeader': _ONLY_READS,
+	'_specClear': _ONLY_WARNS,
+	'_specFirstLines': _ONLY_READS,
+	'_specScrub': _ONLY_WARNS,
+	'read_last_valid_line': _ONLY_READS,
+}
+
+
+def _back_jumps_out_of_the_table(source):
+	"""``({function: [line, ...]}, functions)``: where the loops of ``source`` that are inside a try or with body of their own
+	function jump back at an instruction the exception table does not cover, as this Python compiles them, and the name of
+	every function. (The table covers a call, so a loop in a function called from the body is left out.)"""
+	import ast
+	loops = []  # (where it begins, where it ends, whether a try or with body of its function is around it)
+
+	def walk(node, inside):
+		if isinstance(node, (ast.FunctionDef, ast.Lambda, ast.ClassDef, ast.GeneratorExp)):
+			inside = False
+		if isinstance(node, (ast.For, ast.While, ast.ListComp, ast.SetComp, ast.DictComp)):
+			loops.append(((node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset), inside))
+		for name, value in ast.iter_fields(node):
+			guarded = (isinstance(node, (ast.Try, ast.With)) and name == 'body'
+					   or isinstance(node, ast.Try) and name in ('handlers', 'orelse') and bool(node.finalbody))
+			for child in value if isinstance(value, list) else [value]:
+				if isinstance(child, ast.AST):
+					walk(child, inside or guarded)
+	walk(ast.parse(source), False)
+	found, functions, codes = {}, set(), [compile(source, 'source', 'exec')]
+	while codes:
+		code = codes.pop()
+		codes.extend(const for const in code.co_consts if isinstance(const, type(code)))
+		functions.add(code.co_qualname)
+		table = dis._parse_exception_table(code)
+		places, jumps, at = {}, [], None  # (an instruction with no place of its own is where the one before it is)
+		for instruction in dis.get_instructions(code):
+			p = instruction.positions
+			at = places[instruction.offset] = (p.lineno, p.col_offset) if p and p.lineno and p.col_offset is not None else at
+			if (instruction.opname == 'JUMP_BACKWARD'  # (JUMP_BACKWARD_NO_INTERRUPT takes no signal)
+					and not any(entry.start <= instruction.offset < entry.end for entry in table)):
+				jumps.append(instruction)
+		for jump in jumps:
+			at, to = places[jump.offset], places[jump.argval]
+			around = [loop for loop in loops if at and to and loop[0] <= min(at, to) and max(at, to) < loop[1]]
+			if around and max(around)[2]:
+				found.setdefault(code.co_qualname, []).append(at[0])
+	return found, functions
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='up to Python 3.11 the exception table covers every back jump')
+def test_a_loop_inside_a_clean_up_jumps_back_inside_the_exception_table_or_does_no_harm():
+	# (the first two loops are found on every Python from 3.12 to 3.15; the last two are covered, or in no body)
+	sample = '\n'.join([
+		'def ended_by_an_if(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif x:', '\t\t\t\tprint(x)',
+		'def filtered(v):', '\ttry:', '\t\treturn [x for x in v if x]', '\tfinally:', '\t\tprint()',
+		'def by_continue(v, lock):', '\twith lock:', '\t\tfor x in v:', '\t\t\tif not x:', '\t\t\t\tcontinue', '\t\t\tprint(x)',
+		'def around(v, lock):', '\tfor x in v:', '\t\twith lock:', '\t\t\tprint(x)', '\t\tif x:', '\t\t\tprint(x)'])
+	assert _back_jumps_out_of_the_table(sample)[0] == {'ended_by_an_if': [4], 'filtered': [8]}
+	with open(TSVZ.__file__, encoding='utf-8') as f:
+		found, functions = _back_jumps_out_of_the_table(f.read())
+	assert {name: lines for name, lines in found.items() if name not in _BACK_JUMPS_THAT_DO_NO_HARM} == {}
+	assert not set(_BACK_JUMPS_THAT_DO_NO_HARM) - functions
+
+
+@contextlib.contextmanager
+def _a_ctrl_c_as_a_short_write_goes_on(monkeypatch):
+	"""os.write takes three bytes at a time (as where a disk is full), and a KeyboardInterrupt is raised at the first back jump
+	TSVZ's code makes in this thread after one: a real signal lands there. Yields ``(wrote, made)``, the lengths written and the
+	function that jumped back."""
+	real, wrote, made = os.write, [], []
+	me, backward = threading.get_ident(), dis.opmap['JUMP_BACKWARD']
+
+	def write(fd, data):
+		wrote.append(real(fd, bytes(data)[:3]))
+		return wrote[-1]
+
+	def jump(code, offset):
+		if (wrote and not made and code.co_filename == TSVZ.__file__ and threading.get_ident() == me
+				and code.co_code[offset] == backward):
+			made.append(code.co_name)
+			raise KeyboardInterrupt
+	monitoring = sys.monitoring
+	monkeypatch.setattr(TSVZ.os, 'write', write)
+	monitoring.use_tool_id(4, 'test')
+	monitoring.register_callback(4, monitoring.events.INSTRUCTION, jump)
+	monitoring.set_events(4, monitoring.events.INSTRUCTION)
+	try:
+		yield wrote, made
+	finally:
+		monitoring.set_events(4, 0)
+		monitoring.register_callback(4, monitoring.events.INSTRUCTION, None)
+		monitoring.free_tool_id(4)
+		monkeypatch.undo()
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='sys.monitoring (3.12+), where the exception table has the hole')
+@pytest.mark.parametrize('door', ['append', 'lite'])
+def test_a_ctrl_c_between_the_parts_of_a_short_append_cuts_the_row_off_again(tmp_path, monkeypatch, door):
+	# os.write took part of the row, and the Ctrl-C landed at the loop's jump back for the rest: on 3.12 and 3.13 the clause that
+	# cuts that part off again was skipped, and the file kept a torn row (5.19).
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\tA\n')
+	t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
+	with pytest.raises(KeyboardInterrupt), _a_ctrl_c_as_a_short_write_goes_on(monkeypatch) as (wrote, made):
+		if door == 'lite':
+			t['b'] = ['b', 'a long value']
+		else:
+			TSVZ.appendTabularFile(p, ['b', 'a long value'], header='id\tv', verbose=False)
+	t.close()
+	assert _bytes(p) == b'id\tv\na\tA\n'
+	assert wrote == [3] and made
+
+
+@pytest.mark.skipif(not hasattr(sys, 'monitoring'), reason='sys.monitoring (3.12+), where the exception table has the hole')
+def test_a_second_ctrl_c_as_a_cut_rewrite_puts_the_old_bytes_back_leaves_no_lock(tmp_path, monkeypatch):
+	# The first Ctrl-C cut the rewrite; the second lands at the jump back of the loop that puts the old bytes back. On 3.12 and
+	# 3.13 it skipped the unlock and the close too (5.19): the file stayed locked while the traceback lived, so a write of the
+	# program's own except clause waited for ever.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\tthe old bytes\n')
+
+	def cut(fd, data):
+		os.write(fd, data)
+		raise KeyboardInterrupt
+	with pytest.raises(KeyboardInterrupt) as raised, _a_ctrl_c_as_a_short_write_goes_on(monkeypatch) as (wrote, made):
+		monkeypatch.setattr(TSVZ, '_writeFrom0', cut)
+		TSVZ._specRewriteInPlace(p, b'b\tthe new bytes\n')
+	assert raised.tb is not None and TSVZ._fileIdentity(os.stat(p)) not in TSVZ._heldHere()
+	assert not TSVZ._pathLock(p)._is_owned()
+	assert wrote == [3, 3] and made
