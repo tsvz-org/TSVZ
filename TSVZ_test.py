@@ -22433,24 +22433,37 @@ def test_a_relative_path_through_a_link_and_up_opens_the_file_the_system_names(h
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_relative_path_still_opens_where_the_working_directorys_own_path_cannot_be_followed(home_and_away, ext):
 	# A program started in a directory below one its user may not enter (sudo -u from a private home directory): the name
-	# opens from where the program is, the absolute path does not. The name stays relative there, as in 5.19.
+	# opens from where the program is, the absolute path does not. Once the program has left, a write is refused and reported:
+	# by the name, as in 5.19, it went to a new file in the other directory with no word said.
 	home, away, go = home_and_away
 	inner = os.path.join(home, 'inner')
 	os.mkdir(inner)
 	go(inner)
-	_touch('rel.' + ext, b'a\tA\n')
+	here, name = os.getcwd(), 'rel.' + ext
+	_touch(name, b'a\tA\n')
 	os.chmod(home, 0)
 	try:
 		with contextlib.redirect_stdout(io.StringIO()):
 			for kind in ('TSVZed', 'TSVZedLite', 'TSVZClient'):
-				with getattr(TSVZ, kind)('rel.' + ext) as t:
+				with getattr(TSVZ, kind)(name) as t:
 					assert t['a'] == ['a', 'A']
 					t[kind] = [kind, '1']
-		assert _bytes('rel.' + ext) == b'a\tA\nTSVZed\t1\nTSVZedLite\t1\nTSVZClient\t1\n'
-		t = TSVZ.TSVZedLite('rel.' + ext)
-		go(away)
-		assert t._fileName == 'rel.' + ext  # (no path is kept for it: this user could not open one)
-		t.close()
+		assert _bytes(name) == b'a\tA\nTSVZed\t1\nTSVZedLite\t1\nTSVZClient\t1\n'
+		said = io.StringIO()
+		with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+			t, client = TSVZ.TSVZed(name), TSVZ.TSVZClient(name)
+			go(away)
+			t['b'] = ['b', 'B']
+			t.commitAppendToFile()
+			with pytest.raises(OSError):
+				client['c'] = ['c', 'C']
+			assert os.listdir(away) == []
+			assert os.path.join(here, name) in said.getvalue()
+			os.chmod(home, 0o700)  # (the right is back: the queued row goes to the store's own file)
+			t.close()
+			client.close()
+		assert os.listdir(away) == []
+		assert sorted(TSVZ.readTabularFile(os.path.join(inner, name), verbose=False)) == ['TSVZClient', 'TSVZed', 'TSVZedLite', 'a', 'b']
 	finally:
 		os.chmod(home, 0o700)
 

@@ -664,8 +664,8 @@ entries go last, in the same commit as the change:
   the path again at each use left the moments inside a read, a clear and a write, one fix each.
 - Not `os.path.abspath()`: it takes a `..` out with the symbolic link before it, by the text, where the system goes to
   the parent of the link's target, so `link/../f` would name another file than the one the store was opened on. The name
-  stays whole behind the directory. Where the directory's own path does not lead back to it at the open (removed, or
-  below one the user may not enter), the name is kept alone, as in 5.19.
+  stays whole behind the directory. Where the directory has no path at the open (removed), the name is kept alone, as
+  in 5.19.
 - Left: another thread's `os.chdir()` between the look at the working directory and the open, and a directory renamed
   once the program has left it (docs/limitations.md).
 - Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the

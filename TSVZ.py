@@ -1165,14 +1165,12 @@ def _keptPath(self):
 
 @_keptPath.setter
 def _keptPath(self, name):
-	kept = name, None, None  # (alone: an absolute or empty name, or one whose directory's own path does not lead back to it)
+	kept = name, None, None  # (alone: an absolute or empty name, or one from a removed directory, which has no path)
 	if name and os.name == 'nt':  # (a name can be relative to a drive too; no directory a process is in is renamed there)
 		kept = os.path.abspath(name), None, None
 	elif name and not os.path.isabs(name):
-		with contextlib.suppress(OSError):  # (removed, or below a directory this user may not enter)
-			here, home = os.getcwd(), os.stat(os.curdir)
-			if os.path.samestat(os.stat(here), home):
-				kept = name, home, os.path.join(here, name)  # (not abspath(): a '..' after a link is the link's target's)
+		with contextlib.suppress(OSError):  # (removed; not abspath() below: a '..' after a link is the link's target's)
+			kept = name, os.stat(os.curdir), os.path.join(os.getcwd(), name)
 	self._keptName = kept
 
 
