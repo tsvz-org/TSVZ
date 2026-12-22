@@ -291,6 +291,7 @@ import signal
 import stat
 import subprocess
 import threading
+import types
 from collections import OrderedDict
 
 import pytest
@@ -3411,12 +3412,12 @@ def test_tsvzed_spec_keeps_queue_when_writes_fail(tmp_path, capsys):
 	d.mkdir()
 	p = str(d / 'f.tsvz')
 	t = TSVZ.TSVZed(p, append_check_delay=0.01)
-	t._activePath = str(d / 'missing-dir' / 'f.tsvz')  # every write now fails
+	t._appendPart = lambda: str(d / 'missing-dir' / 'f.tsvz')  # every write now fails
 	t['a'] = ['a', '1']
-	time.sleep(0.1)
-	assert _wait_for(lambda: len(t.appendQueue) == 1)
+	assert _wait_for(lambda: t._writeFailing, 30)  # (a write has failed)
+	assert len(t.appendQueue) == 1
 	assert open(p, 'rb').read() == b''
-	t._activePath = p
+	del t._appendPart
 	assert _wait_for(lambda: not t.appendQueue)
 	t.close()
 	assert open(p, 'rb').read() == b'a\t1\n'
@@ -3511,12 +3512,12 @@ def test_tsvzed_spec_sync_keeps_memory_while_writes_fail(tmp_path):
 	t._wake.set()
 	t.appendThread.join(10)
 	assert not t.appendThread.is_alive()
-	t._activePath = str(d / 'nodir' / 'f.tsvz')
+	t._appendPart = lambda: str(d / 'nodir' / 'f.tsvz')
 	t['a'] = ['a', '1']
 	t.deSynced = True
 	assert t._specSync(True) is False
 	assert t['a'] == ['a', '1'] and t.deSynced
-	t._activePath = p
+	del t._appendPart
 	t.close()
 
 
@@ -16867,6 +16868,7 @@ def test_a_strict_store_on_a_widened_file_takes_a_narrower_row_appended_by_anoth
 	p = str(tmp_path / ('s' + ext))
 	_write_store(p, b'id\tv\tw\na\t1\n')
 	t = TSVZ.TSVZed(p, header='id\tv', strict=True, verbose=False, append_check_delay=60)
+	_the_writer_thread_waits(t)  # (its first tick is over: z is taken in by what is called here)
 	TSVZ.appendTabularFile(p, ['z', '9'], header='id\tv\tw', strict=False, verbose=False)
 	if how == 'check':
 		t.checkExternalChanges()
@@ -16874,9 +16876,7 @@ def test_a_strict_store_on_a_widened_file_takes_a_narrower_row_appended_by_anoth
 	elif how == 'force':
 		t.rewrite(force=True)
 	else:
-		t.checkExternalChanges()
-		t.rewrite()
-		t.mapToFile()  # (it does not follow the file itself: a change must be read first)
+		t.mapToFile()
 	assert t['z'][:2] == ['z', '9']
 	t.close()
 	assert TSVZ.readTabularFile(p, header='id\tv\tw', strict=False, verbose=False)['z'][:2] == ['z', '9']
@@ -17839,6 +17839,7 @@ CHANGES = {
 	'set-marker': lambda t: t.__setitem__(D, [D, 'D']),
 }
 STORE_OPS = dict(CHANGES, **{
+	'idle-set': CHANGES['set'],  # (and wakes the writer thread: _rouse)
 	'commit': lambda t: t.commitAppendToFile(),
 	'reload': lambda t: t.reload(),
 	'clear': lambda t: t.clear(),
@@ -17848,7 +17849,7 @@ STORE_OPS = dict(CHANGES, **{
 	'closed-rewrite': lambda t: t.rewrite(force=True),
 	'exit': None,
 })
-OPKEY = {'set': 'x', 'set-sparse': 'x', 'set-existing': 'a', 'del': 'a', 'pop': 'a', 'popitem': 'c', 'move': 'a', 'move-first': 'c'}
+OPKEY = {'set': 'x', 'idle-set': 'x', 'set-sparse': 'x', 'set-existing': 'a', 'del': 'a', 'pop': 'a', 'popitem': 'c', 'move': 'a', 'move-first': 'c'}
 DEFAULTS_OPS = ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'set-marker')
 MOVE_OPS = ('move', 'move-first')
 
@@ -17886,7 +17887,7 @@ def theExit(t):
 
 def storeCase(d, n):
 	p = os.path.join(d, 'f.' + KIND)
-	t = opened(p, delay=60 if OP == 'exit' else 0.01)
+	t = opened(p, delay=60 if OP in ('exit', 'idle-set') else 0.01)
 	if OP in ('commit', 'closed-commit', 'closed-rewrite', 'exit'):
 		t['q'] = ['q', '1']  # (something queued)
 	if OP.startswith('closed-'):
@@ -17894,6 +17895,9 @@ def storeCase(d, n):
 		t['q2'] = ['q2', '1']
 	if OP == 'exit':
 		T._exitArmed = T._daemonsOut = False  # (as at the program's one exit)
+	if OP == 'idle-set':
+		idle(t)  # (its tick after the set-up's commit is over, or it would take the mark back)
+		t._idle = True  # (as the writer thread leaves it while it waits with nothing to do)
 	reached, error = stepped(n, [interrupt], lambda: (theExit if OP == 'exit' else STORE_OPS[OP])(t))
 	if not reached:
 		t.close()
@@ -18287,7 +18291,7 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 #: The operations a Ctrl-C is swept through: (kind, op, START, STOP). The .tsv rewrite after close() has about 9,000 steps
 #: on 3.14: in 7 parts of 1,300, so -n spreads them.
 _INTERRUPT_SWEPT = ([(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in (
-	'set', 'set-existing', 'del', 'pop', 'popitem', 'setdefaults', 'commit', 'reload', 'rewrite', 'close')]
+	'set', 'set-existing', 'idle-set', 'del', 'pop', 'popitem', 'setdefaults', 'commit', 'reload', 'rewrite', 'close')]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('move', 'move-first')]
 	+ [('tsv', 'set-defaults-row', 1, 0), ('tsv', 'del-defaults-row', 1, 0), ('tsvz', 'set-marker', 1, 0)]
 	+ [('tsv+one', op, 1, 0) for op in ('set', 'del', 'popitem', 'move', 'move-first')]
@@ -18435,6 +18439,37 @@ def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_se
 	rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
 	assert rows['a'] == ['a', '1'] and rows['b'] == ['b', '2'] and rows['q'] == ['q', '1']
 	assert (rows.get('h') == ['h', '1']) == sets
+
+
+@pytest.mark.parametrize('method, looks', [('commitAppendToFile', '_dropQueued'), ('mapToFile', '_applyAppended')])
+def test_a_signal_handlers_set_as_a_closed_stores_write_looks_through_the_queue_does_not_break_the_write(tmp_path, method, looks):
+	# After close() a write runs in the thread that asks for it, where a handler's set can land between two rows of its look
+	# through the queue (a commit's for a one-column delete, mapToFile()'s for the keys another process appended too): the commit
+	# raised "RuntimeError: deque mutated during iteration", and mapToFile() would write over the other process's row.
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	t.close()
+	_append_store(p, b'other\t1\n')
+	for key in 'ab':
+		t[key] = [key, '1']
+	landed = []
+
+	def land(frame, event, arg):
+		if event == 'line' and not landed:
+			landed.append(1)
+			t['h'] = ['h', '1']
+		return land
+
+	def tracer(frame, event, arg):
+		return land if frame.f_code.co_name == '<genexpr>' and frame.f_back.f_code is getattr(TSVZ.TSVZed, looks).__code__ else None
+	sys.settrace(tracer)
+	try:
+		getattr(t, method)()
+	finally:
+		sys.settrace(None)
+	assert landed
+	t.commitAppendToFile()
+	assert sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['a', 'b', 'h', 'other']
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
@@ -23695,3 +23730,1020 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 	ops = [instruction.opname for instruction in dis.get_instructions(TSVZ.TSVZed.release_file_obj)]
 	first = next(i for i, op in enumerate(ops) if op.startswith('CALL'))
 	assert not [op for op in ops[:first] if op.startswith('JUMP_BACKWARD') and op != 'JUMP_BACKWARD_NO_INTERRUPT'], ops[:first + 1]
+
+
+# --------------------------------------------------------------------------
+# 5.20: an idle TSVZed's writer thread
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_path, monkeypatch, ext):
+	# Until 5.20 the writer thread of a store nobody used ran a whole tick every 10 ms (append_check_delay): 3 to 4 ms of CPU
+	# a second per store, most of it the thread's wake. (Ticks are counted, not CPU time: a busy host makes fewer, never more.)
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 0.1)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where ten minutes are in use)
+	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		ticks, look = [], t.checkExternalChanges
+		t.checkExternalChanges = lambda: ticks.append(1) or look()
+		time.sleep(0.5)  # (idle: the waits grow to 0.1 s in the first 0.1 s)
+		before, start = len(ticks), time.monotonic()
+		time.sleep(2)
+		made, took = len(ticks) - before, time.monotonic() - start
+		assert 2 <= made <= took / 0.1 + 2, (made, took)  # (2 of about 20: a busy host makes fewer)
+	finally:
+		t.close()
+
+
+class _ScriptedWake(object):
+	"""A store's _wake for one _rest(): ``waits`` notes each wait asked for, and ``during(n)`` runs in the n-th one, whose
+	time passes on ``clock`` unless it sets the flag (at ``at`` seconds in)."""
+
+	def __init__(self, clock, during=lambda n: None, at=0):
+		self.clock, self.during, self.at, self.waits, self.on = clock, during, at, [], False
+
+	def set(self):
+		self.on = True
+
+	def clear(self):
+		self.on = False
+
+	def wait(self, timeout):
+		if self.waits:  # (the first wait may find a wake made just before it; a later one comes after a clear())
+			assert not self.on
+		self.waits.append(round(timeout, 6))
+		self.during(len(self.waits))
+		self.clock[0] += self.at if self.on else timeout
+		return self.on
+
+
+def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=(), queue=None, longest=0.1):
+	"""The waits a store makes between two ticks, its ticks having found nothing for ``quiet`` s; ``during(store, n)`` runs
+	in the n-th. ``queue(store)``: its queue, in place of a list of ``queued``. ``longest``: _IDLE_WAIT."""
+	clock = [1000.0]
+	monkeypatch.setattr(TSVZ, '_specClock', lambda: clock[0])
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', longest)
+	t = types.SimpleNamespace(append_check_delay=delay, appendQueue=list(queued), _requests=[], shutdownEvent=TSVZ._Flag(), _idle=False)
+	if queue is not None:
+		t.appendQueue = queue(t)
+	t._wake = _ScriptedWake(clock, (lambda n: during(t, n)) if during else (lambda n: None), at)
+	TSVZ.TSVZed._rest(t, clock[0] - quiet)
+	assert not t._idle
+	return t._wake.waits
+
+
+def test_a_stores_wait_between_two_ticks_grows_with_the_time_it_has_had_nothing_to_do(monkeypatch):
+	# One part in 6,000 of that time, never less than append_check_delay, so a store used in the last minute looks every
+	# 10 ms as 5.19 did, and never more than ten of them or 0.1 s, which ten minutes reach.
+	assert 0 <= TSVZ._IDLE_WAIT <= 0.1  # (0: no store slows down)
+	waits = [_rested(monkeypatch, quiet) for quiet in (0, 10, 60, 120, 300, 600, 36000)]
+	assert waits == [[0.01], [0.01], [0.01], [0.02], [0.05], [0.1], [0.1]]
+	assert _rested(monkeypatch, 3, delay=0.001) == [0.001]
+	assert _rested(monkeypatch, 3600, delay=0.001) == [0.01]  # (ten delays: a short delay is a program that wants changes soon)
+	assert _rested(monkeypatch, 3600, delay=0.05) == [0.1]  # (not ten of them: 0.1 s)
+	assert _rested(monkeypatch, 3600, delay=5) == [5]  # (a delay past 0.1 s is the wait it asks for)
+	assert _rested(monkeypatch, 3600, delay=0) == [0]
+
+
+def test_a_store_with_no_idle_wait_looks_every_append_check_delay_however_long_it_is_idle(monkeypatch):
+	# (_IDLE_WAIT = 0: the way back to 5.19's looks)
+	assert _rested(monkeypatch, 3600, during=lambda t, n: t._idle and pytest.fail('it says it is idle'), longest=0) == [0.01]
+
+
+def test_a_line_queued_between_the_two_steps_into_an_idle_wait_is_seen_or_wakes_the_thread(monkeypatch):
+	# _rest() says it is idle before it looks at the queue: a line queued between the two is seen by that look, or its set
+	# finds the mark and wakes the thread. Looked at first, such a line would wait out the whole idle wait.
+	class Queue(list):
+		def __bool__(queue):
+			if len(queue):
+				return True
+			queue.append(['a', '1'])  # (a set, landing as the look is made, having missed the line)
+			if queue.store._idle:
+				TSVZ.TSVZed._rouse(queue.store)
+			return False
+
+	def queue(t):
+		lines = Queue()
+		lines.store = t
+		return lines
+	assert _rested(monkeypatch, 3600, queue=queue) == [0.1, 0.01]
+
+
+def test_a_line_queued_while_a_store_is_idle_is_written_when_its_tick_was_due(monkeypatch):
+	def line(t, n):
+		if n == 1:
+			assert t._idle  # (what a set looks at)
+			t.appendQueue.append(['a', '1'])
+			TSVZ.TSVZed._rouse(t)
+	# (0.034 s into the wait: ticks 10 ms apart would come at 0.01, 0.02, 0.03 and 0.04)
+	assert _rested(monkeypatch, 3600, during=line, at=0.034) == [0.1, 0.006]
+	assert _rested(monkeypatch, 3600, queued=[['a', '1']]) == [0.01]  # (queued just before it began to wait)
+
+	def job(t, n):
+		t._requests.append('job')
+		t._wake.set()
+
+	def stop(t, n):
+		t.shutdownEvent.set()
+		t._wake.set()
+	for what in (job, stop):  # (these wait for no tick)
+		assert _rested(monkeypatch, 3600, during=what, at=0.034) == [0.1]
+
+	def lineThenJob(t, n):
+		(line if n == 1 else job)(t, n)
+	assert _rested(monkeypatch, 3600, during=lineThenJob, at=0.001) == [0.1, 0.009]
+
+
+_QUEUEING = [
+	('tsv', 'set', lambda t: t.__setitem__('x', ['x', '1'])),
+	('tsv', 'delete', lambda t: t.__delitem__('a')),
+	('tsv', 'pop', lambda t: t.pop('a')),
+	('tsv', 'popitem', lambda t: t.popitem()),
+	('tsv', 'move', lambda t: t.move_to_end('a')),
+	('tsv', 'move-first', lambda t: t.move_to_end('b', last=False)),
+	('tsv', 'defaults', lambda t: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, [TSVZ.DEFAULTS_INDICATOR_KEY, 'D'])),
+	('tsv', 'delete-defaults', lambda t: t.__delitem__(TSVZ.DEFAULTS_INDICATOR_KEY)),
+	('one', 'delete', lambda t: t.__delitem__('a')),  # (one column: the delete is a rewrite)
+	('tsvz', 'set', lambda t: t.__setitem__('x', ['x', '1'])),
+	('tsvz', 'delete', lambda t: t.__delitem__('a')),
+	('tsvz', 'marker', lambda t: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, [TSVZ.DEFAULTS_INDICATOR_KEY, 'D'])),
+]
+
+
+@pytest.mark.parametrize('kind, op', [case[:2] for case in _QUEUEING], ids=['-'.join(case[:2]) for case in _QUEUEING])
+def test_whatever_queues_a_line_wakes_an_idle_stores_writer_thread(tmp_path, kind, op):
+	# (append_check_delay=60: only the wake writes the line in this test's time)
+	p = str(tmp_path / ('s.' + ('tsvz' if kind == 'tsvz' else 'tsv')))
+	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
+	t = TSVZ.TSVZed(p, header=header, verbose=False, append_check_delay=60)
+	try:
+		for key in 'ab':
+			t[key] = [key] + value
+		t.commitAppendToFile()
+		deadline = time.monotonic() + 30
+		while not t._wake._waiters and time.monotonic() < deadline:
+			time.sleep(0.001)
+		before = _bytes(p)
+		t._idle = True  # (as _rest() leaves it while the thread waits with nothing to do)
+		next(case[2] for case in _QUEUEING if case[:2] == (kind, op))(t)
+		assert not t._idle
+		while _bytes(p) == before and time.monotonic() < deadline:  # (the file, not the queue: a rewrite empties it first)
+			time.sleep(0.001)
+		assert _bytes(p) != before
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_idle_store_writes_a_row_and_does_a_job_without_waiting_out_its_idle_wait(tmp_path, monkeypatch, ext):
+	# Each look at the waits' clock finds 1,000 s gone, and the longest wait is 60 s: every idle wait is then 60 s, so only a
+	# wake ends one in this test's time.
+	real = time.monotonic
+	seconds = [0]
+
+	def clock():
+		seconds[0] += 1000
+		return seconds[0]
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 60)
+	monkeypatch.setattr(TSVZ, '_IDLE_DELAYS', 6000)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)
+	monkeypatch.setattr(TSVZ, '_specClock', clock)
+	p = str(tmp_path / ('s.' + ext))
+
+	def asleep(t):
+		deadline = real() + 30
+		while not t._idle and real() < deadline:
+			time.sleep(0.001)
+		time.sleep(0.05)
+		assert t._idle
+	start = real()
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	try:
+		for n in range(3):
+			asleep(t)
+			t['k%d' % n] = ['k%d' % n, '1']
+			while b'k%d\t1' % n not in _bytes(p) and real() < start + 30:
+				time.sleep(0.001)
+			assert b'k%d\t1' % n in _bytes(p)
+		asleep(t)
+		with open(p, 'ab') as f:
+			f.write(b'other\t1\n')
+		t.reload()
+		assert t['other'] == ['other', '1']
+		asleep(t)
+	finally:
+		t.close()
+	assert real() - start < 30  # (each of the five wakes, the close's too, ended a wait of up to 60 s)
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_again(tmp_path, ext):
+	# What _rest() is given is when the store last had something to do: a set, a job (commitAppendToFile(), with nothing to
+	# write) and a follow each move it, so the looks after them come every append_check_delay.
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		seen, rest = [], t._rest
+		t._rest = lambda busy: seen.append(busy) or rest(busy)
+
+		def aSet():
+			_the_writer_thread_waits(t)  # (a row that lands past a tick's look at the queue goes in its commit, unseen here)
+			t['b'] = ['b', '1']
+
+		def aJob():
+			t.commitAppendToFile()
+
+		def aFollow():
+			TSVZ.appendTabularFile(p, ['c', '1'], verbose=False)
+		for what in (aSet, aJob, aFollow, None):
+			time.sleep(0.2)  # (nothing to do: what was seen last is from before the next step)
+			before = TSVZ._specClock()
+			assert not seen or seen[-1] <= before - 0.1, what  # (and the last step's work is over: it stays put)
+			if what is None:
+				break
+			what()
+			deadline = time.monotonic() + 20
+			while not (seen and seen[-1] >= before) and time.monotonic() < deadline:
+				time.sleep(0.001)
+			assert seen and seen[-1] >= before, what.__name__
+		assert t['c'] == ['c', '1']
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, monkeypatch, ext):
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 0.1)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where ten minutes are in use)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	try:
+		for n in range(3):
+			time.sleep(0.3)  # (idle: it looks every 0.1 s)
+			TSVZ.appendTabularFile(p, ['o%d' % n, '1'], verbose=False)
+			deadline = time.monotonic() + 20  # (0.1 s, and what a busy host adds)
+			while 'o%d' % n not in t and time.monotonic() < deadline:
+				time.sleep(0.001)
+			assert t['o%d' % n] == ['o%d' % n, '1']
+	finally:
+		t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.20: the exit while the writer thread has another process's change to read
+# --------------------------------------------------------------------------
+def _another_process_changes(p):
+	"""What another process does to the store's file: a .tsvz one appended to, a loose one replaced (both read whole)."""
+	if p.endswith('.tsvz'):
+		TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)
+		return
+	head, tail = os.path.split(p)
+	copy = os.path.join(head, 'copy-' + tail)
+	shutil.copy(p, copy)
+	TSVZ.appendTabularFile(copy, ['other', '1'], verbose=False)
+	os.replace(copy, p)
+
+
+def _the_writer_thread_waits(t):
+	"""Once ``t``'s writer thread is in its wait for the next tick."""
+	deadline = time.monotonic() + 30
+	while not t._wake._waiters and time.monotonic() < deadline:
+		time.sleep(0.0005)
+	assert t._wake._waiters
+
+
+def _a_store_with_a_change_to_follow(p, dirty=False, **kwargs):
+	"""A store of k0 to k9 whose writer thread waits out a minute's tick (append_check_delay=60: only _wake starts one)."""
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, **kwargs)
+	for n in range(10):
+		t['k%d' % n] = ['k%d' % n, '1']
+	t.commitAppendToFile()
+	if dirty:
+		t['k0'] = ['k0', 'new']
+		t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	assert t.dirty == dirty
+	_another_process_changes(p)
+	return t
+
+
+def _the_exit_decided(t):
+	"""A function that is true once _atExit() has decided what it does with ``t``: it lets go of it, or stops its writer thread."""
+	stopping, real = threading.Event(), t.stopAppendThread
+
+	def stopAppendThread():
+		stopping.set()
+		real()
+	t.stopAppendThread = stopAppendThread
+	return lambda: stopping.is_set() or t.shutdownEvent.is_set()
+
+
+def _hold_the_writer_thread_in(t, name):
+	"""Makes ``t``'s writer thread wait as it comes to the method ``name``: returns an event set once it is there, and one
+	that lets it go on."""
+	inside, go, real = threading.Event(), threading.Event(), getattr(t, name)
+
+	def held(*args, **kwargs):
+		if threading.current_thread() is t.appendThread and not inside.is_set():
+			inside.set()
+			go.wait(30)
+		return real(*args, **kwargs)
+	setattr(t, name, held)
+	return inside, go
+
+
+def _leaving(t):
+	"""Begins ``t``'s exit on another thread and returns it once _atExit() has decided what it does with the store."""
+	decided = _the_exit_decided(t)
+	exit = threading.Thread(target=t._atExit, daemon=True)
+	exit.start()
+	deadline = time.monotonic() + 30
+	while not decided() and time.monotonic() < deadline:
+		time.sleep(0.0005)
+	assert decided()
+	return exit
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_the_exit_leaves_a_reload_another_thread_waits_for_running(tmp_path, ext):
+	# The exit lets go of a store with nothing to write, but a reload() a thread of the program waits for still loads.
+	p = str(tmp_path / ('s.' + ext))
+	t = _a_store_with_a_change_to_follow(p)
+	inside, go = _hold_the_writer_thread_in(t, '_specReload' if ext == 'tsvz' else '_reload')
+	got = []
+
+	def reload():
+		try:
+			t.reload()
+			got.append('loaded')
+		except BaseException as e:
+			got.append(e)
+	other = threading.Thread(target=reload, daemon=True)
+	other.start()
+	assert inside.wait(30)
+	t._atExit()
+	assert t._letGo  # (it did not wait for the read)
+	go.set()
+	other.join(30)
+	assert got == ['loaded'] and t['other'] == ['other', '1'] and t._workerDone.wait(30)
+
+
+@pytest.mark.parametrize('state', ['dirty', 'remake', 'failed'])
+def test_the_exit_does_not_wait_for_a_store_that_has_nothing_to_write(tmp_path, state):
+	# A key set twice, or damage met with no row after it: the exit writes neither, yet it waited for the writer thread,
+	# which may be waiting for another process's lock to read the file (5.19 and before). Nor does it try again a rewrite
+	# that failed in a store that holds nothing the file lacks.
+	p = str(tmp_path / 's.tsv')
+	t = _a_store_with_a_change_to_follow(p, dirty=True)
+	if state != 'dirty':
+		t.dirty = False
+	if state == 'remake':
+		t._remake = True
+	elif state == 'failed':
+		t._failures['rewrite'] = (0.1, 0)
+	before = _bytes(p)
+	inside, go = _hold_the_writer_thread_in(t, '_syncFile')
+	t._wake.set()
+	assert inside.wait(30)
+	exit = threading.Thread(target=t._atExit, daemon=True)
+	exit.start()
+	exit.join(10)
+	try:
+		assert not exit.is_alive() and t._letGo
+	finally:
+		go.set()
+	exit.join(30)
+	assert t._workerDone.wait(30) and _bytes(p) == before
+
+
+@pytest.mark.parametrize('state', ['damaged', 'remake', 'rewrite_on_exit', 'interval', 'failed'])
+def test_the_exit_makes_every_rewrite_a_store_owes(tmp_path, state):
+	# What the exit waits for: a damaged file or one to be made again, rewrite_on_exit, a due rewrite_interval, a rewrite
+	# that failed. The row only memory holds reaches the file only by the rewrite.
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, rewrite_on_exit=state == 'rewrite_on_exit')
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	OrderedDict.__setitem__(t, 'mem', ['mem', '1'])  # (no line queued: only a rewrite writes it)
+	if state == 'damaged':
+		t._damaged = t.dirty = True
+	elif state == 'remake':
+		t._remake = t.dirty = True
+	elif state == 'interval':
+		t.rewrite_interval, t.dirty = 1e-6, True
+	elif state == 'failed':
+		t._failures['rewrite'], t.dirty = (0.1, 0), True
+	t._atExit()
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', '1'], 'mem': ['mem', '1']}
+
+
+@pytest.mark.parametrize('reading', [False, True], ids=['no-tick', 'during-the-ticks-read'])
+def test_a_row_queued_at_exit_after_damage_another_writer_appended_to_a_compressed_file_is_read(tmp_path, reading):
+	# Appended after damage, no read would reach the row: the tick that follows the change meets the damage, and the commit then
+	# makes the file again from memory.
+	p = str(tmp_path / 's.tsv.gz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	member = bytearray(gzip.compress(b'x\t1\n'))
+	member[-8] ^= 1  # (a member that fails its check: every read stops at it, L5; one merely cut short is passed over)
+	with open(p, 'ab') as f:
+		f.write(member)
+	if reading:
+		inside, go = _hold_the_writer_thread_in(t, '_syncFile')
+		t._wake.set()
+		assert inside.wait(30)
+	t['q'] = ['q', '1']
+	exit = _leaving(t)
+	if reading:
+		go.set()
+	exit.join(30)
+	assert not exit.is_alive() and t._workerDone.wait(30)
+	rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
+	assert rows['a'] == ['a', '1'] and rows['q'] == ['q', '1']
+
+
+@pytest.mark.parametrize('reading', [False, True], ids=['no-tick', 'during-the-ticks-read'])
+def test_a_one_column_delete_queued_at_exit_is_made_and_keeps_another_processs_key(tmp_path, reading):
+	# (one column: the delete is a rewrite; the other process's key, which the tick takes in first, stays)
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id', verbose=False, append_check_delay=60)
+	for key in 'abc':
+		t[key] = [key]
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	with open(p, 'ab') as f:
+		f.write(b'other\n')
+	if reading:
+		inside, go = _hold_the_writer_thread_in(t, '_syncFile')
+		t._wake.set()
+		assert inside.wait(30)
+	del t['b']
+	exit = _leaving(t)
+	if reading:
+		go.set()
+	exit.join(30)
+	assert not exit.is_alive() and t._workerDone.wait(30)
+	assert sorted(TSVZ.readTabularFile(p, header='id', verbose=False)) == ['a', 'c', 'other']
+
+
+def _another_process_begins_a_part(p, content, n=1):
+	"""A writer that starts a part of its own (spec §17.7): ``p``.<n>, complete as it appears."""
+	with open(p + '-new', 'wb') as f:
+		f.write(content)
+	os.rename(p + '-new', '%s.%d' % (p, n))
+
+
+@pytest.mark.parametrize('when', ['running', 'exit'])
+@pytest.mark.parametrize('what', ['set', 'delete'])
+def test_a_commit_goes_to_a_part_another_process_has_begun(tmp_path, what, when):
+	# A commit appended to the part the store last read: a higher part's row for the key then won, and a set, or a delete,
+	# made before the thread's next look was lost (at exit, one made before its last commit).
+	p = str(tmp_path / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['k'] = ['k', '1']
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	_another_process_begins_a_part(p, b'k\tother\n')
+	if what == 'set':
+		t['k'] = ['k', 'mine']
+	else:
+		del t['k']
+	if when == 'exit':
+		t._atExit()
+		assert t._workerDone.wait(30)
+	else:
+		t.commitAppendToFile()
+	try:
+		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False).get('k') == (['k', 'mine'] if what == 'set' else None)
+	finally:
+		t.close()
+
+
+def test_a_commit_keeps_to_the_part_last_read_when_the_directory_cannot_be_listed(tmp_path, monkeypatch):
+	# A listing that fails (no descriptor free) lists no numbered part, as a store of one file: the row goes where the
+	# last read says, not below the parts it holds.
+	p = str(tmp_path / 's.tsvz')
+	with open(p, 'wb') as f:
+		f.write(b'k\t0\n')
+	with open(p + '.1', 'wb') as f:
+		f.write(b'k\t1\n')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=False)
+
+	def listdir(path):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+	try:
+		assert t['k'] == ['k', '1']
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', listdir)
+			t['k'] = ['k', 'mine']
+			t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and _bytes(p) == b'k\t0\n'
+	finally:
+		t.close()
+
+
+def test_a_commit_goes_to_the_highest_part_where_the_directorys_time_does_not_move(tmp_path):
+	# A pooled file system shows one branch's directory time, so a part made on another branch does not move it: the commit
+	# lists the directory whatever its time says.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+	try:
+		old = time.time() - 100  # (old, so that no rule about a time too new to trust could list it again)
+		os.utime(str(d), (old, old))
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		still = os.stat(str(d)).st_mtime_ns
+		_another_process_begins_a_part(p, b'k\tother\n')
+		os.utime(str(d), ns=(still, still))
+		t['k'] = ['k', 'mine']
+		t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
+	finally:
+		t.close()
+
+
+def test_a_listing_that_fails_once_does_not_hold_later_commits_to_the_part_last_read(tmp_path, monkeypatch):
+	# A listing that fails lists no numbered part, so that commit goes to the part last read. The next one lists again.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+
+	def listdir(path):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+	try:
+		_another_process_begins_a_part(p, b'k\tother\n')
+		old = time.time() - 100  # (the directory's time does not move between the two commits)
+		os.utime(str(d), (old, old))
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', listdir)
+			t['a'] = ['a', '1']
+			t.commitAppendToFile()
+		assert b'a\t1' in _bytes(p)
+		t['k'] = ['k', 'mine']
+		t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
+	finally:
+		t.close()
+
+
+class _Stepped(object):
+	"""Traces a store's writer thread (threading.settrace): from arm(n, act), act() runs at the n-th line of TSVZ.py's code
+	that the thread's tick comes to, each line counted once (a loop over the rows is not swept again for each), up to its
+	wait for the next tick."""
+
+	def __init__(self):
+		self.armed, self.seen, self.at, self.act = False, set(), 0, None
+
+	def arm(self, n, act):
+		self.seen, self.at, self.act, self.armed = set(), n, act, True
+
+	def tracer(self, frame, event, arg):
+		if frame.f_code.co_filename != TSVZ.__file__:
+			return None
+		if self.armed and frame.f_code.co_name == '_rest':
+			self.armed = False
+		return self.line
+
+	def line(self, frame, event, arg):
+		if self.armed and event == 'line' and frame.f_lineno not in self.seen:
+			self.seen.add(frame.f_lineno)
+			if len(self.seen) == self.at:
+				self.act()
+				self.armed = False  # (after it: the test takes a thread disarmed with no exit begun for a tick that ended)
+		return self.line
+
+
+@pytest.mark.parametrize('kind, part', [(kind, part) for kind in ('tsv', 'tsvz', 'one') for part in range(4)])  # (every line, in four parts)
+def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part):
+	# The exit begins at each line of a tick that follows another process's change and then writes a queued row (one: a
+	# one-column store's queued delete, whose commit is a rewrite). The interpreter may end as soon as _atExit() returns: where it
+	# let go of the store, the file is then as it stays.
+	monkeypatch.setattr(os, 'fsync', lambda fd: None)  # (a busy disk made the sweep take 12 times as long)
+	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
+	stepped, n, reading, inReads, inWrites = _Stepped(), part + 1, [], [], []
+	raised, hook = [], getattr(threading, 'excepthook', None)
+	if hook is not None:
+		threading.excepthook = raised.append
+	try:
+		while True:
+			p = str(tmp_path / ('s%d.' % n + ('tsvz' if kind == 'tsvz' else 'tsv')))
+			threading.settrace(stepped.tracer)
+			try:
+				t = TSVZ.TSVZed(p, header=header, verbose=False, append_check_delay=60)
+			finally:
+				threading.settrace(None)
+			for key in 'abc':
+				t[key] = [key] + value
+			t.commitAppendToFile()
+			_the_writer_thread_waits(t)
+			if kind == 'one':
+				del t['b']
+			else:
+				t['q'] = ['q'] + value
+			if kind == 'tsvz':
+				TSVZ.appendTabularFile(p, ['other'] + value, verbose=False)
+			else:
+				with open(p, 'ab') as f:  # (with a row queued, the file is read whole)
+					f.write('\t'.join(['other'] + value).encode() + b'\n')
+			decided, exits, atLetGo = _the_exit_decided(t), [], []
+			read = t._specReload if kind == 'tsvz' else t._syncFile
+
+			def noted():
+				reading.append(n)
+				try:
+					return read()
+				finally:
+					reading.pop()
+			setattr(t, read.__name__, noted)
+
+			def leave():  # (the writer thread, at the n-th line: the exit begins, and has decided unless it waits for a lock held here)
+				if reading:
+					inReads.append(n)
+				if t._writing:
+					inWrites.append(n)
+				gone = threading.Thread(target=t._atExit, daemon=True)
+				gone.start()
+				exits.append(gone)
+				deadline = time.monotonic() + 30
+				while not decided() and not t._memLock._is_owned() and time.monotonic() < deadline:
+					time.sleep(0.0002)
+				if t._letGo:
+					gone.join(30)
+					atLetGo.append(_bytes(p))
+			stepped.arm(n, leave)
+			t._wake.set()
+			deadline = time.monotonic() + 30
+			while not exits and stepped.armed and time.monotonic() < deadline:
+				time.sleep(0.0002)
+			if not exits:
+				assert not stepped.armed, 'the tick did not end'
+				t.close()
+				break
+			exits[0].join(30)
+			assert not exits[0].is_alive() and t._workerDone.wait(30), n
+			assert atLetGo in ([], [_bytes(p)]), (n, atLetGo)
+			rows = TSVZ.readTabularFile(p, header=header, verbose=False)
+			assert sorted(rows) == (['a', 'c', 'other'] if kind == 'one' else ['a', 'b', 'c', 'other', 'q']), (n, _bytes(p))
+			lines = _bytes(p).split(b'\n')
+			assert lines[-1] == b'' and [line.split(b'\t')[0] for line in lines].count(b'q') == (kind != 'one'), (n, lines)
+			assert not t.writeLock.locked() and not t._damaged and not raised, (n, raised)
+			os.remove(p)
+			n += 4
+	finally:
+		if hook is not None:
+			threading.excepthook = hook
+	assert n > 40 and len(inReads) > 5 and len(inWrites) > 5, (n, inReads, inWrites)  # (it went through the tick, its read and write too)
+
+
+# --------------------------------------------------------------------------
+# 5.20: mapToFile() and hardMapToFile() take in what another process appended first
+# --------------------------------------------------------------------------
+def _in_memory_only(change, back=True):
+	def changed(t):
+		t.memoryOnly = True
+		change(t)
+		t.memoryOnly = not back
+	return changed
+
+
+def _committed_then_changed_in_place(value):
+	def changed(t):
+		t['a'] = ['a', 'set']
+		t.commitAppendToFile()  # (after the other process's change, which the store has not read)
+		t['a'][1] = value
+	return changed
+
+
+#: What a program did to its store of a, b and c (each '1') before it calls mapToFile() or hardMapToFile(), and the rows that
+#: must be in memory and in the file after the call (None: no row), whatever another process did to the file. 5.19 kept them all.
+_OWN_CHANGES = [
+	('nothing', lambda t: None, {}),
+	('in-place', lambda t: t['a'].__setitem__(1, 'mine'), {'a': 'mine'}),
+	('in-place-and-a-set', lambda t: (t.__setitem__('q', ['q', '1']), t['a'].__setitem__(1, 'mine')), {'a': 'mine', 'q': '1'}),
+	('set', lambda t: t.__setitem__('a', ['a', 'mine']), {'a': 'mine'}),
+	('delete', lambda t: t.__delitem__('a'), {'a': None}),
+	('memory-only-sets', _in_memory_only(lambda t: (t.__setitem__('a', ['a', 'mine']), t.__setitem__('m', ['m', '1']))), {'a': 'mine', 'm': '1'}),
+	('memory-only-delete', _in_memory_only(lambda t: t.__delitem__('a')), {'a': None}),
+	('memory-only-still', _in_memory_only(lambda t: t.__setitem__('a', ['a', 'mine']), back=False), {'a': 'mine'}),
+	('committed-then-in-place', _committed_then_changed_in_place('mine'), {'a': 'mine'}),
+	('committed-then-put-back', _committed_then_changed_in_place('1'), {'a': '1'}),  # (what the file said before the two changes)
+]
+
+
+def _append_store(p, data):
+	with open(p, 'ab') as f:
+		f.write(gzip.compress(data) if p.endswith('.gz') else data)
+
+
+def _compacted(p):
+	# (another store's row, and its own mapToFile(): the same file, other bytes)
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as o:
+		o['b'] = ['b', '2']
+		o['other'] = ['other', '1']
+		o.commitAppendToFile()
+		o.mapToFile()
+
+
+def _overwritten(p, at, content):
+	with open(p, 'r+b') as f:
+		f.seek(at)
+		f.write(content)
+
+
+#: What another process did to the file since the store last read it, and the rows of it that the call keeps. None: memory is written
+#: over it, with one warning. 5.19 wrote memory over every one of these, with that warning, the appended rows too.
+_THEIR_CHANGES = [
+	('nothing', lambda p: None, {}),
+	('touched', lambda p: os.utime(p, (time.time() + 5, time.time() + 5)), {}),
+	('appended', lambda p: _append_store(p, b'other\t1\n'), {'other': '1'}),
+	# (the key both changed keeps the program's row)
+	('appended-the-same-keys', lambda p: _append_store(p, b'a\ttheirs\nb\t2\nc\t\nother\t1\n'), {'a': 'theirs', 'b': '2', 'c': None, 'other': '1'}),
+	('replaced', lambda p: _another_process_changes(p), None),
+	('compacted', _compacted, None),
+	('emptied', lambda p: _touch(p), None),
+	('cut-short', lambda p: os.truncate(p, os.path.getsize(p) - 5), None),
+	('damaged', lambda p: _overwritten(p, 12, b'\xff\xff\xff'), None),  # (a .tsv.gz: inside its first member)
+	('another-header', lambda p: _write_store(p, b'name\tsize\nx\t1\n'), None),  # (a strict store cannot read it)
+]
+
+
+def _in_a_forked_child(call):
+	"""What ``call()`` returns (JSON) in a child that fork() made; the child has 30 s."""
+	got, put = os.pipe()
+	pid = os.fork()
+	if pid == 0:
+		try:
+			signal.alarm(30)
+			os.write(put, json.dumps(call()).encode())
+		finally:
+			os._exit(0)
+	os.close(put)
+	with os.fdopen(got, 'rb') as f:
+		answer = f.read()
+	os.waitpid(pid, 0)
+	return json.loads(answer.decode())
+
+
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')  # fork() in a process with threads: here on purpose
+@pytest.mark.parametrize('their', [case[0] for case in _THEIR_CHANGES])
+@pytest.mark.parametrize('state', ['running', 'closed', 'forked'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_keeps_its_own_changes_and_the_rows_another_process_appended(tmp_path, monkeypatch, ext, state, their):
+	# (append_check_delay=60: no look comes by itself. In a running store the change is one its thread has not looked for yet, in a
+	# closed one, or a forked child, which have none, any since it last read the file.)
+	if state == 'forked' and not hasattr(os, 'fork'):
+		pytest.skip('fork()')
+	monkeypatch.setattr(os, 'fsync', lambda fd: None)
+	change, kept = next(case[1:] for case in _THEIR_CHANGES if case[0] == their)
+	n = 0
+	for own, act, mine in _OWN_CHANGES:
+		if own.startswith('committed') and (state == 'running' or kept is None):
+			continue  # (there the thread's tick after the commit, or a compressed file's commit itself, reads the file first)
+		for method in ('mapToFile', 'hardMapToFile'):
+			n += 1
+			p = str(tmp_path / ('s%d.' % n + ext))
+			said = io.StringIO()
+			with contextlib.redirect_stdout(said):
+				t = TSVZ.TSVZed(p, header='id\tv', strict=their == 'another-header', verbose=False, append_check_delay=60)
+				for key in 'abc':
+					t[key] = [key, '1']
+					t.commitAppendToFile()
+				_the_writer_thread_waits(t)
+				if state == 'closed':
+					t.close()
+
+			def call():
+				with contextlib.redirect_stdout(said):
+					change(p)
+					act(t)
+					before = len(said.getvalue())
+					getattr(t, method)()
+				return [dict(t), said.getvalue()[before:]]
+			memory, out = _in_a_forked_child(call) if state == 'forked' else call()
+			expected = {'a': '1', 'b': '1', 'c': '1'}
+			expected.update(kept or {})
+			expected.update(mine)
+			expected = dict((key, [key, value]) for key, value in expected.items() if value is not None)
+			rows = TSVZ.readTabularFile(p, header='name\tsize' if their == 'another-header' else 'id\tv', verbose=False)
+			assert memory == expected and rows == expected, (own, method, memory, rows)
+			assert out.count('Overwriting external changes') == (kept is None), (own, method, out)
+			assert 'Failed' not in out and 'Traceback' not in out, (own, method, out)
+			with contextlib.redirect_stdout(said):
+				t.close()
+
+
+@pytest.mark.parametrize('when', ['idle', 'waiting-at-exit', 'waiting-at-close', 'closed', 'exit-handler'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_keeps_a_row_another_process_has_just_added(tmp_path, capsys, ext, method, when):
+	# They wrote memory over the file as the store had last read it: a row another process had added since got a deletion
+	# line. A row the program set and one it deleted wait to be written meanwhile (waiting-*: until the thread's own commit, just
+	# before the call's turn; else the call writes them).
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	for key in 'ab':
+		t[key] = [key, '1']
+	t.commitAppendToFile()
+	_the_writer_thread_waits(t)
+	waiting = when.startswith('waiting')
+	if waiting:
+		inside, go = _hold_the_writer_thread_in(t, 'commitAppendToFile')  # (in its tick, past its look at the file)
+		t._wake.set()
+		assert inside.wait(30)
+	elif when == 'closed':
+		with t:
+			pass
+	elif when == 'exit-handler':
+		t._atExit()
+		assert t._letGo
+	TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)
+	t['c'] = ['c', '1']
+	del t['a']
+	if waiting:
+		asking = threading.Thread(target=getattr(t, method), daemon=True)
+		asking.start()
+		deadline = time.monotonic() + 30
+		while not t._requests and time.monotonic() < deadline:
+			time.sleep(0.0005)
+		leaving = _leaving(t) if when == 'waiting-at-exit' else threading.Thread(target=t.close, daemon=True)
+		if when == 'waiting-at-close':
+			leaving.start()
+			while not t._closing and time.monotonic() < deadline:
+				time.sleep(0.0005)
+			assert t._closing
+		go.set()
+		asking.join(30)
+		leaving.join(30)
+		assert not asking.is_alive() and not leaving.is_alive()
+	else:
+		getattr(t, method)()
+	expected = {'b': ['b', '1'], 'c': ['c', '1'], 'other': ['other', '1']}
+	assert dict(t) == expected and TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
+	assert 'Overwriting external changes' not in capsys.readouterr().out
+	t.close()
+
+
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_looks_at_the_file_though_a_read_failed_lately(tmp_path, ext, method):
+	# (The writer thread waits up to a minute to follow a change again once a read failed: a call that asks does not.)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		t._failures['sync'] = (60, TSVZ._specClock() + 60)  # (as _failed() leaves it after reads that failed for a while)
+		TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)
+		getattr(t, method)()
+		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', '1'], 'other': ['other', '1']}
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), MemoryError()], ids=['io', 'memory'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_cannot_be_read(tmp_path, monkeypatch, capsys, ext, method, error):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		_append_store(p, b'other\t1\n')
+		t['a'][1] = 'mine'
+
+		def fails(*args):
+			raise error
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ, '_readAfter', fails)
+			getattr(t, method)()
+		out = capsys.readouterr().out
+		assert out.count('Overwriting external changes') == 1 and 'Failed' not in out and 'Traceback' not in out
+		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', 'mine']}
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_a_program_asks_for_takes_in_a_row_appended_while_it_takes_its_own(tmp_path, method):
+	# (by a writer that takes no lock: looked for once more before the write)
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		t['a'][1] = 'mine'
+		real, taken = t._snapshotForRewrite, []
+
+		def snapshot(*args):
+			rows = real(*args)
+			if not taken:
+				_append_store(p, b'other\t1\n')
+			taken.append(1)
+			return rows
+		t._snapshotForRewrite = snapshot
+		getattr(t, method)()
+		assert len(taken) == 2
+		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', 'mine'], 'other': ['other', '1']}
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('content, appended, expected, warned', [
+	(b'a\t1\nb\t2', b'\nother\t1\n', {'a': '1', 'b': '2', 'other': '1'}, 0),  # (what TSVZ writes after such a line)
+	(b'a\t1\nb\t2', b'3\nother\t1\n', {'a': '1', 'b': '2'}, 1),  # (it goes on with b's row: not only rows were appended)
+	(b'', b'other\t1\n', {'other': '1'}, 0),  # (the file's first line: it sets the column count)
+], ids=['its-own-line', 'the-same-line', 'an-empty-file'])
+def test_a_whole_write_a_program_asks_for_after_a_last_line_with_no_newline_and_in_an_empty_file(tmp_path, capsys, content, appended, expected, warned):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, content)
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
+	try:
+		_the_writer_thread_waits(t)
+		_append_store(p, appended)
+		t.mapToFile()
+		expected = dict((key, [key, value]) for key, value in expected.items())
+		assert dict(t) == expected and TSVZ.readTabularFile(p, verbose=False) == expected
+		assert capsys.readouterr().out.count('Overwriting external changes') == warned
+	finally:
+		t.close()
+
+
+def test_a_whole_write_a_program_asks_for_keeps_its_new_defaults_and_fills_appended_rows_as_the_file_does(tmp_path):
+	# A row another process appended with an empty cell has the default in effect in the file where it stands, not the one the
+	# program has set since; and the program's new defaults stay, whether set as a row (queued) or by setDefaults() (not).
+	for n, new in enumerate((lambda t: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, ['', 'P']), lambda t: t.setDefaults(['', 'P']))):
+		p = str(tmp_path / ('s%d.tsv' % n))
+		_touch(p, b'id\tv\tw\n#_defaults_#\t\tF\na\t1\t2\n')
+		t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+		_the_writer_thread_waits(t)
+		_append_store(p, b'other\t1\t\n#_defaults_#\t\tT\nlast\t1\t\n')
+		new(t)
+		t.mapToFile()
+		assert dict(t) == {'a': ['a', '1', '2'], 'other': ['other', '1', 'F'], 'last': ['last', '1', 'T']}, n
+		assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == dict(t), n
+		t['q'] = ['q', '1', '']
+		assert t['q'] == ['q', '1', 'P'], n
+		t.close()
+
+
+@pytest.mark.parametrize('looked', [False, True], ids=['at-once', 'once-the-thread-has-looked'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_puts_back_a_strict_stores_rows_in_a_file_with_another_header(tmp_path, capsys, ext, method, looked):
+	# The store cannot read such a file: the call is how a program writes its rows back, with one warning and no error.
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', strict=True, verbose=False, append_check_delay=60)
+	try:
+		for key in 'ab':
+			t[key] = [key, '1']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		_write_store(p, b'name\tsize\nx\t1\n')
+		if looked:
+			t._wake.set()
+			deadline = time.monotonic() + 30
+			while 'sync' not in t._failures and time.monotonic() < deadline:
+				time.sleep(0.0005)
+			assert 'sync' in t._failures
+			_the_writer_thread_waits(t)
+		capsys.readouterr()
+		getattr(t, method)()
+		out = capsys.readouterr().out
+		assert out.count('Overwriting external changes') == 1 and 'Failed' not in out and 'Traceback' not in out
+		assert dict(t) == {'a': ['a', '1'], 'b': ['b', '1']}
+		rows = TSVZ.readTabularFile(p, header='name\tsize', verbose=False)
+		assert rows == dict(t)
+		TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)  # (and the store follows the file again)
+		getattr(t, method)()
+		assert t['other'] == ['other', '1'] and 'other' in TSVZ.readTabularFile(p, header='name\tsize', verbose=False)
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_a_program_asks_for_with_monitoring_off_writes_memory_over_what_was_appended(tmp_path, capsys, method):
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		_append_store(p, b'other\t1\n')
+		getattr(t, method)()
+		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', '1']}
+		assert capsys.readouterr().out.count('Overwriting external changes') == 1
+	finally:
+		t.close()
