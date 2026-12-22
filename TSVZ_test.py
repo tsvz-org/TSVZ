@@ -22687,33 +22687,81 @@ def test_a_clear_of_a_store_with_parts_appends_its_tombstones_where_the_director
 
 @pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
 @pytest.mark.parametrize('taken', [False, True], ids=['free', 'taken'])
-def test_a_client_reads_its_file_again_after_a_chdir_in_the_middle_of_a_read(home_and_away, monkeypatch, taken):
-	# Another thread changes directory while a client with no handler reads its store: the read is done again by a name that means
-	# the other directory now, and finds nothing there, or a store of the same name. In 5.19 it went on in that one; the view must
-	# not stay so, or the client's own later sets, which go to its file, never show.
+@pytest.mark.parametrize('when', ['open', 'reload'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_read_while_another_thread_changes_directory_holds_its_own_rows(home_and_away, monkeypatch, kind, when, taken):
+	# A .tsvz read is done again when its part is gone from the name it was read by, as after another thread's chdir: by that name it
+	# finds nothing, or another store. A view that stayed so, over the store's own file, let the program set a key it did not find,
+	# and the row in the file was replaced; and the constructor's defaults were written after the store's own. (5.19 raised
+	# FileNotFoundError in a TSVZedLite's open; a TSVZed's view was as empty, but its rows went to the other directory.)
 	home, away, go = home_and_away
-	_touch('rel.tsvz', b'a\tA\n')
-	if taken:
-		_touch(os.path.join(away, 'rel.tsvz'), b'other\tO\n')
+	content = b'#_defaults_#\ttheirs\nn\t41\n'
+	_touch('rel.tsvz', content)
+	if taken:  # (its unterminated last line is warned of where it is read, which says nothing of this store)
+		_touch(os.path.join(away, 'rel.tsvz'), b'other\tO\nta')
 	for directory in (home, away):  # (nothing made in them lately: a look at the directory finds no change)
 		os.utime(directory, (time.time() - 3600,) * 2)
 	real = TSVZ._specLoadOnce
 
 	def read_then_chdir(*args):
 		load = real(*args)
-		if args[0] == 'rel.tsvz':  # (once: from the other directory the client names its file by the absolute path)
+		if args[0] == 'rel.tsvz':  # (from the other directory the store names its file by the absolute path)
 			go(away)
 		return load
-	with contextlib.redirect_stderr(io.StringIO()):
-		with TSVZ.TSVZClient('rel.tsvz') as t:
-			assert list(t.keys()) == ['a']
+	said = io.StringIO()
+	with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+		if when == 'open':
 			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_chdir)
-			_touch('rel.tsvz', b'b\tB\na\tA\n')  # (another process's rewrite: the client reads the whole file)
-			t.keys()  # (this answer can be the other directory's)
-			assert os.path.samefile(os.curdir, away) and sorted(t.keys()) == ['a', 'b']
-			t['c'] = ['c', 'C']
-			assert t['c'] == ['c', 'C']
-	assert sorted(TSVZ.readTabularFile(os.path.join(home, 'rel.tsvz'), verbose=False)) == ['a', 'b', 'c']
+		t = getattr(TSVZ, kind)('rel.tsvz', **({} if kind == 'TSVZClient' else {'defaults': '#_defaults_#\tmine'}))
+		if when == 'reload':
+			monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_chdir)
+			if kind == 'TSVZClient':
+				content = b'b\tB\n' + content
+				_touch('rel.tsvz', content)  # (another process's rewrite: the next request reads the whole file)
+			else:
+				t.reload()
+		assert 'n' in t  # (the first answer, too)
+		assert os.path.samefile(os.curdir, away)
+		assert sorted(t.keys()) == (['b', 'n'] if b'b\t' in content else ['n']) and t['n'] == ['n', '41']
+		t['c'] = ['c', 'C']
+		t.close()
+	assert 'uncommitted' not in said.getvalue()
+	assert _bytes(os.path.join(home, 'rel.tsvz')) == content + b'c\tC\n'
+	assert os.listdir(away) == (['rel.tsvz'] if taken else [])
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_read_cut_by_a_chdir_is_made_once_more_however_often_the_directory_changes(home_and_away, monkeypatch, kind):
+	# The second read goes by the absolute path taken at the open, which no chdir moves: by the name again, a thread that changes
+	# directory all the time could cut that one too, and keep a read going for ever. Here the directory changes after every read,
+	# and back before the second one.
+	home, away, go = home_and_away
+	here = os.getcwd()
+	_touch('rel.tsvz', b'a\tA\n')
+	for directory in (home, away):
+		os.utime(directory, (time.time() - 3600,) * 2)
+	real, rewind, reads = TSVZ._specLoad, TSVZ._Reporter.rewind, []
+
+	def read_then_flip(fileName, *args, **kwargs):
+		load = real(fileName, *args, **kwargs)
+		reads.append(fileName)
+		assert len(reads) < 3  # (no third)
+		go(away if os.path.samefile(os.curdir, home) else home)
+		return load
+
+	def back_then_rewind(reporter, mark):  # (between the cut read and the second one)
+		go(home)
+		rewind(reporter, mark)
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		monkeypatch.setattr(TSVZ._Reporter, 'rewind', back_then_rewind)
+		monkeypatch.setattr(TSVZ, '_specLoad', read_then_flip)
+		t = getattr(TSVZ, kind)('rel.tsvz')
+		monkeypatch.setattr(TSVZ, '_specLoad', real)
+		go(home)
+		assert list(t.keys()) == ['a']
+		t.close()
+	assert reads == ['rel.tsvz', os.path.join(here, 'rel.tsvz')]
 
 
 @pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])

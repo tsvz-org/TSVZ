@@ -6340,14 +6340,21 @@ class TSVZed(OrderedDict):
 		reporter = _Reporter(self._fileName, self.teeLogger)
 		reporter.stop = self._loadJob  # (reload()'s job: the read stops once its waiter left)
 		load = None
+
+		def read(path):
+			if _specEnsureStore(path, self.createIfNotExist, self.header, self._constructorDefaults,
+								self.strict, self.teeLogger, self.delimiter, self.errors):
+				return _specLoad(path, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+								 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
+								 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose)
 		with self.writeLock:
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
-				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, self.teeLogger, self.delimiter, self.errors):
-					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
-									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
-									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose)
+				path = self._fileName
+				load = read(path)
+				if path not in (self._fileName, self._keptName[2]):  # (another thread's os.chdir(): it may have read another file)
+					reporter.rewind(())
+					load = read(self._keptName[2])  # (the absolute path of the open, which no chdir moves: no third read)
 				unreadable = reporter.incomplete()
 				torn = reporter.has('torn')
 			finally:
@@ -8977,14 +8984,23 @@ class TSVZedLite(MutableMapping):
 	def _specLiteLoad(self, target):
 		"""Load key -> offset (active, uncompressed part) or key -> row (elsewhere) into ``target``."""
 		reporter = _Reporter(self._fileName)
+
+		def read(path):
+			if _specEnsureStore(path, self.createIfNotExist, self.header, self._constructorDefaults,
+								self.strict, None, self.delimiter, self.errors):
+				return _specLoad(path, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
+								 strict=self.strict, defaults=self._constructorDefaults,
+								 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
+								 reporter=reporter, verbose=self.verbose)
 		try:
-			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, None, self.delimiter, self.errors):
+			path = self._fileName
+			load = read(path)
+			if path not in (self._fileName, self._keptName[2]):  # (another thread's os.chdir(): it may have read another file)
+				target.clear()
+				reporter.rewind(())
+				load = read(self._keptName[2])  # (the absolute path of the open, which no chdir moves: no third read)
+			if load is None:
 				return self
-			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
-							 strict=self.strict, defaults=self._constructorDefaults,
-							 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
-							 reporter=reporter, verbose=self.verbose)
 			unreadable = reporter.incomplete()
 		finally:
 			reporter.flush()
@@ -9827,11 +9843,15 @@ class _ServeStore(object):
 	def reload(self, log):
 		"""Replay the whole store."""
 		with self.lock:
-			reporter = _Reporter(self.path, log)
+			path = self.path
+			reporter = _Reporter(path, log)
 			try:
-				self._noteDirMtime(_dirMtimeNs(self.path))
+				self._noteDirMtime(_dirMtimeNs(path))
 				if self.spec:
-					self._loadSpec(reporter, log)
+					self._loadSpec(reporter, log, path)
+					if path not in (self.path, self._keptName[2]):  # (another thread's os.chdir(): it may have read another file)
+						reporter.rewind(())
+						self._loadSpec(reporter, log, self._keptName[2])  # (which no chdir moves: no third read)
 				else:
 					self._loadLegacy(reporter, log)
 				self.unreadable = reporter.incomplete()
@@ -9841,7 +9861,7 @@ class _ServeStore(object):
 				raise
 			finally:
 				reporter.flush()
-			if reporter.path != self.path:  # (another thread changed directory meanwhile: what was read may be another file)
+			if not self.spec and reporter.path != self.path:  # (another thread changed directory meanwhile: it may be another file)
 				self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
@@ -9889,10 +9909,10 @@ class _ServeStore(object):
 				stamps[path] = None
 		return stamps
 
-	def _loadSpec(self, reporter, log):
-		self.parts = _storeParts(self.path)[0]
+	def _loadSpec(self, reporter, log, path):
+		self.parts = _storeParts(path)[0]
 		before = self._stamps(self.parts)
-		load = _specLoad(self.path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
+		load = _specLoad(path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
 						 strict=self.strict, taskDic=self.mapping(), reporter=reporter, teeLogger=log,
 						 verbose=self.verbose)
 		self.data, self.state, self.width = load.data, load.state, load.correctColumnNum
