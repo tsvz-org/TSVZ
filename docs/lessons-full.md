@@ -644,12 +644,12 @@ entries go last, in the same commit as the change:
   returns nothing, never another method's result, whose truth would then decide.
 
 ## 2026-12-21 TSVZ 5.20: an idle store looks for another process's change less often
-- Changed: a `TSVZed` with nothing to do waits one hundredth of the time since it last had something to do (a row set, a
-  call that runs on its writer thread, another process's change) between two looks at its file, never less than
+- Changed: a `TSVZed` with nothing to do waits one part in 6,000 of the time since it last had something to do (a row
+  set, a call that runs on its writer thread, another process's change) between two looks at its file, never less than
   `append_check_delay` (10 ms), and never stretched past 10 of them or 0.1 s, where every look came one delay after the
-  last. So a store that had something to do in the last second looks as often as before (reading rows is not something to
-  do), and one idle for 10 s or more looks ten times a second. A queued row wakes the writer thread and is written when
-  the tick was due at `append_check_delay`, as before.
+  last. So a store that had something to do in the last minute looks as often as before (reading rows is not something to
+  do), and one idle for ten minutes or more looks ten times a second. A queued row wakes the writer thread and is written
+  when the tick was due at `append_check_delay`, as before.
 - Why we had to change: an open store nobody used cost 3 to 4 ms of CPU a second, for ever; a server with nine of them
   spent 3.3% of a core on it.
 - Original design was wrong because: one number, the writer thread's fixed tick, answered three questions: how late a row

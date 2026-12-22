@@ -102,11 +102,11 @@ tsvz -V
   part's inode, size and times and by the list of parts, and reloads. Rows it
   has queued but not yet written stay in memory across that reload, and a live
   key is never missing while it runs. It looks every `append_check_delay`
-  (10 ms by default). A store with nothing set, deleted or reloaded and no
-  change seen for a while (reading rows does not count) waits a hundredth of
-  that while between looks where that is longer, up to 10 delays and 0.1 s, so
-  another process's row can take that much longer to show: a program that reads
-  or changes it right away calls `reload()` first.
+  (10 ms by default). A store in which nothing was set, deleted or reloaded and
+  no change seen for more than a minute (reading rows does not count) looks
+  less often, down to ten times a second after ten minutes, so another
+  process's row can take up to 0.1 s to show: a program that reads or changes
+  it right away calls `reload()` first.
 
 ## Command line
 

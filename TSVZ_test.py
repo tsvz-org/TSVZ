@@ -22256,7 +22256,7 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_path, monkeypatch, ext):
 	# Until 5.20 the writer thread of a store nobody used ran a whole tick every 10 ms (append_check_delay): 3 to 4 ms of CPU
 	# a second per store, most of it the thread's wake. (Ticks are counted, not CPU time: a busy host makes fewer, never more.)
-	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where 10 s are in use)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where ten minutes are in use)
 	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False)
 	try:
 		t['a'] = ['a', '1']
@@ -22308,15 +22308,20 @@ def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=(), queue=
 	return t._wake.waits
 
 
-def test_a_stores_wait_between_two_ticks_is_a_hundredth_of_the_time_it_has_had_nothing_to_do(monkeypatch):
-	# Never less than append_check_delay, so a store used in the last second looks every 10 ms as 5.19 did, and never more
-	# than ten of them or 0.1 s.
-	waits = [_rested(monkeypatch, quiet) for quiet in (0, 0.5, 1, 2, 5, 10, 3600)]
+def test_a_stores_wait_between_two_ticks_grows_with_the_time_it_has_had_nothing_to_do(monkeypatch):
+	# One part in 6,000 of that time, never less than append_check_delay, so a store used in the last minute looks every
+	# 10 ms as 5.19 did, and never more than ten of them or 0.1 s, which ten minutes reach.
+	waits = [_rested(monkeypatch, quiet) for quiet in (0, 10, 60, 120, 300, 600, 36000)]
 	assert waits == [[0.01], [0.01], [0.01], [0.02], [0.05], [0.1], [0.1]]
-	assert _rested(monkeypatch, 0.05, delay=0.001) == [0.001]
+	assert _rested(monkeypatch, 3, delay=0.001) == [0.001]
 	assert _rested(monkeypatch, 3600, delay=0.001) == [0.01]  # (ten delays: a short delay is a program that wants changes soon)
 	assert _rested(monkeypatch, 3600, delay=5) == [5]  # (a delay past 0.1 s is the wait it asks for)
 	assert _rested(monkeypatch, 3600, delay=0) == [0]
+
+
+def test_a_store_with_no_idle_wait_looks_every_append_check_delay_however_long_it_is_idle(monkeypatch):
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 0)  # (the way back to 5.19's looks)
+	assert _rested(monkeypatch, 3600, during=lambda t, n: t._idle and pytest.fail('it says it is idle')) == [0.01]
 
 
 def test_a_line_queued_between_the_two_steps_into_an_idle_wait_is_seen_or_wakes_the_thread(monkeypatch):
@@ -22484,7 +22489,7 @@ def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_ag
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, monkeypatch, ext):
-	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where 10 s are in use)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where ten minutes are in use)
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
 	try:

@@ -1162,10 +1162,11 @@ _FAILURE_RETRY_FIRST = 0.1  # seconds the background writer waits before it trie
 _FAILURE_RETRY_MAX = 60.0  # doubled at each failure in a row up to this
 _IDLE_DELAYS = 10  # how many append_check_delays a TSVZed with nothing to do waits, at most, between two looks at its file
 # (TSVZed._rest): most of an idle look's cost is the thread's wake, so a tenth of the wakes
-_IDLE_WAIT = 0.1  # and never more than this many seconds: too short for a person to notice, as _waited's steps
-_IDLE_SHARE = 100  # and no more than one part in this of the time since the store last had something to do (a row
-# queued, a job, another process's change; reading a row is none): a store used in the last second looks every
-# append_check_delay (10 ms), as before 5.20, and one idle for 10 s or more every 0.1 s
+_IDLE_WAIT = 0.1  # and never more than this many seconds: too short for a person to notice, as _waited's steps (0: it looks
+# every append_check_delay however long it is idle, as before 5.20)
+_IDLE_SHARE = 6000  # and no more than one part in this of the time since the store last had something to do (a row queued,
+# a job, another process's change; reading a row is none): a store used in the last minute (a judgement, not a measured
+# figure) looks every append_check_delay (10 ms), as before 5.20, and one idle for ten minutes or more every 0.1 s
 
 
 class TSVZEncodeError(ValueError):
@@ -6001,9 +6002,9 @@ class TSVZed(OrderedDict):
 		it is 0 (5.17), as rewrite_on_exit is False.
 	append_check_delay : float, default=0.01
 		Time (in seconds) between the worker thread's looks: a row set reaches the file within it, and another process's
-		change is read into memory as late. A store with nothing to do (reading rows is not something to do) waits a
-		hundredth of the time it has had nothing to do between looks where that is longer, up to 10 delays and 0.1 s (5.20);
-		a program that needs another process's change now calls reload().
+		change is read into memory as late. A store with nothing to do (reading rows is not something to do) waits one part in
+		6,000 of the time it has had nothing to do where that is longer, up to 10 delays and 0.1 s (5.20): at the default,
+		longer from one minute on, and 0.1 s from ten. A program that needs another process's change now calls reload().
 	monitor_external_changes : bool, default=True
 		If True, monitors and detects external file modifications. In a child that fork() made it is True (5.16): the
 		parent writes the file too.
