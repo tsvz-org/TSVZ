@@ -15687,6 +15687,7 @@ def test_a_hash_key_stays_in_its_place_when_the_store_follows_another_processs_c
 	want = {'nothing': {'first': '#abcz', 'middle': 'a#bcz', 'last': 'abc#z'}, 'a-set': {'first': '#abczx', 'middle': 'a#bczx', 'last': 'abc#zx'},
 			'a-move': {'first': '#bcza', 'middle': '#bcza', 'last': 'bc#za'}, 'a-delete': {'first': '#bcz', 'middle': '#bcz', 'last': 'bc#z'}}
 	assert ''.join(t) == (want[queued][where] if line == 'new' else before) and t['#'] == ['#', '1']
+	assert line == 'new' or t['b'] == ['b', '2']  # (the line was followed: an update leaves the order as it was)
 	t.commitAppendToFile()
 	rows = list(TSVZ.readTabularFile(p, header='id\tv', verbose=False))
 	assert rows == [k for k in t if k != '#']
@@ -15715,6 +15716,7 @@ def test_hash_keys_keep_their_places_when_the_file_is_read_whole(tmp_path, keys,
 	t.checkExternalChanges()
 	t.rewrite()
 	assert list(t) == want
+	assert line != b'c\t9\n' or t['c'] == ['c', '9']  # (the file was read: here its order is memory's as it was)
 	t.close()
 
 
@@ -17606,7 +17608,7 @@ CHANGES = {
 	'set': lambda t: t.__setitem__('x', row('x')),
 	'set-sparse': lambda t: t.__setitem__('x', ['x', '1', '']),  # (an empty cell, which the defaults fill)
 	'set-short': lambda t: t.__setitem__('x', ['x', '1']),  # (a cell short of the store's width, which the defaults pad)
-	'set-existing':lambda t: t.__setitem__('a', row('a', '9')),
+	'set-existing': lambda t: t.__setitem__('a', row('a', '9')),
 	'del': lambda t: t.__delitem__('a'),
 	'pop': lambda t: t.pop('a'),
 	'popitem': lambda t: t.popitem(),
@@ -18126,7 +18128,7 @@ def test_a_signal_handler_that_uses_the_store_at_any_step_of_an_operation_leaves
 
 def test_a_change_at_any_step_of_a_rewrites_listing_keeps_memorys_order_in_the_file(tmp_path):
 	# A rewrite lists its queue and memory in one call, so that a change is in both or in neither. Listed apart, a key deleted
-	# and set again between the two came after a newer key in memory, and before it in the file.
+	# and set again between the two came before a newer key in memory, and after it in the file.
 	_sweep(tmp_path, 'tsv', 'rewrite-listing', 'change')
 
 
@@ -18203,6 +18205,7 @@ def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_se
 	# cannot release un-acquired lock" out of the set, and the program died.
 	p = str(tmp_path / ('h.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's first tick is over: it commits nothing of what follows)
 	t['q'] = ['q', '1']  # (queued: the handler's commit has a row to write)
 	value, ran = _inside_the_next_set(monkeypatch, ext, lambda: handler(t))
 	t['a'] = ['a', value]
@@ -18454,12 +18457,17 @@ def test_popitem_waits_for_a_section_that_holds_memory_half_made(tmp_path, monke
 	other = threading.Thread(target=section, daemon=True)
 	other.start()
 	assert begun.wait(10)
-	real = getattr(TSVZ._StoreLock, 'open', None)
+	real, looked = TSVZ._StoreLock.open, []
 
 	def opening(lock):
 		looking.set()  # (popitem waits for the section now)
-		return real(lock)
-	monkeypatch.setattr(TSVZ._StoreLock, 'open', opening, raising=False)
+		gate = real(lock)
+		if not looked:
+			looked.append(1)
+			with lock:  # (another section right behind the first: the look finds its gate shut, and is made again)
+				pass
+		return gate
+	monkeypatch.setattr(TSVZ._StoreLock, 'open', opening)
 	assert _ends(lambda: t.popitem(last)) == ('b', ['b', '2'])
 	other.join(10)
 	t.close()
@@ -18506,9 +18514,9 @@ class _SlowText(object):
 		return '1'
 
 
-def _counted(monkeypatch, ext, what=None, seconds=0):
+def _counted(monkeypatch, ext, what=None, then=None):
 	"""A list that grows at each making ready of a change of an ``ext`` store: a row's shaping (.tsv), its record (.tsvz), a
-	move's lines (``what`` 'move'); each takes ``seconds`` more."""
+	move's lines (``what`` 'move'); ``then()`` runs in each."""
 	owner, name = ((TSVZ.TSVZed, '_moveLines') if what == 'move' else (TSVZ, '_specFormatRecord') if ext == 'tsvz'
 				   else (TSVZ.TSVZed, '_shapeRow'))
 	real, made = getattr(owner, name), []
@@ -18516,14 +18524,15 @@ def _counted(monkeypatch, ext, what=None, seconds=0):
 	def counting(*args, **kwargs):
 		if not kwargs.get('load'):  # (a read shapes its rows with the same function)
 			made.append(1)
-			time.sleep(seconds)
+			if then is not None:
+				then()
 		return real(*args, **kwargs)
 	monkeypatch.setattr(owner, name, counting)
 	return made
 
 
-@pytest.mark.parametrize('ext, what', [('tsv', 'logger'), ('tsv', 'quick-logger'), ('tsv', 'text'), ('tsvz', 'text'), ('tsv', 'wide'),
-									   ('tsvz', 'wide'), ('tsvz', 'wide-defaults'), ('tsv', 'move'), ('tsvz', 'no-delay')])
+@pytest.mark.parametrize('ext, what', [('tsv', 'logger'), ('tsv', 'quick-logger'), ('tsv', 'text'), ('tsv', 'wide'), ('tsvz', 'wide'),
+									   ('tsvz', 'wide-defaults'), ('tsv', 'move'), ('tsvz', 'no-delay')])
 def test_a_change_that_takes_longer_than_the_writer_threads_tick_is_made_ready_once(tmp_path, monkeypatch, ext, what):
 	# An idle store shuts no gate. 5.20 first made a change ready again whenever the writer thread took the lock meanwhile, as
 	# it did at every tick: with a logger that took 30 ms a message, a cell whose text took as long, or a row of 300,000
@@ -18550,8 +18559,9 @@ def test_a_change_that_takes_longer_than_the_writer_threads_tick_is_made_ready_o
 	else:
 		changes = [lambda i=i: t.__setitem__('x%d' % i, ['x%d' % i] + row) for i in range(2)]
 	made = _counted(monkeypatch, ext, what)
-	for change in changes:
+	for i, change in enumerate(changes):
 		_ends(change, 60)  # (they take under a second; 60 s, for a loaded host)
+		assert what != 'move' or list(t)[-1] == 'xy'[i]
 	assert len(made) == len(changes)
 	assert text.reads == (len(changes) if what == 'text' else 0)
 	assert sum('does not have' in message for message in log.said) == (len(changes) if what.endswith('logger') else 0)
@@ -18559,6 +18569,7 @@ def test_a_change_that_takes_longer_than_the_writer_threads_tick_is_made_ready_o
 	t.verbose = False
 	t.commitAppendToFile()
 	memory = dict(t)
+	assert t.defaults[1] == '1' if what == 'wide-defaults' else len(memory) == len(changes)  # (each change is there)
 	t.close()
 	if what != 'wide-defaults':
 		assert dict(TSVZ.readTabularFile(p, header='k\ta\tb' if rows else '', verbose=False)) == memory
@@ -18568,13 +18579,19 @@ def test_a_change_that_takes_longer_than_the_writer_threads_tick_is_made_ready_o
 def test_a_slow_change_beside_a_thread_that_keeps_reloading_ends(tmp_path, monkeypatch, ext):
 	# Each reload shuts the gate of a change under way. The change is then made alone, and the next reload waits for it.
 	t = TSVZ.TSVZed(str(tmp_path / ('r.' + ext)), header='id\tv', verbose=False, rewrite_on_load=False)
-	stop = []
+	stop, reloaded = [], []
 
 	def reloads():
 		while not stop:
 			t.reload()
+			reloaded.append(1)
+
+	def slow():  # (the first try outlasts a whole reload begun since its gate was taken, which shut that gate)
+		if not t._memLock._is_owned():
+			begun = len(reloaded)
+			assert _wait_for(lambda: len(reloaded) >= begun + 2, 30)
 	other = threading.Thread(target=reloads, daemon=True)
-	made = _counted(monkeypatch, ext, seconds=0.05)
+	made = _counted(monkeypatch, ext, then=slow)
 	other.start()
 	try:
 		for i in range(3):
@@ -18582,7 +18599,7 @@ def test_a_slow_change_beside_a_thread_that_keeps_reloading_ends(tmp_path, monke
 	finally:
 		stop.append(1)
 		other.join(60)
-	assert 3 <= len(made) <= 6  # (once, or twice: a reload came meanwhile)
+	assert len(made) == 6  # (each change twice)
 	assert [t['x%d' % i] for i in range(3)] == [['x%d' % i, '1'] for i in range(3)]
 	t.close()
 
@@ -18777,6 +18794,8 @@ def _collected_at(n, run, call):
 	"""``call()``, with ``run()`` called by a garbage collection at about its ``n``-th allocation: up to Python 3.11 inside
 	whatever call allocates there (from 3.12 between two steps of Python code)."""
 	old = gc.get_threshold()
+	# (up to 3.11 a freed 2-tuple is kept for the next, and taking it counts for no collection: these empty that list of 2,000)
+	held = [tuple([i, i]) for i in range(2500)]
 	gc.collect(0)  # (the youngest only, where all this garbage is: a full collection of a test run takes a long while)
 	gc.disable()
 	_Garbage(run)
@@ -18876,7 +18895,7 @@ def test_a_rewrite_writes_the_defaults_it_listed_with_the_queue(tmp_path, monkey
 			t[TSVZ.DEFAULTS_INDICATOR_KEY] = [TSVZ.DEFAULTS_INDICATOR_KEY, '', 'D']
 		return real(*args)
 	monkeypatch.setattr(t, '_readLines', readLines)
-	t.rewrite(force=True)
+	assert t.rewrite(force=True)  # (made: one that failed would leave the lines to the commit below, in queue order)
 	assert ran == [1]
 	t.commitAppendToFile()
 	memory = dict(t)
@@ -18932,6 +18951,13 @@ def test_a_gate_is_dead_once_a_section_came():
 	assert third is lock.gate and next(third)
 	next(zip(*lock.shutting()), None)
 	assert lock.gate is None and next(third, None) is None and not lock._is_owned()
+	stale = lock.open()  # (not asked while shut: one that was would stay shut in any case)
+	with lock:
+		pass
+	assert next(lock.open()) and next(stale, None) is None
+	stale = lock.open()
+	next(zip(*lock.shutting()), None)
+	assert next(lock.open()) and next(stale, None) is None
 
 
 def test_a_rewrite_keeps_the_queue_a_change_made_ready_appends_to(tmp_path):
