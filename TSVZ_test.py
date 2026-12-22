@@ -22758,16 +22758,19 @@ def test_a_read_cut_by_a_chdir_is_made_once_more_however_often_the_directory_cha
 	for directory in (home, away):
 		os.utime(directory, (time.time() - 3600,) * 2)
 	real, rewind, reads = TSVZ._specLoad, TSVZ._Reporter.rewind, []
+	mine = ('rel.tsvz', os.path.join(here, 'rel.tsvz'))  # (a store another test left open reads from its own thread)
 
 	def read_then_flip(fileName, *args, **kwargs):
 		load = real(fileName, *args, **kwargs)
-		reads.append(fileName)
-		assert len(reads) < 3  # (no third)
-		go(away if os.path.samefile(os.curdir, home) else home)
+		if fileName in mine:
+			reads.append(fileName)
+			assert len(reads) < 3  # (no third)
+			go(away if os.path.samefile(os.curdir, home) else home)
 		return load
 
 	def back_then_rewind(reporter, mark):  # (between the cut read and the second one)
-		go(home)
+		if reporter.path in mine:
+			go(home)
 		rewind(reporter, mark)
 	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
 		monkeypatch.setattr(TSVZ._Reporter, 'rewind', back_then_rewind)
