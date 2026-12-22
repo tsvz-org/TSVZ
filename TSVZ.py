@@ -8700,15 +8700,19 @@ memoryOnly:{self.memoryOnly}
 		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
 		none is cut short as the interpreter ends.
 
-		Memory ends with the program, so it follows another process's change only where a rewrite it owes needs it
-		(_followsAtExit): else a read of one that the thread's tick has under way stops (until 5.20 the exit waited for it,
-		seconds for a big store), and what is queued is written."""
+		Memory ends with the program, so it follows another process's change only where what is written here looks at the
+		file anyway: a rewrite it owes (_followsAtExit), or a commit that reads under the file lock what it has not read (a
+		row for a compressed file, all of it when another process replaced it; a one-column file's queued delete, which is a
+		rewrite). Else a read of one that the thread's tick has under way stops (until 5.20 the exit waited for it, seconds
+		for a big store), and what is queued is written."""
 		self._exiting = True
+		# (asked before the section: _dropQueued() takes _memLock, and a section entered inside another lets go of it)
+		rereads = not self._spec and (self._dropQueued() or bool(self.appendQueue and _isCompressedFile(self._fileName)))
 		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
 			follows = self._followsAtExit()
 			self._letGo = not (self.appendQueue or follows or self._requests or self._writing)
 			job = self._loadJob
-			if job is not None and job[2] is None and not follows:
+			if job is not None and job[2] is None and not (follows or rereads):
 				self._stopLoad(job)  # (the tick's own, which no one waits for)
 		if self._letGo:
 			self.shutdownEvent.set()

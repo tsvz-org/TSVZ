@@ -22519,8 +22519,9 @@ def test_the_exit_stops_a_read_of_another_processs_change_and_writes_what_is_que
 	# that moment waited for the whole read (a big store: seconds) where the store had a row to write, was loose with
 	# superseded lines, or was closed by its with block; a .tsvz store then read the file a second time itself. Memory ends
 	# with the program, so the read stops. Where the exit rewrites the file (rewrite_on_exit, a due rewrite_interval, a
-	# file to be made again), it reads it first. close() leaves memory as the file is, and so does a with block left by an
-	# exception the program may catch (not a sys.exit() or a Ctrl-C).
+	# file to be made again), it reads it first; where a row goes to a compressed file another process replaced, the commit
+	# would read it again, so the read goes on (stopped, it made the exit longer than 5.19's). close() leaves memory as the
+	# file is, and so does a with block left by an exception the program may catch (not a sys.exit() or a Ctrl-C).
 	if state in ('rewrite', 'interval', 'remake') and ext == 'tsvz':
 		pytest.skip('a .tsvz store is never rewritten')
 	p = str(tmp_path / ('s.' + ext))
@@ -22559,10 +22560,9 @@ def test_the_exit_stops_a_read_of_another_processs_change_and_writes_what_is_que
 				raise left
 	assert t._workerDone.wait(30)
 	monkeypatch.undo()
-	needed = state in ('rewrite', 'interval', 'remake')
+	needed = state in ('rewrite', 'interval', 'remake') or (state == 'queued' and ext == 'tsv.gz')
 	stops = how not in ('close', 'with-error') and not needed
-	# (a row for a compressed loose file another process replaced: the append reads the file again itself, under its lock)
-	assert ('other' in t) == (not stops or (state == 'queued' and ext == 'tsv.gz'))
+	assert ('other' in t) == (not stops)
 	assert stopped == [stops]  # (a read the exit needs is not stopped, to be made again)
 	assert not t.writeLock.locked() and not t._memLock._is_owned() and not t._damaged
 	if state in ('clean', 'dirty'):
@@ -22791,7 +22791,8 @@ def test_a_row_queued_at_exit_after_damage_another_writer_appended_to_a_compress
 
 @pytest.mark.parametrize('reading', [False, True], ids=['no-tick', 'during-the-ticks-read'])
 def test_a_one_column_delete_queued_at_exit_is_made_and_keeps_another_processs_key(tmp_path, reading):
-	# The delete is a rewrite, which reads the file under its lock: the exit need not read it first.
+	# The delete is a rewrite, which reads the file under its lock: the exit need not read it first, and a read under way is
+	# finished, not stopped and made again (which made the exit longer than 5.19's).
 	p = str(tmp_path / 's.tsv')
 	t = TSVZ.TSVZed(p, header='id', verbose=False, append_check_delay=60)
 	for key in 'abc':
@@ -22807,16 +22808,19 @@ def test_a_one_column_delete_queued_at_exit_is_made_and_keeps_another_processs_k
 	del t['b']
 	exit = _leaving(t)
 	if reading:
+		assert not t._loadJob[5]
 		go.set()
 	exit.join(30)
 	assert not exit.is_alive() and t._workerDone.wait(30)
 	assert sorted(TSVZ.readTabularFile(p, header='id', verbose=False)) == ['a', 'c', 'other']
 
 
+@pytest.mark.parametrize('queued', [True, False], ids=['queued', 'nothing'])
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
-def test_the_exit_stops_taking_in_what_another_process_appended(tmp_path, monkeypatch, ext):
+def test_the_exit_stops_taking_in_what_another_process_appended(tmp_path, monkeypatch, ext, queued):
 	# A loose file another process appended to is read from where the store left it: that read stops too (until now a row
-	# queued at the Ctrl-C waited for all of what was appended).
+	# queued at the Ctrl-C waited for all of what was appended). A row queued for a compressed file finishes it, as where
+	# the file was replaced.
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 	t['a'] = ['a', '1']
@@ -22843,14 +22847,17 @@ def test_the_exit_stops_taking_in_what_another_process_appended(tmp_path, monkey
 	monkeypatch.setattr(TSVZ, '_legacyReadLoop', loop)
 	t._wake.set()
 	assert inside.wait(30)
-	t['q'] = ['q', '1']  # (as a program sets one while it handles the Ctrl-C)
+	if queued:
+		t['q'] = ['q', '1']  # (as a program sets one while it handles the Ctrl-C)
 	exit = _leaving(t)
 	go.set()
 	exit.join(30)
 	assert not exit.is_alive() and t._workerDone.wait(30)
 	monkeypatch.undo()
-	assert taken == ['stopped'] and 'other' not in t
-	assert sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['a', 'other', 'q']
+	stops = not (queued and ext == 'tsv.gz')
+	# (read to its end: (True, False), that a row was queued meanwhile, and the whole read that then follows)
+	assert taken == (['stopped'] if stops else [(True, False)]) and ('other' in t) == (not stops)
+	assert sorted(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == (['a', 'other', 'q'] if queued else ['a', 'other'])
 
 
 def _another_process_begins_a_part(p, content, n=1):
@@ -22979,8 +22986,9 @@ class _Stepped(object):
 @pytest.mark.parametrize('kind, part', [(kind, part) for kind in ('tsv', 'tsvz', 'one') for part in range(4)])  # (every line, in four parts)
 def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part):
 	# The exit's stop of a tick's read (_atExit) lands at each line of a tick that follows another process's change and then
-	# writes a queued row (one: a one-column store's queued delete, whose commit is a rewrite that reads the file itself). A
-	# read stops only where nothing has been written, and no read begins once the exit has decided.
+	# writes a queued row (one: a one-column store's queued delete, whose commit is a rewrite that reads the file itself, so
+	# the exit stops no read). A read stops only where nothing has been written, and where the exit stops reads none begins
+	# once it has decided.
 	monkeypatch.setattr(os, 'fsync', lambda fd: None)  # (a busy disk made the sweep take 12 times as long)
 	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
 	stepped, n, stopped = _Stepped(), part + 1, []
@@ -23039,7 +23047,7 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 				break
 			exits[0].join(30)
 			assert not exits[0].is_alive() and t._workerDone.wait(30), n
-			assert not any(late), n
+			assert kind == 'one' or not any(late), n
 			rows = TSVZ.readTabularFile(p, header=header, verbose=False)
 			assert sorted(rows) == (['a', 'c', 'other'] if kind == 'one' else ['a', 'b', 'c', 'other', 'q']), (n, _bytes(p))
 			lines = _bytes(p).split(b'\n')
@@ -23050,4 +23058,5 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 	finally:
 		if hook is not None:
 			threading.excepthook = hook
-	assert n > 40 and len(stopped) > 5, (n, stopped)  # (it went through the tick, and stopped reads under way)
+	# (it went through the tick, and stopped reads under way; one-column: none, the commit would read the file again)
+	assert n > 40 and (not stopped if kind == 'one' else len(stopped) > 5), (n, stopped)

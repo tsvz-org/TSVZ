@@ -176,9 +176,10 @@ line below is that entry's history.
 ### A close() the program calls after a Ctrl-C waits for a read of another process's change
 - Kind: deferred
 - What the operator sees: a program that ends by `finally: t.close()` waits after its Ctrl-C until its store has read
-  another process's change (seconds for a store of a million rows); a second Ctrl-C ends the wait. The exit and a
-  `with` block no longer wait for such a read (5.20).
-- Why: `close()` leaves memory as the file is, and cannot tell that the program is ending.
+  another process's change (seconds for a store of a million rows); a second Ctrl-C ends the wait. The exit, and a
+  `with` block that a Ctrl-C or `sys.exit()` leaves, no longer wait for such a read (5.20), unless what they write reads
+  the file anyway (a rewrite they owe, a row for a compressed file, a one-column file's delete).
+- Why: `close()` takes in a change the writer thread has seen, and cannot tell that the program is ending.
 - Plan: decide whether `close()` needs that read at all. Without it, `close()`, the exit and the `with` block do the
   same, and `__exit__`'s own case goes.
 - Revisit when: 5.21.

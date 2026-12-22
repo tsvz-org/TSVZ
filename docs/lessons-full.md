@@ -665,11 +665,11 @@ entries go last, in the same commit as the change:
 - Changed: when a program ends (its exit, or a `with` block that a Ctrl-C or `sys.exit()` leaves), a read of another
   process's change that a `TSVZed`'s writer thread has under way stops, and the exit makes none of its own, unless it
   still owes the file a rewrite from memory (`rewrite_on_exit`, or one that is due), which reads first. What is queued is
-  written as before; a commit that needs what another process wrote (a replaced compressed file, a one-column file's
-  delete) reads it itself, under the file lock. A loose file that only holds superseded lines is let go of without waiting.
-  Memory then lacks the change, which only an exit handler that runs after TSVZ's, or a program that catches the exception
-  outside the block, could see. A `close()` the program calls itself still waits for a read under way; it does not look for
-  a change the writer thread has not yet seen.
+  written as before; a read under way is finished where the commit would make it again (a row for a compressed file, a
+  one-column file's delete). A loose file that only holds superseded lines is let go of without waiting. Memory then lacks
+  the change, which only an exit handler that runs after TSVZ's, or a program that catches the exception outside the
+  block, could see. A `close()` the program calls itself still waits for a read under way; where it makes no rewrite, it
+  does not look for a change the writer thread has not yet seen.
 - Why we had to change: a Ctrl-C while the thread read a big store again waited for the whole read where the store had a
   row queued, or was loose and held superseded lines, and in every `with` block; a `.tsvz` store then read the file a
   second time itself. The limitations entry had measured only a store with nothing to write, whose exit waits for no
@@ -677,8 +677,9 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the exit ran `close()`'s steps, sync and then write, and the sync is for a memory
   that goes on being used. At the exit nothing reads it any more.
 - Lesson: at the end of a program ask of each step whom it still serves: one that only refreshes state about to be thrown
-  away is stopped or left out, and only what the last writes need is waited for. And measure a wait in the states where
-  something waits (a row queued, a dirty store), not only in the one that lets go.
+  away is stopped or left out, and only what the last writes need is waited for. A step the last write would make again is
+  finished, not stopped and made twice. And measure a wait in the states where something waits (a row queued, a dirty
+  store), not only in the one that lets go.
 
 ## 2026-12-21 TSVZ 5.20: a .tsvz commit appends to the highest part there is when it writes
 - Changed: a `TSVZed`'s commit appends to the highest-numbered part its `.tsvz` store has at that moment (spec §17.7),
