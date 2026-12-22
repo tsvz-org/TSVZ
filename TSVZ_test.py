@@ -10857,7 +10857,7 @@ def test_a_store_the_exit_let_go_of_writes_at_each_close_and_says_it_stopped_onc
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_row_set_after_close_is_kept_by_a_second_close_for_the_commit(tmp_path, capsys, ext):
 	# A closed store still takes rows, written by a commit in the calling thread. A second close() leaves such a row queued,
-	# as 5.18's did (it writes nothing), and says nothing (issue #4).
+	# as 5.18's did (it writes nothing), and does not say again that the store stopped (issue #4).
 	import gc
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=True, append_check_delay=60)
@@ -10871,6 +10871,113 @@ def test_a_row_set_after_close_is_kept_by_a_second_close_for_the_commit(tmp_path
 	del t
 	gc.collect()
 	assert capsys.readouterr().out.count('Append thread for %s stopped\n' % p) == 1
+
+
+#: ARGV: TSVZ's directory, the file (.tsv or .tsvz), CASE. A store holding a and c, then CASE. close2, exit, del: after its close(),
+#: r is set and a deleted, and the store closed twice more, the program ended, or the store dropped. with: close2, the store closed
+#: first by its with block, which a Ctrl-C left and the program went on. child: exit, in a process forked after the changes.
+#: drained: after its close(), popitem() until it is empty, then the exit. commit: close2, then commitAppendToFile(). no-streams:
+#: commit, stdout and stderr closed before the second close.
+_CHANGED_AFTER_CLOSE = r"""
+import os, signal, sys, time, weakref
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p, case = sys.argv[2:4]
+signal.alarm(20)
+signal.signal(signal.SIGTERM, lambda sig, frame: t.close())  # (it keeps t to the interpreter's end: the exit says it, not __del__)
+t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60)
+t['a'] = ['a', '1']
+t['c'] = ['c', '1']
+t.commitAppendToFile()
+try:
+	with t:
+		if case == 'with':
+			raise KeyboardInterrupt
+except KeyboardInterrupt:
+	pass
+if case == 'drained':
+	while t:
+		t.popitem()
+	sys.exit(0)
+t['r'] = ['r', '1']
+del t['a']
+if case == 'child' and os.fork():
+	os.wait()
+	os._exit(0)
+if case == 'del':
+	freed = weakref.ref(t)
+	del t
+	while freed() is not None:  # (its writer thread may still hold it for a moment)
+		time.sleep(0.001)
+	sys.stderr.flush()  # (up to Python 3.8 it is not line-buffered in a pipe)
+	os._exit(0)
+if case == 'no-streams':
+	sys.stdout.close()
+	sys.stderr.close()
+if case not in ('exit', 'child'):
+	t.close()
+	t.close()
+if case in ('commit', 'no-streams'):
+	t.commitAppendToFile()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='SIGALRM, fork()')
+@pytest.mark.parametrize('case', ['close2', 'with', 'exit', 'child', 'del', 'drained', 'commit', 'no-streams'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_what_is_set_or_deleted_after_close_is_said_once_and_not_written_by_a_second_close_or_the_exit(tmp_path, ext, case):
+	# Until 5.20 a second close(), the exit or the end of the store dropped it without a word. Written there, it would save a row
+	# set too late, but a loop that empties a closed store in memory (popitem()) would empty its file.
+	p, script = str(tmp_path / ('s.' + ext)), tmp_path / 'changed.py'
+	script.write_text(_CHANGED_AFTER_CLOSE)
+	# 60 s: the run takes a second; its own alarm ends a wait for ever sooner.
+	done = subprocess.run([sys.executable, str(script), HERE, p, case], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+						  universal_newlines=True, timeout=60)
+	assert done.returncode == 0, done.stdout + done.stderr
+	written = case in ('commit', 'no-streams')
+	assert list(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == (['c', 'r'] if written else ['a', 'c']), done.stderr
+	if case != 'no-streams':
+		assert done.stderr.count('2 queued change(s) are not written to the file') == 1, done.stderr
+		assert 'commitAppendToFile() writes them' in done.stderr
+
+
+#: ARGV: TSVZ's directory, the file. A verbose running store of a program that has closed stdout and stderr (a daemon): b is set, and
+#: the writer thread writes it by itself; then a reload(), a second row and close(). The exit code says how far it came.
+_NO_STREAM = r"""
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p = sys.argv[2]
+t = TSVZ.TSVZed(p, header='id\tv', verbose=True)
+sys.stdout.close()
+sys.stderr.close()
+t['b'] = ['b', '1']
+end = time.monotonic() + 20  # (the thread writes it within milliseconds)
+while 'b' not in TSVZ.readTabularFile(p, header='id\tv', verbose=False):
+	if time.monotonic() > end:
+		os._exit(3)
+	time.sleep(0.01)
+try:
+	t.reload()
+	t['c'] = ['c', '1']
+	t.close()
+except BaseException:
+	os._exit(4)
+os._exit(0)
+"""
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_message_no_stream_takes_ends_no_write(tmp_path, ext):
+	# print()'s error came out of the message: until 5.20 it ended the write that said something, and then the writer thread,
+	# and nothing set from then on reached the file.
+	p, script = str(tmp_path / ('s.' + ext)), tmp_path / 'no_stream.py'
+	script.write_text(_NO_STREAM)
+	# 60 s: the run takes a second; only a wait for ever takes this long, on a machine the suite keeps busy.
+	done = subprocess.run([sys.executable, str(script), HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+						  universal_newlines=True, timeout=60)
+	assert done.returncode == 0, (done.returncode, done.stdout + done.stderr)
+	assert list(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ['b', 'c']
 
 
 @pytest.mark.parametrize('error', [ValueError, KeyboardInterrupt])
@@ -17951,7 +18058,7 @@ def storeCase(d, n):
 		with open(p, 'rb') as f:
 			copies = sum(1 for line in f.read().split(b'\n') if line.split(b'\t')[0] == b'q2')
 		if copies > 1:
-			notes.append('allow:twice')  # (cut after its write: written again by the next commit: "A line can be written twice")
+			notes.append('allow:twice')  # (cut after its write: the next commit writes it again, a known limitation)
 	if OP != 'setdefaults':  # (a setDefaults() changes how every row reads: not compared)
 		notes += apart(t, rows)
 		if OP in DEFAULTS_OPS and t.defaults != fileDefaults(p):
@@ -20281,7 +20388,7 @@ def test_a_forked_childs_store_drops_the_parents_queue_and_writes_its_own_rows(t
 		assert lines.count(b'b') == 1, (rows, done.stderr)  # (the parent's: the child dropped its copy)
 	if case.startswith('file') or case == 'nohook':
 		said = 'its parent held the file (get_file_obj) at the fork' if case.startswith('file') else 'no fork hook ran in it'
-		assert done.stderr.count(said) == 1, done.stderr
+		assert done.stderr.count(said) == 1 and 'this store is closed' not in done.stderr, done.stderr  # (__del__ closes it again)
 
 
 #: ARGV: TSVZ's directory, the file, CASE, END. A one-column store with monitor_external_changes=False holding a and b,
@@ -20676,8 +20783,8 @@ def test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rew
 	# mends the file"): the child's close and exit only append, so where the parent ends without a rewrite getting through (a
 	# daemon's os._exit, a kill), a compressed file stays damaged and every read stops at it, the child's row included. 5.16's
 	# child made the file again from its memory at its close or exit. A child that sets rewrite_on_exit again does that now
-	# too (the workaround the README gives, as for compaction); so does one that opens the store after the fork. This pins
-	# the limitation: a change that ends it fails here, and the entry changes with it.
+	# too (the workaround the README gives, as for compaction). This pins the limitation: a change that ends it fails here, and
+	# the entry changes with it.
 	p = str(tmp_path / 's.tsv.gz')
 	script = tmp_path / 'forked.py'
 	script.write_text(_FORKED_DAMAGED_PARENT)

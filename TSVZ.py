@@ -413,6 +413,14 @@ def _closeStreamsToDaemons(wait=None):
 		time.sleep(0.001)
 
 
+def _printOrDrop(*args, **kwargs):
+	"""print(), but a message that no stream takes (a daemon closed them) is dropped: it ends no write and no close()."""
+	try:
+		print(*args, **kwargs)
+	except Exception:
+		pass
+
+
 def eprint(*args, **kwargs):
 	def write():
 		try:
@@ -421,8 +429,8 @@ def eprint(*args, **kwargs):
 			else:
 				print(*args, file=sys.stderr, **kwargs)
 		except Exception as e:
-			print(f"Error: Cannot print to stderr: {e}")
-			print(*args, **kwargs)
+			_printOrDrop(f"Error: Cannot print to stderr: {e}")
+			_printOrDrop(*args, **kwargs)
 	_say(write, ' '.join(str(arg) for arg in args))
 
 def _codecWriteOptions(codec, compressLevel):
@@ -1110,7 +1118,7 @@ def __teePrintOrNot(message,level = 'info',teeLogger = None):
 			else:
 				print(message,flush=True)
 		except Exception:
-			print(message,flush=True)
+			_printOrDrop(message,flush=True)
 	_say(write, message)
 
 # ---------------------------------------------------------------------------
@@ -5816,6 +5824,8 @@ def _waited(flag, timeout):
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
 #: stopped (its writer thread ended) and dropped is freed.
 _LIVE_STORES = weakref.WeakValueDictionary()
+#: Every TSVZed, a closed one too, for _sayNotWritten. Weak, as _LIVE_STORES.
+_STORES = weakref.WeakValueDictionary()
 
 
 def _storesAfterFork():
@@ -5911,6 +5921,15 @@ def _stopLiveStoresAgain():
 		_stopLiveStores(True)
 
 
+def _sayNotWritten():
+	"""Runs at exit once the stores are stopped: each closed one says what waits in its queue (stopAppendThread). Left to
+	__del__, a store that a signal handler or a daemon thread keeps to the interpreter's end said nothing."""
+	for store in list(_STORES.values()):
+		if store._closed and not store._letGo:
+			store.close()
+
+
+atexit.register(_sayNotWritten)
 atexit.register(_stopLiveStoresAgain)
 atexit.register(_stopLiveStores)
 
@@ -6161,7 +6180,8 @@ class TSVZed(OrderedDict):
 	commitAppendToFile()
 		Write all queued append operations to the file.
 	stopAppendThread()
-		Stop the background append worker thread and perform final sync.
+		Stop the background append worker thread and perform final sync, as close() does. What is set or deleted after it is
+		written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
 	setDefaults(defaults)
 		Set default values for columns.
 	getListView()
@@ -6222,7 +6242,7 @@ class TSVZed(OrderedDict):
 				else:
 					print(message,flush=True)
 			except Exception:
-				print(message,flush=True)
+				_printOrDrop(message,flush=True)
 		_say(write, message)
 
 	def getResourceUsage(self,return_dict = False):
@@ -6302,7 +6322,7 @@ class TSVZed(OrderedDict):
 		self._workerPid = os.getpid()
 		self.appendThread  = threading.Thread(target=self._appendWorker,daemon=True)
 		self.appendThread.start()
-		_LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
+		_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
 		try:
 			self.load()
 		except Exception:
@@ -7268,7 +7288,7 @@ memoryOnly:{self.memoryOnly}
 	_refusalReported = False
 	_refusals = 0  # refusals in a row, since the last _accepted(): each doubles the wait before the next try
 	_closing = False  # stopAppendThread() makes its last rewrite: none is tried after it
-	_closed = False  # stopAppendThread() stopped the store: a later one does nothing (once _letGo: writes the queue, says nothing)
+	_closed = False  # stopAppendThread() stopped the store: a later one says what is not written (once _letGo: writes the queue)
 	_writing = 0  # write jobs and writes under way on the writer thread (_startWrite): the exit lets go of none of them
 	_letGo = False  # the exit let go of the store (_atExit), or abandoned it: its writer thread starts no write
 	_exiting = False  # _stopLiveStores stops it at exit: a Ctrl-C there finishes the store, which does not run on
@@ -8477,9 +8497,14 @@ memoryOnly:{self.memoryOnly}
 		return self._underWriteLock(append)
 
 	def stopAppendThread(self):
-		# Stopped already (a second close(), __del__ after a with block): it writes nothing (a row set since waits for a
-		# commit) and says nothing again (5.19).
+		# Stopped already (a second close(), __del__ after a with block, the exit's _sayNotWritten): it does not say so again (5.19),
+		# and writes nothing: a loop that empties a closed store in memory keeps its file. What waits in the queue is said once
+		# (5.20; a forked child whose first close() said so, _commitsAtClose, says nothing here).
 		if self._closed and not self._letGo:
+			if self.appendQueue and not self.memoryOnly:
+				_warnOnce(self, 'not-written', self._fileName, 'this store is closed, and {} queued change(s) are not written to the '
+						  'file (set or deleted after close(), or left by a write that failed); commitAppendToFile() writes '
+						  'them'.format(len(self.appendQueue)), self.teeLogger)
 			return
 		try:
 			# Once the exit let go of the store, a close() (another exit handler's) still writes what is queued, here.
@@ -8543,7 +8568,7 @@ memoryOnly:{self.memoryOnly}
 		only append, and the parent's merge rule takes the rows in. So a forked child no longer compacts the file at its
 		exit, and does not make the file again after a failed rewrite of the parent's that the parent never gets through
 		(a compressed file stays unreadable: docs/limitations.md): a program that wants either sets rewrite_on_exit again
-		in the child, or opens the store after the fork.
+		in the child.
 
 		A grandchild learns of an ancestor's hold too (_parentHeldFile holds the warning's text for it): the child's own hook
 		had set its _fileObjHeld to False, so its child took it for one that holds nothing, and its exit waited for ever
@@ -8576,7 +8601,7 @@ memoryOnly:{self.memoryOnly}
 		if self._workerPid == os.getpid() or (self._forkReset == os.getpid() and not self._parentHeldFile):
 			return True
 		if self.appendQueue:
-			_warnOnce(self, 'fork-close', self._fileName, 'the rows this forked child set are not written at its close or '
+			_warnOnce(self, 'not-written', self._fileName, 'the rows this forked child set are not written at its close or '
 					  'exit: ' + (self._parentHeldFile or 'no fork hook ran in it') + '; commitAppendToFile() writes them',
 					  self.teeLogger)
 		return False
