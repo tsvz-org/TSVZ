@@ -243,6 +243,10 @@ store cleared, or the store opened with the encoding it was written in; `errors=
 would write `?` for U+FFFD, losing the bytes the file holds there. The `tsvz` command
 exits 1 with the message.
 
+A set, `del`, `pop`, `popitem` or `move_to_end` of a `TSVZed` is one step: a Ctrl-C leaves
+it made or not made, and a signal handler that uses the store finds memory and what is
+to be written agreeing, in the same order (5.20).
+
 A `TSVZed` writes a `.tsv`, `.csv`, `.nsv` or `.psv` file (compressed or not) from
 its background thread only: `rewrite()`, `mapToFile()`, `hardMapToFile()`,
 `commitAppendToFile()`, `clear()`, `clear_file()`, `reload()`, `close()` and the

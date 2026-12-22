@@ -675,3 +675,23 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the bulk parser was written for `.tsvz`, where markers exist, and the legacy branch
   shared its first test.
 - Lesson: judge a line by the rule of the format it goes into, never by a sibling format's that shares the code.
+
+## 2026-12-21 TSVZ 5.20: a set, delete, pop or move is one step
+- Changed: a `TSVZed`'s set, `del`, `pop`, `popitem`, `move_to_end`, `setDefaults()` or marker changes memory and queues its
+  line in one call of a C function. A Ctrl-C leaves it made or not made. A signal handler that uses the store finds memory
+  and the queue agreeing wherever it lands, and its own change is never undone, doubled or put out of order. `del` of a key
+  that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there.
+  The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
+  more (README, "Upgrading to 5.20").
+- Why we had to change: memory and the queue changed one after the other under a lock. A caught Ctrl-C between the two left
+  the key apart from the file. A signal handler that used the store there had to be let through the lock its own thread
+  held, so the change made itself again afterwards (5.15): it wrote lines twice, lost a new key's place, and could itself be
+  cut, by a second handler or a Ctrl-C.
+- Original design was wrong because: a lock keeps other threads out, and nothing keeps out a signal handler or a
+  KeyboardInterrupt, which run in the thread that holds it. Each release repaired one more place where one could land
+  (5.13 the hold left behind, 5.15 the change undone), and the repair was more code to land in.
+- What had to come with it: the change is computed before it is made, so it must not be made from something that is no longer
+  so. The same call first looks whether anything it was computed from can have changed (the gate), and the change is computed
+  again if so. Without that look, three seconds of sets beside `reload()` left 361 keys wrong.
+- Lesson: a repair after an interruption can itself be interrupted: make the change indivisible, check in the same step that
+  what it was computed from still holds, and compute it again if not.
