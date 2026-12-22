@@ -5772,8 +5772,7 @@ class _StoreLock(_SectionLock):
 
 	def __enter__(self):
 		super().__enter__()
-		self.gate = None
-		self.mark.clear()
+		next(zip(*self.shutting()), None)  # (one call: nothing comes between the gate's two halves)
 		return True
 
 	def open(self):
