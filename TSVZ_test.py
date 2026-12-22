@@ -16798,6 +16798,28 @@ def test_release_file_obj_of_a_text_hold_the_program_closed_reports_it_and_retur
 	t.close()
 
 
+@pytest.mark.parametrize('mode', ['r', 'rb'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_release_file_obj_does_not_sync_a_hold_opened_for_reading(tmp_path, monkeypatch, capsys, ext, mode):
+	# Windows locks a file that is open for reading (Linux does not: get_file_obj() returns None there) and refuses to sync it: 5.19 said
+	# so at every release of such a hold, and a text one would raise it. Nothing was written through it, so there is nothing to sync.
+	p = str(tmp_path / ('s.' + ext))
+	TSVZ.appendTabularFile(p, ['a', '1'], header='key\tval', createIfNotExist=True, verbose=False)
+	t = _stopped(p)
+	monkeypatch.setattr(TSVZ, '_lockFile', lambda f, mode=None: True)
+	monkeypatch.setattr(TSVZ, '_unlockFile', lambda f: None)
+	f = t.get_file_obj(mode)
+
+	def refused(fd):
+		raise OSError(errno.EBADF, 'Bad file descriptor')
+	monkeypatch.setattr(TSVZ.os, 'fsync', refused)
+	assert f.read()
+	t.release_file_obj(f)
+	assert 'Failed to release file' not in capsys.readouterr().out
+	assert f.closed and not t.writeLock.locked() and not t._fileObjHeld
+	t.close()
+
+
 # --------------------------------------------------------------------------
 # 5.6 second fix round: strict stores and widened headers, the width look of a delete, lone keys under defaults
 # --------------------------------------------------------------------------
@@ -25878,7 +25900,6 @@ _BACK_JUMPS_THAT_DO_NO_HARM = {
 	'TSVZed._clearFile.<locals>.emptied': _ON_THE_WRITER_THREAD,
 	'TSVZed._dropQueued': _ON_THE_WRITER_THREAD,
 	'TSVZed._readFrom': _ON_THE_WRITER_THREAD,
-	'TSVZed._readWidened': _ON_THE_WRITER_THREAD,
 	'TSVZed._remadeLines': _ON_THE_WRITER_THREAD,
 	'TSVZed._snapshotForRewrite': _ON_THE_WRITER_THREAD,
 	'_ServeConnection.request': 'the client drops a connection whose request was cut, and its lock with it (TSVZClient._request)',

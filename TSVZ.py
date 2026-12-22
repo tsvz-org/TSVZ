@@ -5973,7 +5973,7 @@ def _sayNotWritten():
 	alone says nothing for a store a daemon thread keeps to the interpreter's end, nor on 3.6 with stderr in a pipe."""
 	for store in list(_STORES.values()):
 		if store._closed and not store._letGo:
-			store.stopAppendThread()  # (not close(), which a subclass may have made its own and the exit has run once)
+			store.stopAppendThread()  # (not close(), which a subclass may have made its own, to run once)
 
 
 atexit.register(_sayNotWritten)
@@ -8781,13 +8781,14 @@ memoryOnly:{self.memoryOnly}
 				file.close()  # the codec's writer writes all it holds, and its trailer, into the file
 				file = raw  # (closed whole: from here the hold is the locked file alone)
 			raw.flush()
-			_fsync(raw.fileno())
+			if raw.writable():  # (Windows refuses to sync a file open for reading)
+				_fsync(raw.fileno())
 			file = None  # (written and synced: the clean-up has nothing left to write)
 		except Exception as e:
 			file = None  # (a write that failed is not tried again)
 			self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
 			if isinstance(e, OSError) and isinstance(raw, io.TextIOBase):
-				raise  # (a text file's failed write raises, as its close did before 5.20; one the program closed does not)
+				raise  # (a text file's failed write or sync; 5.19 raised a failed write, from its close; one the program closed: no)
 		finally:
 			# Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that
 			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first
@@ -10279,10 +10280,10 @@ class _ServeStore(object):
 		again it takes no other row. A key that a reader makes nothing of
 		(blanks alone) names nothing.
 		"""
+		if not self.spec:  # (outside the lock: a Ctrl-C at a loop's back jump inside a with can skip its exit, Python 3.12 to 3.14)
+			rows = [([key], False) for key in (_keyNames(cells[0], self.delimiter)[0] for cells, marker in rows) if key]
 		with self.lock:
-			if not self.spec:
-				rows = [([key], False) for key in (_keyNames(cells[0], self.delimiter)[0] for cells, marker in rows) if key]
-			elif _specNamesKeys(rows, self.delimiter):
+			if self.spec and _specNamesKeys(rows, self.delimiter):
 				self._fresh(log)
 				if self.unreadable:
 					return False
