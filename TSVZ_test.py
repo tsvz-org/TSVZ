@@ -17445,6 +17445,8 @@ MON = getattr(sys, 'monitoring', None)
 OPCODES = sys.version_info >= (3, 7)
 SKIP = frozenset(dis.opmap[o] for o in ('NOT_TAKEN', 'NOP') if o in dis.opmap) if sys.version_info >= (3, 11) else ()
 CODE = T._stopLiveStores.__code__.co_filename  # (TSVZ.py, as its code names it)
+# (rewrite-listing: the steps of the one method that lists what a rewrite writes; the whole rewrite has about 9,000)
+ONLY = T.TSVZed._snapshotForRewrite.__code__ if OP == 'rewrite-listing' else None
 steps = None
 NAMES = AT.split(',')  # (the handlers, one or two)
 GAP = int(NAMES.pop()) if len(NAMES) == 3 else 0
@@ -17474,7 +17476,7 @@ class Steps(object):
 
 
 def instruction(code, offset):
-	if code.co_filename == CODE and not steps.fired and threading.get_ident() == MAIN:
+	if code.co_filename == CODE and (ONLY is None or code is ONLY) and not steps.fired and threading.get_ident() == MAIN:
 		steps.hit(code, offset)
 
 
@@ -17485,7 +17487,7 @@ def local(frame, event, arg):
 
 
 def tracer(frame, event, arg):
-	if frame.f_code.co_filename != CODE:
+	if frame.f_code.co_filename != CODE or (ONLY is not None and frame.f_code is not ONLY):
 		return None
 	if OPCODES:
 		frame.f_trace_opcodes = True
@@ -17577,7 +17579,8 @@ D = T.DEFAULTS_INDICATOR_KEY
 CHANGES = {
 	'set': lambda t: t.__setitem__('x', row('x')),
 	'set-sparse': lambda t: t.__setitem__('x', ['x', '1', '']),  # (an empty cell, which the defaults fill)
-	'set-existing': lambda t: t.__setitem__('a', row('a', '9')),
+	'set-short': lambda t: t.__setitem__('x', ['x', '1']),  # (a cell short of the store's width, which the defaults pad)
+	'set-existing':lambda t: t.__setitem__('a', row('a', '9')),
 	'del': lambda t: t.__delitem__('a'),
 	'pop': lambda t: t.pop('a'),
 	'popitem': lambda t: t.popitem(),
@@ -17656,6 +17659,9 @@ def storeCase(d, n):
 			notes.append('fail:lost:q')
 		return notes
 	interrupted(error, notes)
+	if (OP == 'setdefaults' and KIND == 'tsv'  # (.tsv: one step of three attributes; .tsvz: a marker, as set-marker)
+			and not (t.defaults == t._givenDefaults and bool(t._readWhole) == (t.defaults != [D]))):
+		notes.append('fail:defaults-half:%r,%r,%r' % (t.defaults, t._givenDefaults, t._readWhole))
 	if OP.startswith('closed-'):  # (its row waits in the queue until it is in the file: nothing else would write it)
 		queued = [line.split('\t')[0] if KIND == 'tsvz' else line[0] for line in t.appendQueue]
 		if 'q2' not in queued and 'q2' not in fileRows(p):
@@ -17805,7 +17811,7 @@ _ownLines = []
 
 
 def ownLines(d):
-	'''The lines the operation alone appends to the file (a run with no handler), and the defaults a setDefaults() leaves.'''
+	'''The lines the operation alone appends to the file (a run with no handler).'''
 	if not _ownLines:
 		p = os.path.join(d, 'ref.' + KIND)
 		t = opened(p)
@@ -17817,12 +17823,11 @@ def ownLines(d):
 		with open(p, 'rb') as f:
 			after = f.read()
 		_ownLines.append([line for line in after[len(before):].split(b'\n') if line] if after.startswith(before) else [])
-		_ownLines.append(T._normalizeDefaults(t.defaults, t.delimiter) if OP == 'setdefaults' else None)
 		os.remove(p)
-	return _ownLines
+	return _ownLines[0]
 
 
-_serialRuns, _serialOrders, _serialLines = [], [], []
+_serialRuns, _serialOrders, _serialLines, _serialDefaults = [], [], [], []
 
 
 def idle(t):
@@ -17837,7 +17842,7 @@ def idle(t):
 
 def serials(d):
 	'''After each serial history of the operation and the handlers (then a commit and close()): the file's rows, in its order;
-	memory's keys, in its order ('#' keys too: memory only); and the file's lines. The operation lands before the handlers or
+	memory's keys, in its order ('#' keys too: memory only); the file's lines; and memory's defaults. The operation lands before the handlers or
 	after them, or between two of their steps (a sync: another process's line, then following it), and the writer thread's
 	flush can write the operation's lines at any time after it, and another process's line lands before or after them. An
 	operation that raises ran nowhere (a clear() took its key). A signal handler that lands inside the operation can leave
@@ -17873,17 +17878,18 @@ def serials(d):
 				t.close()
 				_serialRuns.append(list(fileRows(p).items()))
 				_serialOrders.append(list(t.keys()))
+				_serialDefaults.append(list(t.defaults))
 				with open(p, 'rb') as f:
 					_serialLines.append(f.read().split(b'\n'))
 				os.remove(p)
-	return _serialRuns, _serialOrders, _serialLines
+	return _serialRuns, _serialOrders, _serialLines, _serialDefaults
 
 
 def handlerCase(d, n):
 	'''A signal handler that uses the store, run at the n-th step of the operation, as a real signal's runs inside
 	whatever the main thread was doing (or two handlers): after a commit and close(), memory and the file agree on every row,
 	on their order and on the defaults, and what they hold is what a serial run leaves, in no more lines.'''
-	lines, defaults = ownLines(d)
+	lines = ownLines(d)
 	p = os.path.join(d, 'f.' + KIND)
 	t = opened(p)
 	reached, error = stepped(n, [lambda name=name: handle(name, t, p) for name in NAMES], lambda: CHANGES[OP](t))
@@ -17897,7 +17903,7 @@ def handlerCase(d, n):
 	t.close()
 	rows = fileRows(p)
 	notes += apart(t, rows)
-	runs, orders, written = serials(d)
+	runs, orders, written, defaults = serials(d)
 	rows = list(rows.items())
 	if not any(note.startswith('fail') for note in notes):
 		if rows not in runs:
@@ -17905,12 +17911,12 @@ def handlerCase(d, n):
 		elif list(t.keys()) not in orders:  # (the '#' key too: held, and in its place)
 			notes.append('fail:memory-order:%r serial=%r' % (list(t.keys()), orders))
 	if OP in DEFAULTS_OPS:
-		if OP == 'setdefaults':  # (no line: memory holds the defaults the program set, or the handler's own)
-			want = [defaults] + ([T._normalizeDefaults(['', 'H'], t.delimiter)] if AT == 'own' else [])
-		else:  # (memory's defaults are the file's)
-			want = [fileDefaults(p)]
-		if t.defaults not in want:
-			notes.append('fail:defaults mem=%r want=%r' % (t.defaults, want))
+		# (memory's defaults are a serial run's, so that a change dropped is seen; and, where the operation writes a line, the
+		# file's: setDefaults() writes none)
+		if t.defaults not in defaults:
+			notes.append('fail:defaults mem=%r serial=%r' % (t.defaults, defaults))
+		elif OP != 'setdefaults' and t.defaults != fileDefaults(p):
+			notes.append('fail:defaults mem=%r file=%r' % (t.defaults, fileDefaults(p)))
 	with open(p, 'rb') as f:
 		held = f.read().split(b'\n')
 	if len(held) > max(map(len, written)) or (lines and held.count(lines[0]) > max(run.count(lines[0]) for run in written)):
@@ -17918,7 +17924,29 @@ def handlerCase(d, n):
 	return notes
 
 
+def listingCase(d, n):
+	'''A change of what a rewrite lists (a key deleted and set again, then a new key) at the n-th step of a closed store's
+	_snapshotForRewrite, as a signal handler or another thread can land: after a commit the file holds memory's rows, in
+	memory's order. (Its queue and its memory are listed in one call: listed apart, a change between the two was in one of
+	them only.)'''
+	p = os.path.join(d, 'f.' + KIND)
+	t = opened(p)
+	t.close()
+
+	def change():
+		del t['b']
+		t['b'] = row('b', '2')
+		t['x'] = row('x')
+	reached, error = stepped(n, [change], lambda: t.rewrite(force=True))
+	if not reached:
+		return None
+	t.commitAppendToFile()
+	return ([] if error is None else ['fail:other:' + error[1]]) + apart(t, fileRows(p))
+
+
 def case(d, n):
+	if OP == 'rewrite-listing':
+		return listingCase(d, n)
 	if AT != 'raise':
 		return handlerCase(d, n)
 	if OP in CLIENT_OPS:
@@ -18004,6 +18032,9 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 	assert done.returncode == 0, done.stdout + done.stderr
 	swept = int(done.stdout.split(' cases=')[1].split()[0])
 	assert start > 1 or swept >= 20, done.stdout  # (it went through the operation's steps)
+	if ',' in at:  # (two handlers: in some of the cases the operation reached both, or no pair was checked)
+		alone = int(done.stdout.split(' allow:one-handler=')[1].split()[0]) if ' allow:one-handler=' in done.stdout else 0
+		assert swept > alone, done.stdout
 
 
 #: The operations a Ctrl-C is swept through: (kind, op, START, STOP). The .tsv rewrite after close() has about 9,000 steps
@@ -18051,6 +18082,8 @@ _HANDLER_SWEPT = [(kind, op, handler) for kind, ops, handlers in (
 	 ('reload', 'clear', 'sync', 'commit', 'rewrite', 'set', 'del', 'del-own', 'move-own') + _MOVES_SWEPT),
 	('tsv+empty', ('set', ), ('set', 'wide-first', 'defaults')),  # (the handler's row gives the store its column count)
 	('tsv+three', ('set-sparse', ), ('defaults', )),
+	('tsvz+empty', ('set', ), ('set', 'wide-first', 'defaults')),  # (.tsvz: a marker or a new column count shuts the gate too)
+	('tsvz+three', ('set-short', ), ('defaults', )),  # (.tsvz keeps an empty cell empty: a short row is what defaults pad)
 	('tsv', ('set', 'del', 'move', 'move-first'), _PAIRS_SWEPT),
 	('tsvz', ('set', 'del'), _PAIRS_SWEPT))
 	for op in ops for handler in handlers]
@@ -18063,6 +18096,12 @@ def test_a_signal_handler_that_uses_the_store_at_any_step_of_an_operation_leaves
 	# clear(), a rewrite, another process's line followed (sync), a set, a delete or a move of the operation's own key or of
 	# another.
 	_sweep(tmp_path, kind, op, handler)
+
+
+def test_a_change_at_any_step_of_a_rewrites_listing_keeps_memorys_order_in_the_file(tmp_path):
+	# A rewrite lists its queue and memory in one call, so that a change is in both or in neither. Listed apart, a key deleted
+	# and set again between the two came after a newer key in memory, and before it in the file.
+	_sweep(tmp_path, 'tsv', 'rewrite-listing', 'change')
 
 
 def test_a_section_lock_whose_hold_a_signal_handler_let_go_of_exits_without_an_error():
@@ -18092,7 +18131,7 @@ def test_a_section_lock_whose_hold_a_signal_handler_let_go_of_exits_without_an_e
 
 
 class _HandlerLandsHere(object):
-	"""A cell whose text runs ``handler()`` once: a signal handler that lands inside the set that reads it."""
+	"""A cell whose text runs ``handler()`` once: a signal handler that lands inside the .tsv set that reads it."""
 
 	def __init__(self, text, handler):
 		self.text, self.handlers = text, [handler]
@@ -18103,38 +18142,77 @@ class _HandlerLandsHere(object):
 		return self.text
 
 
+def _inside_the_next_set(monkeypatch, ext, handler):
+	"""A cell '1' for a row of ``ext``, and the list of ``handler()``'s runs: it runs once, as a signal handler that lands in
+	the set of that row, after the set took its gate: as a .tsv set reads the cell's text, or a .tsvz set fills the row
+	with the defaults (it reads its cells' text before)."""
+	ran = []
+
+	def land():
+		if not ran:
+			ran.append(1)
+			handler()
+	if ext == 'tsv':
+		return _HandlerLandsHere('1', land), ran
+	fill, main = TSVZ._specFill, threading.current_thread()
+
+	def filling(*args):
+		if threading.current_thread() is main:
+			land()
+		return fill(*args)
+	monkeypatch.setattr(TSVZ, '_specFill', filling)
+	return '1', ran
+
+
 def _a_handler_that_sets_and_commits(t):
 	t['h'] = ['h', '1']
 	t.commitAppendToFile()
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-@pytest.mark.parametrize('handler', [lambda t: t.commitAppendToFile(), lambda t: t.__setitem__('h', ['h', '1']),
-									 _a_handler_that_sets_and_commits], ids=['commit', 'set', 'set-commit'])
-def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_set(tmp_path, ext, handler):
+@pytest.mark.parametrize('handler, sets', [(lambda t: t.commitAppendToFile(), False), (lambda t: t.__setitem__('h', ['h', '1']), True),
+										   (_a_handler_that_sets_and_commits, True)], ids=['commit', 'set', 'set-commit'])
+def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_set(tmp_path, monkeypatch, ext, handler, sets):
 	# 5.12 waited for ever in these (the handler waited for the lock its own thread held); 5.13 first raised "RuntimeError:
 	# cannot release un-acquired lock" out of the set, and the program died.
 	p = str(tmp_path / ('h.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
-	t['a'] = ['a', _HandlerLandsHere('1', lambda: handler(t))]
+	t['q'] = ['q', '1']  # (queued: the handler's commit has a row to write)
+	value, ran = _inside_the_next_set(monkeypatch, ext, lambda: handler(t))
+	t['a'] = ['a', value]
+	assert ran == [1]
 	t['b'] = ['b', '2']
 	assert not t._memLock._is_owned()
 	t.close()
 	rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
-	assert rows['a'] == ['a', '1'] and rows['b'] == ['b', '2']
+	assert rows['a'] == ['a', '1'] and rows['b'] == ['b', '2'] and rows['q'] == ['q', '1']
+	assert (rows.get('h') == ['h', '1']) == sets
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, ext):
+def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, monkeypatch, ext):
 	# The common graceful stop. 5.13 first raised RuntimeError over the SystemExit (exit status 1 instead of 0, 14 runs of 40
 	# on 3.14).
 	def stop():
 		t.close()
 		raise SystemExit(0)
 	t = TSVZ.TSVZed(str(tmp_path / ('h.' + ext)), header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	value, ran = _inside_the_next_set(monkeypatch, ext, stop)
 	with pytest.raises(SystemExit) as stopped:
-		t['a'] = ['a', _HandlerLandsHere('1', stop)]
-	assert stopped.value.code == 0 and not t._memLock._is_owned()
+		t['a'] = ['a', value]
+	assert ran == [1] and stopped.value.code == 0 and not t._memLock._is_owned()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_signal_handler_that_closes_the_store_inside_a_set_leaves_the_set_made(tmp_path, monkeypatch, ext):
+	p = str(tmp_path / ('h.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	t['a'] = ['a', '1']
+	value, ran = _inside_the_next_set(monkeypatch, ext, t.close)
+	t['b'] = ['b', value]
+	assert ran == [1] and t['b'] == ['b', '1'] and not t._memLock._is_owned()
+	t.commitAppendToFile()  # (a row set after close() waits for a commit)
+	assert dict(TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == {'a': ['a', '1'], 'b': ['b', '1']} == dict(t)
 
 
 def _a_handler_lands_in_the_next_move(monkeypatch, when, handler):
@@ -18361,6 +18439,24 @@ def test_a_rewrite_writes_the_defaults_it_listed_with_the_queue(tmp_path, monkey
 	assert memory['b'] == ['b', '1', ''] and dict(TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False)) == memory
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('take, want', [(lambda t: t.pop('a'), ['a', 'H']), (lambda t: t.popitem(), ('a', ['a', 'H']))],
+						 ids=['pop', 'popitem'])
+def test_a_pop_returns_the_row_that_goes(tmp_path, monkeypatch, ext, take, want):
+	# (the row that goes, not the one looked at: a set between the two would be deleted and its value lost)
+	t = TSVZ.TSVZed(str(tmp_path / ('g.' + ext)), header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	t['a'] = ['a', '1']
+	real = t._deletion
+
+	def deletion(*args):  # (a signal handler's set between the look and the take)
+		monkeypatch.undo()
+		t['a'] = ['a', 'H']
+		return real(*args)
+	monkeypatch.setattr(t, '_deletion', deletion)
+	assert take(t) == want and 'a' not in t
+	t.close()
+
+
 def test_a_gate_is_dead_once_a_section_came_or_another_one_replaced_it():
 	# A change is made only through a gate still open, or it could be made from what it looked at before a section (a reload's
 	# swap of memory): one replaced must not open again with the new one.
@@ -18467,7 +18563,8 @@ def test_a_signal_handler_never_finds_memory_changed_and_the_line_not_queued(tmp
 	assert int(landings) >= 200 and apart == '0', done.stdout  # (1,000 landings take under a second)
 
 
-@pytest.mark.parametrize('ext, job', [('tsv', 'reload'), ('tsvz', 'reload'), ('tsv', 'rewrite'), ('tsv', 'commit')])
+@pytest.mark.parametrize('ext, job', [('tsv', 'reload'), ('tsvz', 'reload'), ('tsv', 'rewrite'), ('tsv', 'commit'), ('tsv', 'follow'),
+									  ('tsvz', 'follow')])
 def test_changes_beside_the_writer_threads_sections_are_in_memory_and_the_file(tmp_path, ext, job):
 	# A change made from what it looked at before a section (a reload's swap of memory, a rewrite's look at it) could be lost to
 	# memory or to the file: 361 keys in 3 s of sets beside reload(), with a gate that sections did not shut. Two threads set
@@ -18493,25 +18590,38 @@ def test_changes_beside_the_writer_threads_sections_are_in_memory_and_the_file(t
 					time.sleep(0)
 		except Exception as e:
 			errors.append(e)
-	threads = [threading.Thread(target=work, args=(me, )) for me in 'ab']
+	threads = [threading.Thread(target=work, args=(me, ), daemon=True) for me in 'ab']
+	others = {}  # (another process's rows, followed while the threads set)
+
+	def follow():
+		key = 'e%d' % len(others)
+		TSVZ.appendTabularFile(p, [key, '1'], verbose=False)
+		others[key] = [key, '1']
+		t.checkExternalChanges()
+		time.sleep(0.01)
 	sys.setswitchinterval(5e-6)
 	try:
 		for thread in threads:
 			thread.start()
 		end = time.monotonic() + 1.5
 		while time.monotonic() < end:
-			t.reload() if job == 'reload' else t.rewrite(force=True) if job == 'rewrite' else t.commitAppendToFile()
+			{'reload': t.reload, 'rewrite': lambda: t.rewrite(force=True), 'commit': t.commitAppendToFile,
+			 'follow': follow}[job]()
 	finally:
 		stop.append(1)
 		for thread in threads:
-			thread.join()
+			thread.join(60)  # (they end at once; a gate left shut would hold them for ever)
 		sys.setswitchinterval(interval)
-	assert not errors, errors
-	memory = {k: v for k, v in t.items() if k[0] in 'ab'}
+	assert not errors and not any(thread.is_alive() for thread in threads), errors
+	model.update(others)
+	assert _wait_for(lambda: all(key in t for key in others), 30)  # (the writer thread's tick follows the last of them)
+	memory = {k: v for k, v in t.items() if k[0] in 'abe'}
 	order = list(t)
 	t.close()
 	rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
-	assert memory == model == {k: v for k, v in rows.items() if k[0] in 'ab'} and order == list(rows)
+	assert memory == model == {k: v for k, v in rows.items() if k[0] in 'abe'}
+	# (a followed row lands after what memory held, where the file may have a row queued then: their order is not compared)
+	assert job == 'follow' or order == list(rows)
 
 
 #: ARGV: TSVZ's directory, 'commit', 'set' or 'reload', the file. A SIGALRM handler that uses the store while the main
@@ -18637,6 +18747,7 @@ _MUTATORS = [  # (the file, what is done to a store of the rows a and b: every k
 	('tsvz', 'set a row', lambda t: t.__setitem__('a', ['a', '2'])),
 	('tsvz', 'set a marker', lambda t: t.__setitem__('#_note_#', ['#_note_#', 'q'])),
 	('tsvz', 'set the defaults', lambda t: t.setDefaults(['', 'q'])),
+	('tsvz', 'delete the defaults', lambda t: t.__delitem__(TSVZ.DEFAULTS_INDICATOR_KEY)),
 	('tsvz', 'delete a row', lambda t: t.__delitem__('a')),
 	('tsvz', 'pop', lambda t: t.pop('a')),
 	('tsvz', 'popitem', lambda t: t.popitem()),
@@ -18664,8 +18775,9 @@ def test_a_ctrl_c_in_a_change_that_waits_for_the_writer_thread_leaves_it_unmade_
 	assert begun.wait(10)
 	old = signal.signal(signal.SIGALRM, signal.default_int_handler)
 	try:
-		signal.setitimer(signal.ITIMER_REAL, 0.05)
 		with pytest.raises(KeyboardInterrupt):
+			# (set inside: an interrupt that lands before the block would end the test run, as the user's Ctrl-C does)
+			signal.setitimer(signal.ITIMER_REAL, 0.05)
 			mutate(t)
 	finally:
 		signal.setitimer(signal.ITIMER_REAL, 0)
