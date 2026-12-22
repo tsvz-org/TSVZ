@@ -22975,6 +22975,8 @@ def _overwritten(p, at, content):
 	with open(p, 'r+b') as f:
 		f.seek(at)
 		f.write(content)
+	st = os.stat(p)  # (the same size: a coarse file time may not have moved)
+	os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
 
 
 #: What another process did to the file since the store last read it, and the rows of it that the call keeps. None: memory is written
@@ -23123,7 +23125,7 @@ def test_a_whole_write_a_program_asks_for_looks_at_the_file_though_a_read_failed
 		t._failures['sync'] = (60, TSVZ._specClock() + 60)  # (as _failed() leaves it after reads that failed for a while)
 		TSVZ.appendTabularFile(p, ['other', '1'], verbose=False)
 		getattr(t, method)()
-		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', '1'], 'other': ['other', '1']}
+		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', '1'], 'other': ['other', '1']}
 	finally:
 		t.close()
 
@@ -23194,6 +23196,7 @@ def test_a_whole_write_a_program_asks_for_after_a_last_line_with_no_newline_and_
 		t.mapToFile()
 		expected = dict((key, [key, value]) for key, value in expected.items())
 		assert dict(t) == expected and TSVZ.readTabularFile(p, verbose=False) == expected
+		assert t.correctColumnNum == 2
 		assert capsys.readouterr().out.count('Overwriting external changes') == warned
 	finally:
 		t.close()
@@ -23249,6 +23252,71 @@ def test_a_whole_write_a_program_asks_for_warns_over_a_damaged_member_another_pr
 		expected = {'k': ['k', 'old'], 'other': ['other', '1']}
 		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
 		assert capsys.readouterr().out.count('Overwriting external changes') == 1
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_takes_in_a_row_though_two_commits_wrote_after_it_unread(tmp_path, capsys, ext):
+	# (a closed store has no thread that reads the file between the commits: the second keeps the mark of the last read)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	t['a'] = ['a', '1']
+	t.close()
+	_append_store(p, b'other\t1\n')
+	for key in 'xy':
+		t[key] = [key, '1']
+		t.commitAppendToFile()
+	t.mapToFile()
+	expected = dict((key, [key, '1']) for key in ('a', 'other', 'x', 'y'))
+	assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
+	assert 'Overwriting external changes' not in capsys.readouterr().out
+
+
+def test_a_whole_write_a_program_asks_for_warns_over_an_empty_file_that_got_another_header(tmp_path, capsys):
+	p = str(tmp_path / 's.tsv')
+	_touch(p)
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		_the_writer_thread_waits(t)
+		_append_store(p, b'name\tsize\nother\t1\n')
+		t.mapToFile()
+		assert dict(t) == {}
+		assert capsys.readouterr().out.count('Overwriting external changes') == 1
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('new', [lambda t: t.setDefaults(['', 'P']),
+								 _in_memory_only(lambda t: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, ['', 'P']))],
+						 ids=['setDefaults', 'memoryOnly'])
+def test_a_whole_write_a_program_asks_for_keeps_its_new_defaults_over_ones_appended_to_a_file_that_had_none(tmp_path, new):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\tw\na\t1\t2\n')
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	try:
+		_the_writer_thread_waits(t)
+		new(t)
+		_append_store(p, b'#_defaults_#\t\tT\nother\t1\t2\n')
+		t.mapToFile()
+		t['q'] = ['q', '1', '']
+		assert t['q'] == ['q', '1', 'P'] and t['other'] == ['other', '1', '2']
+	finally:
+		t.close()
+
+
+def test_a_whole_write_a_program_asks_for_takes_an_update_into_a_file_its_own_failed_rewrite_damaged(tmp_path):
+	# (memory is the only good copy then: another process's appends are merged into it by the merge rule, its update too)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t1\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		_the_writer_thread_waits(t)
+		t['a'][1] = 'mine'
+		t._damaged = t.dirty = True  # (as a rewrite that failed part way leaves it: memory may differ from the file at every row)
+		_append_store(p, b'a\ttheirs\n')
+		t.mapToFile()
+		assert dict(t) == {'a': ['a', 'theirs'], 'b': ['b', '1']}
 	finally:
 		t.close()
 
