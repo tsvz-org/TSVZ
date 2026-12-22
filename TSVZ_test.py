@@ -17484,6 +17484,10 @@ def storeCase(d, n):
 			notes.append('fail:lost:q')
 		return notes
 	interrupted(error, notes)
+	if OP.startswith('closed-'):  # (its row waits in the queue until it is in the file: nothing else would write it)
+		queued = [line.split('\t')[0] if KIND == 'tsvz' else line[0] for line in t.appendQueue]
+		if 'q2' not in queued and 'q2' not in fileRows(p):
+			notes.append('fail:lost:q2')
 	held = [name for name, lock in (('memLock', t._memLock), ) if lock._is_owned()]
 	if OP.startswith('closed-') and t.writeLock.locked():
 		held.append('writeLock')  # (no writer thread after close(): left by this thread)

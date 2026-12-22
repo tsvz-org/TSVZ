@@ -7529,8 +7529,8 @@ memoryOnly:{self.memoryOnly}
 		return lines
 
 	def _snapshotForRewrite(self, f, commit=False):
-		"""``(None, lines, queued)``, what a rewrite writes, and the queued rows, taken from the queue (_writeFile puts them
-		back if it stops). A healthy file (Q-D3): its lines (_fileLines) with the queued rows after them, line 1 widened to
+		"""``(None, lines, queued)``, what a rewrite writes, and the queued rows it takes in, which stay queued until they are on
+		disk (_writeFileStarted). A healthy file (Q-D3): its lines (_fileLines) with the queued rows after them, line 1 widened to
 		the store's header when it is that header's beginning (_legacyWidened) and the lines
 		of drop items' keys left out (_legacyDropLines), compacted as a scrub compacts them (_legacyCompact), but for a
 		commit's (``commit``): it widens nothing. A file to
@@ -7544,133 +7544,128 @@ memoryOnly:{self.memoryOnly}
 		raw = self._fileLines(f)
 		remade = raw is None
 		with self._memLock:
-			queued, self.appendQueue = self.appendQueue, deque()
-		try:
-			dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
-			if remade:
-				raw, queuedLines = self._remadeLines(f), ()
-			else:
-				queuedLines = queued
-			for row in queuedLines:  # as the commit would append them: the compaction sees the file as it will be
-				if isinstance(row, _DropKey):
-					dropAt[row[0]] = len(raw)
-				elif row and (row[0] == DEFAULTS_INDICATOR_KEY or not str(row[0]).startswith('#')):
-					raw.append(_encodeRow(_sanitize(row,delimiter=delimiter),delimiter,encoding,errors,self.header))
-			header = list(self.header) if self.header and any(self.header) else []
-			consumed = bool(header) and self.verifyHeader
-			defaults = list(self._givenDefaults)
-			widened = None
-			if consumed and not remade and not commit:
-				# A rewrite asked for decides on the lines as they read once the queued deletes are made, a lone key they take
-				# out being no row the widening would lose, whether or not the writer thread committed its delete first; the
-				# deletes are made on the same drop the commit makes (a stand-in where a line set a reader's count). A
-				# commit's (``commit``: the rewrite a one-column delete makes) carries out the queue and widens nothing: the
-				# delete changes nothing else for the file's other readers, so the next rewrite asked for widens line 1.
-				fromLines = not _legacyHoldsHeader(raw[0] if raw else None, header, consumed, encoding, delimiter)
-				widened = _legacyWidened(_legacyDropLines(raw, dropAt, consumed, fromLines, delimiter, encoding) if dropAt else raw,
-										 header, encoding, delimiter, errors)
-				if widened:
-					raw = widened
-					dropAt = {}  # (the deletes made: line 1 now holds the header, so no line sets a count)
-				elif widened is False:
-					_warnOnce(self, 'not-widened', self._fileName, 'line 1 is not widened to the header given: the file holds rows '
-							  'with no value, which read as deletions at two columns or more', self.teeLogger)
-			line0 = raw[0] if raw else None
-			matched = _legacyHoldsHeader(line0, header, consumed, encoding, delimiter)
-			# A file of one column is compacted as one, whatever the store's defaults say: its lone keys are rows, and at their
-			# width they are deletions the compaction would carry out (a\nb\nc under defaults of two cells lost b and c). At
-			# two columns or more the defaults set the width of the reader the compaction keeps what it reads for.
-			width = _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter)
-			if width != 1 and not matched and len(defaults) > 1:
-				width = len(defaults)
-			# How the store's read takes these lines: the same width and strictness, or the rewrite takes rows the read kept
-			# for rows memory lacks, and adds them again.
-			wider = _legacyExtendsHeader(header, line0.decode(enc, errors='replace'), delimiter) if consumed and raw else 0
-			start = wider or (len(header) if consumed and (matched or not raw) else -1)
-			strict = self.strict and not wider
-			del line0
-			for _ in range(2):  # (twice when the lines say keys are live that are gone from memory, in a one-column file)
-				if dropAt:
-					raw = _legacyDropLines(raw, dropAt, consumed, not matched, delimiter, encoding)
-				# A commit's rewrite compacts too, or a one-column file that a store updates and deletes in grows with every
-				# superseded line, and each delete rewrites all of it (5.9). The compaction keeps what every count the file is
-				# read at takes (_legacyCompactReaders): one made at the store's count alone dropped a narrower line superseded
-				# there, the only line 3.39's strict reader takes at line 1's two (5.8).
-				# (a correctColumnNum the program gave is planned too, 5.11: the store reads at the file's count, but a reader
-				# given the store's header, defaults and count reads at it)
-				kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
-				del raw
-				flags, diffWidth = self._readLines(kept, consumed, start, strict)
-				with self._memLock:
-					values = [row for key, row in OrderedDict.items(self) if flags.get(key) is not True and not str(key).startswith('#')]
-					gone = [key for key, flag in flags.items() if flag is not None and not dict.__contains__(self, key)]
-					want = list(self.defaults)
-				if not gone or diffWidth > 1:
-					break
-				if self.correctColumnNum > 1:
-					# setDefaults() changed how the file reads, to one column; memory never held these: left as they read.
-					gone = []
-					break
-				# A lone key is a row in a one-column file: a line cannot delete there. Their lines go instead.
-				raw, dropAt = kept, dict.fromkeys(gone, len(kept))
-			del flags
-			# (no one-cell line is left: the file now reads at another count, and a reopen would read every row at it, so
-			# memory reads the file again once it is written, as it does for a widened line 1)
-			readAgain = bool(dropAt) and self.correctColumnNum == 1 and diffWidth > 1
-			tail = [_encodeRow(_sanitize([key] + [''] * (diffWidth - 1),delimiter=delimiter),delimiter,encoding,errors,self.header)
-					for key in gone]
-			# The store's defaults, when the lines do not end with them (plan Q2, answer c): one line padded to the
-			# column count (a strict reader takes no other width), with a reset in front when one line cannot say them
-			# (a cell the file's defaults set that the store's leave empty: an empty cell takes the one before it).
-			# Kept only when the store's reader then ends with them: a line it does not take (a reset at column count 1
-			# is a row there) would be added again at every rewrite.
-			def endOf(lines, begin=()):
-				return _fileDefaultsAtEnd(lines, diffWidth, delimiter, encoding, consumed, strict, begin)
-			own = endOf(kept)
-			goal = _trimmedCells(want) if any(want[1:]) else [DEFAULTS_INDICATOR_KEY]
-			reset = _encodeRow([DEFAULTS_INDICATOR_KEY],delimiter,encoding,errors,what='defaults')
-			lines = []
-			if any(want[1:]):
-				if goal != own:
-					lines = [_encodeRow(_sanitize(_fitRow(want, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
-										what='defaults')]
-					# (from none and from the store's defaults: a strict reader takes a narrower defaults line only under
-					# defaults with values, so the file's lines can read differently from the two)
-					if endOf(itertools.chain(kept, lines)) != goal or endOf(itertools.chain(kept, lines), defaults) != goal:
-						lines.insert(0, reset)
-			elif any(own[1:]) or (remade and any(defaults[1:])):
-				lines = [reset]
-			if lines and endOf(itertools.chain(kept, lines)) == goal:
-				if diffWidth > 0 and not remade:
-					kept.extend(lines)  # (before memory's rows: they read with the store's defaults)
-				else:
-					tail.extend(lines)  # (after the rows: a file made again, or no column count yet, so it does not set one)
-			if values and diffWidth > 0:
-				# A row memory adds with an empty cell where the defaults then in effect hold a value would read filled:
-				# those rows go between a reset and the same defaults again (the file still ends with them).
-				end = endOf(kept, defaults)
-				if any(i < len(end) and end[i] and not str(row[i]).strip() for row in values for i in range(1, len(row))):
-					if remade:
-						kept.append(reset)  # (the store's reader starts from its own defaults; the file's line is the tail)
-					else:
-						again = _encodeRow(_sanitize(_fitRow(end, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
-										   what='defaults')
-						if endOf(itertools.chain(kept, (reset, again))) == end:
-							kept.append(reset)
-							tail.insert(0, again)
-			# (a narrower row padded: it reads the same at this column count, and a strict reader with no defaults in
-			# effect, as between a reset and the defaults, would drop it; a lone key stays one, for a reader at one column)
-			values = [_fitRow(row, diffWidth) if len(row) < diffWidth and any(row[1:]) else row for row in values]
-			rows = _RewriteRows(kept, values, delimiter, encoding, errors, self.header, tail=tail)
-			# (memory reads the file again when its lines were widened to the header, or a file made again begins with a
-			# header wider than the rows memory holds: they are padded in the file, so memory follows)
-			rows.widened = bool(widened) or readAgain or (remade and matched and 0 < self.correctColumnNum < len(header))
-			del values
-			rows.check()
-		except BaseException:
+			queued = list(self.appendQueue)
+		dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
+		if remade:
+			raw, queuedLines = self._remadeLines(f), ()
+		else:
+			queuedLines = queued
+		for row in queuedLines:  # as the commit would append them: the compaction sees the file as it will be
+			if isinstance(row, _DropKey):
+				dropAt[row[0]] = len(raw)
+			elif row and (row[0] == DEFAULTS_INDICATOR_KEY or not str(row[0]).startswith('#')):
+				raw.append(_encodeRow(_sanitize(row,delimiter=delimiter),delimiter,encoding,errors,self.header))
+		header = list(self.header) if self.header and any(self.header) else []
+		consumed = bool(header) and self.verifyHeader
+		defaults = list(self._givenDefaults)
+		widened = None
+		if consumed and not remade and not commit:
+			# A rewrite asked for decides on the lines as they read once the queued deletes are made, a lone key they take
+			# out being no row the widening would lose, whether or not the writer thread committed its delete first; the
+			# deletes are made on the same drop the commit makes (a stand-in where a line set a reader's count). A
+			# commit's (``commit``: the rewrite a one-column delete makes) carries out the queue and widens nothing: the
+			# delete changes nothing else for the file's other readers, so the next rewrite asked for widens line 1.
+			fromLines = not _legacyHoldsHeader(raw[0] if raw else None, header, consumed, encoding, delimiter)
+			widened = _legacyWidened(_legacyDropLines(raw, dropAt, consumed, fromLines, delimiter, encoding) if dropAt else raw,
+									 header, encoding, delimiter, errors)
+			if widened:
+				raw = widened
+				dropAt = {}  # (the deletes made: line 1 now holds the header, so no line sets a count)
+			elif widened is False:
+				_warnOnce(self, 'not-widened', self._fileName, 'line 1 is not widened to the header given: the file holds rows '
+						  'with no value, which read as deletions at two columns or more', self.teeLogger)
+		line0 = raw[0] if raw else None
+		matched = _legacyHoldsHeader(line0, header, consumed, encoding, delimiter)
+		# A file of one column is compacted as one, whatever the store's defaults say: its lone keys are rows, and at their
+		# width they are deletions the compaction would carry out (a\nb\nc under defaults of two cells lost b and c). At
+		# two columns or more the defaults set the width of the reader the compaction keeps what it reads for.
+		width = _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter)
+		if width != 1 and not matched and len(defaults) > 1:
+			width = len(defaults)
+		# How the store's read takes these lines: the same width and strictness, or the rewrite takes rows the read kept
+		# for rows memory lacks, and adds them again.
+		wider = _legacyExtendsHeader(header, line0.decode(enc, errors='replace'), delimiter) if consumed and raw else 0
+		start = wider or (len(header) if consumed and (matched or not raw) else -1)
+		strict = self.strict and not wider
+		del line0
+		for _ in range(2):  # (twice when the lines say keys are live that are gone from memory, in a one-column file)
+			if dropAt:
+				raw = _legacyDropLines(raw, dropAt, consumed, not matched, delimiter, encoding)
+			# A commit's rewrite compacts too, or a one-column file that a store updates and deletes in grows with every
+			# superseded line, and each delete rewrites all of it (5.9). The compaction keeps what every count the file is
+			# read at takes (_legacyCompactReaders): one made at the store's count alone dropped a narrower line superseded
+			# there, the only line 3.39's strict reader takes at line 1's two (5.8).
+			# (a correctColumnNum the program gave is planned too, 5.11: the store reads at the file's count, but a reader
+			# given the store's header, defaults and count reads at it)
+			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
+			del raw
+			flags, diffWidth = self._readLines(kept, consumed, start, strict)
 			with self._memLock:
-				self.appendQueue.extendleft(reversed(queued))
-			raise
+				values = [row for key, row in OrderedDict.items(self) if flags.get(key) is not True and not str(key).startswith('#')]
+				gone = [key for key, flag in flags.items() if flag is not None and not dict.__contains__(self, key)]
+				want = list(self.defaults)
+			if not gone or diffWidth > 1:
+				break
+			if self.correctColumnNum > 1:
+				# setDefaults() changed how the file reads, to one column; memory never held these: left as they read.
+				gone = []
+				break
+			# A lone key is a row in a one-column file: a line cannot delete there. Their lines go instead.
+			raw, dropAt = kept, dict.fromkeys(gone, len(kept))
+		del flags
+		# (no one-cell line is left: the file now reads at another count, and a reopen would read every row at it, so
+		# memory reads the file again once it is written, as it does for a widened line 1)
+		readAgain = bool(dropAt) and self.correctColumnNum == 1 and diffWidth > 1
+		tail = [_encodeRow(_sanitize([key] + [''] * (diffWidth - 1),delimiter=delimiter),delimiter,encoding,errors,self.header)
+				for key in gone]
+		# The store's defaults, when the lines do not end with them (plan Q2, answer c): one line padded to the
+		# column count (a strict reader takes no other width), with a reset in front when one line cannot say them
+		# (a cell the file's defaults set that the store's leave empty: an empty cell takes the one before it).
+		# Kept only when the store's reader then ends with them: a line it does not take (a reset at column count 1
+		# is a row there) would be added again at every rewrite.
+		def endOf(lines, begin=()):
+			return _fileDefaultsAtEnd(lines, diffWidth, delimiter, encoding, consumed, strict, begin)
+		own = endOf(kept)
+		goal = _trimmedCells(want) if any(want[1:]) else [DEFAULTS_INDICATOR_KEY]
+		reset = _encodeRow([DEFAULTS_INDICATOR_KEY],delimiter,encoding,errors,what='defaults')
+		lines = []
+		if any(want[1:]):
+			if goal != own:
+				lines = [_encodeRow(_sanitize(_fitRow(want, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
+									what='defaults')]
+				# (from none and from the store's defaults: a strict reader takes a narrower defaults line only under
+				# defaults with values, so the file's lines can read differently from the two)
+				if endOf(itertools.chain(kept, lines)) != goal or endOf(itertools.chain(kept, lines), defaults) != goal:
+					lines.insert(0, reset)
+		elif any(own[1:]) or (remade and any(defaults[1:])):
+			lines = [reset]
+		if lines and endOf(itertools.chain(kept, lines)) == goal:
+			if diffWidth > 0 and not remade:
+				kept.extend(lines)  # (before memory's rows: they read with the store's defaults)
+			else:
+				tail.extend(lines)  # (after the rows: a file made again, or no column count yet, so it does not set one)
+		if values and diffWidth > 0:
+			# A row memory adds with an empty cell where the defaults then in effect hold a value would read filled:
+			# those rows go between a reset and the same defaults again (the file still ends with them).
+			end = endOf(kept, defaults)
+			if any(i < len(end) and end[i] and not str(row[i]).strip() for row in values for i in range(1, len(row))):
+				if remade:
+					kept.append(reset)  # (the store's reader starts from its own defaults; the file's line is the tail)
+				else:
+					again = _encodeRow(_sanitize(_fitRow(end, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
+									   what='defaults')
+					if endOf(itertools.chain(kept, (reset, again))) == end:
+						kept.append(reset)
+						tail.insert(0, again)
+		# (a narrower row padded: it reads the same at this column count, and a strict reader with no defaults in
+		# effect, as between a reset and the defaults, would drop it; a lone key stays one, for a reader at one column)
+		values = [_fitRow(row, diffWidth) if len(row) < diffWidth and any(row[1:]) else row for row in values]
+		rows = _RewriteRows(kept, values, delimiter, encoding, errors, self.header, tail=tail)
+		# (memory reads the file again when its lines were widened to the header, or a file made again begins with a
+		# header wider than the rows memory holds: they are padded in the file, so memory follows)
+		rows.widened = bool(widened) or readAgain or (remade and matched and 0 < self.correctColumnNum < len(header))
+		del values
+		rows.check()
 		return None, rows, queued
 
 	def _openLocked(self, opener, mode=_REWRITE):
@@ -7713,7 +7708,9 @@ memoryOnly:{self.memoryOnly}
 		The file is locked before anything is read and until all of it is on disk. Another process's change is taken
 		in first (``sync``; False: overwritten with a warning; None, a clear: not looked for) and again if it lands
 		while the rows are taken; while the file is damaged it is merged by the merge rule (_syncFrom). What stops the
-		write leaves dirty, deSynced and _damaged set and puts the queued rows back."""
+		write leaves dirty, deSynced and _damaged set. The queued rows it writes stay queued until they are on disk (5.20: taken
+		out first, and put back by what stopped the write, a Ctrl-C after close() that skipped the put-back lost them).
+		"""
 		with self.writeLock:
 			if not os.path.isfile(self._fileName):
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
@@ -7742,8 +7739,6 @@ memoryOnly:{self.memoryOnly}
 						break
 					# A writer that takes no lock appended while the rows were taken: taken in too, and taken again.
 					header = lines = None
-					with self._memLock:
-						self.appendQueue.extendleft(reversed(queued))
 				started = True
 				self.dirty = self._damaged = True
 				f.seek(0)
@@ -7758,6 +7753,8 @@ memoryOnly:{self.memoryOnly}
 				end = f.tell()  # its own bytes end here: a writer that takes no lock may append after them
 				self._damaged = self._remake = False
 				self.dirty = self.deSynced = False
+				# (in one C call: a Ctrl-C caught here, after close(), leaves all of them queued, or none)
+				deque(itertools.islice(iter(self.appendQueue.popleft, None), len(queued)), maxlen=0)
 				first = header if header is not None else (getattr(lines, 'first', None) or [None])[0]
 				self._appendWidth = _legacyAppendWidth(self.header, None if first is None else first.decode(
 					self.encoding or 'utf8', errors='replace'), self.delimiter) if self.verifyHeader else 0  # (the line 1 it wrote)
@@ -7766,8 +7763,6 @@ memoryOnly:{self.memoryOnly}
 			except BaseException:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
-					with self._memLock:
-						self.appendQueue.extendleft(reversed(queued))
 				raise
 			finally:
 				try:
