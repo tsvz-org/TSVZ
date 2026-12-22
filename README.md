@@ -51,6 +51,9 @@ print(t['alice'])                       # ['alice', 'Alice', '11']
 t.close()
 ```
 
+To change a row, set it (`t['a'] = [...]`), or, in a `.tsv`-family store, call `mapToFile()`
+after changing it in place.
+
 ```bash
 tsvz set people.tsvz carol Carol 5        # add or update a row (append is the same)
 tsvz get people.tsvz carol                # one row; exit 3 if carol is missing
@@ -369,10 +372,11 @@ which a `.tsv`-family file does not hold (5.20); `reload()` drops them.
 `mapToFile()` and `hardMapToFile()` write memory to the file, and first take in the rows
 another process has appended; a key the program has changed, a row changed in place
 included, keeps the program's row. They write over any other change of the file (replaced,
-compacted, emptied, cut short, damaged, another header), and with
-`monitor_external_changes=False` over appended rows too, with the warning `Overwriting
-external changes`. `rewrite(force=True)` follows any change as above before it writes, so a
-row changed in place and not set (`t['a'][1] = 'X'`) can be lost there.
+compacted, emptied, cut short, damaged, another header, a last line with no line break), and
+with `monitor_external_changes=False` over appended rows too, with the warning `Overwriting
+external changes`. `rewrite(force=True)` instead follows any change as the background read
+does before it writes, so a row changed in place and not set (`t['a'][1] = 'X'`)
+[can be lost there](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change).
 
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot

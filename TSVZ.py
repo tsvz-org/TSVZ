@@ -6165,8 +6165,9 @@ class TSVZed(OrderedDict):
 		Refresh data from the TSV file, discarding in-memory changes. Unsafe after a failed rewrite
 		(see Notes): it replaces memory, the only good copy then, with the damaged file, and warns.
 	rewrite(force=False, reloadInternalFromFile=None)
-		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always,
-		as mapToFile() does (it returns False when it could not, and reports why, where mapToFile() raises a refusal).
+		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always
+		(it returns False when it could not, and reports why, where mapToFile() raises a refusal). Unlike mapToFile(), it
+		follows any change, so a row changed in place and not set can be lost.
 	mapToFile()
 		Write the whole file from memory, which first takes in the rows another process has appended (from 5.20); a key the
 		program has changed keeps the program's row. Any other change of the file, and with monitor_external_changes=False
@@ -7281,8 +7282,8 @@ memoryOnly:{self.memoryOnly}
 	# A commit appended after another process's change it has not read: the file holds bytes not read into memory, so the
 	# next read is whole (_externalChange and _changedSince are True meanwhile). _known still says how the file begins, as
 	# far as a commit of a compressed file looked at it for damage and with what that commit wrote (5.17), and the file's
-	# time is that write's: the next commit looks only after it (_movedSince). Then (_known as of the last read, the keys
-	# committed since), for _takeAppended.
+	# time is that write's: the next commit looks only after it (_movedSince). _unseen is then a 1-tuple holding _known as
+	# of the last read.
 	_unseen = False
 	_refusedAt = None  # when a rewrite was last refused for text that cannot be written (_specClock); None when it was not
 	_refusalReported = False
@@ -7782,7 +7783,8 @@ memoryOnly:{self.memoryOnly}
 		"""Before mapToFile() or hardMapToFile() writes memory over the open legacy file ``f``: take in what was appended to it
 		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
 		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
-		change cannot be read or is not followed: memory is written over it."""
+		change cannot be read or is not followed, or ends in a line with no newline or in a member cut short or damaged (what
+		is whole before it is taken in): memory is written over it."""
 		try:
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
@@ -7792,7 +7794,8 @@ memoryOnly:{self.memoryOnly}
 				read = f.read(known[1])
 				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and
 									   any(self.header), self.correctColumnNum, self.strict and not self._followedWidening)
-				if self._applyAppended(f, found[0], known[1], read)[0] is None:  # (else an empty file got another header)
+				# (else: an empty file got another header, or part of what was appended is not taken in)
+				if self._applyAppended(f, found[0], known[1], read) == (None, False):
 					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
 					return True
 		except Exception:
@@ -7803,7 +7806,8 @@ memoryOnly:{self.memoryOnly}
 		"""Apply ``rest``, what follows the first ``size`` bytes of the open legacy file ``f`` (a compressed one read member
 		by member), to memory as a read of the file applies it: the last change of a key wins, a key deleted and set
 		again moves to the end, a key still queued keeps memory's row, and with ``read``, what those first bytes say
-		(_readLines; _takeAppended), so does one memory holds otherwise. Returns ``(header, torn)``: ``header`` None when
+		(_readLines; _takeAppended), so does one memory holds otherwise, and a last line with no newline is left out (``torn``).
+		Returns ``(header, torn)``: ``header`` None when
 		applied; else, after bytes that hold nothing, their first line, which is not this store's header (an append to
 		an empty file writes it first), or True when a row was queued meanwhile (not while the file is damaged): what
 		follows would go before it in memory. ``torn`` when a compressed member is cut short or does not decode."""
@@ -7816,6 +7820,9 @@ memoryOnly:{self.memoryOnly}
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
+			if read:  # (not a line still being written: read as it stands, a key alone deletes that key's row)
+				whole = rest.rfind(b'\n') + 1
+				rest, damage = rest[:whole], damage or whole < len(rest)
 			if any(self.header) and self.verifyHeader and _holdsNothing(f, codec, size):
 				first, _, rest = rest.partition(b'\n')
 				line = first.decode(self.encoding or 'utf8', errors='replace').rstrip()
@@ -7834,7 +7841,6 @@ memoryOnly:{self.memoryOnly}
 			if self.appendQueue and not self._damaged and not read:
 				return True, False
 			queued = set(row[0] for row in list(self.appendQueue) if row)  # (a list: as in _dropQueued)
-			queued.update(self._unseen[1] if self._unseen else ())  # (its own lines in ``rest``: memory may have changed since)
 			for key, (row, readded) in changes.items():
 				held = dict.get(self, key)
 				if key in queued or (read and read[0].get(key) is not (None if held is None else True)):
@@ -8434,13 +8440,11 @@ memoryOnly:{self.memoryOnly}
 				if known is None and not self._damaged:
 					# Another process's change is not known until it is read: the next tick reads all of it, whatever
 					# the file's time says (a time that ticks coarsely may not have moved).
-					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known, set()), 0
+					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known,), 0
 				rows = list(self.appendQueue)  # (listed in one call: a set only appends)
 				if not self._closing:
 					# Only what comes before a drop item: a row after it must stay after the lines the drop takes out.
 					rows = list(itertools.takewhile(lambda row: not isinstance(row, _DropKey), rows))
-				if self._unseen:
-					self._unseen[1].update(row[0] for row in rows)
 				chunks = []
 				for row in rows:
 					if isinstance(row, _DropKey):
