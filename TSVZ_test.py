@@ -22439,9 +22439,12 @@ def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_ag
 
 		def aFollow():
 			TSVZ.appendTabularFile(p, ['c', '1'], verbose=False)
-		for what in (aSet, aJob, aFollow):
+		for what in (aSet, aJob, aFollow, None):
 			time.sleep(0.2)  # (nothing to do: what was seen last is from before the next step)
 			before = TSVZ._specClock()
+			assert not seen or seen[-1] <= before - 0.1, what  # (and the last step's work is over: it stays put)
+			if what is None:
+				break
 			what()
 			deadline = time.monotonic() + 20
 			while not (seen and seen[-1] >= before) and time.monotonic() < deadline:
@@ -22453,7 +22456,8 @@ def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_ag
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, ext):
+def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, monkeypatch, ext):
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where 10 s are in use)
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
 	try:
@@ -22691,8 +22695,9 @@ def test_the_exit_leaves_a_rewrite_that_reads_the_file_again_to_finish_it(tmp_pa
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_second_ctrl_c_in_a_with_blocks_exit_leaves_a_store_that_runs_on(tmp_path, ext):
-	# A Ctrl-C left the with block and a second one cut its exit, which the program caught: the store went on marked as
-	# ending, and never again took in another process's change or made a rewrite that was due.
+	# A Ctrl-C left the with block and a second one cut its exit before the writer thread was told to stop, which the
+	# program caught: the store went on marked as ending, and never again took in another process's change or made a rewrite
+	# that was due.
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_exit=ext == 'tsv')
 	name = 'rewrite' if ext == 'tsv' else '_followsAtExit'  # (where the second Ctrl-C lands)
@@ -22879,6 +22884,9 @@ def test_a_commit_goes_to_a_part_another_process_has_begun(tmp_path, what, when)
 	t.commitAppendToFile()
 	_the_writer_thread_waits(t)
 	_another_process_begins_a_part(p, b'k\tother\n')
+	# (The directory's time set back: on a coarse file clock a part made in the same tick as the last change there leaves it
+	# as the store noted it, and the thread's look would not see the part.)
+	os.utime(str(tmp_path), (time.time() - 100,) * 2)
 	if when == 'exit':
 		inside, go = _hold_the_writer_thread_in(t, '_specReload')
 		t._wake.set()
