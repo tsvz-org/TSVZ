@@ -6181,8 +6181,8 @@ class TSVZed(OrderedDict):
 	commitAppendToFile()
 		Write all queued append operations to the file.
 	stopAppendThread()
-		Stop the background append worker thread and perform final sync, as close() does. What is set or deleted after it is
-		written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
+		Stop the background append worker thread and perform final sync, as close() does. A set or delete made after this
+		call is written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
 	setDefaults(defaults)
 		Set default values for columns.
 	getListView()
@@ -8326,8 +8326,8 @@ memoryOnly:{self.memoryOnly}
 				self._wake.wait(delay - (_specClock() - now) % delay)
 
 	def _rouse(self):
-		"""Wake the writer thread, which waits with nothing to do (_rest), for the line just queued. A Ctrl-C in here costs
-		that line at most what is left of the wait."""
+		"""Wake the writer thread, which waits with nothing to do (_rest), after a change (one kept in memory only queues no
+		line: its wake costs an early tick). A Ctrl-C in here costs a queued line at most what is left of the wait."""
 		self._idle = False  # (first: the lines queued before the thread runs again need not wake it)
 		self._wake.set()
 
