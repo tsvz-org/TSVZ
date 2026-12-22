@@ -666,7 +666,9 @@ entries go last, in the same commit as the change:
   the parent of the link's target, so `link/../f` would name another file than the one the store was opened on. The name
   stays whole behind the directory. Where the directory has no path at the open (removed), the name is kept alone, as
   in 5.19.
-- Left: another thread's `os.chdir()` between the look at the working directory and the open, and a directory renamed
-  once the program has left it (docs/limitations.md).
+- Once the file stays put, a read that went elsewhere is worse than before: the view is another file's and the writes
+  are this one's. So each whole read compares the path before and after, and reads again when it changed.
+- Left: another thread's `os.chdir()` between the look at the working directory and the open, or away and back inside
+  one read, and a directory renamed once the program has left it (docs/limitations.md).
 - Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the
   other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place.

@@ -839,7 +839,9 @@ line below is that entry's history.
 - Kind: known limitation
 - What the operator sees: a program opens a store by a relative path. If another thread calls `os.chdir()` in the
   instant a write opens the file, that row can land in a new file in the other directory, with no message (a client
-  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). If the directory is renamed
+  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). A store opened or read
+  again in that same instant can come up empty, or show the other directory's store of that name, until it is read
+  again; a row the program then sets because it found none replaces the one in the file. If the directory is renamed
   and the program is no longer in it, writes fail and are reported, or go to the old name if a directory was made there
   again.
 - Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
