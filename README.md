@@ -257,7 +257,10 @@ exits 1 with the message.
 A set, `del`, `pop`, `popitem` or `move_to_end` of a `TSVZed` is one step: a Ctrl-C leaves
 it made or not made, and a signal handler that uses the store finds memory and what is
 to be written agreeing, in the same order (5.20; on a `.tsvz` file `move_to_end` reorders
-memory only). This rests on the interpreter's global lock: a free-threaded Python build is
+memory only). But a `move_to_end(key, last=False)` under a timer whose handler writes
+faster than the move can raise `RecursionError`
+([known](docs/limitations.md#a-move-to-the-beginning-under-a-handler-that-keeps-setting-rows-can-raise-recursionerror)).
+This rests on the interpreter's global lock: a free-threaded Python build is
 not supported.
 
 A `TSVZed` writes a `.tsv`, `.csv`, `.nsv` or `.psv` file (compressed or not) from
@@ -276,12 +279,17 @@ hand the locked file to the calling thread; while it holds it, that thread must 
 on another store of the same file, whose thread waits for this lock. A Ctrl-C caught as
 `release_file_obj()` begins can leave the lock held, and the store's next commit then
 waits for ever
-([known](docs/limitations.md#a-ctrl-c-caught-as-release_file_obj-begins-can-leave-writelock-held-and-the-stores-next-commit-then-waits-for-ever)).)
+([known](docs/limitations.md#a-ctrl-c-caught-as-release_file_obj-begins-can-leave-writelock-held-and-the-stores-next-commit-then-waits-for-ever)).
+One caught while it closes a compressed file's writer can lose the rows written through that
+hold ([known](docs/limitations.md#a-ctrl-c-caught-while-release_file_obj-closes-a-compressed-holds-codec-writer-loses-what-was-written-through-it)).)
 A store with no background thread (after `close()`, or in a child that `fork()` made)
 writes in the thread that asks, one call at a time, so a Ctrl-C in its `rewrite()`,
 `mapToFile()` or `hardMapToFile()` can leave a `.tsv`-family file damaged and a
 compressed one unreadable, until the next rewrite makes it again from memory
 ([known](docs/limitations.md#a-write-after-close-or-in-a-forked-child-can-be-cut-by-a-ctrl-c)).
+A Ctrl-C in a store's `clear()` there can leave memory empty and the file full until a
+`reload()`
+([known](docs/limitations.md#a-ctrl-c-in-a-stores-clear-after-close-or-in-a-forked-child-can-leave-memory-empty-and-the-file-full)).
 What is set or deleted after `close()` is written by `commitAppendToFile()` (for a
 `.tsv`-family file also by `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a
 plain `rewrite()` when one is due), not by a second `close()` or the program's exit, which
@@ -314,9 +322,9 @@ child, so its close and exit only append. To have a child compact the file at it
 set `rewrite_on_exit` again in the child, or open the store after the fork. Setting it is also
 how a child mends a file that the parent's failed rewrite left damaged, where the parent
 ends without a rewrite getting through (a daemon's fork), if it appended nothing after the
-damage (a store opened after the fork reads only what the damaged file still yields, of a
-compressed one mostly nothing). By default the child's close no longer makes the file again, as 5.16's did, and a
-compressed file stays unreadable ([known](docs/limitations.md#after-a-parents-failed-rewrite-a-forked-child-no-longer-mends-the-file)).
+damage. A store opened after the fork does not mend it: it reads only what the damaged file
+still yields, of a compressed one mostly nothing. By default the child's close no longer
+makes the file again, as 5.16's did, and a compressed file stays unreadable ([known](docs/limitations.md#after-a-parents-failed-rewrite-a-forked-child-no-longer-mends-the-file)).
 One that ends by `os._exit`, as `multiprocessing`'s children do, writes only what it
 commits or closes. A parent that ends by `os._exit` (a daemon's fork) does not write what
 it had queued, so commit before forking a child that outlives its parent.
@@ -522,10 +530,10 @@ handler makes inside a store's own write returns where the store has no writer t
   `with self.writeLock:` has taken the lock leaves it held and the call waits for ever (32 to 46 of 8,000 real signals of the
   README's handler in a commit loop; until 5.20), and on Python 3.6 to 3.9 (measured on 3.6 and 3.9) one landing at the end of a `try` or `with` block can
   leave the file locked, or `writeLock` held (2 of 8,000 on 3.6; [known](docs/limitations.md#on-python-36-to-39-a-signal-handler-that-ends-the-process-inside-a-stores-own-write-can-still-hang-in-a-few-of-8000-signals)).
-  A process a handler forks inside a closed store's own write, and that sets a row and commits, loses that commit, where
-  a forked child's store keeps it (the closed store has no fork hook; deferred to 5.19; 5.16 waited for ever at the
-  handler's first call). A running store is unchanged: its writes run on its writer thread, and a handler's call waits
-  for the one under way.
+  A process a handler forks inside a closed store's own write, and that sets a row and commits there, has that commit
+  put off until the write ends, and loses it if it ends inside the handler by `os._exit()` (the closed store has no fork
+  hook; 5.16 waited for ever at the handler's first call). A running store is unchanged: its
+  writes run on its writer thread, and a handler's call waits for the one under way.
 - **In a closed `TSVZed`'s or a forked child's own write, a `sys.exit()` or a Ctrl-C that cuts the write no longer
   leaves its locked file open, so a commit made while the exception goes up no longer waits for ever, except where the
   cut leaves a lock held (below).** A store's write holds its locked file from the step that takes it, but
