@@ -862,21 +862,6 @@ line below is that entry's history.
 - Noted: 2026-11-14, found by the 5.18 re-review's second opinion; a deferral, not asked. Narrowed the same day to the
   cut codec close, the rest fixed in 5.20's first commit (the main session's ruling).
 
-### A store opened by a relative path follows the path after os.chdir()
-- Kind: deferred
-- What the operator sees: a program opens `TSVZed('rel.tsv')` or a `TSVZClient` with no handler by a relative path,
-  calls `os.chdir()`, and goes on writing. A `.tsv` store writes a whole new file in the new directory, and the first
-  file keeps only the rows written before; a `.tsvz` store and a client put the later rows in a new file there, and
-  the client no longer finds the rows set before. The same in 5.17 (run on 5.17 and 5.18, Python 3.14). A
-  `TSVZedLite`'s sets and reads go on in the file it keeps open; its `clear_file()` and `reload()` follow the path (run).
-  There a Ctrl-C caught in a set can still leave that file append-locked until the Lite closes, as in 5.17 (it appends
-  through its open file once the path names another).
-- Why: every write opens the path as it was given. Found by the 5.18 final review; not worse than 5.17.
-- Plan (5.20): each class takes `os.path.abspath(fileName)` once, at open, for every later open of the file; decide
-  what `_fileName` shows and what a pickle carries.
-- Revisit when: 5.20.
-- Noted: 2026-11-13, found by the 5.18 final review; a deferral, not asked.
-
 ### A parent that forks and ends by os._exit does not write the rows it queued last
 - Kind: known limitation
 - What the operator sees: a program sets rows, forks a child that outlives it, and ends by `os._exit`, as a

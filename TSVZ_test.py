@@ -21622,23 +21622,9 @@ def test_a_tsvzedlite_reads_its_rows_right_after_appending_over_an_uncommitted_t
 
 
 def _lite_after(tmp_path, how):
-	"""A TSVZedLite of a .tsvz part that holds a, then HOW happens to the part's path (chdir: the part was opened by a
-	relative path and the program changes directory; rename, remove, replace: another process's doing; readonly: made 0444;
-	closed: the Lite is closed). Returns (the Lite, the part's path, the directory the part lives in, a place to look for new files)."""
-	home = tmp_path / 'home'
-	home.mkdir()
-	away = tmp_path / 'away'
-	away.mkdir()
-	p = str(home / 'rel.tsvz')
-	if how == 'chdir':
-		cwd = os.getcwd()
-		os.chdir(str(home))
-		try:
-			t = TSVZ.TSVZedLite('rel.tsvz', header='id\tv', verbose=False)
-			t['a'] = ['a', 'A']
-		finally:
-			os.chdir(cwd)
-		return t, p, home, away
+	"""A TSVZedLite of a .tsvz part that holds a, then HOW happens to the part's path (rename, remove, replace: another
+	process's doing; readonly: made 0444; closed: the Lite is closed). Returns (the Lite, the part's path)."""
+	p = str(tmp_path / 'part.tsvz')
 	t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
 	t['a'] = ['a', 'A']
 	if how == 'rename':
@@ -21652,7 +21638,7 @@ def _lite_after(tmp_path, how):
 		os.chmod(p, 0o444)
 	elif how == 'closed':
 		t.close()
-	return t, p, home, away
+	return t, p
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='an open file is renamed or removed on POSIX')
@@ -21663,7 +21649,7 @@ def test_a_tsvzedlite_whose_part_was_moved_away_sets_and_reads_through_the_part_
 	# replaced it), the set must still land where the reads look: the first 5.18 build appended to whatever the path named then
 	# (a new header-less file after a rename or a removal, the copy after a replace), and the read of the new key raised
 	# KeyError. 5.17 appended through the kept part, and so does this.
-	t, p, home, away = _lite_after(tmp_path, how)
+	t, p = _lite_after(tmp_path, how)
 	try:
 		t['b'] = ['b', 'B']
 		assert (t['b'], t['a']) == (['b', 'B'], ['a', 'A'])
@@ -21678,27 +21664,33 @@ def test_a_tsvzedlite_whose_part_was_moved_away_sets_and_reads_through_the_part_
 		assert _bytes(p) == b'#id\tv\na\tA\n'  # (the copy is unchanged: the row went to the old part)
 
 
-def test_a_tsvzedlite_whose_relative_path_changed_meaning_sets_and_reads_through_the_part_it_holds(tmp_path):
-	# The same without another process: the program opened the part by a relative path and changed directory. 5.17 kept
-	# working; the 5.18 build wrote b to a new header-less file in the new directory and then raised KeyError on t['b'].
-	t, p, home, away = _lite_after(tmp_path, 'chdir')
-	cwd = os.getcwd()
-	os.chdir(str(away))
-	try:
-		t['b'] = ['b', 'B']
-		assert (t['b'], t['a']) == (['b', 'B'], ['a', 'A'])
-		t.close()
-		assert os.listdir(str(away)) == []  # (nothing appeared where the program is now)
-	finally:
-		os.chdir(cwd)
-	assert _bytes(p) == b'#id\tv\na\tA\nb\tB\n'  # (the part the Lite holds)
+def test_a_tsvzedlite_of_a_relative_path_appends_through_its_own_descriptor_after_a_chdir(home_and_away, monkeypatch):
+	# From 5.20 an os.chdir() does not change what the path names, so the append still goes through a descriptor of its own,
+	# whose close drops the lock whatever a Ctrl-C cut. In 5.18 and 5.19 it went through the part the Lite keeps open (as 5.17's did: a
+	# caught Ctrl-C could leave the part append-locked until the Lite closed); the first 5.18 build wrote b to a new
+	# header-less file in the new directory and then raised KeyError on t['b'].
+	home, away, go = home_and_away
+	t = TSVZ.TSVZedLite('rel.tsvz', header='id\tv', verbose=False)
+	t['a'] = ['a', 'A']
+	go(away)
+	real, kept = TSVZ._specAppendTo, []
+
+	def appendTo(f, *args, **kwargs):
+		kept.append(f is t.fileObj)
+		return real(f, *args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_specAppendTo', appendTo)
+	t['b'] = ['b', 'B']
+	assert (t['b'], t['a'], kept) == (['b', 'B'], ['a', 'A'], [False])
+	t.close()
+	assert os.listdir(away) == []  # (nothing appeared where the program is now)
+	assert _bytes(os.path.join(home, 'rel.tsvz')) == b'#id\tv\na\tA\nb\tB\n'
 
 
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root writes a read-only file')
 def test_a_tsvzedlite_whose_part_was_made_read_only_still_sets_through_the_part_it_holds(tmp_path):
 	# The part was opened for writing before it was made read-only (a rotation, a chmod -w): opening it again for an append
 	# fails with PermissionError, as it did in the 5.18 build; the kept part, opened for writing, still takes the append.
-	t, p, home, away = _lite_after(tmp_path, 'readonly')
+	t, p = _lite_after(tmp_path, 'readonly')
 	try:
 		t['b'] = ['b', 'B']
 		assert (t['b'], t['a']) == (['b', 'B'], ['a', 'A'])
@@ -21709,7 +21701,7 @@ def test_a_tsvzedlite_whose_part_was_made_read_only_still_sets_through_the_part_
 
 def test_a_set_on_a_closed_tsvzedlite_raises_and_writes_nothing(tmp_path):
 	# 5.17 raised ValueError (its kept part is closed) with nothing written; the 5.18 build raised it after the row was in the file.
-	t, p, home, away = _lite_after(tmp_path, 'closed')
+	t, p = _lite_after(tmp_path, 'closed')
 	before = _bytes(p)
 	with pytest.raises(ValueError):
 		t['b'] = ['b', 'B']
@@ -22209,3 +22201,158 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 	ops = [instruction.opname for instruction in dis.get_instructions(TSVZ.TSVZed.release_file_obj)]
 	first = next(i for i, op in enumerate(ops) if op.startswith('CALL'))
 	assert not [op for op in ops[:first] if op.startswith('JUMP_BACKWARD') and op != 'JUMP_BACKWARD_NO_INTERRUPT'], ops[:first + 1]
+
+
+# --------------------------------------------------------------------------
+# 5.20: a store takes a relative path once, at its open: os.chdir() does not move it
+# --------------------------------------------------------------------------
+@pytest.fixture
+def home_and_away(tmp_path, monkeypatch):
+	"""Two directories; the program is in the first. ``go(directory)`` changes to another."""
+	home, away = tmp_path / 'home', tmp_path / 'away'
+	home.mkdir()
+	away.mkdir()
+	monkeypatch.chdir(str(home))
+	return str(home), str(away), lambda directory: monkeypatch.chdir(directory)
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'tsv.gz', 'tsvz.gz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_opened_by_a_relative_path_stays_with_its_file_after_a_chdir(home_and_away, kind, ext):
+	# Every write opened the path as it was given (5.19): after an os.chdir() a .tsv store wrote a whole new file in the new
+	# directory and the first file kept only the rows written before, a .tsvz store and a client put the later rows in a new
+	# file there, and the client no longer found the rows set before. A TSVZedLite's reload() and clear_file() did the same.
+	home, away, go = home_and_away
+	name, p = 'rel.' + ext, os.path.join(home, 'rel.' + ext)
+
+	def written():  # (a TSVZed's queued rows in the file; the others' writes are, once they return)
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		return sorted(TSVZ.readTabularFile(p, verbose=False))
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		t['a'] = ['a', 'A']
+		assert written() == ['a']
+		go(away)
+		t['b'] = ['b', 'B']
+		assert written() == ['a', 'b']
+		TSVZ.appendTabularFile(p, ['o', 'O'], verbose=False)  # (another writer's row, in the file it was opened from)
+		if kind != 'TSVZClient':
+			t.reload()
+		assert sorted(t.keys()) == ['a', 'b', 'o'] and t['a'] == ['a', 'A']
+		del t['a']
+		if kind == 'TSVZed':
+			t.rewrite(force=True)
+		assert written() == ['b', 'o']
+		t.clear()
+		assert written() == []
+		t['c'] = ['c', 'C']
+		assert written() == ['c']
+		t.close()
+	assert os.listdir(away) == []
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_client_of_a_relative_path_finds_its_handler_again_after_a_chdir(home_and_away, served):
+	# The connection ends (here its socket is shut down) and the client connects anew: it looked for the pointer file beside
+	# the path as given, so after a chdir it found none, and worked on a new file in the new directory (5.19).
+	home, away, go = home_and_away
+	served(os.path.join(home, 'rel.tsvz'))
+	with contextlib.redirect_stderr(io.StringIO()):
+		with TSVZ.TSVZClient('rel.tsvz') as client:
+			client['a'] = ['a', 'A']
+			go(away)
+			client._backend.sock.shutdown(2)  # (SHUT_RDWR)
+			assert client['a'] == ['a', 'A']
+			assert isinstance(client._backend, TSVZ._ServeConnection)
+	assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_tsvzedlites_switch_copy_and_pickle_keep_a_relative_paths_file_after_a_chdir(home_and_away, ext):
+	import pickle
+	home, away, go = home_and_away
+	with contextlib.redirect_stderr(io.StringIO()):
+		t = TSVZ.TSVZedLite('first.' + ext, verbose=False)
+		t.switchFile('second.' + ext)
+		t['a'] = ['a', 'A']
+		pickled = pickle.dumps(t)
+		go(away)
+		t.reload()
+		assert t['a'] == ['a', 'A']
+		for other in (pickle.loads(pickled), pickle.loads(pickle.dumps(t)), t.copy()):
+			assert other['a'] == ['a', 'A']
+			other.reload()
+			assert list(other) == ['a']
+			other.close()
+		t.close()
+	assert os.listdir(away) == [] and sorted(os.listdir(home)) == ['first.' + ext, 'second.' + ext]
+
+
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_is_named_by_the_path_given_behind_its_working_directory(home_and_away, capsys, kind):
+	# What a message and repr() name is the path the store opens, and it ends as it was given; an absolute path is named as given.
+	home, away, go = home_and_away
+	here = os.getcwd()  # (macOS: the temp directory is behind a symbolic link)
+	for given, named in ((os.path.join('..', 'home', 'rel.tsvz'), os.path.join(here, '..', 'home', 'rel.tsvz')),
+						 (os.path.join(home, '..', 'home', 'abs.tsvz'), os.path.join(home, '..', 'home', 'abs.tsvz'))):
+		if os.name == 'nt':
+			named = os.path.abspath(named)
+		with getattr(TSVZ, kind)(given) as t:
+			assert t._fileName == named and named.replace('\\', '\\\\' if kind == 'TSVZClient' else '\\') in repr(t)
+		_touch(given, b'a\tA\n' + b'tail')
+		capsys.readouterr()
+		with getattr(TSVZ, kind)(given):
+			assert 'TSVZ warning: ' + named + ': ignored uncommitted bytes' in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='symbolic links')
+def test_a_relative_path_through_a_link_and_up_opens_the_file_the_system_names(home_and_away):
+	# link/../rel.tsv is beside the directory the link leads to; os.path.abspath() would name the one beside the link.
+	home, away, go = home_and_away
+	os.makedirs(os.path.join(away, 'in'))
+	os.symlink(os.path.join(away, 'in'), os.path.join(home, 'link'))
+	with contextlib.redirect_stdout(io.StringIO()):
+		with TSVZ.TSVZed(os.path.join('link', '..', 'rel.tsv')) as t:
+			t['a'] = ['a', 'A']
+	assert os.listdir(home) == ['link'] and sorted(os.listdir(away)) == ['in', 'rel.tsv']
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a directory this user may not enter (root enters any)')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_relative_path_still_opens_where_the_working_directorys_own_path_cannot_be_followed(home_and_away, ext):
+	# A program started in a directory below one its user may not enter (sudo -u from a private home directory): the name
+	# opens from where the program is, the absolute path does not. The name stays relative there, as in 5.19.
+	home, away, go = home_and_away
+	inner = os.path.join(home, 'inner')
+	os.mkdir(inner)
+	go(inner)
+	_touch('rel.' + ext, b'a\tA\n')
+	os.chmod(home, 0)
+	try:
+		with contextlib.redirect_stdout(io.StringIO()):
+			for kind in ('TSVZed', 'TSVZedLite', 'TSVZClient'):
+				with getattr(TSVZ, kind)('rel.' + ext) as t:
+					assert t['a'] == ['a', 'A']
+					t[kind] = [kind, '1']
+		assert _bytes('rel.' + ext) == b'a\tA\nTSVZed\t1\nTSVZedLite\t1\nTSVZClient\t1\n'
+	finally:
+		os.chmod(home, 0o700)
+
+
+def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, monkeypatch):
+	# An empty name stays empty (os.path.abspath('') is the working directory), and a removed working directory, where
+	# os.getcwd() raises, is no error of the store's.
+	with contextlib.redirect_stdout(io.StringIO()):
+		names = ['']
+		if os.name == 'posix':
+			gone = tmp_path / 'gone'
+			gone.mkdir()
+			monkeypatch.chdir(str(gone))
+			gone.rmdir()
+			names.append('rel.tsv')
+		for name in names:
+			with TSVZ.TSVZed(name, createIfNotExist=False) as t:
+				t.memoryOnly = True
+				t['a'] = ['a', 'A']
+				assert (t._fileName, dict(t)) == (name, {'a': ['a', 'A']})

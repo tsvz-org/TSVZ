@@ -642,3 +642,23 @@ entries go last, in the same commit as the change:
   truth decided, by accident, whether a failure inside the block was kept.
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
+
+## 2026-12-21 TSVZ 5.20: an object that keeps a file takes a relative path once, when it is made
+- Changed: `TSVZed`, `TSVZedLite` (its `switchFile()` too) and `TSVZClient` put a relative path behind the working
+  directory once, as they are made, and open, stat, lock and look for a handler by that path from then on. Messages,
+  `repr()`, `str()` and a `TSVZedLite`'s pickle name that absolute path, which ends in the name as given; an absolute
+  path is used and shown as given.
+- Why we had to change: each open used the path as given, so after an `os.chdir()` the store went on in another
+  directory. A `.tsv` store wrote a whole new file there and the first file kept only the rows written before; a
+  `.tsvz` store and a client put the later rows in a new file there, and the client no longer found the earlier ones. A
+  client whose connection ended after the `chdir()` no longer found its handler either, and a pickle loaded in another
+  directory made an empty store there. Nothing said so.
+- Original design was wrong because: a relative path means something only together with a working directory, which is
+  the process's and changes under the object. The store kept half of its file's name.
+- Not `os.path.abspath()`: it takes a `..` out with the symbolic link before it, by the text, where the system goes to
+  the parent of the link's target, so `link/../f` would have named another file than 5.19 wrote. The name stays whole
+  behind the directory. And where the directory's own path does not lead back to it (removed, or below one the user may
+  not enter), the name stays relative: it opens there, and the absolute path does not.
+- Lesson: an object that opens a file more than once makes a relative path absolute when it takes it, by joining the
+  working directory and the name (`abspath()` rewrites a `..` after a symbolic link), and only where that path leads
+  back to the same directory.
