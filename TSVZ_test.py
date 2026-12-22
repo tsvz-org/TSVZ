@@ -21571,18 +21571,20 @@ def test_a_second_release_file_obj_of_a_file_let_go_of_leaves_another_threads_wr
 	t.close()
 
 
-#: ARGV: TSVZ's directory, the file (.tsvz), NAME, HOW, NTH. A TSVZedLite holding a sets b; a KeyboardInterrupt is raised
-#: at the NTH call of TSVZ.NAME in that set's append (_seekRawStart: 1, the append's start, before the lock; 2, after the
-#: write; _unlockFile), once: HOW in, as the call begins; after, just after it returned; popped, for _unlockFile, with its
-#: _HELD entry gone and the lock not let go of yet. The program catches it and goes on. Printed, as JSON: whether the cut
-#: was made, another process's appendTabularFile of o ('returned' or 'hung', 10 s), the Lite's own clear_file() ('returned'
-#: or 'hung', 10 s; before any later set, whose own unlock through the same open file hid a lock left there in 5.17), and
-#: after a set of c, the Lite's c and len, and the file's keys.
+#: ARGV: TSVZ's directory, the file (.tsvz), NAME, HOW, NTH, [moved]. A TSVZedLite holding a sets b; a KeyboardInterrupt is
+#: raised at the NTH call of TSVZ.NAME in that set's append (_seekRawStart: 1, the append's start, before the lock; 2, after
+#: the write; _unlockFile), once: HOW in, as the call begins; after, just after it returned; popped, for _unlockFile, with its
+#: _HELD entry gone and the lock not let go of yet. The program catches it and goes on. With moved, the file is renamed before
+#: that set, so it goes through the part the Lite holds, and back after the other process's append. Printed, as JSON: whether
+#: the cut was made, another process's appendTabularFile of o ('returned' or 'hung', 10 s), the Lite's own clear_file()
+#: ('returned' or 'hung', 10 s; before any later set, whose own unlock through the same open file hid a lock left there in
+#: 5.17), and after a set of c, the Lite's c and len, and the file's keys.
 _A_CTRL_C_IN_A_LITES_TSVZ_APPEND = r"""
 import json, os, signal, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 p, name, how, nth = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+where = p + '.moved' if sys.argv[6:] else p
 class Hung(BaseException):
 	pass
 def alarm(sig, frame):
@@ -21590,6 +21592,7 @@ def alarm(sig, frame):
 signal.signal(signal.SIGALRM, alarm)
 t = TSVZ.TSVZedLite(p, header='id\tv', verbose=False)
 t['a'] = ['a', '1']
+os.rename(p, where)  # (another process's doing; the same name, without moved)
 real = getattr(TSVZ, name)
 calls, cut = [0], [False]
 def cutting(*args, **kwargs):
@@ -21608,12 +21611,13 @@ try:
 except KeyboardInterrupt:
 	pass
 setattr(TSVZ, name, real)
-code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], verbose=False)\n' % (sys.argv[1], p)
+code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], verbose=False)\n' % (sys.argv[1], where)
 try:
 	subprocess.run([sys.executable, '-c', code], timeout=10, check=True)  # (10 s: the whole test takes under 4 s beside 128 CPU burners on 32 cores, 2026-11-13)
 	other = 'returned'
 except subprocess.TimeoutExpired:
 	other = 'hung'
+os.rename(where, p)  # (the path names the file the Lite holds again: its next write opens it for itself)
 signal.alarm(10)
 try:
 	t.clear_file()
@@ -21646,6 +21650,26 @@ def test_a_ctrl_c_a_tsvzedlite_catches_in_a_tsvz_write_leaves_its_file_unlocked(
 	script.write_text(_A_CTRL_C_IN_A_LITES_TSVZ_APPEND)
 	# 60 s: the run takes about a second; only a wait for ever takes this long (the script's own limits end it sooner).
 	done = subprocess.run([sys.executable, str(script), HERE, p, name, how, str(nth)], stdout=subprocess.PIPE,
+						  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
+	assert done.returncode == 0 and lines, done.stdout + done.stderr
+	cut, other, cleared, c = json.loads(lines[0])
+	assert cut and (other, cleared) == ('returned', 'returned'), done.stdout + done.stderr
+	assert c == [['c', '3'], 1, ['c']], done.stdout + done.stderr
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='SIGALRM; an open file is renamed on POSIX')
+@pytest.mark.parametrize('name, how, nth', [('_seekRawStart', 'in', 2), ('_unlockFile', 'popped', 1)],
+						 ids=['the-unlock-not-reached', 'the-unlock-cut'])
+def test_a_ctrl_c_a_tsvzedlite_catches_in_a_write_through_the_part_it_holds_leaves_it_unlocked(tmp_path, name, how, nth):
+	# Once another process renamed the part, a set goes through the file the Lite holds, which lives on: no close takes its
+	# lock off. A Ctrl-C that cut the append's unlock left it: others' appends to the renamed file waited, and the Lite's own
+	# next write waited for ever once the path named that file again (5.18 and 5.19).
+	p = str(tmp_path / 'l.tsvz')
+	script = tmp_path / 'cut.py'
+	script.write_text(_A_CTRL_C_IN_A_LITES_TSVZ_APPEND)
+	# 60 s: the run takes about a second; a lock left there takes 20 s to show (the script's own limits), only a wait for ever more.
+	done = subprocess.run([sys.executable, str(script), HERE, p, name, how, str(nth), 'moved'], stdout=subprocess.PIPE,
 						  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
 	lines = [line for line in done.stdout.split('\n') if line.startswith('[')]
 	assert done.returncode == 0 and lines, done.stdout + done.stderr

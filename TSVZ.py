@@ -1619,15 +1619,18 @@ def _tryLockFile(f):
 		raise  # e.g. ENOLCK: this file system cannot lock
 
 
-def _unlockFile(f):
-	"""Release the whole-file lock _lockFile took on ``f``, the way it was taken; nothing when TSVZ holds none on it."""
+def _unlockFile(f, kind=None):
+	"""Release the whole-file lock _lockFile took on ``f``, the way it was taken; nothing when TSVZ holds none on it, unless
+	``kind`` says how to let go of one all the same (a Ctrl-C can cut an unlock after it forgot the lock and before it let
+	go of it)."""
 	try:
 		if os.name == 'posix':
 			fd = f.fileno()
 			entry = _HELD.pop(fd, None)
-			if entry is None:
+			if entry is not None:
+				kind = entry[0]
+			if kind is None:
 				return
-			kind = entry[0]
 			if kind == 'ofd':
 				_ofdLock(f, fcntl.F_UNLCK)
 			elif kind == 'flock':
@@ -9145,7 +9148,11 @@ class TSVZedLite(MutableMapping):
 			with own:  # (its close drops the lock whatever step a Ctrl-C cuts)
 				if os.path.sameopenfile(own.fileno(), self.fileObj.fileno()):  # (device and inode; raises for a closed Lite)
 					return _specAppendTo(own, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
-		return _specAppendTo(self.fileObj, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
+		try:
+			return _specAppendTo(self.fileObj, self._activePath, data, reporter, memberSize=self._specState.memberSize)[0]
+		except BaseException:  # (a Ctrl-C can cut the append's own unlock, and this file lives on: let go of its lock here)
+			_unlockFile(self.fileObj, _LOCK_KIND)
+			raise
 
 	def setDefaults(self,defaults):
 		defaults = _normalizeDefaults(defaults, self.delimiter)
