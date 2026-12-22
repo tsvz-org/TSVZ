@@ -1309,16 +1309,6 @@ line below is that entry's history.
   would be a second answer to the same question. A member of a compressed file cannot be read in part by this reader.
 - Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
 
-### mapToFile() at 20 Hz beside an appender loses rows
-- Kind: deferred
-- What the operator sees: a `TSVZed` calling `mapToFile()` 20 times a second while another process appends to the file with
-  `appendTabularFile` (which takes the lock) loses some of the appended rows (733 of 4068 in the review's test), the same as
-  5.5.
-- Why: the cause found is that `mapToFile()` runs with `sync=False`: it does not read what was appended since its last
-  look, and writes deletion lines for the rows it has not read yet. Not fixed here: a forced rewrite that reads first is a
-  change to every route that calls it.
-- Revisit when: a program mixes forced rewrites at a high rate with appenders.
-
 ### No deterministic test of the read gate
 - Kind: deferred
 - What the operator sees: nothing; the gate that keeps a reader out while a rewrite is mid-way (byte 2 of the lock layout)

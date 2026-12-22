@@ -694,3 +694,20 @@ entries go last, in the same commit as the change:
 - Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
   memory. A directory's time does not vouch for a cached listing: a pooled file system shows one branch's, which a file
   made on another does not move.
+
+## 2026-12-22 TSVZ 5.20: mapToFile() and hardMapToFile() take in another process's change before they write
+- Changed: both look at the file under the lock they write under, and read what another process changed before they write
+  memory over it, as `rewrite(force=True)` does. They wrote memory over that change, with the warning "Overwriting external
+  changes" and a deletion line for each row memory had not read. They still do with `monitor_external_changes=False`, in a
+  store that is `memoryOnly` (its changes are nowhere else), and where the store cannot read the file (a strict one whose
+  line 1 is another header). A file another program emptied is followed, by a closed store's call too.
+- Why we had to change: the calls README names for compacting a file deleted other writers' rows. Beside an appender, 20
+  calls a second lost 733 of 4,068 rows; after `close()`, or in an exit handler, any row added since the store stopped was
+  lost; and a store that looks less often while idle would have lost more.
+- Original design was wrong because: 3.39's `mapToFile()` meant "memory to the file", for a store that was its file's only
+  writer. The writer thread's look every 10 ms then hid most of the loss, so the write was only as right as the last look
+  was fresh.
+- Lesson: a write that replaces everything looks at what it replaces, when it writes and under the lock it writes under. A
+  regular look is for showing changes, never what keeps a write from deleting them: then a longer interval costs
+  freshness and nothing else. Where the look itself fails, a call that asks for the write keeps doing it, with a warning,
+  or the program has no way left to save its rows.

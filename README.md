@@ -352,6 +352,11 @@ applied to memory, as a read of the file applies it: memory keeps an order set b
 `move_to_end`, and its `#` keys. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile.
 
+`mapToFile()`, `hardMapToFile()` and `rewrite(force=True)` take in such a change before
+they write. The first two write memory over it, with the warning `Overwriting external
+changes`, where `monitor_external_changes` is `False`, where the store is `memoryOnly`, and
+where the store cannot read the file (a strict one whose file got another header).
+
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot
 make again a file that was removed, leaves the file damaged: the new bytes it wrote,

@@ -6067,9 +6067,11 @@ class TSVZed(OrderedDict):
 		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always,
 		as mapToFile() does (it returns False when it could not, and reports why, where mapToFile() raises a refusal).
 	mapToFile()
-		Synchronize in-memory data to the file using in-place updates.
+		Write the whole file from memory, which takes in another process's change first (5.20: that was overwritten), as
+		rewrite(force=True) does. It is overwritten, with a warning, where monitor_external_changes is False, where the
+		store is memoryOnly, and where the store cannot read it (a strict one whose file got another header).
 	hardMapToFile()
-		Completely rewrite the file from scratch with current data.
+		The same.
 	clear()
 		Clear all data from memory and optionally the file.
 	clear_file()
@@ -8024,13 +8026,19 @@ memoryOnly:{self.memoryOnly}
 		self._worked('rewrite')
 		return True
 
+	def _followsFirst(self):
+		"""True when mapToFile() and hardMapToFile() take in another process's change before they write (5.20: they wrote
+		memory over it). Not in a store kept in memory only: its changes are in neither the file nor the queue, and a file
+		read whole would drop them."""
+		return self.monitor_external_changes and not self.memoryOnly
+
 	def hardMapToFile(self):
 		if self._spec:
 			_warnOnce(self, 'hardMapToFile()', self._fileName,
 					  'hardMapToFile() is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
 					  self.teeLogger)
 			return self
-		self._call(self._hardMapToFile, False, True)
+		self._call(self._hardMapToFile, self._followsFirst(), True)
 		return self
 
 	def _hardMapToFile(self, sync=False, explicit=False, commit=False):
@@ -8041,6 +8049,10 @@ memoryOnly:{self.memoryOnly}
 		except TSVZEncodeError as e:
 			self._refuse('hardMapToFile()', e, explicit)
 		except Exception as e:
+			if sync and explicit and not self._damaged:
+				# Another process's change cannot be read (a strict store's file whose line 1 is another header, say): memory is
+				# written over it, as asked, with a warning. (rewrite(force=True) leaves such a file as it is.)
+				return self._hardMapToFile(False, explicit)
 			self._failed('rewrite', f"Failed to write at hardMapToFile() to {self._fileName}: {e}")
 			self.deSynced = True
 		return False
@@ -8051,7 +8063,7 @@ memoryOnly:{self.memoryOnly}
 					  'mapToFile() is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
 					  self.teeLogger)
 			return self
-		self._call(self._mapToFile, False, True)
+		self._call(self._mapToFile, self._followsFirst(), True)
 		return self
 
 	def _mapToFile(self, sync=False, explicit=False):
