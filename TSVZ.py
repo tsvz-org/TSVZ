@@ -3785,7 +3785,8 @@ def _keyNames(key, delimiter, strip=None):
 	"""The keys that a requested ``key`` may name; the first that is live is the one it names (_namedKey): what a reader makes
 	of it once it is written (_keyAsRead), then ``key`` right-stripped, which is the key a class sets for it. One key when the
 	two are the same. The one rule for every lookup and delete, by the classes in any store and by the command line in a
-	legacy file, whose ``delete`` takes the first alone; in a .tsvz store the command line's is the spec's (_specNameKey)."""
+	legacy file, whose ``delete`` takes the first alone; in a .tsvz store the command line's is the spec's (_specNameKey).
+	A TSVZClient's lookups in a legacy file take the second alone (TSVZClient._named)."""
 	if _plainKey(key):
 		return (key,)
 	name, stripped = _keyAsRead(key, delimiter, strip), key.rstrip()
@@ -4834,8 +4835,9 @@ def _specReplayQueued(load, records, delimiter):
 
 def _setCells(key, value, delimiter, nameKey):
 	"""``(key, cells)`` as a class's set takes them (as 3.39 did): the key and every cell right-stripped, the key first.
-	A key the strip changes is the one ``nameKey``, the store's _keyToSet, gives: the live key a reader makes of it, if there
-	is one (_keyNames), so a set and a get of one spelling meet, and ``t[k] = v`` for each ``k`` of ``t`` sets k's own row."""
+	A key the strip changes is the one ``nameKey`` gives. A store's _keyToSet: the live key a reader makes of it, if there is
+	one (_keyNames), so a set and a get of one spelling meet, and ``t[k] = v`` for each ``k`` of ``t`` sets k's own row. A
+	TSVZClient's: the stripped key (_cells)."""
 	given = str(key)
 	key = given.rstrip()
 	if isinstance(value, str):
@@ -11053,11 +11055,11 @@ _UNCONNECTED = _Unconnected()
 class TSVZClient(MutableMapping):
 	"""A store kept by ``tsvz serve`` (spec §21), as a mapping with ``TSVZed``'s semantics.
 
-	Every operation asks the handler that the store's pointer file names, so
-	many processes share one loaded store and one writer. It is one request,
-	but a set or a ``del`` of a key that ends in whitespace (in a ``.tsvz``
-	store, any operation on one) first asks which live key it names, so another
-	writer can come between.
+	Every operation is one request to the handler that the store's pointer
+	file names, so many processes share one loaded store and one writer. A
+	``del`` of a key that ends in whitespace (in a ``.tsvz`` store, a lookup or
+	``pop`` of one too) may first ask which live key it names, so another writer
+	can come between.
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
 	does not share the loaded store.
@@ -11066,8 +11068,9 @@ class TSVZClient(MutableMapping):
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec
 	  §14.5), else ``KeyError``. ``get``, ``in``, ``len`` and iteration behave
 	  like a dict; ``keys()``, ``values()`` and ``items()`` return lists.
-	- ``c[key] = value`` normalises ``value`` as ``TSVZed`` does (a string is
-	  split on the delimiter, cells are right-stripped, the key goes first).
+	- ``c[key] = value`` right-strips ``key`` and normalises ``value`` as
+	  ``TSVZed`` does (a string is split on the delimiter, cells are
+	  right-stripped, the key goes first).
 	- ``sync=True`` acknowledges every write only after it is on disk.
 	- ``timeout``: seconds to wait for each answer (None: no limit).
 	- ``errors``: 'strict' (the default) raises a ``ValueError`` (``TSVZEncodeError``) for a write whose
@@ -11177,21 +11180,9 @@ class TSVZClient(MutableMapping):
 		return _encodeText(text, 'utf-8', self._errors).decode('utf-8', 'replace')
 
 	def _cells(self, key, value):
-		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first."""
-		return _setCells(key, value, self.delimiter, self._keyToSet)[1]
-
-	def _keyToSet(self, key):
-		"""As TSVZed's, asked of the handler: the live key it names, else ``key`` right-stripped."""
-		key, absent = self._encodable(key)
-		return (None if absent else self._liveKey(key)) or key.rstrip()
-
-	def _liveKey(self, key):
-		"""The live key that a handler names for ``key``; '' when it answers that there is none, None when it cannot say
-		(part of the store could not be read, or there is no store)."""
-		lines, status, _ = self._request(['get', _serveEncode(key)])
-		if status == 0 and lines:
-			return _serveDecodeLine(lines[0])[0]
-		return '' if status == 3 else None
+		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
+		itself is live only a look at the store tells, and after a write to a compressed file that look reads all of it."""
+		return _setCells(key, value, self.delimiter, str.rstrip)[1]
 
 	@staticmethod
 	def _fields(cells):
@@ -11202,14 +11193,18 @@ class TSVZClient(MutableMapping):
 		"""'tsvz' for tsvz-spec-v1 files (.tsvz/.csvz/.nsvz/.psvz), 'tsv' for 3.39-format files."""
 		return 'tsvz' if self._spec else 'tsv'
 
-	def _encodable(self, key):
-		"""``(text, absent)``: ``key`` as it can be sent, and whether no store can hold it.
+	def _named(self, key, delete=False):
+		"""``(text, absent)``: the key that ``key`` names, as it is sent, and whether no store can hold it.
 
 		With ``errors='strict'`` text that is not UTF-8 (a lone surrogate) names no key: a writer
 		refuses it and a reader reads the byte as U+FFFD, never as itself, so nothing is sent
 		and the answer is that of a missing key, as ``TSVZed`` and ``TSVZedLite`` answer it.
 		With another handler the key is what a write of it would store (``'k?'`` for ``replace``),
 		as a ``TSVZed`` with that ``errors=`` writes the tombstone of it.
+
+		A key that ends in whitespace is sent right-stripped, as a set stores it (_cells). But ``key`` itself may be live
+		too, as another row (a<LF>), and comes first in a .tsvz store (spec §20.2.7) and for a legacy ``delete`` (the
+		first of two _keyNames): there the handler is asked first which of them is live.
 		"""
 		key = str(key)
 		try:
@@ -11218,21 +11213,16 @@ class TSVZClient(MutableMapping):
 			if self._errors == 'strict':
 				return key, True
 			key = self._encoded(key)
-		return key, False
-
-	def _named(self, key, delete=False):
-		"""_encodable(key) with, in a .tsvz store or for a delete, the key that ``key`` names, as ``TSVZed`` names it
-		(_keyNames). A handler names a .tsvz key by the spec alone (§20.2.7), and a legacy file's ``delete`` never takes
-		the key right-stripped (_ServeStore.delete), so either would miss the row that a set of ``key`` stored. A legacy
-		file's handler answers everything else by that rule itself, under its lock, so ``key`` is sent as given."""
-		key, absent = self._encodable(key)
-		if (self._spec or delete) and not absent and key[-1:].isspace():
-			name = self._liveKey(key)
-			if name is not None:  # (a handler that cannot say gets ``key`` as given: the stripped one may be another row)
-				# With no such key live, a legacy ``delete`` sends ``key`` as given: a 5.19 handler still running
-				# answers that for a<LF> alone, and then deletes it.
-				key = name or (self._spec and key.rstrip()) or key
-		return key, absent
+		stripped = key.rstrip() or key  # (an empty KEY is a usage error)
+		if stripped != key and (self._spec or (delete and len(_keyNames(key, self.delimiter)) > 1)):
+			lines, status, _ = self._request(['get', _serveEncode(key)])
+			if status == 0 and lines:
+				return _serveDecodeLine(lines[0])[0], False
+			# (3: neither is live. A legacy ``delete`` still sends ``key`` as given: a 5.19 handler not yet restarted says 3
+			# for a<LF> alone, and deletes it. Where the handler cannot say, 1, the stripped key may be another row.)
+			if status != 3 or not self._spec:
+				return key, False
+		return stripped, False
 
 	def __getitem__(self, key):
 		name, absent = self._named(key)
@@ -11342,7 +11332,7 @@ class TSVZClient(MutableMapping):
 		return _serveDecodeLine(lines[0]) if lines else None
 
 	def update(self, other=(), **kwds):
-		"""Set many keys with one request (one batch append); a key that ends in whitespace is looked up first."""
+		"""Set many keys with one request (one batch append)."""
 		pairs = list(other.items()) if hasattr(other, 'items') else list(other)
 		pairs += list(kwds.items())
 		bulk = []
