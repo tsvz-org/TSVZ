@@ -4678,9 +4678,10 @@ def _specSteadyRead(read, reporter, now=lambda: None):
 	``reporter`` are forgotten and it is done again, up to ``_SPEC_READS``
 	times in all. The last read is then kept, noted 'torn': an incomplete read,
 	which nothing is written on the strength of. ``path`` is what ``now()`` gives
-	before each read: the path a store kept by a relative one has then
-	(``_keptPath``). A read by the name that it changed in, by another thread's
-	``os.chdir()``, may have found no part, or another store's: done again too.
+	before each read: the path then of a store opened by a relative one
+	(``_keptPath``). A read by a relative ``path`` that changed while it ran
+	(another thread's ``os.chdir()``) may have found no part, or another
+	store's, so it is done again too.
 	"""
 	mark = reporter.mark()
 	for attempt in range(_SPEC_READS):

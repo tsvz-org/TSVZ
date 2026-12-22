@@ -22707,8 +22707,8 @@ def test_a_clear_of_a_store_with_parts_appends_its_tombstones_where_the_director
 @pytest.mark.parametrize('when', ['open', 'reload'])
 @pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
 def test_a_store_read_while_another_thread_changes_directory_holds_its_own_rows(home_and_away, monkeypatch, kind, when, cut, taken):
-	# A .tsvz read is done again when its part is gone from the name it was read by, as after another thread's chdir: by that name it
-	# finds nothing, or another store. A view that stayed so, over the store's own file, let the program set a key it did not find,
+	# A .tsvz read cut by another thread's chdir is done again, by the path the file has then: by the name it was read by it may have
+	# found nothing, or another store. A view that stayed so, over the store's own file, let the program set a key it did not find,
 	# and the row in the file was replaced; and the constructor's defaults were written after the store's own. A strict store given
 	# a header raised over its own good file, and a reload that raised was not made again. (5.19 raised FileNotFoundError in a
 	# TSVZedLite's open; a TSVZed's view was as empty, but its rows went to the other directory.)
@@ -22756,21 +22756,26 @@ def test_a_store_read_while_another_thread_changes_directory_holds_its_own_rows(
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='on Windows a relative path is absolute from the start')
+@pytest.mark.parametrize('cut', ['before-the-part-is-opened', 'while-read'])
 @pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
-def test_a_read_cut_by_a_chdir_each_time_ends_with_the_stores_rows(home_and_away, monkeypatch, kind):
-	# The directory changes after every read, and back before the next, so each is cut: the read ends after _SPEC_READS of them all
-	# the same, as beside a store that keeps changing, and is kept as possibly torn.
+def test_a_read_cut_by_a_chdir_each_time_ends_and_writes_nothing(home_and_away, monkeypatch, kind, cut):
+	# The directory changes in every read, and back before the next, so each is cut: the read ends after _SPEC_READS of them all the
+	# same, as beside a store that keeps changing, and is kept as possibly torn.
 	home, away, go = home_and_away
 	_touch('rel.tsvz', b'a\tA\n')
 	for directory in (home, away):
 		os.utime(directory, (time.time() - 3600,) * 2)
 	real, rewind, reads = TSVZ._specLoadOnce, TSVZ._Reporter.rewind, []
 
-	def read_then_leave(*args):
-		load = real(*args)
-		if args[0] == 'rel.tsvz':  # (a store another test left open reads from its own thread)
-			reads.append(args[0])
+	def read_and_leave(*args):
+		if args[0] != 'rel.tsvz':  # (a store another test left open reads from its own thread)
+			return real(*args)
+		reads.append(args[0])
+		assert len(reads) <= TSVZ._SPEC_READS  # (a loop without an end fails here)
+		if cut == 'before-the-part-is-opened':
 			go(away)
+		load = real(*args)
+		go(away)
 		return load
 
 	def back_then_rewind(reporter, mark):  # (between two reads)
@@ -22780,14 +22785,48 @@ def test_a_read_cut_by_a_chdir_each_time_ends_with_the_stores_rows(home_and_away
 	said = io.StringIO()
 	with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
 		monkeypatch.setattr(TSVZ._Reporter, 'rewind', back_then_rewind)
-		monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_leave)
+		monkeypatch.setattr(TSVZ, '_specLoadOnce', read_and_leave)
 		t = getattr(TSVZ, kind)('rel.tsvz')
 		assert len(reads) == TSVZ._SPEC_READS
 		monkeypatch.setattr(TSVZ, '_specLoadOnce', real)
 		go(home)
+		if cut == 'before-the-part-is-opened' and kind != 'TSVZClient':
+			t.reload()  # (no read found the part: the view is empty until it is read again; a client does that by itself)
 		assert list(t.keys()) == ['a']
 		t.close()
 	assert said.getvalue().count('may be torn') == 1
+	assert ('working directory kept changing' in said.getvalue()) == (cut == 'before-the-part-is-opened')
+	assert _bytes(os.path.join(home, 'rel.tsvz')) == b'a\tA\n' and os.listdir(away) == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+def test_a_client_whose_directory_was_renamed_reads_again_after_a_read_cut_by_a_chdir(home_and_away, monkeypatch):
+	# Once the directory is renamed its old path leads nowhere, so a read that another thread's chdir cut finds nothing by that path
+	# either. The client does not stay with it: it reads again at the next request.
+	home, away, go = home_and_away
+	moved, real, left = home + '.done', TSVZ._specLoadOnce, []
+	_touch('rel.tsvz', b'n\t41\n')
+	for directory in (home, away):  # (nothing made in them lately: a look at the directory finds no change)
+		os.utime(directory, (time.time() - 3600,) * 2)
+
+	def read_then_leave(*args):
+		load = real(*args)
+		if args[0] == 'rel.tsvz' and not left:
+			left.append(True)
+			go(away)
+		return load
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		c = TSVZ.TSVZClient('rel.tsvz')
+		assert list(c.keys()) == ['n']
+		os.rename(home, moved)
+		_touch('rel.tsvz', b'm\t1\nn\t41\n')  # (another process's rewrite: the next request reads the whole file)
+		monkeypatch.setattr(TSVZ, '_specLoadOnce', read_then_leave)
+		c.keys()
+		assert left
+		go(moved)
+		assert sorted(c.keys()) == ['m', 'n']
+		c.close()
+	assert os.listdir(away) == [] and not os.path.exists(home)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
