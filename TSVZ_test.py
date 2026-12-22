@@ -22594,12 +22594,11 @@ def test_a_new_store_is_made_where_stdout_cannot_take_its_directorys_name(tmp_pa
 @pytest.mark.skipif(os.name != 'posix', reason='a directory name the stream cannot take')
 def test_a_failed_write_that_stdout_cannot_name_does_not_end_the_writer_thread(tmp_path, monkeypatch):
 	_cafe_directory(tmp_path, monkeypatch)
+	_touch('s.tsv', b'a\tA\n')  # (made here, so that the constructor has nothing to print: the failed write is what prints)
 	raw = io.BytesIO()
-	with contextlib.redirect_stdout(io.TextIOWrapper(raw, encoding='ascii', write_through=True)), \
-			contextlib.redirect_stderr(io.StringIO()):
+	stream = io.TextIOWrapper(raw, encoding='ascii', write_through=True)
+	with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
 		with TSVZ.TSVZed('s.tsv', append_check_delay=0.01) as t:
-			t['a'] = ['a', 'A']
-			t.commitAppendToFile()
 			os.remove('s.tsv')
 			os.mkdir('s.tsv')  # (every write now fails, and says where)
 			t['b'] = ['b', 'B']
