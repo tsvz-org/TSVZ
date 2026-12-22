@@ -22645,6 +22645,36 @@ def test_a_clear_goes_with_a_renamed_directory_and_leaves_the_old_name_alone(hom
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('taken', [False, True], ids=['name-free', 'name-taken'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_clear_of_a_store_with_parts_appends_its_tombstones_where_the_directory_is_now(home_and_away, monkeypatch, kind, taken):
+	# The clear of a store with parts appends tombstones to the part the read named. Renamed after that read, the append was
+	# refused, or, where another store had taken the old name, wrote them beside that one, deleting its keys of the same names.
+	home, away, go = home_and_away
+	name, moved, other = 'rel.tsvz', home + '.done', b'a\tother\n'
+	_touch(name, b'a\tA\n')
+	_touch(name + '.1', b'b\tB\n')
+	real = TSVZ._specLoad
+
+	def read_then_rename(*args, **kwargs):
+		load = real(*args, **kwargs)
+		if not os.path.exists(moved):
+			os.rename(home, moved)
+			if taken:
+				os.mkdir(home)
+				_touch(os.path.join(home, name), other)
+		return load
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		monkeypatch.setattr(TSVZ, '_specLoad', read_then_rename)
+		(t.clear_file if kind == 'TSVZedLite' else t.clear)()
+		assert os.path.isdir(moved) and list(t.keys()) == []
+		t.close()
+	assert TSVZ.readTabularFile(os.path.join(moved, name), verbose=False) == {}
+	assert not taken or (os.listdir(home), _bytes(os.path.join(home, name))) == ([name], other)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
 def test_a_chdir_between_the_looks_that_follow_a_rename_opens_nothing_in_the_other_directory(home_and_away, monkeypatch):
 	# Another thread's chdir, just as the store takes its directory's path again: the one arm the busy writer above cannot force.
 	home, away, go = home_and_away

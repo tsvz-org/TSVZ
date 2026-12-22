@@ -5480,8 +5480,9 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 				return False, None
 			if len(load.parts) > 1:
 				tombstones = _specFormatRecords(_specTombstones(load.data, delimiter, load.state.strip), delimiter)
-				if tombstones:
-					seen = _specAppendPayload(load.active, _encodeText(tombstones, 'utf-8', errors), attempt,
+				if tombstones:  # (beside the store as it is now: a rename since the read sends none into another store's directory)
+					active = os.path.join(os.path.dirname(_pathNow(kept)), os.path.basename(load.active))
+					seen = _specAppendPayload(active, _encodeText(tombstones, 'utf-8', errors), attempt,
 											  memberSize=load.state.memberSize)[2]
 				attempt.note('multipart', None, 'cleared a multi-part store by appending tombstones; older parts are not compacted')
 				cleared = True
