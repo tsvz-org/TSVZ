@@ -22578,7 +22578,10 @@ def test_the_exit_stops_a_read_of_another_processs_change_and_writes_what_is_que
 	t['late'] = ['late', '1']
 	t.commitAppendToFile()
 	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False)['late'] == ['late', '1']
-	if ext != 'tsvz':  # (a rewrite drops what memory lacks: a stopped read must not have noted the change as taken in)
+	if how == 'with':  # (the program caught the Ctrl-C outside the block: reload() reads what the closed store lacks)
+		t.reload()
+		assert t['other'] == ['other', '1']
+	elif ext != 'tsvz':  # (a rewrite drops what memory lacks: a stopped read must not have noted the change as taken in)
 		t.rewrite(force=True)
 		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False)['other'] == ['other', '1']
 
