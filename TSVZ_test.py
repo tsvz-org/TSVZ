@@ -17251,7 +17251,7 @@ def storeCase(d, n):
 	if KIND == 'tsv':
 		with open(p, 'wb') as f:
 			f.write(b'id\tv\n')
-	t = T.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60 if OP == 'exit' else 0.01)
+	t = T.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60 if OP in ('exit', 'idle-set') else 0.01)
 	for k in 'abc':
 		t[k] = [k, '1']
 	t.commitAppendToFile()
@@ -22227,16 +22227,17 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 # 5.20: an idle TSVZed's writer thread
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_path, ext):
+def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_path, monkeypatch, ext):
 	# Until 5.20 the writer thread of a store nobody used ran a whole tick every 10 ms (append_check_delay): 3 to 4 ms of CPU
 	# a second per store, most of it the thread's wake. (Ticks are counted, not CPU time: a busy host makes fewer, never more.)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)  # (idle for 0.1 s is then enough, where 10 s are in use)
 	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False)
 	try:
 		t['a'] = ['a', '1']
 		t.commitAppendToFile()
 		ticks, look = [], t.checkExternalChanges
 		t.checkExternalChanges = lambda: ticks.append(1) or look()
-		time.sleep(0.5)  # (idle: the waits grow to 0.1 s in the first 0.2 s)
+		time.sleep(0.5)  # (idle: the waits grow to 0.1 s in the first 0.1 s)
 		before, start = len(ticks), time.monotonic()
 		time.sleep(2)
 		made, took = len(ticks) - before, time.monotonic() - start
@@ -22259,30 +22260,56 @@ class _ScriptedWake(object):
 		self.on = False
 
 	def wait(self, timeout):
+		if self.waits:  # (the first wait may find a wake made just before it; a later one comes after a clear())
+			assert not self.on
 		self.waits.append(round(timeout, 6))
 		self.during(len(self.waits))
 		self.clock[0] += self.at if self.on else timeout
 		return self.on
 
 
-def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=()):
+def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=(), queue=None):
 	"""The waits a store makes between two ticks, its ticks having found nothing for ``quiet`` s; ``during(store, n)`` runs
-	in the n-th."""
+	in the n-th. ``queue(store)``: its queue, in place of a list of ``queued``."""
 	clock = [1000.0]
 	monkeypatch.setattr(TSVZ, '_specClock', lambda: clock[0])
 	t = types.SimpleNamespace(append_check_delay=delay, appendQueue=list(queued), _requests=[], shutdownEvent=TSVZ._Flag(), _idle=False)
+	if queue is not None:
+		t.appendQueue = queue(t)
 	t._wake = _ScriptedWake(clock, (lambda n: during(t, n)) if during else (lambda n: None), at)
 	TSVZ.TSVZed._rest(t, clock[0] - quiet)
 	assert not t._idle
 	return t._wake.waits
 
 
-def test_a_stores_wait_between_two_ticks_grows_while_it_has_nothing_to_do_to_a_tenth_of_a_second(monkeypatch):
-	waits = [_rested(monkeypatch, quiet) for quiet in (0, 0.01, 0.02, 0.04, 0.08, 0.16, 3600)]
-	assert waits == [[0.01], [0.01], [0.02], [0.04], [0.08], [0.1], [0.1]]  # (as long as it has been idle: a follow resets it)
+def test_a_stores_wait_between_two_ticks_is_a_hundredth_of_the_time_it_has_had_nothing_to_do(monkeypatch):
+	# Never less than append_check_delay, so a store used in the last second looks every 10 ms as 5.19 did, and never more
+	# than ten of them or 0.1 s.
+	waits = [_rested(monkeypatch, quiet) for quiet in (0, 0.5, 1, 2, 5, 10, 3600)]
+	assert waits == [[0.01], [0.01], [0.01], [0.02], [0.05], [0.1], [0.1]]
+	assert _rested(monkeypatch, 0.05, delay=0.001) == [0.001]
 	assert _rested(monkeypatch, 3600, delay=0.001) == [0.01]  # (ten delays: a short delay is a program that wants changes soon)
 	assert _rested(monkeypatch, 3600, delay=5) == [5]  # (a delay past 0.1 s is the wait it asks for)
 	assert _rested(monkeypatch, 3600, delay=0) == [0]
+
+
+def test_a_line_queued_between_the_two_steps_into_an_idle_wait_is_seen_or_wakes_the_thread(monkeypatch):
+	# _rest() says it is idle before it looks at the queue: a line queued between the two is seen by that look, or its set
+	# finds the mark and wakes the thread. Looked at first, such a line would wait out the whole idle wait.
+	class Queue(list):
+		def __bool__(queue):
+			if len(queue):
+				return True
+			queue.append(['a', '1'])  # (a set, landing as the look is made, having missed the line)
+			if queue.store._idle:
+				TSVZ.TSVZed._rouse(queue.store)
+			return False
+
+	def queue(t):
+		lines = Queue()
+		lines.store = t
+		return lines
+	assert _rested(monkeypatch, 3600, queue=queue) == [0.1, 0.01]
 
 
 def test_a_line_queued_while_a_store_is_idle_is_written_when_its_tick_was_due(monkeypatch):
@@ -22352,12 +22379,18 @@ def test_whatever_queues_a_line_wakes_an_idle_stores_writer_thread(tmp_path, kin
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_an_idle_store_writes_a_row_and_does_a_job_without_waiting_out_its_idle_wait(tmp_path, monkeypatch, ext):
-	# The waits' clock runs 1,000 times too fast, and the longest is 60 s: a store idle for a few hundredths of a second waits
-	# for most of a minute, so only a wake ends the wait in this test's time.
+	# Each look at the waits' clock finds 1,000 s gone, and the longest wait is 60 s: every idle wait is then 60 s, so only a
+	# wake ends one in this test's time.
 	real = time.monotonic
+	seconds = [0]
+
+	def clock():
+		seconds[0] += 1000
+		return seconds[0]
 	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 60)
 	monkeypatch.setattr(TSVZ, '_IDLE_DELAYS', 6000)
-	monkeypatch.setattr(TSVZ, '_specClock', lambda: real() * 1000)
+	monkeypatch.setattr(TSVZ, '_IDLE_SHARE', 1)
+	monkeypatch.setattr(TSVZ, '_specClock', clock)
 	p = str(tmp_path / ('s.' + ext))
 
 	def asleep(t):
@@ -22384,6 +22417,39 @@ def test_an_idle_store_writes_a_row_and_does_a_job_without_waiting_out_its_idle_
 	finally:
 		t.close()
 	assert real() - start < 30  # (each of the five wakes, the close's too, ended a wait of up to 60 s)
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_row_a_job_and_another_processs_change_each_make_a_store_look_often_again(tmp_path, ext):
+	# What _rest() is given is when the store last had something to do: a set, a job (commitAppendToFile(), with nothing to
+	# write) and a follow each move it, so the looks after them come every append_check_delay.
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		seen, rest = [], t._rest
+		t._rest = lambda busy: seen.append(busy) or rest(busy)
+
+		def aSet():
+			t['b'] = ['b', '1']
+
+		def aJob():
+			t.commitAppendToFile()
+
+		def aFollow():
+			TSVZ.appendTabularFile(p, ['c', '1'], verbose=False)
+		for what in (aSet, aJob, aFollow):
+			time.sleep(0.2)  # (nothing to do: what was seen last is from before the next step)
+			before = TSVZ._specClock()
+			what()
+			deadline = time.monotonic() + 20
+			while not (seen and seen[-1] >= before) and time.monotonic() < deadline:
+				time.sleep(0.001)
+			assert seen and seen[-1] >= before, what.__name__
+		assert t['c'] == ['c', '1']
+	finally:
+		t.close()
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])

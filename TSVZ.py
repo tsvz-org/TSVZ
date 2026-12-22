@@ -1164,6 +1164,9 @@ _FAILURE_RETRY_MAX = 60.0  # doubled at each failure in a row up to this
 _IDLE_DELAYS = 10  # how many append_check_delays a TSVZed with nothing to do waits, at most, between two looks at its file
 # (TSVZed._rest): most of an idle look's cost is the thread's wake, so a tenth of the wakes
 _IDLE_WAIT = 0.1  # and never more than this many seconds: too short for a person to notice, as _waited's steps
+_IDLE_SHARE = 100  # and no more than one part in this of the time it has had nothing to do: a program that waits T for another
+# process before it uses a row again then sees that change at most T/100 late, and a store used in the last second looks
+# every append_check_delay (10 ms), as before 5.20
 
 
 class TSVZEncodeError(ValueError):
@@ -5998,10 +6001,10 @@ class TSVZed(OrderedDict):
 		Minimum time interval (in seconds) between full file rewrites. 0 means do not rewrite. In a child that fork() made
 		it is 0 (5.17), as rewrite_on_exit is False.
 	append_check_delay : float, default=0.01
-		Time delay (in seconds) between checks of the append queue by the worker thread: how late a row set reaches the
-		file, and how late another process's change is read into memory. A store with nothing to do looks for such a
-		change less often: up to 10 of these delays apart, 0.1 s at most (5.20). A row set is written within the delay
-		all the same.
+		Time (in seconds) between the worker thread's looks: a row set reaches the file within it, and another process's
+		change is read into memory as late. A store with nothing to do waits a hundredth of the time it has had nothing to
+		do between looks where that is longer, up to 10 delays and 0.1 s (5.20); a program that needs another process's
+		change now calls reload().
 	monitor_external_changes : bool, default=True
 		If True, monitors and detects external file modifications. In a child that fork() made it is True (5.16): the
 		parent writes the file too.
@@ -8310,12 +8313,14 @@ memoryOnly:{self.memoryOnly}
 			self._workerDone.set()
 
 	def _appendWork(self):
-		busy = _specClock()  # when a tick last found something to do
+		busy = _specClock()  # when the store last had something to do
 		while True:
 			self._wake.clear()  # (before the looks at the stop and at the jobs: one that comes after them sets it again)
 			if self.shutdownEvent.is_set():
 				break
-			self._runRequests()
+			if self._requests:
+				self._runRequests()
+				busy = _specClock()  # (a program that asks for something is not idle)
 			if not self.memoryOnly:
 				try:  # nothing stops the thread: the store would stop writing
 					self.checkExternalChanges()
@@ -8351,13 +8356,13 @@ memoryOnly:{self.memoryOnly}
 			self._loadJob = self._loadReader = None
 
 	def _rest(self, busy):
-		"""The writer thread's wait between two ticks, append_check_delay; a job ends it. A store whose ticks have found
-		nothing to do since ``busy`` waits as long as that has lasted, up to _IDLE_DELAYS delays and _IDLE_WAIT, so one
-		that another process has just changed is still looked at often. The first line queued ends that longer wait
-		(_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as many
-		in one commit, as if the thread had not slept."""
+		"""The writer thread's wait between two ticks, append_check_delay; a job ends it. A store that has had nothing to do
+		since ``busy`` waits one part in _IDLE_SHARE of that time where that is longer, up to _IDLE_DELAYS delays and
+		_IDLE_WAIT, so one that has just been used is looked at as often as ever. The first line queued ends that longer
+		wait (_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as
+		many in one commit, as if the thread had not slept."""
 		delay, now = self.append_check_delay, _specClock()
-		quiet = min(now - busy, delay * _IDLE_DELAYS, _IDLE_WAIT)
+		quiet = min((now - busy) / _IDLE_SHARE, delay * _IDLE_DELAYS, _IDLE_WAIT)
 		if quiet <= delay:
 			self._wake.wait(delay)
 			return
