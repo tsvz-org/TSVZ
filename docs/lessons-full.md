@@ -643,22 +643,31 @@ entries go last, in the same commit as the change:
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
 
-## 2026-12-21 TSVZ 5.20: an object that keeps a file takes a relative path once, when it is made
-- Changed: `TSVZed`, `TSVZedLite` (its `switchFile()` too) and `TSVZClient` put a relative path behind the working
-  directory once, as they are made, and open, stat, lock and look for a handler by that path from then on. Messages,
-  `repr()`, `str()` and a `TSVZedLite`'s pickle name that absolute path, which ends in the name as given; an absolute
-  path is used and shown as given.
+## 2026-12-21 TSVZ 5.20: an object that keeps a file by a relative path keeps the directory it was in
+- Changed: a `TSVZed`, a `TSVZedLite` (its `switchFile()` too) and a `TSVZClient` that are given a relative path open,
+  stat, lock and look for a handler behind the working directory of the open, while that directory's path still leads to
+  it (the same device and inode). Where the path no longer does and the process is still in that directory, they take
+  the path again from `os.getcwd()` (a rename); where that cannot be followed (`setuid()` away from a private parent),
+  they use the name as given. Messages, `repr()`, `str()` and a `TSVZedLite`'s pickle name the path as it is then; an
+  absolute path is used and shown as given (on Windows, as `os.path.abspath()` writes it, taken once).
 - Why we had to change: each open used the path as given, so after an `os.chdir()` the store went on in another
-  directory. A `.tsv` store wrote a whole new file there and the first file kept only the rows written before; a
-  `.tsvz` store and a client put the later rows in a new file there, and the client no longer found the earlier ones. A
-  client whose connection ended after the `chdir()` no longer found its handler either, and a pickle loaded in another
-  directory made an empty store there. Nothing said so.
+  directory. A `.tsv` `TSVZed` wrote a whole new file there and the first file kept only the rows written before; a
+  `.tsvz` `TSVZed` and a client put the later rows in a new file there, and the client no longer found the earlier ones.
+  A `TSVZedLite`'s `reload()` and `clear_file()` went there too (a compressed one's sets as well; a plain one's stayed
+  in the file it held open). A client whose connection ended after the `chdir()` no longer found its handler either, and
+  a pickle loaded in another directory made an empty store there. Nothing said so.
 - Original design was wrong because: a relative path means something only together with a working directory, which is
   the process's and changes under the object. The store kept half of its file's name.
+- Not an absolute path taken once, which the first build of this did: a directory renamed, or a program that gave up the
+  right to follow its path (`setuid`, `chroot`), lost the rows that 5.19, which opened from the directory it stood in,
+  had kept, or wrote them into another directory made at the old name.
+- Not the name as given while the process stands in that directory: another thread's `chdir()` between that look and
+  the open sent rows astray.
 - Not `os.path.abspath()`: it takes a `..` out with the symbolic link before it, by the text, where the system goes to
   the parent of the link's target, so `link/../f` would have named another file than 5.19 wrote. The name stays whole
-  behind the directory. And where the directory's own path does not lead back to it (removed, or below one the user may
-  not enter), the name stays relative: it opens there, and the absolute path does not.
-- Lesson: an object that opens a file more than once makes a relative path absolute when it takes it, by joining the
-  working directory and the name (`abspath()` rewrites a `..` after a symbolic link), and only where that path leads
-  back to the same directory.
+  behind the directory. And where the directory's own path does not lead back to it at the open (removed, or below one
+  the user may not enter), the name stays relative: it opens there, and the absolute path does not.
+- Left: a rename followed by a `chdir()` away before the store looks.
+- Lesson: an object that opens a file more than once keeps, for a relative path, the directory it was in and that
+  directory's identity, and opens behind the directory's path only while that still leads to it; a path taken once stops
+  following a rename or a dropped privilege. (A `..` after a symbolic link rules out `abspath()`.)

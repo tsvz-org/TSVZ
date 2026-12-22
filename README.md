@@ -35,8 +35,11 @@ compressed member can lose every record in it (spec §16.4.2).
 `TSVZed`, `TSVZedLite`, `readTabularFile`, `appendTabularFile`,
 `appendLinesTabularFile`, `clearTabularFile`, `scrubTabularFile` (and the
 `*TSV` aliases) work on both dialects. `t.dialect` tells you which one a store
-uses. A `TSVZed`, `TSVZedLite` or `TSVZClient` takes a relative path from the
-working directory once, when it is made: a later `os.chdir()` does not move it.
+uses. A `TSVZed`, `TSVZedLite` or `TSVZClient` opened by a relative path stays
+with that file: a later `os.chdir()` does not move it, and a rename of the
+directory takes it along (not when the program changes directory after the rename
+and before the store next looks, or opened it where the directory's own path
+cannot be followed: the name then stays relative).
 
 ## Quick start
 

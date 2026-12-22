@@ -22395,6 +22395,180 @@ def test_a_relative_path_still_opens_where_the_working_directorys_own_path_canno
 		os.chmod(home, 0o700)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('again', [False, True], ids=['renamed', 'made-again'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'tsv.gz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_follows_its_directory_through_a_rename(home_and_away, kind, ext, again):
+	# 5.19 opened the path as given, from the directory it stood in, which a rename takes along: the rows stayed in the file
+	# (moved with it). An absolute path taken at the open would lose them, or write them into another directory made at the old name.
+	home, away, go = home_and_away
+	name, moved = 'rel.' + ext, home + '.done'
+	p = os.path.join(moved, name)
+
+	def written():
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		return sorted(TSVZ.readTabularFile(p, verbose=False))
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		t['a'] = ['a', 'A']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		os.rename(home, moved)
+		if again:
+			os.mkdir(home)
+		t['b'] = ['b', 'B']
+		assert written() == ['a', 'b']
+		if kind != 'TSVZClient':
+			t.reload()
+		assert sorted(t.keys()) == ['a', 'b'] and t['a'] == ['a', 'A']
+		if kind == 'TSVZedLite':
+			t.clear_file()
+		else:
+			t.clear()
+		if kind == 'TSVZed':
+			t.rewrite(force=True)
+		assert written() == []
+		t['c'] = ['c', 'C']
+		assert written() == ['c']
+		t.close()
+	assert os.listdir(moved) == [name]
+	assert os.listdir(home) == [] if again else not os.path.exists(home)
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a directory this user may not enter (root enters any)')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_goes_on_where_its_directorys_path_can_no_longer_be_followed(home_and_away, kind, ext):
+	# A program that gives up the right to follow the path after it opened the store (setuid from below a private directory;
+	# here the directory is closed, as for that user): 5.19 went on through the directory it stood in.
+	home, away, go = home_and_away
+	inner = os.path.join(home, 'inner')
+	os.mkdir(inner)
+	go(inner)
+	name = 'rel.' + ext
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)(name)
+		t['a'] = ['a', 'A']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		os.chmod(home, 0)
+		try:
+			t['b'] = ['b', 'B']
+			if kind == 'TSVZed':
+				t.commitAppendToFile()
+			if kind != 'TSVZClient':
+				t.reload()
+			assert sorted(t.keys()) == ['a', 'b']
+			t.close()
+			assert sorted(TSVZ.readTabularFile(name, verbose=False)) == ['a', 'b']
+		finally:
+			os.chmod(home, 0o700)
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() != 0, reason='root: setuid() and chroot()')
+@pytest.mark.parametrize('how', ['setuid', 'chroot'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_a_relative_path_goes_on_after_setuid_or_chroot(tmp_path, kind, ext, how):
+	# As 5.19, which opened the name from the directory it stood in: after setuid() away from a private parent, and after
+	# chroot() of the directory itself.
+	private = tmp_path / 'private'
+	home = private / 'home'
+	home.mkdir(parents=True)
+	name = 'rel.' + ext
+	_touch(str(home / name))
+	for path in (str(home), str(home / name)):
+		os.chown(path, 65534, 65534)
+	os.chmod(str(private), 0o700)
+	script = '''if True:
+	import contextlib, io, linecache, os, sys, traceback  # (imported before a chroot takes the library away)
+	sys.path.insert(0, sys.argv[1])
+	import TSVZ
+	kind, ext, how = sys.argv[2:]
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = getattr(TSVZ, kind)('rel.' + ext)
+		t['a'] = ['a', 'A']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()
+		if how == 'setuid':
+			os.setgid(65534)
+			os.setuid(65534)
+		else:
+			os.chroot('.')
+			os.chdir('/')
+		t['b'] = ['b', 'B']
+		if kind != 'TSVZClient':
+			if kind == 'TSVZed':
+				t.commitAppendToFile()
+			t.reload()
+		assert sorted(t.keys()) == ['a', 'b'], sorted(t.keys())
+		t.close()
+'''
+	r = subprocess.run([sys.executable, '-c', script, HERE, kind, ext, how], cwd=str(home), stdout=subprocess.PIPE,
+					   stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+	assert r.returncode == 0, r.stderr
+	assert sorted(TSVZ.readTabularFile(str(home / name), verbose=False)) == ['a', 'b']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='an open directory is renamed on POSIX')
+@pytest.mark.parametrize('renamed', [False, True], ids=['as-opened', 'renamed-first'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_chdir_in_another_thread_sends_no_row_of_a_busy_writer_astray(home_and_away, ext, renamed):
+	# The writer thread commits while another thread changes directory back and forth: a path that followed the working
+	# directory, even for a look, would land rows in the other one. 300 rounds of two changes, about a second.
+	home, away, go = home_and_away
+	name = 'rel.' + ext
+	keys = set()
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		t = TSVZ.TSVZed(name, append_check_delay=0.0005)
+		if renamed:
+			t['first'] = ['first', '1']
+			keys.add('first')
+			t.commitAppendToFile()
+			os.rename(home, home + '.done')
+			home += '.done'
+		for i in range(300):
+			key = 'k%d' % (i % 50)
+			t[key] = [key, str(i)]
+			keys.add(key)
+			go(away)
+			time.sleep(0.0003)
+			go(home)
+			time.sleep(0.0003)
+			assert os.listdir(away) == []
+		t.close()
+	assert sorted(TSVZ.readTabularFile(os.path.join(home, name), verbose=False)) == sorted(keys)
+	assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_store_of_an_absolute_path_asks_nothing_about_the_working_directory(tmp_path, monkeypatch, kind, ext):
+	# (which may be on a mount that hangs: 5.19 never asked). The calls are recorded, not refused: pytest asks too.
+	asked, real_stat, real_getcwd, me = [], os.stat, os.getcwd, threading.get_ident()
+
+	def getcwd():
+		if threading.get_ident() == me and sys._getframe(1).f_code.co_filename == TSVZ.__file__:
+			asked.append('getcwd')
+		return real_getcwd()
+
+	def stat_(path, *args, **kwargs):
+		if path == os.curdir and threading.get_ident() == me:
+			asked.append(path)
+		return real_stat(path, *args, **kwargs)
+	p = str(tmp_path / ('abs.' + ext))
+	monkeypatch.setattr(os, 'getcwd', getcwd)
+	monkeypatch.setattr(os, 'stat', stat_)
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		with getattr(TSVZ, kind)(p) as t:
+			t['a'] = ['a', 'A']
+			assert t['a'] == ['a', 'A']
+	monkeypatch.undo()
+	assert asked == []
+
+
 def test_a_memory_only_store_needs_no_path_and_no_working_directory(tmp_path, monkeypatch):
 	# An empty name stays empty (os.path.abspath('') is the working directory), and a removed working directory, where
 	# os.getcwd() raises, is no error of the store's.

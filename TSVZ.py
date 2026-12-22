@@ -1152,22 +1152,66 @@ def _isSpecPath(path):
 
 
 def _pathAtOpen(fileName):
-	"""The path by which an object that keeps ``fileName`` opens it from now on: a relative name behind the working directory
-	of now, so that a later os.chdir() does not move the file (5.20).
+	"""What an object that keeps ``fileName`` holds for it (read through _keptName): for a relative name, a function that
+	answers the path of the moment, so that a later os.chdir() does not move the file and a rename of the directory takes it
+	along (5.20); else the name itself (absolute, empty, Windows, or a working directory whose own path does not lead back
+	to it: removed, or below one this user may not enter).
 
-	The name stays whole behind it: on POSIX a ``..`` after a symbolic link leads to the parent of the link's target, where
-	os.path.abspath() takes both out of the text. An empty name stays empty. A name stays relative where the working
-	directory's own path does not lead back to it (the directory is removed, or below one this user may not enter): opened
-	by that path, a file that the name reaches would not be found."""
+	The path is the name behind the directory of the open while that directory's path still leads to it (st_dev, st_ino).
+	Where it no longer does and the process is still in that directory, it is taken again from os.getcwd(); where that cannot
+	be followed (setuid away from a private parent), it is the name as given. The name stays whole behind the directory: on
+	POSIX a ``..`` after a symbolic link leads to the parent of the link's target, where os.path.abspath() takes both out of
+	the text."""
 	if not fileName:
 		return fileName
 	if os.name == 'nt':  # (a name can be relative to a drive too, and Windows itself takes a '..' by the text)
 		return os.path.abspath(fileName)
+	if os.path.isabs(fileName):  # (no look at the working directory, which may be on a mount that hangs)
+		return fileName
+
+	def leads(directory):
+		try:
+			return os.path.samestat(os.stat(directory), home)
+		except OSError:
+			return False
+
+	def now():
+		nonlocal here
+		if not leads(here) and leads(os.curdir):  # (renamed, or a path this process may not follow any more)
+			try:
+				taken = os.getcwd()
+			except OSError:
+				return fileName
+			if not leads(taken):  # (or another thread changed directory meanwhile)
+				return fileName if leads(os.curdir) else os.path.join(here, fileName)
+			here = taken
+		return os.path.join(here, fileName)
 	try:
 		here = os.getcwd()
-		return os.path.join(here, fileName) if os.path.samefile(here, os.curdir) else fileName
-	except OSError:
+		home = os.stat(os.curdir)
+	except OSError:  # (the working directory is removed)
 		return fileName
+	return now if leads(here) else fileName
+
+
+def _keptName(key, take=_pathAtOpen):
+	"""A property for a path an object keeps: set, it holds in ``__dict__[key]`` what ``take`` makes of the name; read, it
+	is the path of the moment."""
+	def read(self):
+		kept = self.__dict__[key]
+		return kept() if callable(kept) else kept
+	return property(read, lambda self, name: self.__dict__.__setitem__(key, take(name)))
+
+
+def _activePart(self):
+	"""The .tsvz part a store appends to: where the store's path can move, behind the directory it has at this moment."""
+	part = self.__dict__['_keptActive']
+	if callable(self.__dict__['_keptName']):
+		return os.path.join(os.path.dirname(self._fileName), os.path.basename(part))
+	return part
+
+
+_keptActivePart = property(_activePart, lambda self, path: self.__dict__.__setitem__('_keptActive', path))
 
 
 _REFUSED_RETRY_SECONDS = 1.0  # shortest wait before a refused rewrite is tried again (rewrite_interval when longer);
@@ -5991,8 +6035,10 @@ class TSVZed(OrderedDict):
 	Parameters
 	----------
 	fileName : str
-		Path to the TSV file to be managed. A relative one is taken from the working directory once, here: a later
-		os.chdir() does not move the store, and messages and repr() name the absolute path (5.20).
+		Path to the TSV file to be managed. A relative one is taken from the working directory here: a later os.chdir()
+		does not move the store, a rename of the directory takes it along, and messages and repr() name the absolute
+		path (5.20). Where the directory's own path cannot be followed (removed, or below one this user may not enter),
+		the name stays relative.
 	teeLogger : object, optional
 		Logger object with a teelog method for logging messages. If None, uses print.
 	header : str, optional
@@ -6140,6 +6186,9 @@ class TSVZed(OrderedDict):
 	>>> tsv['key3'] = 'key3\tBob\t300'
 	>>> tsv.close()
 	"""
+	_fileName = _keptName('_keptName')  # (read as the path of the moment: _pathAtOpen)
+	_activePath = _keptActivePart
+
 	def __teePrintOrNot(self,message,level = 'info'):
 		def write():
 			try:
@@ -6160,7 +6209,8 @@ class TSVZed(OrderedDict):
 		super().__init__()
 		self._constructed = False  # setDefaults() writes a #_defaults_# marker only once this is True
 		self._spec = _isSpecPath(fileName)
-		self._fileName = fileName = _pathAtOpen(fileName)
+		self._fileName = fileName
+		fileName = self._fileName  # (the path it has now)
 		self.version = version
 		self.strict = strict
 		self.externalFileUpdateTime = getFileUpdateTimeNs(fileName)
@@ -8772,8 +8822,8 @@ class TSVZedLite(MutableMapping):
 	Parameters
 	----------
 	fileName : str
-		Path to the Tabular file to read from or create. A relative one is taken from the working directory once, here
-		(and by switchFile()), as TSVZed takes it (5.20): a pickle and a copy() name the same file wherever they are used.
+		Path to the Tabular file to read from or create. A relative one is taken from the working directory here (and by
+		switchFile()), as TSVZed takes it (5.20); a pickle and a copy() hold the absolute path it has when they are made.
 	header : str, optional
 		Header row for the file. Can be a delimited string or empty string (default: '').
 	createIfNotExist : bool, optional
@@ -8836,6 +8886,8 @@ class TSVZedLite(MutableMapping):
 	collections.abc.MutableMapping : The abstract base class that this class implements.
 	"""
 	_appendWidth = 0  # what a row it appends is padded to, from line 1 (_legacyAppendWidth)
+	_fileName = _keptName('_keptName')  # (read as the path of the moment: _pathAtOpen)
+	_activePath = _keptActivePart
 
 	#['__new__', '__repr__', '__hash__', '__lt__', '__le__', '__eq__', '__ne__', '__gt__', '__ge__', '__iter__', '__init__',
 	#  '__or__', '__ror__', '__ior__', '__len__', '__getitem__', '__setitem__', '__delitem__', '__contains__', '__sizeof__',
@@ -8848,7 +8900,8 @@ class TSVZedLite(MutableMapping):
 					):
 		self._constructed = False  # setDefaults() writes a #_defaults_# marker only once this is True
 		self._spec = _isSpecPath(fileName)
-		self._fileName = fileName = _pathAtOpen(fileName)
+		self._fileName = fileName
+		fileName = self._fileName  # (the path it has now)
 		self.version = version
 		self.strict = strict
 		self.errors = _checkErrors(errors)
@@ -9181,7 +9234,8 @@ class TSVZedLite(MutableMapping):
 			self.fileObj.close()
 		self.correctColumnNum = self._givenColumns  # (the new file's is read from it)
 		self._spec = _isSpecPath(newFileName)
-		self._fileName = newFileName = _pathAtOpen(newFileName)
+		self._fileName = newFileName
+		newFileName = self._fileName  # (the path it has now)
 		if self._spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(newFileName).ext]
 			self._specState = _SpecState(self._constructorDefaults)
@@ -9754,9 +9808,13 @@ class _ServeStore(object):
 	read at the first request that needs it, not here.
 	"""
 
+	#: As given (the command line's), or what a client keeps for its own path (_pathAtOpen), so both name one file.
+	path = _keptName('_keptPath', lambda name: name)
+
 	def __init__(self, fileName, delimiter=..., header='', defaults=None, strict=False, teeLogger=None,
 				 verbose=False, create=False, createDefaults=None, lazy=False):
 		self.path = fileName
+		fileName = self.path
 		self.spec = _isSpecPath(fileName)
 		if self.spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(fileName).ext]
@@ -11047,7 +11105,7 @@ class TSVZClient(MutableMapping):
 	  split on the delimiter, cells are right-stripped, the key goes first).
 	- ``sync=True`` acknowledges every write only after it is on disk.
 	- ``timeout``: seconds to wait for each answer (None: no limit).
-	- ``fileName``: a relative path is taken from the working directory once, as ``TSVZed`` takes it (5.20).
+	- ``fileName``: a relative path is taken from the working directory, as ``TSVZed`` takes it (5.20).
 	- ``errors``: 'strict' (the default) raises a ``ValueError`` (``TSVZEncodeError``) for a write whose
 	  key or value cannot be encoded as UTF-8 (a lone surrogate from a non-UTF-8 file name), before
 	  anything is sent; 'replace' writes '?' for it. Any codec error handler is taken (a name that is
@@ -11060,10 +11118,13 @@ class TSVZClient(MutableMapping):
 	  returns its row whatever the default holds.
 	"""
 
+	_fileName = _keptName('_keptName')  # (read as the path of the moment: _pathAtOpen)
+
 	def __init__(self, fileName, sync=False, timeout=None, teeLogger=None, errors='strict'):
 		self._errors = _checkErrors(errors)
 		self._spec = _isSpecPath(fileName)
-		self._fileName = fileName = _pathAtOpen(fileName)
+		self._fileName = fileName
+		fileName = self._fileName  # (the path it has now)
 		self._sync = sync
 		self._timeout = timeout
 		self.teeLogger = teeLogger
@@ -11097,7 +11158,8 @@ class TSVZClient(MutableMapping):
 				reason = 'its handler cannot be used ({})'.format(e)
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
-		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True))
+		# (what the client keeps, not the path it has now: the engine follows it as the client does)
+		self._backend = _ServeLocal(_ServeStore(self.__dict__['_keptName'], teeLogger=self.teeLogger, create=True))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""
