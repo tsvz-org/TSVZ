@@ -17665,8 +17665,7 @@ def test_the_exit_waits_for_the_writer_thread_through_waited(tmp_path, monkeypat
 #: steps after the first returned), START and STOP (the steps swept; STOP 0: to the operation's end) [, 'child']. One case
 #: per step of TSVZ's code that OP runs in the main thread, each on a fresh file holding a, b and c. AT 'raise': a
 #: KeyboardInterrupt raised at that step and caught, as a program that catches a Ctrl-C and goes on does; then no lock this
-#: thread left held (but what the approved KL1 allows after close()), another thread's write through the same store, client
-#: or path returns, and (a TSVZed) after one more write, a commit and close(), memory and the file agree on every row and on
+#: thread left held, another thread's write through the same store, client or path returns, and (a TSVZed) after one more write, a commit and close(), memory and the file agree on every row and on
 #: their order. A handler's name: that signal handler run at the step, as a real signal's runs inside whatever the main
 #: thread was doing; then after a commit and close() memory and the file agree on every row and on their order, the file's
 #: rows (their values and their order) are those of one of the serial runs (the operation and then the handler, or the
@@ -17675,7 +17674,7 @@ def test_the_exit_waits_for_the_writer_thread_through_waited(tmp_path, monkeypat
 #: on after it: every hang the sweeps met was a wait for ever, while a case takes 1 to 20 ms. The parent prints the failures
 #: and the counts, and exits 1 on any failure or hang.
 _STEP_SWEEP = r"""
-import dis, faulthandler, os, shutil, subprocess, sys, threading, time
+import dis, faulthandler, linecache, os, shutil, subprocess, sys, threading, time
 HERE, BASE, KIND, OP, AT = sys.argv[1:6]
 KIND, _, STORE = KIND.partition('+')
 START, STOP = int(sys.argv[6]), int(sys.argv[7])
@@ -17914,15 +17913,20 @@ def storeCase(d, n):
 			and not (t.defaults == t._givenDefaults and bool(t._readWhole) == (t.defaults != [D]))):
 		notes.append('fail:defaults-half:%r,%r,%r' % (t.defaults, t._givenDefaults, t._readWhole))
 	if OP.startswith('closed-'):  # (its row waits in the queue until it is in the file: nothing else would write it)
-		queued = [line.split('\t')[0] if KIND == 'tsvz' else line[0] for line in t.appendQueue]
+		queued = [line.split('\t')[0] if KIND == 'tsvz' else line[0] for line in list(t.appendQueue)]
 		if 'q2' not in queued and 'q2' not in fileRows(p):
 			notes.append('fail:lost:q2')
 	if t._memLock._is_owned():
 		notes.append('fail:held:memLock')
 	if OP.startswith('closed-') and t.writeLock.locked():
-		# KL1, approved: a Ctrl-C in a write made after close() (no writer thread: in this thread) can leave its writeLock held,
-		# which nothing lets go of: the writes that follow would wait for ever.
-		notes.append('allow:kl1')
+		# (until 5.20 a Ctrl-C between the take of writeLock and the write's own block left it held, at 6 to 13 steps, and a real
+		# signal landed there on 3.14. Between the instructions of the two lines that let go of it none lands from Python 3.10
+		# on, where a signal is taken after a call, at a back jump or at a function's entry; this sweep steps every one. Up to
+		# 3.9 one can land there: the approved limitation of those Pythons.)
+		name, line = steps.where[1:].split(':')[:2]
+		line = linecache.getline(CODE, int(line)).strip()
+		letsGo = name == '_underWriteLock' and (sys.version_info < (3, 10) or line in ('if took:', 'lock.release()'))
+		notes.append('allow:release' if letsGo else 'fail:held:writeLock in %s at %s' % (name, line))
 		return notes
 	if not elsewhere(lambda: t.__setitem__('other', row('other'))):
 		notes.append('fail:stuck')
@@ -19980,7 +19984,7 @@ def test_a_tsvz_clear_keeps_memory_and_file_together_for_a_row_set_while_it_runs
 	setting = [True]
 
 	def commit(*args):  # (the writer thread, inside the clear's job; not its tick's commit of q, which may come first)
-		if setting and sys._getframe(1).f_code.co_name == '_specClearFile':
+		if setting and sys._getframe(1).f_code.co_name == 'empty':  # (_specClearFile's work)
 			setting.pop()
 			t['n'] = ['n', '1']
 		return real(*args)
@@ -22649,9 +22653,8 @@ def test_a_rewrite_leaves_nothing_for_a_second_rewrite_where_it_weighed_a_later_
 #: writer fails (OSError), so its except clause lets go of the lock. A KeyboardInterrupt is raised at the clean-up's call
 #: of TSVZ.NAME, once, on the main thread: HOW in as the call begins; after, just after it returned (where a real signal
 #: lands from Python 3.11, at the end of the CALL); popped, for _unlockFile, with its _HELD entry gone and the lock not let
-#: go of yet. NAME entry, or gap: a KeyboardInterrupt at release_file_obj()'s entry, or just after get_file_obj()'s
-#: writeLock.acquire() returned (a settrace call or line event), the known limitation and the 5.20 deferral. The program
-#: catches it and goes on. Printed, as JSON: how the call ended, whether the cut was made, writeLock and _fileObjHeld after
+#: go of yet. NAME entry, or gap: a KeyboardInterrupt at release_file_obj()'s entry (the known limitation), or just after
+#: get_file_obj() took writeLock (a settrace call or line event). The program catches it and goes on. Printed, as JSON: how the call ended, whether the cut was made, writeLock and _fileObjHeld after
 #: it, another process's appendTabularFile of o ('returned' or 'hung', 10 s; 'not tried' for NAME entry), the store's next commit
 #: of z ('returned' or 'hung': 10 s, 3 s where a hang is what the case pins), and the file's keys.
 _A_CTRL_C_IN_THE_FILE_OBJ_CLEAN_UP = r"""
@@ -22678,7 +22681,7 @@ if name in ('entry', 'gap'):
 	import inspect
 	target = 'release_file_obj' if name == 'entry' else 'get_file_obj'
 	source, start = inspect.getsourcelines(TSVZ.TSVZed.get_file_obj)
-	acquired = start + [line.strip() for line in source].index('self.writeLock.acquire()')
+	acquired = start + ['self.writeLock.acquire' in line for line in source].index(True)
 	def local(frame, event, arg):
 		if event == 'line' and frame.f_lineno == acquired + 1 and cutHere():
 			raise KeyboardInterrupt  # (the line after the acquire: the lock is taken, _fileObjHeld not set yet)
@@ -22737,7 +22740,7 @@ if name not in ('entry', 'gap'):
 	setattr(TSVZ, name, real)
 # (Left held, not held just now: the writer thread's look at the file after the commit above can come as late as here, and
 # holds writeLock for its read. Asked with locked(), the test failed so in up to 1 run in 6 on a busy machine, on 3.14.)
-writeLock, held = not t.writeLock.acquire(timeout=3 if name in ('entry', 'gap') else 10), t._fileObjHeld
+writeLock, held = not t.writeLock.acquire(timeout=3 if name == 'entry' else 10), t._fileObjHeld
 if not writeLock:
 	t.writeLock.release()
 code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], header="id\\tv", verbose=False)\n' % (
@@ -22750,7 +22753,7 @@ if name != 'entry':  # (the entry leaves the file locked: the pin is the commit'
 	except subprocess.TimeoutExpired:
 		other = 'hung'
 t['z'] = ['z', '1']
-signal.alarm(3 if name in ('entry', 'gap') else 10)
+signal.alarm(3 if name == 'entry' else 10)
 try:
 	t.commitAppendToFile()
 	commit = 'returned'
@@ -22808,13 +22811,13 @@ def test_a_ctrl_c_in_get_file_objs_clean_up_after_a_failed_open_lets_go_of_the_l
 
 @pytest.mark.skipif(os.name != 'posix', reason='SIGALRM')
 @pytest.mark.parametrize('name', ['entry', 'gap'])
-def test_a_ctrl_c_at_release_file_objs_entry_or_get_file_objs_acquire_still_leaves_writelock_held(tmp_path, name):
-	# Pins: the known limitation "A Ctrl-C caught as release_file_obj() begins can leave writeLock held" (entry) and the 5.20
-	# deferral "A Ctrl-C caught just as get_file_obj() takes writeLock leaves it held" (gap): the store's next commit waits
-	# for ever (3 s here). A change that ends one fails here, and its entry changes with it.
+def test_a_ctrl_c_as_get_file_obj_takes_writelock_leaves_it_free_and_one_at_release_file_objs_entry_leaves_it_held(tmp_path, name):
+	# gap: until 5.20 a Ctrl-C between the take of writeLock and the note of it left it held, and the store's next commit waited
+	# for ever. entry pins the known limitation "A Ctrl-C caught as release_file_obj() begins can leave writeLock held": that
+	# commit waits for ever (3 s here). A change that ends it fails here, and its entry changes with it.
 	(out, cut, writeLock, held, other, commit, keys), log = _cut_file_obj_clean_up(tmp_path, '', 'release', name, '-')
 	assert cut and out == 'KeyboardInterrupt', log
-	assert (writeLock, held, commit) == (True, name == 'entry', 'hung'), log
+	assert (writeLock, held, commit) == ((False, False, 'returned') if name == 'gap' else (True, True, 'hung')), log
 
 
 #: ARGV: TSVZ's directory, the file (.tsv or .tsv.gz), MODE. A running store holding a; the program holds the file

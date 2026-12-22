@@ -6343,11 +6343,28 @@ class TSVZed(OrderedDict):
 		self._accepted()  # memory is the file again: a refusal met later is reported again
 		return self
 
+	def _underWriteLock(self, work, *args):
+		"""``work(*args)`` with writeLock held, as each write and read of the file runs (get_file_obj() holds it on until
+		release_file_obj()). No ``with``: a signal handler's exception could land between that statement's take and its block
+		(Python 3.14), and the lock was then held for ever where the store writes in the main thread (after close(), in a
+		forked child). Here one C call takes the lock and records it (``took``), inside the try that lets go of it. Up to
+		Python 3.9 it is a ``with``: a signal lands between any two steps there, and its exit has fewer than the finally."""
+		if sys.version_info < (3, 10):
+			with self.writeLock:
+				return work(*args)
+		lock, took = self.writeLock, []
+		try:
+			took.extend(map(lock.acquire, (True,)))
+			return work(*args)
+		finally:
+			if took:
+				lock.release()
+
 	def _reload(self):
 		"""reload() for a legacy file: memory becomes what the file holds (_readFrom), the file made first when it is
 		missing and createIfNotExist. While a failed rewrite of this store's has left the file damaged, memory holds
 		the only good copy: it is read all the same, as asked, with a warning."""
-		with self.writeLock:
+		def read():
 			if self._damaged:
 				self.__teePrintOrNot(f"Warning: reload() replaces memory with {self._fileName}, which is damaged and not yet "
 									 f"made again from memory (a rewrite of this object's failed: a full disk, an I/O error, "
@@ -6365,6 +6382,7 @@ class TSVZed(OrderedDict):
 					cut = self._readFrom(f, False)
 				if cut:
 					self._readLocked(lambda f: self._readFrom(f, True))
+		self._underWriteLock(read)
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 			self.__teePrintOrNot(f"correctColumnNum: {self.correctColumnNum}")
@@ -6381,8 +6399,9 @@ class TSVZed(OrderedDict):
 			self.__teePrintOrNot(f"Loading {self._fileName}")
 		reporter = _Reporter(self._fileName, self.teeLogger)
 		reporter.stop = self._loadJob  # (reload()'s job: the read stops once its waiter left)
-		load = None
-		with self.writeLock:
+
+		def read():
+			load = None
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
@@ -6417,6 +6436,8 @@ class TSVZed(OrderedDict):
 			# after that, even before the read ends, is a change the next check sees.
 			info = load.infos[-1] if load is not None and load.infos else None
 			self._specNoteSeen(info.stamp if info is not None and info.stamp is not None else _specFileStamp(self._activePath))
+			return dirMtime, torn
+		dirMtime, torn = self._underWriteLock(read)
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 		self.lastUpdateTime = self.externalFileUpdateTime
@@ -6806,9 +6827,8 @@ class TSVZed(OrderedDict):
 		if not self.appendQueue or not self._startWrite():
 			return self
 		try:
-			with self.writeLock:
-				self._specCommitLocked()
-				return self
+			self._underWriteLock(self._specCommitLocked)
+			return self
 		finally:
 			self._endWrite()
 
@@ -6876,24 +6896,25 @@ class TSVZed(OrderedDict):
 		written, then cleared from the file: in neither. One set after it is queued behind the listed rows and written
 		after the clear: in both. When the listed rows cannot be written or the file cleared, the next tick reloads
 		(deSynced): memory becomes the file with every queued row replayed, so none is dropped."""
-		try:
-			with self.writeLock:
-				items = None
-				if dropRows:
-					with self._memLock:
-						OrderedDict.clear(self)
-						items = list(self.appendQueue)
-				if not self._specCommitLocked(items):  # (the rows queued before the clear: their markers outlive it)
-					self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
-					self.deSynced = True
-					return self
-				cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
-										   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
-				if seen is not None:
-					self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
+		def empty():
+			items = None
+			if dropRows:
+				with self._memLock:
+					OrderedDict.clear(self)
+					items = list(self.appendQueue)
+			if not self._specCommitLocked(items):  # (the rows queued before the clear: their markers outlive it)
+				self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
+				self.deSynced = True
+				return
+			cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
+									   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
+			if seen is not None:
+				self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
 			self.dirty = False
 			# A skipped clear (reported) left the store as it was: reload it into memory.
 			self.deSynced = not cleared
+		try:
+			self._underWriteLock(empty)
 		except Exception as e:
 			self.deSynced = True
 			self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: {e}",'error')
@@ -7598,7 +7619,7 @@ memoryOnly:{self.memoryOnly}
 		merge rule (_syncFrom). What stops the write leaves dirty, deSynced and _damaged set. The queued rows it writes stay
 		queued until they are on disk, so that a write cut anywhere drops none.
 		"""
-		with self.writeLock:
+		def write(sync):
 			if not os.path.isfile(self._fileName):
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
 				# there meanwhile is merged, whatever file it is. deSynced: tried again if this one is refused, once the
@@ -7669,17 +7690,19 @@ memoryOnly:{self.memoryOnly}
 					finally:  # (closed whatever the unlock did: closing drops the lock, so a signal's exception raised in
 						# the unlock, or before this try began, never leaves the file locked under its traceback)
 						_closeUnflushed(f)  # a buffer a failed write left is dropped, not written after the unlock
-		return True
+			return True
+		return self._underWriteLock(write, sync)
 
 	def _syncFile(self):
 		"""Take in another process's change to the legacy file (_syncFrom), reading it as reload() does: under the READ
 		lock (_readLock), so another process's rewrite is waited out, never met part way; a read still cut short by
 		damage is read again under the write lock, once the READ lock is let go of (_readLocked)."""
-		with self.writeLock:
+		def sync():
 			with _readLock(self._fileName), open(self._fileName, 'rb') as f:
 				cut = self._syncFrom(f, False)
 			if cut:
 				self._readLocked(lambda f: self._syncFrom(f, True))
+		self._underWriteLock(sync)
 
 	def _readLocked(self, read):
 		"""``read(f)`` again with the file open and locked. A read cut short by damage without the lock may have met
@@ -8079,10 +8102,9 @@ memoryOnly:{self.memoryOnly}
 		The calls put off are made as jobs of their own, and their callers have gone on, so an error is reported, not
 		raised. A KeyboardInterrupt goes up, and drops the calls it did not reach (a commit's rows stay queued; a put-off
 		reload, rewrite, move or clear is not made, the handler having been told it was done), as a running store's _call
-		takes back a job it has not begun. One that ended the job drops them all, since it was cut where the job was: a
-		write cut just as it took writeLock can leave it held (the approved known limitation), and a put-off call made
-		while the Ctrl-C goes up would wait for it for ever (a Ctrl-C at each step of a put-off commit, clear(), rewrite or
-		move: 5 to 9 hung steps a sweep without the drop, on Python 3.14 and 3.6; 5.17 design check). A SystemExit
+		takes back a job it has not begun. One that ended the job drops them all, since it was cut where the job was: until
+		5.20 a write cut just as it took writeLock left it held (on Python 3.6 to 3.9 one cut as it ends still can:
+		docs/limitations.md), and a put-off call made while the Ctrl-C goes up would wait for it for ever. A SystemExit
 		(sys.exit()) still drains: a forked child that ends that way runs no exit hook, so the drain is what writes the
 		handler's row. What the job's frame leaves open is not the locked file: a write is under its clean-up from the
 		step that takes the file, and closes it whatever cut the clean-up (_openLocked, _commitOnceStarted,
@@ -8341,7 +8363,8 @@ memoryOnly:{self.memoryOnly}
 			if missing:
 				return self
 			self.dirty = True  # failed or refused: the rewrite that gets through makes the file again
-		with self.writeLock:
+
+		def append():
 			known = looked = None
 			try:
 				if self.verbose:
@@ -8450,8 +8473,9 @@ memoryOnly:{self.memoryOnly}
 					_unlockFile(f)
 				finally:  # (closed whatever the unlock did: as _writeFileStarted's)
 					f.close()
-		return self
-	
+			return self
+		return self._underWriteLock(append)
+
 	def stopAppendThread(self):
 		# Stopped already (a second close(), __del__ after a with block): it writes nothing (a row set since waits for a
 		# commit) and says nothing again (5.19).
@@ -8599,12 +8623,12 @@ memoryOnly:{self.memoryOnly}
 		write) while it holds it: that store's thread waits for this lock, for ever.
 
 		When it fails, or (from Python 3.11) a Ctrl-C is caught inside it, it unlocks the file with nothing more written to
-		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock. Left: a Ctrl-C just as it takes writeLock
-		(docs/limitations.md)."""
-		self.writeLock.acquire()
-		self._fileObjHeld = True  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
+		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock."""
 		file = locked = None
+		took = []
 		try:
+			took.extend(map(self.writeLock.acquire, (True,)))  # (the take and its record in one call: _underWriteLock)
+			self._fileObjHeld = True  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
 			if 'w' in modes:
 				_requireCodec(_fileCodec(self._fileName))
 				file = _openUntruncated(self._fileName)
@@ -8649,8 +8673,9 @@ memoryOnly:{self.memoryOnly}
 						except Exception:
 							pass
 				finally:
-					self._fileObjHeld = False
-					self.writeLock.release()
+					if took:  # (else a Ctrl-C cut the wait for the lock)
+						self._fileObjHeld = False
+						self.writeLock.release()
 			if not isinstance(e, Exception):
 				raise
 			self._failed('append' if 'a' in modes else 'rewrite', f"Failed to open file {self._fileName}: {e}", trace=False)
@@ -8662,8 +8687,7 @@ memoryOnly:{self.memoryOnly}
 
 		From Python 3.11 a Ctrl-C caught inside it still writes what was written through the file, under the lock (but
 		not a compressed member whose codec writer it cut as it closed), and lets go of the file lock and writeLock; the
-		file is closed unless a Ctrl-C cuts the close. Left: a Ctrl-C at this function's entry, and just after
-		get_file_obj() takes writeLock (docs/limitations.md)."""
+		file is closed unless a Ctrl-C cuts the close. Left: a Ctrl-C at this function's entry (docs/limitations.md)."""
 		if file is None or not self._fileObjHeld:  # (outside the try: a guard cut inside it would let go of a lock it refused)
 			return
 		try:  # (attribute reads, no call: from Python 3.11 no signal lands between the entry and the first step below)
