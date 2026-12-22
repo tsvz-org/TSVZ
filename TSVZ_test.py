@@ -18829,6 +18829,37 @@ def test_a_move_to_the_beginning_is_made_where_a_garbage_collection_adds_a_key(t
 	assert list(TSVZ.readTabularFile(p, header='id\tv', verbose=False).items()) == memory
 
 
+def test_a_move_to_the_beginning_made_again_and_again_keeps_no_listing_of_a_try_that_failed(tmp_path, monkeypatch):
+	# A signal handler that writes while the lines are made ready sends the move round again. Each try left its listing of
+	# every row held: 2.7 GB at 30,000 rows with a handler every 5 ms.
+	import tracemalloc
+	p = str(tmp_path / 'm.tsv')
+	_touch(p, b'id\tv\n' + b''.join(b'k%d\t1\n' % i for i in range(2000)) + b'h\t0\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	real, left = t._moveLines, []
+
+	def writing(moved):  # (the handler: a set of a row, after the rows were listed)
+		lines = real(moved)
+		if left:
+			t['h'] = ['h', str(left.pop())]
+		return lines
+	monkeypatch.setattr(t, '_moveLines', writing)
+
+	def most(tries, key):
+		left.extend(range(1, tries + 1))
+		tracemalloc.start()
+		try:
+			t.move_to_end(key, last=False)
+			peak = tracemalloc.get_traced_memory()[1]
+		finally:
+			tracemalloc.stop()
+		assert not left and next(iter(t)) == key
+		return peak
+	once, many = most(1, 'k1'), most(30, 'k2')
+	assert many < 3 * once, (once, many)  # (each listing kept, 30 tries took about 15 times what one did)
+	t.close()
+
+
 def test_a_rewrite_writes_the_defaults_it_listed_with_the_queue(tmp_path, monkeypatch):
 	# Defaults set after the listing went into the file ahead of a row queued before them, whose empty cell every reader then
 	# filled with them.

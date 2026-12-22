@@ -7032,6 +7032,7 @@ memoryOnly:{self.memoryOnly}
 		# (iter(lines): the queue's extend() makes no iterator of its own once memory has changed)
 		if not next(zip(*same, gate, itertools.starmap(OrderedDict.move_to_end, ((self, key, last),)),
 						map(self.appendQueue.extend, (iter(lines),))), None):
+			del moved, same, lines  # (beside a signal handler that keeps writing, try after try: none keeps its listing)
 			return self._alone(TSVZed._move, key, last)
 		self.lastUpdateTime = get_time_ns()
 		return self
