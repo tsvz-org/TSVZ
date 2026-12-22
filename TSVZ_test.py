@@ -290,6 +290,7 @@ import signal
 import stat
 import subprocess
 import threading
+import types
 from collections import OrderedDict
 
 import pytest
@@ -17085,6 +17086,7 @@ KIND, _, STORE = KIND.partition('+')
 START, STOP = int(sys.argv[6]), int(sys.argv[7])
 sys.path.insert(0, HERE)
 import TSVZ as T
+T._IDLE_WAIT = 0  # (no writer thread waits with nothing to do, or a set would take more steps on some runs: 'idle-set' says when)
 
 # The steps: each step of TSVZ's code in the main thread, the same on every run. 3.12+: every instruction
 # (sys.monitoring; settrace's opcode events start late there). 3.7 to 3.11: settrace's opcode events, and only those (on
@@ -17216,6 +17218,7 @@ def elsewhere(write):
 STORE_OPS = {
 	'set': lambda t: t.__setitem__('x', ['x', '1']),
 	'set-existing': lambda t: t.__setitem__('a', ['a', '9']),
+	'idle-set': lambda t: t.__setitem__('x', ['x', '1']),  # (and wakes the writer thread: _rouse)
 	'del': lambda t: t.__delitem__('a'),
 	'pop': lambda t: t.pop('a'),
 	'popitem': lambda t: t.popitem(),
@@ -17231,7 +17234,7 @@ STORE_OPS = {
 	'closed-rewrite': lambda t: t.rewrite(force=True),
 	'exit': None,
 }
-OPKEY = {'set': 'x', 'set-existing': 'a', 'del': 'a', 'pop': 'a', 'popitem': 'c', 'move': 'a', 'move-first': 'c'}
+OPKEY = {'set': 'x', 'idle-set': 'x', 'set-existing': 'a', 'del': 'a', 'pop': 'a', 'popitem': 'c', 'move': 'a', 'move-first': 'c'}
 
 
 def theExit(t):
@@ -17259,6 +17262,8 @@ def storeCase(d, n):
 		t['q2'] = ['q2', '1']
 	if OP == 'exit':
 		T._exitArmed = T._daemonsOut = False  # (as at the program's one exit)
+	if OP == 'idle-set':
+		t._idle = True  # (as the writer thread leaves it while it waits with nothing to do)
 	reached, error = stepped(n, interrupt, lambda: (theExit if OP == 'exit' else STORE_OPS[OP])(t))
 	if not reached:
 		t.close()
@@ -17683,7 +17688,7 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 #: The operations a Ctrl-C is swept through: (kind, op, START, STOP). The .tsv rewrite after close() has about 9,000 steps
 #: on 3.14: in 7 parts of 1,300, so -n spreads them.
 _INTERRUPT_SWEPT = ([(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in (
-	'set', 'set-existing', 'del', 'pop', 'popitem', 'setdefaults', 'commit', 'reload', 'rewrite', 'close')]
+	'set', 'set-existing', 'idle-set', 'del', 'pop', 'popitem', 'setdefaults', 'commit', 'reload', 'rewrite', 'close')]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('move', 'move-first')]
 	+ [('tsv', 'closed-commit', 1, 0), ('tsvz', 'closed-commit', 1, 0), ('tsvz', 'closed-rewrite', 1, 0)]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('clear', 'exit')]  # (exit: _stopLiveStores, a row queued)
@@ -22209,3 +22214,182 @@ def test_release_file_obj_takes_no_backward_jump_before_its_first_call():
 	ops = [instruction.opname for instruction in dis.get_instructions(TSVZ.TSVZed.release_file_obj)]
 	first = next(i for i, op in enumerate(ops) if op.startswith('CALL'))
 	assert not [op for op in ops[:first] if op.startswith('JUMP_BACKWARD') and op != 'JUMP_BACKWARD_NO_INTERRUPT'], ops[:first + 1]
+
+
+# --------------------------------------------------------------------------
+# 5.20: an idle TSVZed's writer thread
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_idle_stores_writer_thread_looks_at_its_file_ten_times_a_second(tmp_path, ext):
+	# Until 5.20 the writer thread of a store nobody used ran a whole tick every 10 ms (append_check_delay): 3 to 4 ms of CPU
+	# a second per store, most of it the thread's wake. (Ticks are counted, not CPU time: a busy host makes fewer, never more.)
+	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False)
+	try:
+		t['a'] = ['a', '1']
+		t.commitAppendToFile()
+		ticks, look = [], t.checkExternalChanges
+		t.checkExternalChanges = lambda: ticks.append(1) or look()
+		time.sleep(0.5)  # (idle: the waits grow to 0.1 s in the first 0.2 s)
+		before, start = len(ticks), time.monotonic()
+		time.sleep(2)
+		made, took = len(ticks) - before, time.monotonic() - start
+		assert made <= took / 0.1 + 2, (made, took)
+	finally:
+		t.close()
+
+
+class _ScriptedWake(object):
+	"""A store's _wake for one _rest(): ``waits`` notes each wait asked for, and ``during(n)`` runs in the n-th one, whose
+	time passes on ``clock`` unless it sets the flag (at ``at`` seconds in)."""
+
+	def __init__(self, clock, during=lambda n: None, at=0):
+		self.clock, self.during, self.at, self.waits, self.on = clock, during, at, [], False
+
+	def set(self):
+		self.on = True
+
+	def clear(self):
+		self.on = False
+
+	def wait(self, timeout):
+		self.waits.append(round(timeout, 6))
+		self.during(len(self.waits))
+		self.clock[0] += self.at if self.on else timeout
+		return self.on
+
+
+def _rested(monkeypatch, quiet, delay=0.01, during=None, at=0, queued=()):
+	"""The waits a store makes between two ticks, its ticks having found nothing for ``quiet`` s; ``during(store, n)`` runs
+	in the n-th."""
+	clock = [1000.0]
+	monkeypatch.setattr(TSVZ, '_specClock', lambda: clock[0])
+	t = types.SimpleNamespace(append_check_delay=delay, appendQueue=list(queued), _requests=[], shutdownEvent=TSVZ._Flag(), _idle=False)
+	t._wake = _ScriptedWake(clock, (lambda n: during(t, n)) if during else (lambda n: None), at)
+	TSVZ.TSVZed._rest(t, clock[0] - quiet)
+	assert not t._idle
+	return t._wake.waits
+
+
+def test_a_stores_wait_between_two_ticks_grows_while_it_has_nothing_to_do_to_a_tenth_of_a_second(monkeypatch):
+	waits = [_rested(monkeypatch, quiet) for quiet in (0, 0.01, 0.02, 0.04, 0.08, 0.16, 3600)]
+	assert waits == [[0.01], [0.01], [0.02], [0.04], [0.08], [0.1], [0.1]]  # (as long as it has been idle: a follow resets it)
+	assert _rested(monkeypatch, 3600, delay=0.001) == [0.01]  # (ten delays: a short delay is a program that wants changes soon)
+	assert _rested(monkeypatch, 3600, delay=5) == [5]  # (a delay past 0.1 s is the wait it asks for)
+	assert _rested(monkeypatch, 3600, delay=0) == [0]
+
+
+def test_a_line_queued_while_a_store_is_idle_is_written_when_its_tick_was_due(monkeypatch):
+	def line(t, n):
+		if n == 1:
+			assert t._idle  # (what a set looks at)
+			t.appendQueue.append(['a', '1'])
+			TSVZ.TSVZed._rouse(t)
+	# (0.034 s into the wait: ticks 10 ms apart would come at 0.01, 0.02, 0.03 and 0.04)
+	assert _rested(monkeypatch, 3600, during=line, at=0.034) == [0.1, 0.006]
+	assert _rested(monkeypatch, 3600, queued=[['a', '1']]) == [0.01]  # (queued just before it began to wait)
+
+	def job(t, n):
+		t._requests.append('job')
+		t._wake.set()
+
+	def stop(t, n):
+		t.shutdownEvent.set()
+		t._wake.set()
+	for what in (job, stop):  # (these wait for no tick)
+		assert _rested(monkeypatch, 3600, during=what, at=0.034) == [0.1]
+
+	def lineThenJob(t, n):
+		(line if n == 1 else job)(t, n)
+	assert _rested(monkeypatch, 3600, during=lineThenJob, at=0.001) == [0.1, 0.009]
+
+
+_QUEUEING = [
+	('tsv', 'set', lambda t: t.__setitem__('x', ['x', '1'])),
+	('tsv', 'delete', lambda t: t.__delitem__('a')),
+	('tsv', 'pop', lambda t: t.pop('a')),
+	('tsv', 'popitem', lambda t: t.popitem()),
+	('tsv', 'move', lambda t: t.move_to_end('a')),
+	('tsv', 'move-first', lambda t: t.move_to_end('b', last=False)),
+	('tsv', 'defaults', lambda t: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, [TSVZ.DEFAULTS_INDICATOR_KEY, 'D'])),
+	('tsv', 'delete-defaults', lambda t: t.__delitem__(TSVZ.DEFAULTS_INDICATOR_KEY)),
+	('one', 'delete', lambda t: t.__delitem__('a')),  # (one column: the delete is a rewrite)
+	('tsvz', 'set', lambda t: t.__setitem__('x', ['x', '1'])),
+	('tsvz', 'delete', lambda t: t.__delitem__('a')),
+	('tsvz', 'marker', lambda t: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, [TSVZ.DEFAULTS_INDICATOR_KEY, 'D'])),
+]
+
+
+@pytest.mark.parametrize('kind, op', [case[:2] for case in _QUEUEING], ids=['-'.join(case[:2]) for case in _QUEUEING])
+def test_whatever_queues_a_line_wakes_an_idle_stores_writer_thread(tmp_path, kind, op):
+	# (append_check_delay=60: only the wake writes the line in this test's time)
+	p = str(tmp_path / ('s.' + ('tsvz' if kind == 'tsvz' else 'tsv')))
+	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
+	t = TSVZ.TSVZed(p, header=header, verbose=False, append_check_delay=60)
+	try:
+		for key in 'ab':
+			t[key] = [key] + value
+		t.commitAppendToFile()
+		deadline = time.monotonic() + 30
+		while not t._wake._waiters and time.monotonic() < deadline:
+			time.sleep(0.001)
+		before = _bytes(p)
+		t._idle = True  # (as _rest() leaves it while the thread waits with nothing to do)
+		next(case[2] for case in _QUEUEING if case[:2] == (kind, op))(t)
+		assert not t._idle
+		while t.appendQueue and time.monotonic() < deadline:
+			time.sleep(0.001)
+		assert not t.appendQueue and _bytes(p) != before
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_idle_store_writes_a_row_and_does_a_job_without_waiting_out_its_idle_wait(tmp_path, monkeypatch, ext):
+	# The waits' clock runs 1,000 times too fast, and the longest is 60 s: a store idle for a few hundredths of a second waits
+	# for most of a minute, so only a wake ends the wait in this test's time.
+	real = time.monotonic
+	monkeypatch.setattr(TSVZ, '_IDLE_WAIT', 60)
+	monkeypatch.setattr(TSVZ, '_IDLE_DELAYS', 6000)
+	monkeypatch.setattr(TSVZ, '_specClock', lambda: real() * 1000)
+	p = str(tmp_path / ('s.' + ext))
+
+	def asleep(t):
+		deadline = real() + 30
+		while not t._idle and real() < deadline:
+			time.sleep(0.001)
+		time.sleep(0.05)
+		assert t._idle
+	start = real()
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	try:
+		for n in range(3):
+			asleep(t)
+			t['k%d' % n] = ['k%d' % n, '1']
+			while b'k%d\t1' % n not in _bytes(p) and real() < start + 30:
+				time.sleep(0.001)
+			assert b'k%d\t1' % n in _bytes(p)
+		asleep(t)
+		with open(p, 'ab') as f:
+			f.write(b'other\t1\n')
+		t.reload()
+		assert t['other'] == ['other', '1']
+		asleep(t)
+	finally:
+		t.close()
+	assert real() - start < 30  # (each of the five wakes, the close's too, ended a wait of up to 60 s)
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_idle_store_follows_another_processs_change_on_its_own(tmp_path, ext):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	try:
+		for n in range(3):
+			time.sleep(0.3)  # (idle: it looks every 0.1 s)
+			TSVZ.appendTabularFile(p, ['o%d' % n, '1'], verbose=False)
+			deadline = time.monotonic() + 20  # (0.1 s, and what a busy host adds)
+			while 'o%d' % n not in t and time.monotonic() < deadline:
+				time.sleep(0.001)
+			assert t['o%d' % n] == ['o%d' % n, '1']
+	finally:
+		t.close()

@@ -1160,6 +1160,9 @@ _REFUSED_RETRY_SECONDS = 1.0  # shortest wait before a refused rewrite is tried 
 # doubled at each refusal in a row up to _FAILURE_RETRY_MAX, as a failed write's back-off (from _FAILURE_RETRY_FIRST) is
 _FAILURE_RETRY_FIRST = 0.1  # seconds the background writer waits before it tries a failed legacy write again,
 _FAILURE_RETRY_MAX = 60.0  # doubled at each failure in a row up to this
+_IDLE_DELAYS = 10  # how many append_check_delays a TSVZed with nothing to do waits, at most, between two looks at its file
+# (TSVZed._rest): most of an idle look's cost is the thread's wake, so a tenth of the wakes
+_IDLE_WAIT = 0.1  # and never more than this many seconds: too short for a person to notice, as _waited's steps
 
 
 class TSVZEncodeError(ValueError):
@@ -5994,7 +5997,10 @@ class TSVZed(OrderedDict):
 		Minimum time interval (in seconds) between full file rewrites. 0 means do not rewrite. In a child that fork() made
 		it is 0 (5.17), as rewrite_on_exit is False.
 	append_check_delay : float, default=0.01
-		Time delay (in seconds) between checks of the append queue by the worker thread.
+		Time delay (in seconds) between checks of the append queue by the worker thread: how late a row set reaches the
+		file, and how late another process's change is read into memory. A store with nothing to do looks for such a
+		change less often: up to 10 of these delays apart, 0.1 s at most (5.20). A row set is written within the delay
+		all the same.
 	monitor_external_changes : bool, default=True
 		If True, monitors and detects external file modifications. In a child that fork() made it is True (5.16): the
 		parent writes the file too.
@@ -6461,6 +6467,8 @@ class TSVZed(OrderedDict):
 					if self.memoryOnly:
 						return
 					self.appendQueue.append(value)
+					if self._idle:
+						self._rouse()
 					self.lastUpdateTime = get_time_ns()
 					if self.verbose:
 						self.__teePrintOrNot(f"Appending Defaults {key} to the appendQueue")
@@ -6497,6 +6505,8 @@ class TSVZed(OrderedDict):
 				if self.verbose:
 					self.__teePrintOrNot(f"Appending {key} to the appendQueue")
 				self.appendQueue.append(value)
+				if self._idle:
+					self._rouse()
 				self.lastUpdateTime = get_time_ns()
 				lost = not lock._is_owned()
 			if lost:
@@ -6747,6 +6757,8 @@ class TSVZed(OrderedDict):
 			self.dirty = True
 			item = _DropKey([key])
 			self.appendQueue.append(item)
+			if self._idle:
+				self._rouse()
 			return item
 		return self.__appendEmptyLine(key)
 
@@ -6762,6 +6774,8 @@ class TSVZed(OrderedDict):
 			# Spec §9.2: a tombstone is the lone key, never padded. One queue item, so it is committed whole.
 			item = _specTombstoneLines(key, self.delimiter, self._specState.strip)
 			self.appendQueue.append(item)
+			if self._idle:
+				self._rouse()
 			return item
 		if self.correctColumnNum > 1:
 			emptyLine = [key]+['']*(self.correctColumnNum-1)  # (not padded to _appendWidth: only a row with a value is)
@@ -6770,6 +6784,8 @@ class TSVZed(OrderedDict):
 		if self.verbose:
 			self.__teePrintOrNot(f"Appending {emptyLine} to the appendQueue")
 		self.appendQueue.append(emptyLine)
+		if self._idle:
+			self._rouse()
 		return emptyLine
 
 	def _specSetItem(self, key, value):
@@ -6802,6 +6818,8 @@ class TSVZed(OrderedDict):
 				if self.memoryOnly:
 					return
 				self.appendQueue.append(record)
+				if self._idle:
+					self._rouse()
 				self.lastUpdateTime = get_time_ns()
 				lost = not lock._is_owned()
 			if lost:
@@ -6830,6 +6848,8 @@ class TSVZed(OrderedDict):
 					return
 				record = _specFormatRecord(value, self.delimiter, marker=True)
 				self.appendQueue.append(record)
+				if self._idle:
+					self._rouse()
 				self.lastUpdateTime = get_time_ns()
 				lost = not lock._is_owned()
 			if lost:
@@ -7176,6 +7196,8 @@ memoryOnly:{self.memoryOnly}
 		if lines:
 			self.dirty = True
 			self.appendQueue.extend(lines)
+			if self._idle:
+				self._rouse()
 		return lines
 
 	def _moveLines(self, moved):
@@ -7332,6 +7354,7 @@ memoryOnly:{self.memoryOnly}
 	_letGo = False  # the exit let go of the store (_atExit), or abandoned it: its writer thread starts no write
 	_exiting = False  # _stopLiveStores stops it at exit: a Ctrl-C there finishes the store, which does not run on
 	_loadJob = None  # the load job (reload()'s) the writer thread runs: it stops once its waiter left (_call)
+	_idle = False  # the writer thread waits with nothing to do (_rest): the next line queued wakes it (_rouse)
 	_forkReset = None  # the pid of the forked child whose fork hook reset the store (_afterFork); a job's frame keeps it (_jobHere)
 	_fileObjHeld = False  # get_file_obj() holds the file (writeLock and the file lock) until release_file_obj()
 	_parentHeldFile = False  # in a forked child: what the warning says when its parent or an ancestor held the file (get_file_obj) at a fork
@@ -8257,12 +8280,15 @@ memoryOnly:{self.memoryOnly}
 			self._workerDone.set()
 
 	def _appendWork(self):
+		busy = _specClock()  # when a tick last found something to do
 		while not self.shutdownEvent.is_set():
 			self._wake.clear()
 			self._runRequests()
 			if not self.memoryOnly:
 				try:  # nothing stops the thread: the store would stop writing
 					self.checkExternalChanges()
+					if self.appendQueue or self.deSynced:
+						busy = _specClock()
 					if self._spec:
 						self._specSync()
 					elif not self._failing('sync'):
@@ -8273,11 +8299,36 @@ memoryOnly:{self.memoryOnly}
 						self.commitAppendToFile()
 				except Exception as e:
 					self._failed('sync', f"Failed to write at sync() to {self._fileName}: {e}")
-			self._wake.wait(self.append_check_delay)
+			self._rest(busy)
 		self._runRequests()
 		if self.verbose:
 			self.__teePrintOrNot(f"Append worker for {self._fileName} shut down")
 		self.commitAppendToFile()
+
+	def _rest(self, busy):
+		"""The writer thread's wait between two ticks, append_check_delay; a job ends it. A store whose ticks have found
+		nothing to do since ``busy`` waits as long as that has lasted, up to _IDLE_DELAYS delays and _IDLE_WAIT, so one
+		that another process has just changed is still looked at often. The first line queued ends that longer wait
+		(_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as many
+		in one commit, as if the thread had not slept."""
+		delay, now = self.append_check_delay, _specClock()
+		quiet = min(now - busy, delay * _IDLE_DELAYS, _IDLE_WAIT)
+		if quiet <= delay:
+			self._wake.wait(delay)
+			return
+		self._idle = True  # (before the look at the queue: a line queued meanwhile is seen there, or its set sees this)
+		woken = self.appendQueue or self._wake.wait(quiet)
+		self._idle = False
+		if woken:
+			self._wake.clear()  # (before the looks: a job, or the stop, that comes after them sets it again)
+			if not (self._requests or self.shutdownEvent.is_set()):
+				self._wake.wait(delay - (_specClock() - now) % delay)
+
+	def _rouse(self):
+		"""Wake the writer thread, which waits with nothing to do (_rest), for the line just queued. A Ctrl-C in here costs
+		that line at most what is left of the wait."""
+		self._idle = False  # (first: the lines queued before the thread runs again need not wake it)
+		self._wake.set()
 
 	def commitAppendToFile(self):
 		if self._spec:

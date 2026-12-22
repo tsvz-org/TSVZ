@@ -642,3 +642,19 @@ entries go last, in the same commit as the change:
   truth decided, by accident, whether a failure inside the block was kept.
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
+
+## 2026-12-21 TSVZ 5.20: an idle store looks for another process's change less often
+- Changed: a `TSVZed` with nothing to do looks at its file up to 10 `append_check_delay`s apart, 0.1 s at most, where
+  every look came one `append_check_delay` (10 ms) after the last. The wait grows with the time the store has been idle,
+  so a store another process has just changed is still looked at often. A queued row wakes the writer thread and is
+  written when the tick was due at `append_check_delay`, as before.
+- Why we had to change: an open store nobody used cost 3 to 4 ms of CPU a second, for ever; a server with nine of them
+  spent 3.3% of a core on it.
+- Original design was wrong because: one number, the writer thread's fixed tick, answered three questions: how late a row
+  is written, how many rows go in one commit, and how often to look for another process's change. A set could not wake
+  the thread, so the first answer set the cost of a store with no rows to write. Most of that cost was the wake itself,
+  not the work done in it: a cheaper tick would have saved under half.
+- Lesson: work a program hands over itself wakes the thread that does it; only what nothing can announce (another
+  process's change) is polled for, and the poll slows down while it finds nothing. Measure the empty wake before making
+  the work in it cheaper. A waker tests one plain attribute, and the waiter's longer wait still ends by itself, so a wake
+  lost to a Ctrl-C costs a delay, never a hang.

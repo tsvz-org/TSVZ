@@ -101,7 +101,9 @@ tsvz -V
 - **Other writers:** a `TSVZed` notices another process's change by the active
   part's inode, size and times and by the list of parts, and reloads. Rows it
   has queued but not yet written stay in memory across that reload, and a live
-  key is never missing while it runs.
+  key is never missing while it runs. It looks every `append_check_delay`
+  (10 ms by default), and less often, up to 0.1 s apart, while it has nothing
+  to do.
 
 ## Command line
 
