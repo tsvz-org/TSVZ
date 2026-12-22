@@ -6525,8 +6525,11 @@ class TSVZed(OrderedDict):
 		if isDefaults or newColumnNum != columns:
 			steps += (self._setting('correctColumnNum', newColumnNum),) + lock.shutting()
 		if not next(zip(*steps), None):
-			# (an iterator given as the value has been read: its cells as they were shaped)
-			return self._alone(TSVZed.__setitem__, key, value if isinstance(value, (list, tuple, str)) else row)
+			# Made again alone, with the store's lock held, so from strings: a cell's __str__ is the program's code, which may
+			# wait for a thread that waits for that lock. (An iterator given as the value has been read: its cells as shaped)
+			if isinstance(value, (list, tuple)):
+				value = [str(s) if s else '' for s in value]
+			return self._alone(TSVZed.__setitem__, key, value if isinstance(value, (list, str)) else row)
 		self.lastUpdateTime = get_time_ns()
 		if self.verbose:
 			self.__teePrintOrNot(f"{'Defaults' if isDefaults else 'Key ' + key} set to {row}" + ('' if written else ' in memory only'))

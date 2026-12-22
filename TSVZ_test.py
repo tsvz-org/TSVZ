@@ -18621,6 +18621,74 @@ def test_a_change_beside_sections_that_keep_coming_is_made(tmp_path, monkeypatch
 	assert held[0] == held[1] and _bytes(paths[0]) == _bytes(paths[1])
 
 
+class _NotesTheHold(object):
+	"""A cell '1' that notes, at each reading of its text, whether this thread holds ``lock``."""
+
+	def __init__(self, lock):
+		self.lock, self.held = lock, []
+
+	def __str__(self):
+		self.held.append(self.lock._is_owned())
+		return '1'
+
+
+@pytest.mark.parametrize('ext, change', [
+	('tsv', lambda t, c: t.__setitem__('c', ['c', c])),
+	('tsv', lambda t, c: t.__setitem__('c', ('c', c))),
+	('tsv', lambda t, c: t.update({'c': ['c', c]})),
+	('tsv', lambda t, c: t.__setitem__(TSVZ.DEFAULTS_INDICATOR_KEY, [TSVZ.DEFAULTS_INDICATOR_KEY, c])),
+	('tsv', lambda t, c: t.setDefaults(['', c])),
+	('tsvz', lambda t, c: t.__setitem__('c', ['c', c])),
+	('tsvz', lambda t, c: t.__setitem__('#_note_#', ['#_note_#', c])),
+	('tsvz', lambda t, c: t.setDefaults(['', c])),
+], ids=['set-a-list', 'set-a-tuple', 'update', 'set-the-defaults', 'setDefaults', 'spec-set', 'spec-marker', 'spec-setDefaults'])
+def test_a_change_made_again_alone_reads_no_cells_text_with_the_stores_lock_held(tmp_path, monkeypatch, ext, change):
+	# A cell's __str__ is the program's code, and may wait for a lock of its own, whose holder waits for the store's.
+	t = TSVZ.TSVZed(str(tmp_path / ('c.' + ext)), header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	came = _a_section_after_every_gate(monkeypatch)
+	cell = _NotesTheHold(t._memLock)
+	t._memLock.gate = None  # (the change takes a gate of its own)
+	_ends(lambda: change(t, cell))
+	assert came and cell.held and not any(cell.held), cell.held
+	monkeypatch.undo()
+	t.close()
+
+
+def test_a_set_made_again_alone_ends_beside_a_thread_that_holds_what_a_cells_text_waits_for(tmp_path, monkeypatch):
+	# An object with a lock of its own keeps itself in a store: one thread sets a row under that lock, and another sets the
+	# object, whose text is read under it. Read with the store's lock held, each thread waited for the other for ever.
+	t = TSVZ.TSVZed(str(tmp_path / 'w.tsv'), header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
+	lock, held, reading, reads, stuck = threading.Lock(), threading.Event(), threading.Event(), [], []
+
+	def setting():
+		with lock:
+			held.set()
+			reading.wait(10)
+			t['w'] = ['w', '2']
+	other = threading.Thread(target=setting, daemon=True)
+
+	class Cell(object):
+		def __str__(self):
+			reads.append(1)
+			if len(reads) == 2:  # (the reading for the try made again: the other thread now holds the object's lock)
+				other.start()
+				assert held.wait(10)
+				reading.set()
+			if lock.acquire(timeout=10):
+				lock.release()
+			else:
+				stuck.append(1)
+			return '1'
+	came = _a_section_after_every_gate(monkeypatch)
+	t._memLock.gate = None
+	_ends(lambda: t.__setitem__('m', ['m', Cell()]), 30)
+	other.join(30)
+	assert came and len(reads) == 2 and not stuck and not other.is_alive()
+	assert t['m'] == ['m', '1'] and t['w'] == ['w', '2']
+	monkeypatch.undo()
+	t.close()
+
+
 #: ARGV: TSVZ's directory, the file. Holds the file's rewrite lock, which an append waits for.
 _HOLDS_THE_LOCK = r"""
 import sys, time
