@@ -825,7 +825,7 @@ can land in, and checks the locks, memory and the file after each.
   loops of that shape are left (planned for 5.19, below).
 - Compactions are unchanged: the plan to drop a strict reader's first line of a key where it takes no row between it
   and its last moved the view of readers given other arguments than the writer's in the random differential (4 of
-  20,000 `.tsv` argument sets), so it is deferred again
+  20,000 `.tsv` argument sets), so it was deferred again, and is a known limitation from 5.20
   ([docs/limitations.md](docs/limitations.md#a-compaction-can-keep-a-strict-readers-first-line-of-a-key-where-no-other-key-competes-for-its-place)).
 - **Everything else runs at 5.14's speed.** Commits, empty commits (most of the writer thread's ticks), loads,
   reloads, clears, one-shot calls, threads, opens, reads and moves each landed within 5.14's own run-to-run spread on
@@ -967,7 +967,7 @@ Deletes and compactions of loose files (`.tsv`, `.csv`, `.nsv`, `.psv`): what ch
 
 - Deferred to 5.15: a compaction can keep a strict reader's first line of a key where no other key competes for its
   place, once (`a\na\tX\na\t2\t\na\t\t2\n` scrubbed with header `id\tv`, defaults `[#_defaults_#, '', '']` and count 2
-  keeps all four lines). Every reader reads it alike (deferred again to 5.19: see Upgrading to 5.15). See
+  keeps all four lines). Every reader reads it alike (a known limitation from 5.20). See
   [docs/limitations.md](docs/limitations.md#a-compaction-can-keep-a-strict-readers-first-line-of-a-key-where-no-other-key-competes-for-its-place).
 
 - **Known: a program still running 3.39 to 5.2 can cut a wide row when another writer changes its file.** A `TSVZed` of
