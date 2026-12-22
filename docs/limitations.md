@@ -1158,6 +1158,13 @@ line below is that entry's history.
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)"; 2026-11-05, "Known limitation
   (Recommended)" again on the default-tick figures.
 
+### A row changed in place and not set can be lost when the store follows another process's change
+- Kind: known limitation
+- What the operator sees: `t['a'][1] = 'X'` changes memory only. After another process changed the file, the store's next look (every 10 ms by default) or `rewrite(force=True)` can read the file over it, without a message: when the file was replaced, compacted or emptied, and also after an append to the same key or while a row of the program's own waits to be written. Setting a new row instead (`t['a'] = ['a', 'X']`) keeps it.
+- Why: neither the file nor the queue holds such a change; telling it from the other process's would take a second copy of every row in memory.
+- Revisit when: a program needs in-place changes beside another writer.
+- Approved: chief's decision C1046, 2026-12-22, not the user's words: a known limitation.
+
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds
 - Kind: known limitation
 - What the operator sees: `setDefaults()` with another cell count than the file's rows (two cells or more set the

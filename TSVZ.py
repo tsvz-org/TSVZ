@@ -6065,8 +6065,9 @@ class TSVZed(OrderedDict):
 		Refresh data from the TSV file, discarding in-memory changes. Unsafe after a failed rewrite
 		(see Notes): it replaces memory, the only good copy then, with the damaged file, and warns.
 	rewrite(force=False, reloadInternalFromFile=None)
-		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always,
-		as mapToFile() does (it returns False when it could not, and reports why, where mapToFile() raises a refusal).
+		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always
+		(it returns False when it could not, and reports why, where mapToFile() raises a refusal). Unlike mapToFile(), it
+		follows any change, so a row changed in place and not set can be lost.
 	mapToFile()
 		Write the whole file from memory, which first takes in the rows another process has appended (from 5.20); a key the
 		program has changed keeps the program's row. Any other change of the file, and with monitor_external_changes=False
@@ -7364,7 +7365,8 @@ memoryOnly:{self.memoryOnly}
 	# A commit appended after another process's change it has not read: the file holds bytes not read into memory, so the
 	# next read is whole (_externalChange and _changedSince are True meanwhile). _known still says how the file begins, as
 	# far as a commit of a compressed file looked at it for damage and with what that commit wrote (5.17), and the file's
-	# time is that write's: the next commit looks only after it (_movedSince). Then a 1-tuple: _known as of the last read.
+	# time is that write's: the next commit looks only after it (_movedSince). _unseen is then a 1-tuple holding _known as
+	# of the last read.
 	_unseen = False
 	_refusedAt = None  # when a rewrite was last refused for text that cannot be written (_specClock); None when it was not
 	_refusalReported = False
