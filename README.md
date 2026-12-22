@@ -1990,7 +1990,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L25 | A `TSVZed` rewrite writes its defaults line after the rows: a compacting rewrite after the file's lines and before the rows memory adds, only when the file does not already end with those defaults; a rewrite from memory after every row. 3.39 wrote it after the header. |
 | L26 | `TSVZed` no longer rewrites the file when it opens it: `rewrite_on_load` defaults to `False`; every rewrite is written whole. |
 | L27 | `move_to_end` appends a deletion line and the row; 3.39 reordered memory and rewrote the file. |
-| L28 | One rule names a key (5.20): the live key a reader makes of it once it is written (`'a '` is `a`; `'a\n'` is the line `a<LF>`), else the key right-stripped. `delete`, by the `tsvz` command or a server (so by a `TSVZClient` too), never falls back to the right-stripped key; `tsvz set`, and `tsvz setdefault` of a missing key, write KEY as given. A `TSVZed` right-strips the keys it reads from these files, so `a<LF>` is `a` to it. |
+| L28 | One rule names a key (5.20): the live key a reader makes of it once it is written (`'a '` is `a`; `'a\n'` is the line `a<LF>`), else the key right-stripped. `tsvz delete` and a server's `delete` never fall back to the right-stripped key; `tsvz set`, and `tsvz setdefault` of a missing key, write KEY as given. A `TSVZed` right-strips the keys it reads from these files, so `a<LF>` is `a` to it. |
 
 ### `.tsvz`, `.csvz`, `.nsvz`, `.psvz`: now tsvz-spec-v1
 
@@ -2010,7 +2010,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first. |
 | S13 | Compressed parts are written in members of at most 1 MiB of records (`#_member_size_#`), Zstandard frames with a checksum; an append never reads or repairs the part. |
 | S14 | A zero byte in a value is written `<NUL>`, and a raw zero byte in a record is read as zero-fill damage (spec §4.9): under the default `recover` only the bytes after it are read. **A value that 4.2 or 4.3 wrote with a raw zero byte therefore reads differently in 4.4.** Such values are rare; before upgrading, `grep -c -P '\x00' store.tsvz` (any `.tsvz`, `.csvz` or `.psvz` part) finds them. Stop 4.2 and 4.3 handlers before upgrading: they read `<NUL>` as text, as they read `<CR>`. |
-| S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key right-strips it, unless the live key it names is one no reader strips (`a<LF>`, or `a ` while stripping is off) (5.20). |
+| S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key right-strips it, unless the live key it names is one no reader strips (`a<LF>`, or `a ` while stripping is off; 5.20). |
 
 ### The `tsvz` command
 

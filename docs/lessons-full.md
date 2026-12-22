@@ -650,14 +650,16 @@ entries go last, in the same commit as the change:
   `TSVZClient` in any store, and the command line and a handler in a legacy file. A `delete` by the command or a handler
   takes the first of the two only, and `tsvz set` writes its key as given. In a `.tsvz` store the command line's name is
   the spec's alone (§20.2.7). So, in a `.tsv` file of `a` and `a<LF>` (the third point holds in a `.tsvz` file too):
-  - `tsvz get`, `has`, `pop`, `setdefault` and a `TSVZClient` given `'a\n'` name `a<LF>`; before, they named `a`.
+  - `tsvz get`, `has`, `pop`, `setdefault`, and a `TSVZClient`'s lookups and `pop`, name `a<LF>` for `'a\n'`; before,
+    they named `a`.
   - a delete in a one-column file takes the named key's lines out; before, it took out both keys' lines.
   - a set through `TSVZedLite`, `TSVZClient` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
 
   Where only `a` is live, `tsvz delete` of `'a\n'` deletes nothing, as before at two columns (in a one-column file it
   deleted `a`). A `TSVZClient` of a `.tsvz` store given `'a\n'` where only `a` is live now reads, pops and deletes `a`, as
-  the classes do; before, it found nothing, even right after its own set of `'a\n'`. `tsvz setdefault` of a missing
-  `'a\n'` prints the row it wrote.
+  the classes do; before, it found nothing, even right after its own set of `'a\n'`. A `TSVZClient` of a `.tsv` file
+  deletes `a` there too, asking first which key it means; before, it did so in a one-column file only, so at two columns
+  the row that its own set of `'a\n'` wrote stayed. `tsvz setdefault` of a missing `'a\n'` prints the row it wrote.
 - Why we had to change: each command had its own short form of the rule, so a key that `keys` listed could be missed by
   `get`, popped as another key, or deleted together with it, and `for k in t: t[k] = v` added a row beside the one it meant.
 - Original design was wrong because: `key.rstrip()` describes the reader's rule but is not it. A reader trims the encoded
@@ -667,7 +669,8 @@ entries go last, in the same commit as the change:
   is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
 - Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
   back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
-  A delete that shows nothing does not take the fallback: run again, it takes a row that nobody named.
+  A delete's fallback is for those whose set strips the key, the classes. `tsvz set` writes its key as given, so
+  `tsvz delete` has none: run again, it would take a row nobody named.
 
 ## 2026-12-21 TSVZ 5.20: bulk input is read by the rule of the file it goes into
 - Changed: `tsvz set FILE -` and `delete FILE -` on a legacy file read their lines as its reader reads the file's own: a

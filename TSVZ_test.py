@@ -2097,7 +2097,8 @@ def test_classes_name_the_live_key_equal_to_a_requested_key(tmp_path, make):
 
 def test_client_does_not_resend_a_delete_that_could_name_another_key(tmp_path, monkeypatch):
 	# Spec §20.2.7: once k<space> is deleted, a resent `delete 'k '` would name, and delete, k. A legacy file's delete
-	# names its key by the key alone, so it is resent (as is k<sep> in a .tsvz, which names that key alone).
+	# names its key by the key alone, so it is resent (as is k<sep> in a .tsvz, which names that key alone). The last del
+	# finds no row: a legacy file's client then sends `k ` as given, and resends it.
 	sent = []
 	for name, content in (('s.tsvz', b'#_strip_trailing_whites_#\tfalse\nk \tv\n#_strip_trailing_whites_#\ttrue\nk<sep>\tv\nk\tv\n'),
 						  ('s.tsv', b'k<sep>\tv\nk\tv\n')):
@@ -2114,9 +2115,10 @@ def test_client_does_not_resend_a_delete_that_could_name_another_key(tmp_path, m
 			del c['k ']
 		del c['k\t']
 		del c['k']
+		del c['k ']
 		assert len(c) == 0
 		c.close()
-	assert sent == [('k ', False), ('k<sep>', True), ('k', True), ('k<sep>', True), ('k', True)]
+	assert sent == [('k ', False), ('k<sep>', True), ('k', True), ('k', True), ('k<sep>', True), ('k', True), ('k ', True)]
 
 
 # 5.20: one rule names a requested key (_keyNames): the live key a reader makes of it once it is written (its encoded
@@ -2171,7 +2173,7 @@ def test_every_way_names_the_live_key_a_reader_makes_of_a_requested_one(tmp_path
 	# columns and took both keys' lines out at one; a TSVZClient of a .tsvz missed the key that its own set had stored.
 	who, op = way.split(' ', 1)
 	# (the command's and a server's delete never fall back to the stripped key: with no a<LF> there they delete nothing)
-	alone = way.startswith('tsvz delete') or (way == 'TSVZClient del' and ext == '.tsv')
+	alone = way.startswith('tsvz delete')
 	for key, name in (('a\n', 'a\n'), ('a\n ', 'a\n'), ('a\t', 'a\t')):
 		cases = [(['a', name, 'b'], name), ([name, 'b'], name), (['a', 'b'], None if alone else 'a')]
 		if who == 'TSVZed' and ext == '.tsv':
@@ -2207,7 +2209,7 @@ def test_a_key_no_row_answers_to_is_missing_by_every_way(tmp_path):
 def test_a_delete_run_again_takes_no_other_row(tmp_path, columns):
 	# The command's and a server's delete of 'a\n' take a<LF> and, run again, nothing: falling back to the stripped key, the
 	# second run took `a` (5.19 left `a` at two columns).
-	for way in ('tsvz delete', 'tsvz delete -', 'TSVZClient del'):
+	for way in ('tsvz delete', 'tsvz delete -'):
 		p = _naming_store(str(tmp_path / 'r.tsv'), ['a', 'a\n', 'b'], columns)
 		for _ in range(2):
 			_name_by(way, p, 'a\n')
@@ -2229,7 +2231,7 @@ def test_a_one_column_delete_takes_only_the_named_keys_lines(tmp_path):
 	# (alone: what delete 'a\n' leaves of a file with no a<LF>; a class's falls back to `a`, the command and a server do not)
 	for name, delete, alone in (('cli', lambda p, key: _run('delete', p, key), b'a\nb\n'),
 								('lite', lambda p, key: _NAMING_CLASSES['TSVZedLite'](p).__delitem__(key), b'b\n'),
-								('client', lambda p, key: _NAMING_CLASSES['TSVZClient'](p).__delitem__(key), b'a\nb\n')):
+								('client', lambda p, key: _NAMING_CLASSES['TSVZClient'](p).__delitem__(key), b'b\n')):
 		for key, content, kept in (('a', b'a\na<LF>\nb\n', b'a<LF>\nb\n'), ('a\n', b'a\na<LF>\nb\n', b'a\nb\n'),
 								   ('a ', b'a\na<LF>\nb\n', b'a<LF>\nb\n'), ('a\n', b'a\nb\n', alone)):
 			p = str(tmp_path / (name + '.tsv'))
@@ -2326,16 +2328,73 @@ def _record_requests(monkeypatch, client):
 	return sent
 
 
-def test_a_client_of_a_legacy_file_sends_a_lookup_or_a_delete_as_given(tmp_path, monkeypatch):
-	# The handler names the key by the one rule itself, under its lock: one request, atomic, and a 5.19 handler still
-	# running after an upgrade answers as it did to a 5.19 client.
+def test_a_client_of_a_legacy_file_asks_which_key_it_means_only_before_a_del(tmp_path, monkeypatch):
+	# The handler names the key by the one rule itself, under its lock: a lookup or a pop is one request, atomic. Its
+	# delete never takes the right-stripped key, so a del asks first and sends the key that the get answered.
 	p = _naming_store(str(tmp_path / 's.tsv'), ['a', 'a\n', 'b'])
 	with TSVZ.TSVZClient(p) as c:
 		sent = _record_requests(monkeypatch, c)
-		for way in (c.__getitem__, c.get, c.__contains__, c.pop, c.__delitem__):
+		for way in (c.__getitem__, c.get, c.__contains__, c.pop):
 			del sent[:]
 			way('a\n')
 			assert [fields[1:] for fields in sent] == [['a<LF>']], way.__name__
+		del sent[:]
+		del c['a\n']  # (the pop took a<LF>)
+		assert sent == [['get', 'a<LF>'], ['delete', 'a']]
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
+@pytest.mark.parametrize('columns', [2, 1])
+def test_a_client_deletes_the_rows_named_by_the_lines_of_a_file(tmp_path, columns):
+	# `for line in f: del c[line]`: 5.19 deleted nothing from a file whose rows have values.
+	p = _naming_store(str(tmp_path / 'hosts.tsv'), ['host1', 'host2', 'host3'], columns)
+	with TSVZ.TSVZClient(p) as c:
+		for line in io.StringIO('host1\nhost2\n'):
+			del c[line]
+	assert list(TSVZ.readTabularFile(p)) == ['host3']
+
+
+@pytest.mark.parametrize('columns', [2, 1])
+@pytest.mark.parametrize('key', ['n\n', 'n\t', 'n '])
+def test_a_client_deletes_what_its_own_set_wrote_by_the_same_spelling(tmp_path, columns, key):
+	# A set strips the key where no such key is live, so the del of it must reach the stripped one.
+	p = _naming_store(str(tmp_path / 's.tsv'), ['b'], columns)
+	with TSVZ.TSVZClient(p) as c:
+		c[key] = [] if columns == 1 else ['v']
+		assert 'n' in c
+		del c[key]
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+def test_a_client_del_outlives_a_handler_lost_between_its_two_requests(tmp_path, served, monkeypatch):
+	p = _naming_store(str(tmp_path / 'l.tsv'), ['a', 'b'])
+	handle = served(p)
+	with TSVZ.TSVZClient(p) as c:
+		assert 'served' in repr(c)
+		real = c._request
+
+		def request(fields, **options):
+			answer = real(fields, **options)
+			if fields[0] == 'get':  # the handler goes once the name is known
+				handle.stop()
+				handle.thread.join(10)
+				handle.close()
+			return answer
+		monkeypatch.setattr(c, '_request', request)
+		del c['a\n']
+		assert 'local' in repr(c)
+	assert list(TSVZ.readTabularFile(p)) == ['b']
+
+
+def test_a_client_del_of_a_key_a_519_handler_calls_missing_is_sent_as_given(tmp_path, monkeypatch):
+	# A handler not restarted after the upgrade right-strips the key of a get, and takes the key of a delete as given: with
+	# a<LF> alone it answers "missing" to the one and deletes the row for the other. (Its naming of a get is faked here.)
+	monkeypatch.setattr(TSVZ._ServeStore, 'resolve', lambda self, key: key.rstrip())
+	p = _naming_store(str(tmp_path / 'o.tsv'), ['a\n', 'b'])
+	with TSVZ.TSVZClient(p) as c:
+		del c['a\n']
+	assert list(TSVZ.readTabularFile(p)) == ['b']
 
 
 def test_a_client_update_looks_up_only_the_keys_ending_in_whitespace(tmp_path, monkeypatch):
@@ -2388,8 +2447,7 @@ def test_a_served_client_names_keys_as_a_local_one(tmp_path, served, ext):
 		assert c['a'] == ['a', "of 'a'"] and c['a\n'] == ['a\n', '1'] and c['c\n'] == ['c', '2']
 		assert c.pop('a\n') == ['a\n', '1'] and c.pop('a\n') == ['a', "of 'a'"]
 		del c['b\n'], c['\n'], c[' ']
-		# (a server's delete of a legacy file takes only b<LF>; a .tsvz client names b, as the classes do)
-		assert c.keys() == (['b', 'c'] if ext == '.tsv' else ['c'])
+		assert c.keys() == ['c']  # (a del names b, as the classes do)
 
 
 def test_cli_setdefault_prints_the_row_it_wrote_for_a_key_ending_in_a_line_break(tmp_path):
@@ -2401,8 +2459,9 @@ def test_cli_setdefault_prints_the_row_it_wrote_for_a_key_ending_in_a_line_break
 
 
 def test_a_key_holding_a_reserved_token_is_taken_as_given(tmp_path):
-	# A reader reads </sep/> back as <sep>, and a requested key is not read that way (as in 5.19): a one-column delete of it
-	# leaves <sep>'s line, and `del t['</sep/>\n']`, named once, raises no KeyError.
+	# A reader reads </sep/> back as <sep>, and a plain requested key is not read that way (as in 5.19): a one-column delete
+	# of it leaves <sep>'s line. One that ends in whitespace is named first by what a reader makes of it; no row here
+	# answers to that, so `del t['</sep/>\n']` removes nothing and raises no KeyError.
 	for way in ('tsvz delete', 'TSVZedLite del', 'TSVZClient del'):
 		p = _naming_store(str(tmp_path / 'r.tsv'), ['b', '<sep>'], columns=1)
 		_name_by(way, p, '</sep/>')

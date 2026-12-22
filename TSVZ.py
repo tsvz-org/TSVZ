@@ -11055,9 +11055,9 @@ class TSVZClient(MutableMapping):
 
 	Every operation asks the handler that the store's pointer file names, so
 	many processes share one loaded store and one writer. It is one request,
-	but a set of a key that ends in whitespace (in a ``.tsvz`` store, any
-	operation on one) first asks which live key it names, so another writer can
-	come between.
+	but a set or a ``del`` of a key that ends in whitespace (in a ``.tsvz``
+	store, any operation on one) first asks which live key it names, so another
+	writer can come between.
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
 	does not share the loaded store.
@@ -11220,15 +11220,18 @@ class TSVZClient(MutableMapping):
 			key = self._encoded(key)
 		return key, False
 
-	def _named(self, key):
-		"""_encodable(key) with, in a .tsvz store, the key that ``key`` names, as ``TSVZed`` names it (_keyNames): a
-		handler names one there by the spec alone (§20.2.7), and would miss the key right-stripped that a set of ``key``
-		stored. A legacy file's handler names it by that rule itself, under its lock, so ``key`` is sent as given."""
+	def _named(self, key, delete=False):
+		"""_encodable(key) with, in a .tsvz store or for a delete, the key that ``key`` names, as ``TSVZed`` names it
+		(_keyNames). A handler names a .tsvz key by the spec alone (§20.2.7), and a legacy file's ``delete`` never takes
+		the key right-stripped (_ServeStore.delete), so either would miss the row that a set of ``key`` stored. A legacy
+		file's handler answers everything else by that rule itself, under its lock, so ``key`` is sent as given."""
 		key, absent = self._encodable(key)
-		if self._spec and not absent and key[-1:].isspace():
+		if (self._spec or delete) and not absent and key[-1:].isspace():
 			name = self._liveKey(key)
 			if name is not None:  # (a handler that cannot say gets ``key`` as given: the stripped one may be another row)
-				key = name or key.rstrip() or key
+				# With no such key live, a legacy ``delete`` sends ``key`` as given: a 5.19 handler still running
+				# answers that for a<LF> alone, and then deletes it.
+				key = name or (self._spec and key.rstrip()) or key
 		return key, absent
 
 	def __getitem__(self, key):
@@ -11283,9 +11286,8 @@ class TSVZClient(MutableMapping):
 		self._request(['set'] + self._fields(cells), write=True)
 
 	def __delitem__(self, key):
-		"""Delete ``key``; a missing key is not an error (as in ``TSVZed``). In a legacy file the handler takes ``key``
-		only as a reader makes of it, never right-stripped (_ServeStore.delete)."""
-		key, absent = self._named(key)
+		"""Delete ``key``; a missing key is not an error (as in ``TSVZed``)."""
+		key, absent = self._named(key, delete=True)
 		if absent:
 			return  # no such key: a missing key is not an error
 		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7).
