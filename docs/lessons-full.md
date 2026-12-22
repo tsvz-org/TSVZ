@@ -721,3 +721,82 @@ entries go last, in the same commit as the change:
   from `reload()`, which means "make memory the file".
 - Lesson: when one job has a fast way and a slow way, what a caller sees must not tell them apart; and what a program keeps
   only in memory leaves it only when the program asks.
+
+## 2026-12-21 TSVZ 5.20: an idle store looks for another process's change less often
+- Changed: a `TSVZed` with nothing to do waits one part in 6,000 of the time since it last had something to do (a row
+  set, a call that runs on its writer thread, another process's change) between two looks at its file, never less than
+  `append_check_delay` (10 ms), and never stretched past 10 of them or 0.1 s, where every look came one delay after the
+  last. So a store that had something to do in the last minute looks as often as before (reading rows is not something to
+  do), and one idle for ten minutes or more looks ten times a second. A queued row wakes the writer thread and is written
+  when the tick was due at `append_check_delay`, as before.
+- Why we had to change: an open store nobody used cost 3 to 4 ms of CPU a second, for ever; a server with nine of them
+  spent 3.3% of a core on it.
+- Original design was wrong because: one number, the writer thread's fixed tick, answered three questions: how late a row
+  is written, how many rows go in one commit, and how often to look for another process's change. A set could not wake
+  the thread, so the first answer set the cost of a store with no rows to write. Most of that cost was the wake itself,
+  not the work done in it: a cheaper tick would have saved under half.
+- Lesson: work a program hands over itself wakes the thread that does it; only what nothing can announce (another
+  process's change) is polled for, and the poll slows down while it finds nothing. It slows down slowly, at a small share
+  of the idle time, so a change is seen late by at most that share of the time the store had sat idle (or one delay, where
+  that is longer). Measure the empty wake before making the work in it cheaper. A waker tests one plain attribute, and the
+  waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
+
+## 2026-12-21 TSVZ 5.20: a .tsvz commit appends to the highest part there is when it writes
+- Changed: a `TSVZed`'s commit appends to the highest-numbered part its `.tsvz` store has at that moment (spec §17.7),
+  listing the directory each time, where it appended to the part the store had last read.
+- Why we had to change: another process can begin a higher part between two reads. A row appended below it loses to that
+  part's row for the key, so a set or a delete was lost without a word: before 5.20 one made before the writer thread's
+  next look, 10 ms, and with 5.20's longer idle waits up to 0.1 s.
+- Original design was wrong because: the part to write was kept from the last read, and only a later read corrected it;
+  the write itself asked nothing.
+- Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
+  memory. A directory's time does not vouch for a cached listing: a pooled file system shows one branch's, which a file
+  made on another does not move.
+
+## 2026-12-22 TSVZ 5.20: mapToFile() and hardMapToFile() take in what another process appended before they write
+- Changed: both look at the file under the lock they write under, and take in the rows another process appended since the
+  store last read it; a key the program has changed since then, queued or not, keeps the program's row. They wrote memory
+  over those rows, with the warning "Overwriting external changes" and a deletion line for each row memory had not read.
+  Any other change of the file (replaced, compacted, emptied, cut short, damaged, another header), and any change at all
+  with `monitor_external_changes=False`, is still written over with that warning.
+- Why we had to change: the calls README names for compacting a file deleted other writers' rows. Beside an appender, 20
+  calls a second lost 733 of 4,068 rows; after `close()`, or in an exit handler, any row added since the store stopped was
+  lost; and a store that looks less often while idle would have lost more.
+- Original design was wrong because: 3.39's `mapToFile()` meant "memory to the file", for a store that was its file's only
+  writer. The writer thread's look every 10 ms then hid most of the loss, so the write was only as right as the last look
+  was fresh.
+- Lesson: a write that replaces everything looks at what it replaces, when it writes and under the lock it writes under. A
+  regular look is for showing changes, never what keeps a write from deleting them: then a longer interval costs
+  freshness, not rows this write deletes. It takes in only what can be added to memory, compared with what the file said
+  before: reading the file whole in its place (this change's first form) dropped what memory alone held, a row changed in
+  place or set while `memoryOnly` was on, which is what a program calls these two to save. Where the look itself fails, a
+  call that asks for the write keeps doing it, with a warning, or the program has no way left to save its rows.
+
+## 2026-12-22 TSVZ 5.20: a lock's take is recorded in the C call that makes it
+- Changed: every write and read of the file by a `TSVZed`, and `get_file_obj()`, takes `writeLock` inside the `try` that lets
+  go of it, by `took.extend(map(lock.acquire, (True,)))`: `took` holds an item exactly when the lock was taken. One method
+  (`_underWriteLock`) does it for all but `get_file_obj()`, which returns with the lock held; up to Python 3.9 that method
+  keeps the `with` statement. No API changes.
+- Why we had to change: at `with lock:` (Python 3.14), and at `lock.acquire()` followed by a note of it (every version), a
+  signal's exception could land after the take and before the block or the note. The lock was then held for ever: 28 to 46 of
+  8,000 real signals in the commit loop of a store that writes in the main thread, and 2 to 15 of 960 caught Ctrl-Cs around
+  `get_file_obj()` in a running one. Two entries of docs/limitations.md planned a lock that knows its holder for it.
+- Original design was wrong because: it took "no `try` can tell a lock it took from one it never got" for the end of the
+  matter. That is true of an `except` clause, which only sees the exception, and not of a record made in the same C call.
+- Lesson: where a signal handler or a Ctrl-C can land between a take and the note of it, make both in one C call
+  (`list.extend(map(take, ...))`) inside the `try` whose `finally` reads the note. Look for that before building a lock with
+  an owner, or moving the work to another thread. Where a signal can land differs between interpreter versions, so the
+  same code is measured on each: up to Python 3.9 one lands between any two steps, and this `finally` hung 23 of 8,000 where
+  the `with` hung 6.
+
+## 2026-12-22 TSVZ 5.20: a closed store says what it does not write, and no message ends a write
+- Changed: a second `close()`, the program's exit and the end of a closed `TSVZed` say once, as a warning, how many changes
+  made after `close()` are not in the file and which call writes them; they were dropped without a word. A message that neither
+  stderr nor stdout takes is dropped; its error came out of the call that said it.
+- Why we had to change: a row set after `close()` was lost in silence. In a program that had closed its streams (a daemon), the
+  first message of a `verbose=True` store ended its write, then its writer thread, and no later row reached the file.
+- Original design was wrong because: "a closed store does nothing" was right for the file and wrong for the reader of the
+  program; and a message was code like any other, so its failure was the failure of the work around it.
+- Lesson: a call that will not write what it holds says so once, with what would. Writing it there was no better: a loop that
+  empties a closed store in memory would have emptied its file. Telling about a piece of work is never part of the work: when
+  no one can be told, the work goes on.

@@ -110,87 +110,35 @@ line below is that entry's history.
 - Approved: 2026-10-24, the user chose "One writer thread (Recommended)", whose description said "At exit the
   program finishes a write in progress, and a second Ctrl-C abandons it."
 
-### A line can be written twice, by a signal handler that uses a store inside a set, delete or move, or by a commit a Ctrl-C cuts
+### A commit after close(), or in a forked child, that is cut just after its write writes its rows twice
 - Kind: known limitation
-- What the operator sees:
-  - A program's signal handler uses a store (a commit, `reload()`, `clear()`, a rewrite, a set, a delete or a
-    `move_to_end`) while its main thread sets, deletes or moves rows in it. When the signal lands inside a set, delete
-    or move, its rest runs without the store's lock (5.12 waited for ever there), and the writer thread may read the
-    file into memory or clear it meanwhile. From 5.15 a set or delete then makes its change again under the lock, so
-    memory and the file agree, and queues its line again unless that line is still the last one queued. A
-    `move_to_end` makes its move again with the rows and in the order memory holds then, and queues its lines again
-    unless the move's own are still the last ones queued and are the lines memory makes then. So a line is written
-    twice where the handler wrote or queued something after the section's, on `.tsvz` stores too. With the handler
-    run at each step (the suite's sweep and the 5.15 final review's, at its fixes, Python 3.14; 3.6's line steps in
-    brackets; ranges over the fixes' runs and the 5.15 re-review's):
-    - a set, delete, pop, popitem or defaults change: 35 (a `reload()`) to 47 (a commit, a set or delete of another
-      key, a sync with another process's line, a set of the same key) per 1,000 landings (68 to 107); a `rewrite()` of
-      a `.tsv` store, 174 per 1,000 (180): 33 of 325 landings of a set, 78 to 84 of about 250 of a delete, pop or
-      popitem, whose deletion line goes again after the rewrite took the key out;
-    - `move_to_end(key)`: a flush, a `reload()`, a sync, or a set or delete of another key, 10 to 16 of 524 landings,
-      about 30 per 1,000 (4 to 7 of 81); a set of the moved key itself, 333 of 524 (55 of 81); a `rewrite()`, none;
-    - `move_to_end(key, last=False)`, which sends every other key to the end: a flush or a `reload()`, 9 to 16 of 824
-      (5 to 7 of 120); a `rewrite()`, none; a set or delete of another key, or another process's line followed, 606 to
-      616 of 824 (91 to 92 of 120): every other key's lines are written again, as their order must follow the
-      handler's change, so the file can double until its next rewrite.
+- What the operator sees: a `TSVZed` has no writer thread once it is closed, nor in a child that `fork()` made, so its commit
+  (a rewrite too) runs in the thread that asks, and the rows leave the queue only once they are on disk. A Ctrl-C, or a
+  signal handler's `sys.exit()`, that lands between the two leaves them queued, and the next commit writes them again (177
+  of 1,301 steps of a `.tsvz` commit on 3.14, 157 of 1,245 of a loose one; 5.19: 195 and 175). The last copy wins, so every read is right, and the file is longer
+  until its next rewrite (a `.tsvz` file until a scrub). The exception: where another process writes one of those keys
+  between the two copies, the older copy lands last.
+- Why: kept queued until they are on disk, no row is lost to a cut (5.15). Telling whether the first copy is there needs a
+  look at the file at every commit.
+- Revisit when: someone sees another process's write lost behind a repeated older copy.
+- Approved: 2026-11-10, the user chose "Approve as KL (Recommended)", and "Build it, skip extra copy (Recommended)" for a cut
+  commit; widened 2026-11-12 to a handler's `sys.exit()` inside it: "Widen it (Recommended)". Narrowed in 5.20: a set, delete,
+  pop or move is one step, so a handler that lands inside one has no line written twice (chief's decision C1003,
+  2026-12-22).
 
-    5.14 wrote none twice there, but left memory and the file apart in 3,650 of 33,054 landings. A `clear()` writes no
-    row twice inside a set, delete, pop or popitem; it keeps the defaults, so a `#_defaults_#` line or a `.tsvz` marker
-    it wrote or kept can be (20 of 1,028 landings of the defaults changes on 3.14, 8 of 194 on 3.6). Inside a move it
-    writes the move's deletion lines twice (159 of 524 and 284 of 824 landings on 3.14, 20 of 81 and 31 of 120 on
-    3.6): the move's lines can come after the clear, and the redo deletes the keys again.
-  - A commit after `close()` or in a forked child that a Ctrl-C cuts just after its write writes its rows again at the
-    next commit: 195 of 1,037 steps of such a `.tsvz` commit on 3.14 (from 5.15, which keeps them queued until they
-    are on disk), 170 of 1,175 of a loose one (as in 5.14).
-  - A handler's `sys.exit()` inside such a commit does the same (widened 2026-11-12; 5.17). The handler sets `h` and
-    commits as the write's bytes are on disk and the queue is not popped yet: the commit is put off and made as the
-    `SystemExit` goes up, and writes the cut commit's rows, still queued, again: the file's lines are `a b c c h` (`c`
-    the cut commit's row; a handler at the commit's fsync, a closed store and a forked child, Python 3.14 and 3.6). The
-    last copy wins and every read is right. 5.16 waited for ever there (the handler's commit took the `writeLock` the cut
-    commit held).
-  - The last copy wins, so every reader reads the same rows, and the file is longer until its next rewrite (a `.tsvz`
-    file until a scrub): a line for each copy, or up to two lines for each row after a move to the beginning. The
-    exception is a stale copy: when another process writes one of those keys between the two copies (while the
-    handler runs), the older copy lands last and the file says it. For a set or delete that is the key it writes; for
-    a move to the beginning, any key it moves, since every other key's lines are written again (the kind "A write by
-    another process between a move_to_end and its commit can be lost" names). In 5.14 a handler that only committed
-    wrote the line once, so this case is new.
-- Why: knowing whether the first copy is already on disk, not only whether it is still the last line queued, needs an
-  identity check across the queue and a rewrite's snapshot, or a counter on every queued line: more state on every
-  write, for a few bytes and a race that needs another writer of the same key while the handler runs. A move to the
-  beginning that a handler changed the keys inside can say the new order only by lines after the handler's.
-- Revisit when: someone sees a file grow this way, or another process's write lost behind a repeated older copy.
-- Approved: 2026-11-10, the user chose "Approve as KL (Recommended)" on the question: "a program's own signal handler
-  that writes to a store while the main thread is part way through writing to the same store. 5.12 deadlocked here
-  for ever. 5.13 goes on, but the rest of the interrupted write runs without its lock: the file can get a duplicate
-  line, or memory and file can differ until the next reload." This entry is the duplicate line; memory and the file
-  differing was a deferral, which 5.15 fixed (a loose store's next rewrite could lose the set or undo the delete).
-  Widened 2026-11-10 to `.tsvz` stores, item 4's cut commit, and the stale-copy case; the user chose "Build it, skip
-  extra copy (Recommended)". (Item 4: the 5.15 plan's fix that keeps a cut `.tsvz` commit's rows queued.) Widened
-  2026-11-11 to moves; the user chose "Approve the widening (Recommended)": a handler landing inside a move can leave a
-  second copy of the moved lines (a move to the front can double the file) until the next rewrite, and a `clear()`
-  handler there can write a deletion line twice; no data or order is wrong. Widened 2026-11-12 to a handler's
-  `sys.exit()` inside the store's own commit (the file's lines `a b c c h`; the last copy wins and every read is right;
-  5.16 waited for ever there); the user chose "Widen it (Recommended)".
-
-### A Ctrl-C while the writer thread reloads after another process's change waits for that reload
-- Kind: deferred
-- What the operator sees: a program with a big store open ends up to a second or two after its Ctrl-C when the Ctrl-C
-  comes while the store's writer thread reads the file again after another process changed it: a `.tsvz` store's
-  sync after another process's append, or a loose store's read of a file another process replaced. 5.15 stops a load
-  a Ctrl-C took the waiter from (the constructor's, `reload()`), but this read is the thread's own tick, which no one
-  waits for, so it does not stop. A 1.5M-row store, SIGINT 0.3 s after the change, medians of 7 runs (5.14, then
-  5.15): on Python 3.14, a `.tsvz` store's sync 1.47 and 1.22 s and a loose store's read of a replaced file 0.97 and
-  0.97 s, where one with no read under way ends in 0.41 to 0.57 s; on 3.6, 0.46 to 0.97 s against 0.46 to 0.52 s.
-- Why: the tick's reads run inside its sync, which also serves its commits and rewrites; a stop there needs its own
-  flag set at exit and its own sweep of the write path, more than this release's load stop.
-- Plan (5.20): the tick's reload, both kinds, runs with a stop of its own that `_atExit` sets when it lets go of the
-  store (for a loose store, the same swap of its reader's file), and `_appendWork` ends on `_LoadStopped`; with a
-  sweep of the tick's write path.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: its stop runs through the exit path and the tick's write path, with a sweep of their own,
-  which go with the 5.19 Ctrl-C group; the operator sees the exit a second or two after the Ctrl-C.
-- Noted: 2026-11-10, found by the 5.15 plan's measurement; a deferral, not asked.
+### A Ctrl-C while the writer thread reads another process's change waits for that read
+- Kind: known limitation
+- What the operator sees: when another process has just changed a big store's file, the `TSVZed` reads it again. A Ctrl-C
+  during that read ends the program only once it is done, if a row or a rewrite is still to be written, or the store is in
+  a `with` block or being closed (a `.tsvz` store may then read twice). 1.5M rows on a busy machine: 11 to 19 s; with
+  nothing to write, 1 to 1.5 s. No row is lost. At the exit, a further Ctrl-C says what is being finished, and one more
+  abandons it with the queued rows.
+- Why: a stopped read leaves memory without the other process's change, and whatever still uses the store then works on
+  it: a waiting call, an exit handler, code after the `with` block. Finishing the read loses nothing.
+- Revisit when: someone waits on it in real use. First route: stop it for `.tsvz` stores only, whose file is never written
+  from memory.
+- Approved: chief's decision, 2026-12-22 (C1026), not the user's words: a known limitation, the exit as in 5.19. To undo,
+  the user says: "a Ctrl-C must end a big TSVZ read at once".
 
 ### A Ctrl-C at a loop's back jump inside a try or with block can skip its clean-up on Python 3.12 to 3.14, in loops 5.15 did not move
 - Kind: deferred
@@ -220,52 +168,18 @@ line below is that entry's history.
   test); with the 5.19 Ctrl-C group; none is worse than 5.14.
 - Noted: 2026-11-11, found by the 5.15 review; a deferral, not asked.
 
-### Two signal handler calls, the second inside the first one's redo, can make a set, delete, pop or move raise, or leave a key apart
+### What is set or deleted after close() is not written by a second close() or the exit
 - Kind: known limitation
-- What the operator sees: a program whose signal handler uses a store (a commit, `clear()`, `reload()`, a set, delete
-  or move) while its main thread sets, deletes, pops or moves rows in it, and two signals land microseconds apart. The
-  first handler lets go of the section's lock, so the section makes its change again (its redo, `_again`, from 5.15),
-  and the second handler lands inside that redo. In the 5.15 re-review's probes (Python 3.14 and 3.9, one case per
-  instruction of the redo):
-  - a flush, `clear()` or `reload()` between `queue and` and `queue[-1]` (`_moveAgain`, and `_requeue` for sets and
-    deletes) raises `IndexError: deque index out of range` out of the move, set, delete or pop, at 2 to 5 of 89 to 617
-    instructions: a kind 5.14 never raised there;
-  - a delete of the moved key, or `clear()`, between `dict.__contains__` and `dict.get` in `_moveAgain`'s listing for a
-    move to the end hands `_moveLines` a `None` row: `TypeError` in a two-column store (7 of 252 instructions), a `None`
-    queued after the drop item in a one-column store (7 of 174), which the drop item's rewrite skips;
-  - a `clear()` inside a move to the beginning's redo, after the first handler set a new key `y`, can leave memory
-    empty and the file holding `y` (the interrupted pass queued `y`'s lines; the next pass deletes only the keys the
-    section captured), and a flush there can leave memory's order apart from the file's.
-
-  After every exception memory and the file agree. Over every pair of handler calls 2, 10, 50 or 200 instructions apart
-  (7 handler pairs, 4 operations, 3.14), memory and the file end apart at 220 of 53,873 pairs, against 5.14's 19,094 of
-  52,102: 140 are the deferred order of "A set of a new key can leave its place in memory apart from the file's", 37
-  the `y` case (5.14: 381), 43 order only (5.14: 418). Exceptions: `IndexError` in 24 pairs (5.14: none), `TypeError`
-  in 196 (5.14: 120), `RuntimeError` in 782 (5.14: 628).
-- Why: the cases need two handler calls microseconds apart, the second inside the first one's redo, and are far rarer
-  than in 5.14. Whatever handles the second signal is itself code a third can land in (as in "A second Ctrl-C inside a
-  set's clean-up" below), and the planned patches were a third round on `_moveAgain`, which both of 5.15's fix rounds
-  changed.
-- Revisit when: someone hits it (a program whose handlers can fire microseconds apart), or the redo is redesigned so
-  that an interrupted move keeps no captured rows or lines to go stale (the 5.15 design check's idea, not probed: the
-  move is made again in memory and asks for one rewrite, as a one-column delete's drop item does).
-- Approved: 2026-11-11, the user chose "Approve as KL (Recommended)", replacing the planned redo patches (`_again`
-  running a change again when it raised while its lock was let go of, `_moveAgain` counting the keys a pass queued
-  lines for as captured by the next pass, and a two-handler sweep in the suite). The user did not ask for it
-  explicitly: the 5.15 re-review found the cases, and the 5.15 design check proposed the known limitation.
-
-### A row set after close() is not written by a later close() or the exit
-- Kind: deferred (5.20)
-- What the operator sees: a `TSVZed` row set after `close()` waits in the store's queue, and only
-  `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a
-  plain `rewrite()` when one is due) writes it: a second `close()` and the program's exit leave it, so the row is lost
-  when the program ends without one (`.tsv` and `.tsvz`, 5.18 and 5.19 alike; a forked child's own `close()` commits
-  its queue when the store was open at the fork and the parent did not hold the file through `get_file_obj()`).
-- Why: 5.19 is a fix-only release, and 5.20 takes up stores with no writer thread as a whole.
-- Plan (5.20): a `close()` of a stopped store commits its queue, as a forked child's does, or the route 5.20 chooses
-  for stores with no writer thread.
-- Revisit when: 5.20.
-- Noted: 2026-12-04, from the 5.19 build; a deferral, not asked.
+- What the operator sees: rows set or deleted in a `TSVZed` after `close()` are in memory and in the store's queue, and
+  only `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a
+  plain `rewrite()` when one is due) writes them. A second `close()`, the program's exit and the end of the store do not
+  (nor those of a process forked since), and say so once: "this store is closed, and N queued change(s) are not written to
+  the file (set or deleted after close(), or left by a write that failed); commitAppendToFile() writes them". (Until 5.20
+  they were dropped without a word. A program that ends by `os._exit()` says nothing.)
+- Why: the queue holds deletes as well as rows. Written there, it would save a row set too late, but a loop that empties a
+  closed store in memory (`popitem()` until it is empty) would then empty its file too, which no version has done.
+- Revisit when: someone loses a row this way although the store said so.
+- Approved: chief's decision C1006, 2026-12-22.
 
 ### A write after close(), or in a forked child, can be cut by a Ctrl-C
 - Kind: known limitation
@@ -273,77 +187,51 @@ line below is that entry's history.
   a `rewrite()`, `mapToFile()` or `hardMapToFile()` called there runs in the caller's thread, as in 4.9. A Ctrl-C
   during it can leave a `.tsv`-family file damaged, a compressed one unreadable; if the program goes on, the next
   rewrite makes it again from memory under the merge rule.
-  - Also a `.tsvz` store's `clear()` there (the 5.15 review, 2026-11-11, deferred): it empties memory, then clears the
-    file in the caller's thread, and a Ctrl-C between the two leaves memory empty and the file full. `deSynced` is set
-    only for an Exception, and after `close()` no tick reloads, so nothing brings the rows back into memory (checked on
-    Python 3.14 and 3.6 by raising in `_specClear`). 5.14 had the window in every `.tsvz` `clear()`; 5.15 closes it for a
-    running store (the clear runs in its writer thread's job) and narrows it to these two cases.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
-- Revisit when: someone writes through a closed store or from a forked child and hits it. For the `.tsvz` `clear()`:
-  5.20, which sets `deSynced` before memory is emptied; a closed store would still need a reload.
-- Moved to 5.19 on 2026-11-13 (the `.tsvz` `clear()` part): the planned `deSynced` would bring the rows back only at a
-  forked child's next rewrite, move or close, and never for a closed store; it goes with the 5.19 design check of stores
-  with no writer thread, whose other option (writes off the calling thread) removes the case.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". (The `.tsvz` `clear()` is deferred, not
-  approved.)
+- Revisit when: someone writes through a closed store or from a forked child and hits it.
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)".
+
+### A Ctrl-C in a store's clear() after close(), or in a forked child, can leave memory empty and the file full
+- Kind: known limitation
+- What the operator sees: a program calls `clear()` on a `.tsvz` store that is closed, or was inherited by a forked child,
+  and catches a Ctrl-C there. The store then shows no row, and the file still holds them all: a `reload()` brings them back.
+  No row is lost. About half of the Ctrl-Cs that land in such a call do this on Python 3.14. A `.tsv`-family store's `clear()`
+  can do it too, at 149 of its 2,690 steps. A running store never does: its `clear()` runs on its writer thread. (5.19 the
+  same.)
+- Why: memory is emptied first, as the queue is listed, so that no row set meanwhile is lost from both; the file is cleared
+  after, in the thread that asks. Ending it means moving those writes to another thread, as in the entry on a signal
+  handler's set below.
+- Revisit when: someone meets it.
+- Approved: chief's decision C1041, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must survive a signal at
+  any instant in a closed store and a compressed hold".
 
 ### A second Ctrl-C inside a set's clean-up, or a Ctrl-C in a write made after close() or in a forked child, can leave a lock held
 - Kind: known limitation
 - What the operator sees: a program that catches a Ctrl-C and goes on.
-  - Two Ctrl-Cs microseconds apart, the second landing where a set, delete, pop or move lets go of the store's lock
-    after the first: the main thread keeps the lock until it next uses the store (its next set, delete, commit or
-    `close()`, or the exit, lets go of it). Until then another thread's set or delete waits, and a loose store's
-    background appends wait. With interrupts 0.7 ms apart, 4 of 97,000 on 3.6; none in 1.2 million single interrupts
-    and none in 1,280 real Ctrl-Cs.
+  - Two Ctrl-Cs microseconds apart, the first in a change being made again alone or in a move to the beginning, the second as
+    it lets go of the store's lock: the main thread keeps the lock until its next commit, `reload()` or `close()`, or the
+    exit, and other threads' changes and the store's background writes wait.
   - After `close()`, or in a child that `fork()` made, a store has no writer thread, and `commitAppendToFile()`,
-    `rewrite()`, `mapToFile()`, `clear()` and `reload()` run in the caller's thread. A Ctrl-C there can leave the
-    store's lock held (let go of as above), or its `writeLock`, which nothing lets go of: the program's next commit
-    or rewrite of that store then waits for ever. The lock left held can be the file's lock too: two Ctrl-Cs about 1 µs
-    apart, the first cutting `_writeFileStarted`'s unlock and the second landing at the entry of its
-    `_closeUnflushed(f)`, leave the file open and locked under the traceback (simulated: a second signal sent at that
-    entry, Python 3.6 to 3.14, and the clause's commit waits for ever). With an interrupt at each bytecode of one such commit or rewrite: `writeLock` left held at 6 to 13 steps of about 1,000 to 9,400 (3.14 and 3.11; none at 3.6's line steps). 5.12 did
-    the same in these two cases, and in every `.tsvz` commit of a running store, which ran in the caller's thread
-    there. What the cut write leaves in the file is the entry above. (A cut `.tsvz` commit drops no row from 5.15: its
-    rows stay queued until they are on disk.)
-  - A signal handler's `sys.exit()` inside such a write, on Python 3.14 (widened 2026-11-12; 5.17). A signal can land
-    just after `with self.writeLock:` has taken the lock and before its block begins, and the exception skips the release
-    (CPython's own gap). The call the handler put off (a `.tsv`-family store's commit, `reload()`, `clear()`,
-    `clear_file()`, `rewrite()`, `mapToFile()`, `hardMapToFile()` or `move_to_end()` where it follows the file first; a
-    `.tsvz` store's commit, `reload()`, `clear()`, `clear_file()`, and a `rewrite()`'s commit and reload; 5.17) is made as
-    the exception goes up, and waits for ever for the `writeLock` the cut write left held: the process does not end, and
-    the handler's row is not written. The README's handler (set, commit, `sys.exit()`) in a set-and-commit loop of a closed store and of a
-    forked child, a real SIGUSR1 from another process, 4,000 runs each (the 5.17 re-review's `rs4w`): 32 of 8,000 hung on
-    3.14 (46 in the review of the third fix round), every one waiting at `with self.writeLock:` (none in 8,000 on each of
-    3.11, 3.12 and 3.13). 5.16 waited for ever at 127 and 121 of 160 real signals of that loop (a closed store, a forked
-    child; the round-2 review's `rs2`). Of 8,000 real signals of the same loop on 5.16 (3.14, `rs4w`), 29 landed on that
-    `with` line, and every one hung (its handler's commit took the lock the gap left held), and a landing there
-    simulated hangs 5.16, in a closed store and in a forked child, on 3.14, 3.11 and 3.6. A program's own
-    `except SystemExit:` or `except KeyboardInterrupt:` clause that commits again waits for ever after a signal cut there
-    too (simulated at the gap, a closed store and a forked child, 3.14 and 3.6: 5.16 and 5.17 both). Two signals inside
-    one commit (a first handler's call put off, then a second handler's `sys.exit()`; the first simulated at the start of
-    each commit of the loop, the second a real SIGUSR1, 4,000 runs each): 28 and 29 of 8,000 hung on 3.14 in two runs
-    (`rs5`), all at `writeLock` (none on 3.11), where 5.16 ended in all of them (it made the first handler's call at
-    once): this case stays worse than 5.16 on 3.14.
-- Why: `writeLock` is held for the caller across calls by `get_file_obj()`, so a thread that finds itself holding
-  it cannot take that for a Ctrl-C's leftover; whatever lets go of a lock is itself code a second Ctrl-C can land in;
-  calls after `close()` and writes from forked children are rare.
-- Revisit when: someone hits it, or a closed store or a forked child gets a writer thread. A candidate for 5.20, to be
-  measured: a `writeLock` that knows its holder, used only to let go of a hold a cut write left. Its test and its doors
-  are those of "A Ctrl-C caught just as get_file_obj() takes writeLock leaves it held" below: a hold by this thread is a
-  leftover where `get_file_obj()` holds nothing and no job or `get_file_obj()` frame of this store is on this thread's
-  stack, and it is let go of at `_call`, `stopAppendThread()` and `_runHere`, before anything waits for that lock. It needs
-  its own sweep: with a reentrant lock, a nested taker that is not put off would run inside the write where it waits today
-  (a plain reentrant `writeLock` hung at 619 of 1,060 steps of 5.16's commit: the nested commit opens the file again, and
-  waits for the file lock its own write holds; the 5.17 design check).
-- Moved to 5.19 on 2026-11-13 (the Revisit's candidate): the holder-aware `writeLock` is the 5.19 candidate, with the
-  Ctrl-C just as `get_file_obj()` takes the lock and the design check of stores with no writer thread.
+    `rewrite()`, `mapToFile()`, `clear()` and `reload()` run in the thread that asks. A Ctrl-C there can leave the store's lock
+    held in the same way. Two Ctrl-Cs about 1 µs apart, the first cutting a rewrite's unlock and the second landing as it
+    closes the file, leave the file open and locked under the traceback (simulated, Python 3.6 to 3.14), and the program's next
+    commit of that store then waits for ever. What the cut write leaves in the file is the entry "A write after close(), or in
+    a forked child, can be cut by a Ctrl-C" above.
+- Why: whatever lets go of a lock is itself code a second Ctrl-C can land in; calls after `close()` and writes from forked
+  children are rare.
+- Revisit when: someone hits it.
 - Approved: 2026-11-10, the user chose "Approve as KL (Recommended)" on the question: "One rare case is left, for a
   program that catches Ctrl-C and keeps running: a second Ctrl-C landing inside the cleanup that lets go of the lock,
   or a write after close() or in a forked child, can still leave a store's lock held, and another thread then waits
   for ever (as in 5.12)." The wording is the 5.13 final review's, which adds the `writeLock` case: its hang hits the
   program's own next commit, not only another thread. Widened 2026-11-12 to a handler's `sys.exit()` that lands as a
-  write takes `writeLock` on Python 3.14 (the last bullet); the user chose "Widen it (Recommended)".
+  write takes `writeLock` on Python 3.14; the user chose "Widen it (Recommended)".
+  Narrowed in 5.20. A set, delete or pop holds the store's lock only where it is made again alone (C1003). From Python 3.10 a
+  write takes `writeLock` in the C call that records the take, inside the `try` that lets go of it, so neither a caught
+  Ctrl-C nor that handler leaves it held (up to Python 3.9 a Ctrl-C that lands as that `with` block ends still can, and the
+  program's next commit then waits for ever; the handler's case is the next entry): the README's handler (set, commit,
+  `sys.exit()`) in a commit loop, 8,000 real signals on Python 3.14, hung in 28 runs on 5.19 and in none on 5.20.
 
 ### On Python 3.6 to 3.9 a signal handler that ends the process inside a store's own write can still hang, in a few of 8,000 signals
 - Kind: known limitation
@@ -360,7 +248,7 @@ line below is that entry's history.
   function with a `try` and one with a `with`, 3 million calls each, left the `finally` unrun 367 to 755 and 286 to 612 times and
   the lock held 125 to 384 and 189 to 432 times on 3.6 and 3.9 (three runs of the same `gap.py`), and never on 3.10 and
   3.11. The handler's runs hung in none on 3.11 and 3.12 (none
-  in 8,000 each), and the hangs that are left on 3.14 are the lock-held entry's. The 5.17 build before this fix (a581b13)
+  in 8,000 each), and in none on 3.14 from 5.20 (the lock-held entry). The 5.17 build before this fix (a581b13)
   hung at 230, 220 and 195 of 8,000 on 3.6, 3.9 and 3.10, and 5.16 at about 3 of 4 (3.14).
 - Why: the interpreters are end-of-life, kept so the tools still run on them. The file-lock part could be closed by
   arranging each write's `try` (the review of the third fix round, by reading the 3.6 and 3.9 bytecode; not built or run): the file
@@ -370,7 +258,8 @@ line below is that entry's history.
   `except`). One signal then leaves at most an unlocked open file. That restructures all four functions of the write path
   that 3.11 and later run, every return and `except` path of each, for 2 of 8,000 signals on end-of-life
   interpreters. The `writeLock` part needs more than a `try`: the end of a `with` block is the gap, and a plain `Lock`
-  has no owner for a `finally` to test.
+  has no owner for a `finally` to test. (The take that 5.20 records on Python 3.10 and later was tried on 3.6: 23 of 8,000
+  hung, where the `with` hung 6, as a `finally` has more steps. So up to 3.9 the `with` stays.)
 - Revisit when: someone hits it where they cannot move to Python 3.11 or later, or a closed store or a forked child gets a
   writer thread.
 - Approved: 2026-11-12, the user chose "Known limitation (Recommended)" on the 5.17 design check's question: Python 3.6
@@ -494,8 +383,9 @@ line below is that entry's history.
     | As forked, ends by close | header only (25 bytes) | the damage kept (199 bytes), still unreadable |
 
     (The 5.17 re-review's `daemon_p2.py`, Python 3.14; a plain `.tsv` read right in every case.)
-  - To have a child mend the file, set `rewrite_on_exit` again in the child (the README's advice to a daemon), or open the
-    store after the fork. That mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
+  - To have a child mend the file, set `rewrite_on_exit` again in the child (the README's advice to a daemon). Opening the
+    store after the fork mends nothing: it reads what the damaged file still yields.
+    Setting it mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
     row the parent appended after it, the child's rewrite left it reading as empty (close) or as the child's row alone
     (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14; a plain `.tsv` read right).
   - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):
@@ -503,9 +393,8 @@ line below is that entry's history.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
   (Recommended)"): the parent writes the file too, and a child that took the failed rewrite to try again made the parent
   overwrite the child's rows. The child cannot tell a parent that will mend the file from one that will not.
-- Revisit when: someone needs it. One idea for a design check: a child whose parent is gone (`os.getppid()` changed since
-  the fork) is the only heir and takes the duty back. Not built or tested. The next entry, a deferral for 5.20, is the same
-  design question for the remake a failed rewrite leaves, and the two are designed together.
+- Revisit when: someone needs it. The next entry, a deferral for 5.21, is the same design question for the remake a failed
+  rewrite leaves, and the two are designed together.
 - Approved: 2026-11-11, the user chose "Known limitation (Recommended)" on the 5.17 final review's question: after a
   parent's failed rewrite, a forked child no longer mends the file; the README and its upgrade note say so, with the
   workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". (What the widening added: the
@@ -528,10 +417,13 @@ line below is that entry's history.
   prototype: a live parent keeps `c2`, `p2` and every row, close and exit alike). It would also move the dead-parent case,
   which 5.16 and 5.17 mend, into the approved limitation above ("a forked child no longer mends the file"), and that
   needs the user's OK: it is the same design question as that entry's, so it is decided there.
-- Plan (5.20): design it with the entry above. A child whose parent is gone (`os.getppid()` changed since the fork) is the
-  only heir and takes the duty back, the remake too; a child whose parent lives leaves the remake, and the repair, to it.
-  A test from `g1.py` for the live parent (the child's row kept) and the dead parent (the file mended).
-- Revisit when: 5.20.
+- Plan (5.21): with the entry above. A child takes the repair over, the remake too, only while the file is as it was at the
+  fork (the store's own test: the same file, size and time), looked at under the lock its write takes; a parent that
+  mended the file or appended to it keeps it. A prototype was right in every case 5.19 is right in, but one: the child's own
+  row is lost where the parent also appended after another writer's damage. (Until 5.20 the plan was a child whose parent is
+  gone, by `os.getppid()`. A build that asked whether the parent had ended brought deleted rows back.) Tests from `g1.py`:
+  the live parent (the child's row kept) and the dead one (the file mended).
+- Revisit when: 5.21.
 - Moved to 5.19 on 2026-11-13: its plan is 'design it with' the approved W1 entry: the heir rule (`os.getppid()`) is an
   idea for a design check, not built or tested, and the one-line fix moves a case into an approved known limitation; the
   5.19 design check.
@@ -547,9 +439,8 @@ line below is that entry's history.
   queued for the next commit). A handler that makes such a call and then ends the process by `os._exit()`
   never lets the write end, so the call is not made: set a row, commit and `os._exit(0)` in the handler, and the row is
   not written. By `sys.exit()` the exception unwinds through the write, which makes the calls put off first, and the
-  row is written, but for two cases where the call waits for ever and the process does not end: on Python 3.14, a signal
-  that lands just after the write has taken `writeLock` leaves it held (32 of 8,000 real signals in a commit loop; the
-  entry on a lock left held, above), and on Python 3.6 to 3.9 one that lands at the end of a `try` or `with` block leaves the
+  row is written, but for one case where the call waits for ever and the process does not end: on Python 3.6 to 3.9, a
+  signal that lands at the end of a `try` or `with` block leaves the
   file locked, or `writeLock` held (2 of 8,000 on 3.6; the entry on Python 3.6 to 3.9, above). 5.16 waited for ever at the commit, so
   neither wrote it (the 5.17 final review's `hs.py`, cases `exit` and `sysexit`, Python 3.14 and 3.6), and at 127 and 121
   of 160 real signals altogether (the round-2 review's `rs2`). The README says: end by `sys.exit()`, not `os._exit()`.
@@ -558,148 +449,51 @@ line below is that entry's history.
   is what waited for ever.
 - Revisit when: someone ends the process from a handler inside such a write and cannot use `sys.exit()`.
 - Approved: 2026-11-11, the user chose "Approve as KL (Recommended)" on the 5.17 final review's question: a put-off call
-  is lost when the handler ends the process by `os._exit`. (The 2026-11-12 sentence on the two cases where a call waits
-  for ever points to two other entries, the widened lock-held one and the Python 3.6 to 3.9 one; it widens nothing here.)
+  is lost when the handler ends the process by `os._exit`.
 
 ### A signal handler's set inside a forked child's or a closed store's own write can leave memory apart from the file
-- Kind: deferred
-- What the operator sees: a store with no writer thread (a forked child's, or one after `close()`) writes in the thread
-  that asks, and those writes hold the store's section lock (`_memLock`) where they change memory and the queue together:
-  a reload's swap of memory, a commit's listing of the queue. A signal handler that sets a row (or deletes, pops or moves
-  one) and lands inside such a section takes the lock from it, as a handler inside a set does (5.13), and the write goes
-  on without it. A handler's set of a new key `h` that lands in a `reload()` just before its swap of memory leaves `h`
-  out of memory and in the queue: the file gets it, memory does not, until the next reload. 5.16 the same (the 5.17
-  build's `setinjob.py`, Python 3.14, a forked child and a closed store; a running store, whose writes run on its writer
-  thread while the handler's set waits for the lock, agrees). Not swept: how often each section is hit is not counted.
-  - The same family, from the 5.17 final review (`hs.py` and `l1.py`, Python 3.14 and 3.6, a forked child and a closed
-    store; 5.16 waited for ever at the first call of each, so none is worse than it): a call a handler makes inside such a
-    write is put off and made when the write ends (5.17), but the handler's own next call is made at once, and so comes
-    before it.
-    - A handler's `clear()` followed by a set of `h`: the set is made, then the put-off clear empties memory and the
-      queue, and `h` is in neither memory nor the file (`.tsv` and `.tsvz`). A handler's `reload()` followed by a set
-      keeps the set (a reload replays the queued rows on what it read).
-    - A handler's `reload()` returns before the reload, so a read right after it sees the old row.
-    - A put-off `move_to_end()` of a key that is gone (a `del` after it in the handler) does not raise `KeyError` to the
-      handler: the put-off move reports "Failed at _move()" later.
-    - A process a handler forks inside a closed store's own write, which sets a row and commits: its commit is put off
-      in the line it inherited and is not made (5.16's waited for ever on the writeLock it inherited held). A forked
-      child's store gives that process fresh locks and a new fork mark (5.17), and a closed store has no fork hook.
-      The same missing hook: a process that returns from the handler into the closed store's write makes the parent's
-      put-off calls again (a put-off `clear()` empties the file of the rows the parent wrote after it; the 5.17
-      re-review's `forkreturn.py`), where a forked child's store makes none (fixed for it in 5.17). 5.16 waited for ever at
-      the first call.
-  - From the 5.17 re-review (`sw-*` sweeps over every instruction of `TSVZ.py` on the main thread, Python 3.14 and 3.6;
-    5.16 waited for ever at the first call of each, except where it says the same):
-    - **Another handler's call between the drained calls runs ahead of them.** Handler 1 calls `move_to_end('a')` inside
-      a commit, which puts off three calls (the check, the rewrite, the move). Handler 2 calls `move_to_end('b')` and
-      lands in the drain, between those calls. It finds no job's frame (the waiting line lives in `_runHere`'s frame
-      between the drained calls, which `_jobHere` does not look at) and is made at once, ahead of the rest of handler 1's:
-      memory and the file end `[c, b, a]` where the order of the calls gives `[c, a, b]`; the rows agree (28 of 5,517
-      instructions of the drain in the sweep, 86 on Python 3.6). Also a put-off call made by another handler, not only
-      by the handler's own next one. A candidate (the re-review's prototype, `proto5`): `_jobHere` also takes a non-empty
-      line from a `_runHere` or `_drain` frame of the same store and mark, with identity checks only, so a call made
-      while put-off calls wait joins them in order. It costs about 0.5 µs on a call of 1 to 2 µs (1.3 to 1.4 µs becomes
-      1.8 to 2.1 µs; 27 to 28 µs becomes 33 to 36 µs at 1,000 frames of stack), which 5.17 does not spend on every call
-      for an ordering this rare. A plain set, or a `move_to_end()` with nothing to follow, is never put off, so it comes
-      before waiting calls with or without it: that is the plan below.
-    - **A handler's set inside the commit's queue scan or a reload's swap makes the main call raise `RuntimeError`.** In
-      a store with no writer thread, the main thread runs `commitAppendToFile()` or `reload()`; a handler's plain
-      `t['h'] = ...` lands in `_dropQueued`'s scan of the queue or in `_replaceRows`. The main call raises
-      `RuntimeError` ("deque mutated during iteration", or "OrderedDict mutated during iteration") to the program. The
-      rows stay queued, and the next commit writes them. 5.16 the same: a commit, 17 of 1,060 instructions then and 17 of
-      1,177 in 5.17; a reload, 16 of 3,211 and 16 of 3,305; Python 3.6, a commit, 2 of 220. It is the section-lock family
-      above, and the plan below, which puts off a set that finds the lock held, covers it.
-    - **A process a handler forks inside a forked child's plain commit, which returns from the handler, reports a failed
-      write.** It goes on with its copy of the commit, after the fork hook has emptied its queue, so its
-      `popleft()` raises and it prints "Failed to write at commitAppendToFile ... pop from an empty deque". Every row is
-      fine. 5.16 the same (the re-review's `forkreturn.py` with a handler that only forks). Plan (5.20): cover it as 5.17 covers a
-      `clear()`'s write, an interval rewrite and a one-column delete's commit, with a fork-inside-a-write test of a plain
-      commit.
-    - **A handler's `move_to_end()`, or a set, inside the last commit of a close or an exit is never written.** A forked
-      child with another writer's change unread sets `c` and calls `close()`; a handler lands at the close commit's fsync
-      and calls `move_to_end('b')`. The move is put off and made after the commit, and its 2 lines stay queued: memory
-      says `[a, c, b]`, the file `[a, b, c]`. The exit path is the same. A handler's plain set there leaves its line
-      queued and not written. 5.16: the set the same, the move waited for ever (the re-review's `g2.py`, Python 3.14; a
-      second `close()` of a closed store commits nothing in 5.16 as well, so it does not count). Plan (5.20): close and exit of a
-      store with no writer thread commit once more when a handler queued lines during their last commit. It needs its
-      own design: a handler can land in that commit too, and the cases where a close or an exit writes nothing (the
-      held-file limitation above) must stay as they are.
-- Why: found by the 5.17 build, by reading, while putting off a handler's commit or reload inside such a write; not worse
-  than 5.16, and a fix touches every section of the write path, which wants its own sweep.
-- Plan (5.20): a set, delete, pop or move that finds the section lock held by its own thread, in a store with no writer
-  thread, is put off until the write below it ends, as a commit is (`_jobHere`, looked up only then: only a handler or a
-  Ctrl-C's leftover finds the lock held); with a handler sweep over a forked child's and a closed store's writes. It also
-  puts off a set (and a delete or move) made while calls are waiting, so that what a handler does to the store after
-  such a call happens after it. Where to find the waiting calls is to design: the line is in the job's frame now (5.17),
-  so a stack walk, 0.5 to 40 µs a call (the 5.17 final review's `cost2.py`), on a set that takes 1 to 2 µs; a count on the
-  store would read the same for another thread. A call that returns a value (`pop()`, `popitem()`, a read after the
-  handler's own set) cannot simply be put off, and a put-off delete of a missing key could no longer raise `KeyError`:
-  the sweep decides. A closed store's fork hook (for a process a handler forks inside its write) is part of it.
-  - **A design check comes first**, before that put-off is extended to sets, deletes, pops and moves (the 5.17 design check's
-    question D). It compares it with the other way to remove this whole class: a store with no
-    writer thread stops running its writes on the calling thread. By reading, that is one of two shapes: a forked child's
-    store starts its writer thread again at its first write, or `_runHere` runs each job on a helper thread and waits for
-    it as `_call` does. Either would remove the put-off line, the frame lookup, the drain, a Ctrl-C's drop, the `os._exit`
-    limitation, F4, this entry's other cases, and both cut-write limitations ("A write after close(), or in a forked child, can
-    be cut by a Ctrl-C" and "A second Ctrl-C inside a set's clean-up, or a Ctrl-C in a write made after close() or in a
-    forked child, can leave a lock held"). Its costs are real: the thread's lifetime in
-    a child, a thread hand-off on every commit of a child, and the exit path, where a new thread may not start (a thread
-    starts and joins from an `atexit` handler on Python 3.11, 3.12 and 3.14, which is where TSVZ runs its exit hook
-    (checked on 3.11, 3.12 and 3.14; TSVZ's hook is `atexit.register(_stopLiveStores)`); later in the interpreter's shutdown it may not). Nothing of it was built or run.
-  - **A `writeLock` that knows its holder**, used only to let go of a hold a cut write left (the approved limitation of
-    a lock left held, Python 3.14), is the other candidate, to be measured: see that entry.
-- Revisit when: 5.20.
-- Moved to 5.19 on 2026-11-13: its plan says a design check comes first; 5.19 starts with it.
-- Noted: 2026-11-11, found by the 5.17 build; the 5.17 final review's findings added the same day; the design check's
-  condition added 2026-11-12; a deferral, not asked.
-
-### A Ctrl-C caught just as get_file_obj() takes writeLock leaves it held, and the store's next commit then waits for ever
-- Kind: deferred
-- What the operator sees: a program holds the store's file with `get_file_obj('ab')`, writes, lets go of it with
-  `release_file_obj(f)` in a `finally`, and catches `KeyboardInterrupt` and goes on (real SIGINTs from another process
-  into such a loop of a running `.tsv` store, caught, 960 a run: the 5.17 re-review's `gfoki`). A Ctrl-C lands just after
-  `writeLock.acquire()` returns and before `_fileObjHeld` is set: 8 of 960 on 3.14 and 9 on 3.11 (tmpfs) and 15 on an
-  XFS disk (the writer thread held `writeLock` for its own fsync) in 5.17, 8 on 5.16, and 5 to 8, 5 to 9 and none on
-  5.18. Nothing lets go of the lock, so the writer thread's next commit waits for ever, and so does the commit at exit.
-  (From 5.18, on Python 3.11 and later, a Ctrl-C anywhere else in `get_file_obj()`'s and `release_file_obj()`'s
-  clean-up lets go of everything: 5.17 hung after 329, 312 and 43 of these 960. For 3.6 to 3.10, see the next entry.)
-- Why: no `try` can tell this hold from a real one (by reading). On the main thread, a record written after `acquire()`
-  returns has the same gap (by reading). A blocking `acquire()` that a signal interrupts raises without taking the lock
-  (run on 3.6 to 3.14), so an `except` clause cannot tell a lock it took from one it never got.
-- Plan (5.20), with the lock-held entry's candidate, in the design check of stores with no writer thread: a `writeLock`
-  that records its holder as it is taken.
-  - A `threading.RLock`: its owner is set in C with the take, and `_is_owned()` answers for the calling thread. The take
-    is never nested.
-  - The test: a hold by this thread is a leftover, and is let go of, when all three hold: `_fileObjHeld` is false, no job
-    of this store is on this thread's stack (`_jobHere()`), and no `get_file_obj()` frame of this store is on it (a
-    handler that lands in the gap itself).
-  - The doors the holding thread passes before anything waits for that lock: `_call`, before it hands the writer thread
-    its job (a commit, `reload()`, `clear()`, a rewrite); `stopAppendThread()`, before `close()`, or the exit's `_atExit`,
-    waits for the writer thread's last commit; `_runHere`, for a store with no writer thread (the same door narrows the
-    3.14 `with self.writeLock:` gap). A plain set passes no door: the writer thread's tick waits until the program's next
-    such call, as in the two-Ctrl-C case.
-  - Its costs, to measure with its own sweep: a re-take by the holder no longer waits (a plain reentrant `writeLock` hung
-    at 619 of 1,060 steps of 5.16's commit); a `release_file_obj()` from another thread than `get_file_obj()`'s raises
-    `RuntimeError` (a non-owner's release); `RLock.locked()` exists only from 3.14. Checked 2026-11-13 on 3.6, 3.9, 3.11,
-    3.13 and 3.14: `_is_owned` is there; `locked` only on 3.14; a release from another thread raises `RuntimeError`; an
-    interrupted acquire is not owned.
-- Revisit when: 5.20.
-- Noted: 2026-11-12, found by the 5.17 re-review; its door named 2026-11-13. A deferral, not asked.
+- Kind: known limitation
+- What the operator sees: a `TSVZed` that is closed, or was inherited by a forked child, writes in the thread that asks. A
+  signal handler that sets, deletes or moves a row of that store just inside such a write can leave memory and the file
+  apart: a new row in the file and not in memory, say, or a deleted one still in memory. One inside a `reload()` can also make
+  that call raise `RuntimeError` or `KeyError`. A `reload()` after it makes memory the file again. A running store never does
+  this: its writes run on its writer thread. (5.19 the same. A handler's set or delete at each step of a closed store's
+  `reload()` on 3.14: apart at 170 to 258 of about 3,500 steps, an error at 34 to 77, and none after one more `reload()`.)
+  From 5.20 one inside `mapToFile()` or `hardMapToFile()`, as they take in another process's newer row of its key, can
+  also lose the handler's row to that one, in memory and in the file alike (5.19 wrote memory over the file there).
+  - A commit, `reload()`, `clear()` or rewrite that the handler calls there is made once the write has ended (5.17), so
+    what the handler does next comes before it: a row set after its `clear()` goes with the clear, a read after its
+    `reload()` sees the old row, and a `move_to_end()` of a key it then deletes reports "Failed at _move()" later in place
+    of the `KeyError`. A second handler's call can come between two such calls of the first.
+  - A row that a handler sets or moves inside the last commit of a forked child's `close()` or exit stays in memory only,
+    and so does one inside a closed store's commit until the next `commitAppendToFile()`.
+  - A process that the handler forks inside a closed store's write has its own commit of that store put off until the write
+    ends (lost if it ends inside the handler by `os._exit()`), and where it returns from the handler into that write, it
+    makes the calls that wait there a second time (a `clear()` among them empties the file of what its parent wrote since).
+    One forked inside a forked child's commit that returns into it can report that commit as failed ("pop from an empty
+    deque") though every row is in the file.
+- Why: ending it means moving those writes to another thread. That was built for 5.20 and left out: it brought waits for ever
+  of its own, one of them in a running store.
+- Revisit when: someone meets it.
+- Approved: chief's decision C1041, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must survive a signal at
+  any instant in a closed store and a compressed hold".
 
 ### A Ctrl-C caught as release_file_obj() begins can leave writeLock held, and the store's next commit then waits for ever
 - Kind: known limitation
-- What the operator sees: the program of the entry above. A Ctrl-C lands at `release_file_obj()`'s entry, before any
+- What the operator sees: a program holds the store's file with `get_file_obj('ab')`, writes, lets go of it with
+  `release_file_obj(f)` in a `finally`, and catches `KeyboardInterrupt` and goes on. A Ctrl-C lands at `release_file_obj()`'s entry, before any
   of its steps. `writeLock` and the file lock stay held, and the next
   commit and the commit at exit wait for ever. Of 960 caught real SIGINTs a run (`gfoki`): 2 on 3.14 and 3 on 3.11
-  (tmpfs), none on an XFS disk (5.17); 1 to 5, 4 to 5 and 0 to 1 on 5.18 (three runs each, two on the disk); 5.16: 3.
+  (tmpfs), none on an XFS disk (5.17); 1 to 5, 4 to 5 and 0 to 1 on 5.18 (three runs each, two on the disk); 5.16: 3; 3 to
+  6 and 2 to 6 on 5.20 (six runs each, tmpfs), the only place left where it hung.
   From 5.18, on Python 3.11 and later, the rest of `release_file_obj()` lets go of everything wherever one Ctrl-C
   lands (run on 3.11, 3.12 and 3.14).
   - On Python 3.6 to 3.10 the same program hangs after 8 to 25 of 960 caught Ctrl-Cs (6 to 13 on 3.11 and 3.14; 5.17:
-    about 330). Besides the entry and the acquire gap, a Ctrl-C there can land between two steps of `get_file_obj()` or
+    about 330; 5.20: 10 to 19 on 3.6, 13 on 3.9 and 5 on 3.10). Besides the entry (and, until 5.20, just after `get_file_obj()` took the lock), a Ctrl-C there can land between two steps of `get_file_obj()` or
     `release_file_obj()`, its read of the locked file among them (1 to 6 of 960 on 3.6 and 3.9), or in the program's own
     code between `get_file_obj()`'s return and its `try` (1 to 9 of 960), which no code of TSVZ's can close.
-- Why: `_fileObjHeld` is still True there, so no test can tell the leftover from a program that still holds the file (the
-  lock-held entry's Why). `get_file_obj()` is the 3.39 compatibility API, which the store's own writes do not use, and
+- Why: `_fileObjHeld` is still True there, so no test can tell the leftover from a program that still holds the file.
+  `get_file_obj()` is the 3.39 compatibility API, which the store's own writes do not use, and
   this is a few in a thousand Ctrl-Cs caught in a tight loop of it.
 - Revisit when: someone hits it, or the store gets a way to tell a leftover from a hold.
 - Approved: 2026-11-12, the user chose "Known limitation (Recommended)" on the 5.17 re-review's question: a Ctrl-C at
@@ -711,36 +505,25 @@ line below is that entry's history.
   3.14, the same for the build approved on 2026-11-13 and for 5.18 as released.
 
 ### A Ctrl-C caught while release_file_obj() closes a compressed hold's codec writer loses what was written through it
-- Kind: deferred
-- What the operator sees: a program holds a compressed store's file with `get_file_obj()` (a codec's writer over the
-  locked file), writes, and catches a Ctrl-C that lands inside the codec writer's close in `release_file_obj()`, part
-  way through. The clean-up lets go of the locks and drops what the close had put in the locked file's buffer, so the
-  hold's rows are not written: a member that still fitted its buffers leaves nothing, and no warning; a larger one, or a
-  text hold (whose wrapper flushes the codec first), leaves a member cut short, which every later read skips with a
-  warning. Nothing is written after the unlock. Real Ctrl-Cs, caught, into a tight loop of small `.tsv.gz` `'ab'`
-  holds, 960 a run: 133, 75, 45 and 69 landed there on Python 3.14, 3.11, 3.9 and 3.6 (5.18 in the same hour: 134, 69,
-  58 and 54).
-  From 5.20 a Ctrl-C anywhere else in `release_file_obj()` after its entry still writes the rows under the lock: a
-  plain file's hold, a compressed one cut before its codec writer's close began, or after its writes ended (gzip's
-  last step, marking itself closed, on Python 3.12 and later). In 5.18 a cut binary hold lost its rows, and a plain
-  file held in text mode wrote them after the unlock (in `'r+'` mode over a row another process had appended). The
-  same loop on a plain `.tsv`, 960 a run: 5.18 lost the row at 1 and 1 on Python 3.9 and 3.6, 5.20 at none; an
-  uncaught Ctrl-C into a `get_file_obj('wb')` rewrite loop left the store empty in `release_file_obj()` at 3 and 5
-  (3.9, 3.6) in 5.18 and at none in 5.20, on Python 3.6 to 3.14 (the rest of the 112 to 129 emptied stores, in both,
-  are just after the take's truncate).
-- Why: a codec writer's close (`GzipFile`, `BZ2File`, `LZMAFile`, `ZstdFile`) that a Ctrl-C cut cannot be run again:
-  it marks itself closed whatever its writes did (gzip clears its file before its writes up to Python 3.11, and in a
-  `finally` from 3.12). Writing what it left would put a member cut short in the file, which reads skip and, as a
-  file's first member, stop at, and a later one-shot append can be acknowledged behind it and never read.
-- Plan (5.20): one of two, measured with this loop and with another process appending:
-  - a codec close of TSVZ's own that can be run again: the compressor's last output and the trailer made as bytes
-    and kept on the writer before one write to the locked file, so the clean-up writes what is still kept (it changes
-    the object `get_file_obj()` hands out for a compressed file, a codec module's writer today);
-  - SIGINT blocked around the close on the main thread (`signal.pthread_sigmask`, POSIX), so a Ctrl-C is taken once
-    the close has ended (another signal with a handler can still cut it, and Windows has no mask).
-- Revisit when: 5.20.
-- Noted: 2026-11-14, found by the 5.18 re-review's second opinion; a deferral, not asked. Narrowed the same day to the
-  cut codec close, the rest fixed in 5.20's first commit (the main session's ruling).
+- Kind: known limitation
+- What the operator sees: a program writes rows through `get_file_obj()` of a compressed store (a codec's writer over the
+  locked file) and catches a Ctrl-C that lands inside that writer's close in `release_file_obj()`, part way through. The rows
+  of that hold are not in the file: a small member leaves nothing, and no warning; a larger one, or a text hold (whose
+  wrapper flushes the codec first), leaves a member cut short, which later reads skip with a warning. Where it is the file's
+  first member (a `'wb'` hold, or an empty file), reads stop at it and rows appended after it are not read. The locks are let
+  go of and nothing is written after the unlock, so the program can write the rows again (with `'wb'` after a cut first
+  member). Caught Ctrl-Cs in a tight loop of small `.tsv.gz` holds, 960 a run: 138 lost their row on Python 3.14 and 81 on
+  3.11, as in 5.19.
+  - From 5.20, on Python 3.11 and later, a Ctrl-C anywhere else in `release_file_obj()` after its entry still writes the
+    rows under the lock: a plain file's hold, and a compressed one cut before its codec writer's close began or after its
+    writes ended.
+- Why: a codec writer's close (`GzipFile`, `BZ2File`, `LZMAFile`, `ZstdFile`) that a Ctrl-C cut cannot be run again: it
+  marks itself closed whatever its writes did. Writing what it left would put a member cut short in the file, which reads
+  stop at where it is the file's first. Ending it needs a codec close of TSVZ's own, or the release on another thread, which
+  waited for ever where a signal handler let go of the file inside the program's own write.
+- Revisit when: someone writes through a compressed hold.
+- Approved: chief's decision C1041, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must survive a signal at
+  any instant in a closed store and a compressed hold".
 
 ### A store opened by a relative path follows the path after os.chdir()
 - Kind: deferred
@@ -1024,6 +807,20 @@ line below is that entry's history.
 - Revisit when: a program starts calling it on a busy store.
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
 
+### A move to the beginning under a handler that keeps setting rows can raise RecursionError
+- Kind: known limitation
+- What the operator sees: a program calls `move_to_end(key, last=False)` on a big `.tsv`-family store while a signal
+  handler, a timer's say, sets a row of that store more often than the move can list the other keys. The call raises
+  `RecursionError` after some tens of seconds (30,000 rows and a 5 ms timer: 33 to 42 s), and the key is not moved. A
+  timer that stops within that time lets the move be made. 5.19 did not end while the timer set a row the store held, and
+  raised `RuntimeError` at once where it added one.
+- Why: a move to the beginning writes every other key after that one, so it is made again whenever a row changed while it
+  listed them, each try from inside the one before. A handler that writes faster than the listing leaves no try a quiet
+  one, and trying in a loop instead would only end once the handler stops.
+- Revisit when: someone moves a key to the front of a big store beside a handler that keeps writing.
+- Approved: chief's decision C1048, 2026-12-22, not the user's words. To undo, the user says: "TSVZ's move to the front must
+  finish beside a busy signal handler".
+
 ### A same-size change by a writer that takes no lock can be missed by a running TSVZed
 - Kind: known limitation
 - What the operator sees: a running `TSVZed` notices another process's change by the file's modification time and
@@ -1042,6 +839,13 @@ line below is that entry's history.
 - Revisit when: a real store is edited by such a tool.
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)"; 2026-11-05, "Known limitation
   (Recommended)" again on the default-tick figures.
+
+### A row changed in place and not set can be lost when the store follows another process's change
+- Kind: known limitation
+- What the operator sees: `t['a'][1] = 'X'` changes memory only. After another process changed the file, the store's next look (every 10 ms by default) or `rewrite(force=True)` can read the file over it, without a message: when the file was replaced, compacted or emptied, and also after an append to the same key or while a row of the program's own waits to be written. Setting a new row instead (`t['a'] = ['a', 'X']`) keeps it.
+- Why: neither the file nor the queue holds such a change; telling it from the other process's would take a second copy of every row in memory.
+- Revisit when: a program needs in-place changes beside another writer.
+- Approved: chief's decision C1046, 2026-12-22, not the user's words: a known limitation.
 
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds
 - Kind: known limitation
@@ -1195,16 +999,6 @@ line below is that entry's history.
 - Why: the width is a fact of the file and another writer can change it, so the delete asks the file; a cached width
   would be a second answer to the same question. A member of a compressed file cannot be read in part by this reader.
 - Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
-
-### mapToFile() at 20 Hz beside an appender loses rows
-- Kind: deferred
-- What the operator sees: a `TSVZed` calling `mapToFile()` 20 times a second while another process appends to the file with
-  `appendTabularFile` (which takes the lock) loses some of the appended rows (733 of 4068 in the review's test), the same as
-  5.5.
-- Why: the cause found is that `mapToFile()` runs with `sync=False`: it does not read what was appended since its last
-  look, and writes deletion lines for the rows it has not read yet. Not fixed here: a forced rewrite that reads first is a
-  change to every route that calls it.
-- Revisit when: a program mixes forced rewrites at a high rate with appenders.
 
 ### No deterministic test of the read gate
 - Kind: deferred

@@ -413,6 +413,14 @@ def _closeStreamsToDaemons(wait=None):
 		time.sleep(0.001)
 
 
+def _printOrDrop(*args, **kwargs):
+	"""print(), but a message that no stream takes (a daemon closed them) is dropped: it ends no write and no close()."""
+	try:
+		print(*args, **kwargs)
+	except Exception:
+		pass
+
+
 def eprint(*args, **kwargs):
 	def write():
 		try:
@@ -421,8 +429,8 @@ def eprint(*args, **kwargs):
 			else:
 				print(*args, file=sys.stderr, **kwargs)
 		except Exception as e:
-			print(f"Error: Cannot print to stderr: {e}")
-			print(*args, **kwargs)
+			_printOrDrop(f"Error: Cannot print to stderr: {e}")
+			_printOrDrop(*args, **kwargs)
 	_say(write, ' '.join(str(arg) for arg in args))
 
 def _codecWriteOptions(codec, compressLevel):
@@ -1110,7 +1118,7 @@ def __teePrintOrNot(message,level = 'info',teeLogger = None):
 			else:
 				print(message,flush=True)
 		except Exception:
-			print(message,flush=True)
+			_printOrDrop(message,flush=True)
 	_say(write, message)
 
 # ---------------------------------------------------------------------------
@@ -1162,6 +1170,13 @@ _REFUSED_RETRY_SECONDS = 1.0  # shortest wait before a refused rewrite is tried 
 # doubled at each refusal in a row up to _FAILURE_RETRY_MAX, as a failed write's back-off (from _FAILURE_RETRY_FIRST) is
 _FAILURE_RETRY_FIRST = 0.1  # seconds the background writer waits before it tries a failed legacy write again,
 _FAILURE_RETRY_MAX = 60.0  # doubled at each failure in a row up to this
+_IDLE_DELAYS = 10  # how many append_check_delays a TSVZed with nothing to do waits, at most, between two looks at its file
+# (TSVZed._rest): most of an idle look's cost is the thread's wake, so a tenth of the wakes
+_IDLE_WAIT = 0.1  # and never more than this many seconds: too short for a person to notice, as _waited's steps (0: it looks
+# every append_check_delay however long it is idle, as before 5.20)
+_IDLE_SHARE = 6000  # and no more than one part in this of the time since the store last had something to do (a row queued,
+# a job, another process's change; reading a row is none): a store used in the last minute (a judgement, not a measured
+# figure) looks every append_check_delay (10 ms), as before 5.20, and one idle for ten minutes or more every 0.1 s
 
 
 class TSVZEncodeError(ValueError):
@@ -5809,6 +5824,8 @@ def _waited(flag, timeout):
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
 #: stopped (its writer thread ended) and dropped is freed.
 _LIVE_STORES = weakref.WeakValueDictionary()
+#: Every TSVZed, a closed one too, for _sayNotWritten. Weak, as _LIVE_STORES.
+_STORES = weakref.WeakValueDictionary()
 
 
 def _storesAfterFork():
@@ -5904,6 +5921,15 @@ def _stopLiveStoresAgain():
 		_stopLiveStores(True)
 
 
+def _sayNotWritten():
+	"""Runs at exit once the stores are stopped: each closed one says what waits in its queue (stopAppendThread). __del__
+	alone says nothing for a store a daemon thread keeps to the interpreter's end, nor on 3.6 with stderr in a pipe."""
+	for store in list(_STORES.values()):
+		if store._closed and not store._letGo:
+			store.stopAppendThread()  # (not close(), which a subclass may have made its own and the exit has run once)
+
+
+atexit.register(_sayNotWritten)
 atexit.register(_stopLiveStoresAgain)
 atexit.register(_stopLiveStores)
 
@@ -6075,7 +6101,10 @@ class TSVZed(OrderedDict):
 		Minimum time interval (in seconds) between full file rewrites. 0 means do not rewrite. In a child that fork() made
 		it is 0 (5.17), as rewrite_on_exit is False.
 	append_check_delay : float, default=0.01
-		Time delay (in seconds) between checks of the append queue by the worker thread.
+		Time (in seconds) between the worker thread's looks: a row set is written to the file at the next one, and another
+		process's change is read into memory there. A store with nothing to do (reading rows is not something to do) waits one part in
+		6,000 of the time it has had nothing to do where that is longer, up to 10 delays and 0.1 s (5.20): at the default,
+		longer from one minute on, and 0.1 s from ten. A program that needs another process's change now calls reload().
 	monitor_external_changes : bool, default=True
 		If True, monitors and detects external file modifications. In a child that fork() made it is True (5.16): the
 		parent writes the file too.
@@ -6136,12 +6165,15 @@ class TSVZed(OrderedDict):
 		Refresh data from the TSV file, discarding in-memory changes. Unsafe after a failed rewrite
 		(see Notes): it replaces memory, the only good copy then, with the damaged file, and warns.
 	rewrite(force=False, reloadInternalFromFile=None)
-		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always,
-		as mapToFile() does (it returns False when it could not, and reports why, where mapToFile() raises a refusal).
+		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always
+		(it returns False when it could not, and reports why, where mapToFile() raises a refusal). Unlike mapToFile(), it
+		follows any change, so a row changed in place and not set can be lost.
 	mapToFile()
-		Synchronize in-memory data to the file using in-place updates.
+		Write the whole file from memory, which first takes in the rows another process has appended (from 5.20); a key the
+		program has changed keeps the program's row. Any other change of the file, and with monitor_external_changes=False
+		appended rows too, is written over, with a warning.
 	hardMapToFile()
-		Completely rewrite the file from scratch with current data.
+		The same.
 	clear()
 		Clear all data from memory and optionally the file.
 	clear_file()
@@ -6149,7 +6181,8 @@ class TSVZed(OrderedDict):
 	commitAppendToFile()
 		Write all queued append operations to the file.
 	stopAppendThread()
-		Stop the background append worker thread and perform final sync.
+		Stop the background append worker thread and perform final sync, as close() does. A set or delete made after this
+		call is written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
 	setDefaults(defaults)
 		Set default values for columns.
 	getListView()
@@ -6210,7 +6243,7 @@ class TSVZed(OrderedDict):
 				else:
 					print(message,flush=True)
 			except Exception:
-				print(message,flush=True)
+				_printOrDrop(message,flush=True)
 		_say(write, message)
 
 	def getResourceUsage(self,return_dict = False):
@@ -6290,7 +6323,7 @@ class TSVZed(OrderedDict):
 		self._workerPid = os.getpid()
 		self.appendThread  = threading.Thread(target=self._appendWorker,daemon=True)
 		self.appendThread.start()
-		_LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
+		_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
 		try:
 			self.load()
 		except Exception:
@@ -6331,11 +6364,28 @@ class TSVZed(OrderedDict):
 		self._accepted()  # memory is the file again: a refusal met later is reported again
 		return self
 
+	def _underWriteLock(self, work, *args):
+		"""``work(*args)`` with writeLock held, as each write and read of the file runs (get_file_obj() holds it on until
+		release_file_obj()). No ``with``: a signal handler's exception could land between that statement's take and its block
+		(Python 3.14), and the lock was then held for ever where the store writes in the main thread (after close(), in a
+		forked child). Here one C call takes the lock and records it (``took``), inside the try that lets go of it. Up to
+		Python 3.9 it is a ``with``: a signal lands between any two steps there, and its exit has fewer than the finally."""
+		if sys.version_info < (3, 10):
+			with self.writeLock:
+				return work(*args)
+		lock, took = self.writeLock, []
+		try:
+			took.extend(map(lock.acquire, (True,)))
+			return work(*args)
+		finally:
+			if took:
+				lock.release()
+
 	def _reload(self):
 		"""reload() for a legacy file: memory becomes what the file holds (_readFrom), the file made first when it is
 		missing and createIfNotExist. While a failed rewrite of this store's has left the file damaged, memory holds
 		the only good copy: it is read all the same, as asked, with a warning."""
-		with self.writeLock:
+		def read():
 			if self._damaged:
 				self.__teePrintOrNot(f"Warning: reload() replaces memory with {self._fileName}, which is damaged and not yet "
 									 f"made again from memory (a rewrite of this object's failed: a full disk, an I/O error, "
@@ -6353,6 +6403,7 @@ class TSVZed(OrderedDict):
 					cut = self._readFrom(f, False)
 				if cut:
 					self._readLocked(lambda f: self._readFrom(f, True))
+		self._underWriteLock(read)
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 			self.__teePrintOrNot(f"correctColumnNum: {self.correctColumnNum}")
@@ -6369,8 +6420,9 @@ class TSVZed(OrderedDict):
 			self.__teePrintOrNot(f"Loading {self._fileName}")
 		reporter = _Reporter(self._fileName, self.teeLogger)
 		reporter.stop = self._loadJob  # (reload()'s job: the read stops once its waiter left)
-		load = None
-		with self.writeLock:
+
+		def read():
+			load = None
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
@@ -6405,6 +6457,8 @@ class TSVZed(OrderedDict):
 			# after that, even before the read ends, is a change the next check sees.
 			info = load.infos[-1] if load is not None and load.infos else None
 			self._specNoteSeen(info.stamp if info is not None and info.stamp is not None else _specFileStamp(self._activePath))
+			return dirMtime, torn
+		dirMtime, torn = self._underWriteLock(read)
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 		self.lastUpdateTime = self.externalFileUpdateTime
@@ -6538,6 +6592,8 @@ class TSVZed(OrderedDict):
 			if isinstance(value, (list, tuple)):
 				value = [str(s) if s else '' for s in value]
 			return self._alone(TSVZed.__setitem__, key, value if isinstance(value, (list, str)) else row)
+		if self._idle:
+			self._rouse()
 		self.lastUpdateTime = get_time_ns()
 		if self.verbose:
 			self.__teePrintOrNot(f"{'Defaults' if isDefaults else 'Key ' + key} set to {row}" + ('' if written else ' in memory only'))
@@ -6579,6 +6635,8 @@ class TSVZed(OrderedDict):
 			return _NO_ROW  # (it went since the look: nothing was changed or queued)
 		if not took:
 			return _NO_ROW if end is not None else self._alone(TSVZed._take, key)
+		if self._idle:
+			self._rouse()
 		self.lastUpdateTime = get_time_ns()
 		return took[1]
 
@@ -6674,6 +6732,8 @@ class TSVZed(OrderedDict):
 				steps += (map(self.appendQueue.append, (self._deletion(key),)),)
 			if not next(zip(*steps), None):
 				return self._alone(TSVZed.__delitem__, key)
+			if self._idle:
+				self._rouse()
 			if self.verbose:
 				self.__teePrintOrNot("Defaults cleared")
 			return
@@ -6741,6 +6801,8 @@ class TSVZed(OrderedDict):
 			steps += (self._setting('correctColumnNum', width),) + lock.shutting()
 		if not next(zip(*steps), None):
 			return self._alone(TSVZed._specSetRow, key, cells)
+		if self._idle:
+			self._rouse()
 		self.lastUpdateTime = get_time_ns()
 
 	def _specSetMarker(self, key, value):
@@ -6760,6 +6822,8 @@ class TSVZed(OrderedDict):
 			steps += (map(self.appendQueue.append, (_specFormatRecord(value, self.delimiter, marker=True),)),)
 		if not next(zip(*steps), None):
 			return self._alone(TSVZed._specSetMarker, key, value)
+		if self._idle:
+			self._rouse()
 		reporter.flush()
 		if self.verbose:
 			self.__teePrintOrNot(f"Marker {key} set to {value[1:]}")
@@ -6784,11 +6848,19 @@ class TSVZed(OrderedDict):
 		if not self.appendQueue or not self._startWrite():
 			return self
 		try:
-			with self.writeLock:
-				self._specCommitLocked()
-				return self
+			self._underWriteLock(self._specCommitLocked)
+			return self
 		finally:
 			self._endWrite()
+
+	def _appendPart(self):
+		"""(.tsvz) The part a commit appends to: the highest there is now (spec §17.7). Another process may have begun a
+		higher one since this store last read the directory, and a row appended below it loses to that part's. The directory
+		is listed at every commit, as `tsvz serve` lists it at every batch: its time does not vouch for an earlier listing
+		(a pooled file system shows one branch's, which a file made on another does not move). Where no numbered part is
+		listed, which a listing that failed says too, it is the part last read."""
+		part = _storeParts(self._fileName)[1]
+		return self._activePath if part == self._fileName else part
 
 	def _specCommitLocked(self, items=None):
 		"""Append ``items``, the queue's first len(items) records (None: the whole queue), to the active part; the caller
@@ -6809,10 +6881,12 @@ class TSVZed(OrderedDict):
 		if not items:
 			return True
 		reporter = _Reporter(self._fileName, self.teeLogger)
+		part = self._activePath
 		try:
 			payload = _encodeText(''.join(item + '\n' for item in items), 'utf-8', self.errors)  # checked when set
+			part = self._appendPart()  # (not _activePath, which is the part this store last read)
 			# The exit abandoned the store while this waited for the lock: nothing is written (_unattended).
-			written = _specAppendPayload(self._activePath, payload, reporter, fsync=True,
+			written = _specAppendPayload(part, payload, reporter, fsync=True,
 										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended())
 			if written is None:
 				reporter.flush()
@@ -6828,7 +6902,7 @@ class TSVZed(OrderedDict):
 		except Exception as e:
 			if not self._writeFailing:
 				self._writeFailing = True
-				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {self._activePath}: {e}; will retry",'error')
+				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {part}: {e}; will retry",'error')
 				import traceback
 				self.__teePrintOrNot(traceback.format_exc(),'error')
 			reporter.flush()
@@ -6843,24 +6917,25 @@ class TSVZed(OrderedDict):
 		written, then cleared from the file: in neither. One set after it is queued behind the listed rows and written
 		after the clear: in both. When the listed rows cannot be written or the file cleared, the next tick reloads
 		(deSynced): memory becomes the file with every queued row replayed, so none is dropped."""
-		try:
-			with self.writeLock:
-				items = None
-				if dropRows:
-					with self._memLock:
-						OrderedDict.clear(self)
-						items = list(self.appendQueue)
-				if not self._specCommitLocked(items):  # (the rows queued before the clear: their markers outlive it)
-					self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
-					self.deSynced = True
-					return self
-				cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
-										   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
-				if seen is not None:
-					self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
+		def empty():
+			items = None
+			if dropRows:
+				with self._memLock:
+					OrderedDict.clear(self)
+					items = list(self.appendQueue)
+			if not self._specCommitLocked(items):  # (the rows queued before the clear: their markers outlive it)
+				self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
+				self.deSynced = True
+				return
+			cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
+									   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
+			if seen is not None:
+				self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
 			self.dirty = False
 			# A skipped clear (reported) left the store as it was: reload it into memory.
 			self.deSynced = not cleared
+		try:
+			self._underWriteLock(empty)
 		except Exception as e:
 			self.deSynced = True
 			self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: {e}",'error')
@@ -7042,6 +7117,8 @@ memoryOnly:{self.memoryOnly}
 						map(self.appendQueue.extend, (iter(lines),))), None):
 			del moved, same, lines  # (beside a signal handler that keeps writing, try after try: none keeps its listing)
 			return self._alone(TSVZed._move, key, last)
+		if self._idle:
+			self._rouse()
 		self.lastUpdateTime = get_time_ns()
 		return self
 
@@ -7128,9 +7205,7 @@ memoryOnly:{self.memoryOnly}
 		dirty or not), and otherwise only when it is due and the file holds more than memory needs (``dirty``) or is
 		damaged: rewrite_interval set and over, the file damaged or left damaged with rows after the damage (memory is the
 		only good copy), or one that failed being tried again."""
-		due = (force or self._damaged or (self._remake and self.dirty) or 'rewrite' in self._failures or (
-			self.dirty and self.rewrite_interval != 0
-			and time.time() - getFileUpdateTimeNs(self._fileName) / 1e9 >= self.rewrite_interval))
+		due = force or self._rewriteDue()
 		if not self.deSynced and not due:
 			return False
 		try:
@@ -7172,6 +7247,12 @@ memoryOnly:{self.memoryOnly}
 			self.deSynced = True
 			return False
 
+	def _rewriteDue(self):
+		"""True when a legacy file is due for a rewrite nobody asked for (_rewrite)."""
+		return (self._damaged or (self._remake and self.dirty) or 'rewrite' in self._failures or (
+			self.dirty and self.rewrite_interval != 0
+			and time.time() - getFileUpdateTimeNs(self._fileName) / 1e9 >= self.rewrite_interval))
+
 	def _externalChange(self):
 		"""True when the file changed since this object last wrote or read it: a later modification time, or another
 		size than the bytes it knows (an append that landed right after its own, in the same tick); or it holds another
@@ -7201,17 +7282,19 @@ memoryOnly:{self.memoryOnly}
 	# A commit appended after another process's change it has not read: the file holds bytes not read into memory, so the
 	# next read is whole (_externalChange and _changedSince are True meanwhile). _known still says how the file begins, as
 	# far as a commit of a compressed file looked at it for damage and with what that commit wrote (5.17), and the file's
-	# time is that write's: the next commit looks only after it (_movedSince).
+	# time is that write's: the next commit looks only after it (_movedSince). _unseen is then a 1-tuple holding _known as
+	# of the last read.
 	_unseen = False
 	_refusedAt = None  # when a rewrite was last refused for text that cannot be written (_specClock); None when it was not
 	_refusalReported = False
 	_refusals = 0  # refusals in a row, since the last _accepted(): each doubles the wait before the next try
 	_closing = False  # stopAppendThread() makes its last rewrite: none is tried after it
-	_closed = False  # stopAppendThread() stopped the store: a later one does nothing (once _letGo: writes the queue, says nothing)
+	_closed = False  # stopAppendThread() stopped the store: a later one says what is not written (once _letGo: writes the queue)
 	_writing = 0  # write jobs and writes under way on the writer thread (_startWrite): the exit lets go of none of them
 	_letGo = False  # the exit let go of the store (_atExit), or abandoned it: its writer thread starts no write
 	_exiting = False  # _stopLiveStores stops it at exit: a Ctrl-C there finishes the store, which does not run on
 	_loadJob = None  # the load job (reload()'s) the writer thread runs: it stops once its waiter left (_call)
+	_idle = False  # the writer thread waits with nothing to do (_rest): the next line queued wakes it (_rouse)
 	_forkReset = None  # the pid of the forked child whose fork hook reset the store (_afterFork); a job's frame keeps it (_jobHere)
 	_fileObjHeld = False  # get_file_obj() holds the file (writeLock and the file lock) until release_file_obj()
 	_parentHeldFile = False  # in a forked child: what the warning says when its parent or an ancestor held the file (get_file_obj) at a fork
@@ -7320,8 +7403,8 @@ memoryOnly:{self.memoryOnly}
 
 	def _readLines(self, kept, consumed, start, strict):
 		"""What the legacy lines ``kept`` say, as this store's whole read takes them, streamed (no rows):
-		``(flags, width)``, one flag per key (_TSVZedDiff) and the column count the read ended with. ``start`` and ``strict``
-		are the count that read starts from and how it reads, which _snapshotForRewrite takes from line 1."""
+		``(flags, width, defaults)``, one flag per key (_TSVZedDiff), and the column count and the defaults the read ended with.
+		``start`` and ``strict`` are the count that read starts from and how it reads."""
 		diff = _TSVZedDiff(self, self._givenColumns, list(self._givenDefaults))
 		reporter = _Reporter(self._fileName, None)  # (never flushed: the store's own reads report)
 		stream = _LinesFile(kept)
@@ -7329,7 +7412,7 @@ memoryOnly:{self.memoryOnly}
 			stream.readline()
 		width = _legacyReadLoop(stream, '', diff, start, 1 if consumed else 0, strict, self.delimiter, diff.defaults,
 								False, self.encoding, reporter)[0]
-		return diff.flags, width
+		return diff.flags, width, diff.defaults
 
 	def _fileLines(self, f):
 		"""The lines of the legacy file (bytes, without their newline), read through the locked ``f``; None when it is to be
@@ -7447,7 +7530,7 @@ memoryOnly:{self.memoryOnly}
 			# given the store's header, defaults and count reads at it)
 			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
 			del raw
-			flags, diffWidth = self._readLines(kept, consumed, start, strict)
+			flags, diffWidth, _ = self._readLines(kept, consumed, start, strict)
 			values = [row for key, row in held.items() if flags.get(key) is not True and not str(key).startswith('#')]
 			gone = [key for key, flag in flags.items() if flag is not None and key not in held]
 			if not gone or diffWidth > 1:
@@ -7552,12 +7635,12 @@ memoryOnly:{self.memoryOnly}
 		opened or locked (reported); what stops it raises.
 
 		The file is locked before anything is read and until all of it is on disk. Another process's change is taken
-		in first (``sync``; False: overwritten with a warning; None, a clear: not looked for) and again if it lands
-		while the rows are taken; while the file is damaged it is merged by the merge rule (_syncFrom). What stops the
-		write leaves dirty, deSynced and _damaged set. The queued rows it writes stay queued until they are on disk, so that a
-		write cut anywhere drops none.
+		in first (``sync``; 'appended': only what was appended, _takeAppended; False: overwritten with a warning; None, a
+		clear: not looked for) and again if it lands while the rows are taken; while the file is damaged it is merged by the
+		merge rule (_syncFrom). What stops the write leaves dirty, deSynced and _damaged set. The queued rows it writes stay
+		queued until they are on disk, so that a write cut anywhere drops none.
 		"""
-		with self.writeLock:
+		def write(sync):
 			if not os.path.isfile(self._fileName):
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
 				# there meanwhile is merged, whatever file it is. deSynced: tried again if this one is refused, once the
@@ -7576,9 +7659,11 @@ memoryOnly:{self.memoryOnly}
 				if self._unattended():  # the exit let go of the store (abandoned) while this waited for the lock
 					return False
 				for attempt in range(3):
-					if sync is not None and (self._damaged or (sync and self._changedSince(f))):
+					if sync == 'appended' and not self._damaged:
+						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
+					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
 						self._syncFrom(f, True)
-					elif sync is False and self._externalChange():
+					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
 					header, lines, queued = snapshot() if snapshot else self._snapshotForRewrite(f, commit)
 					if not sync or self._damaged or attempt == 2 or not self._changedSince(f):
@@ -7626,17 +7711,19 @@ memoryOnly:{self.memoryOnly}
 					finally:  # (closed whatever the unlock did: closing drops the lock, so a signal's exception raised in
 						# the unlock, or before this try began, never leaves the file locked under its traceback)
 						_closeUnflushed(f)  # a buffer a failed write left is dropped, not written after the unlock
-		return True
+			return True
+		return self._underWriteLock(write, sync)
 
 	def _syncFile(self):
 		"""Take in another process's change to the legacy file (_syncFrom), reading it as reload() does: under the READ
 		lock (_readLock), so another process's rewrite is waited out, never met part way; a read still cut short by
 		damage is read again under the write lock, once the READ lock is let go of (_readLocked)."""
-		with self.writeLock:
+		def sync():
 			with _readLock(self._fileName), open(self._fileName, 'rb') as f:
 				cut = self._syncFrom(f, False)
 			if cut:
 				self._readLocked(lambda f: self._syncFrom(f, True))
+		self._underWriteLock(sync)
 
 	def _readLocked(self, read):
 		"""``read(f)`` again with the file open and locked. A read cut short by damage without the lock may have met
@@ -7692,10 +7779,35 @@ memoryOnly:{self.memoryOnly}
 			return False
 		return self._readFrom(f, locked, notes=True)
 
-	def _applyAppended(self, f, rest, size):
+	def _takeAppended(self, f):
+		"""Before mapToFile() or hardMapToFile() writes memory over the open legacy file ``f``: take in what was appended to it
+		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
+		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
+		change cannot be read or is not followed, or ends in a line with no newline or in a member cut short or damaged (what
+		is whole before it is taken in): memory is written over it."""
+		try:
+			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
+			known = self._unseen[0] if self._unseen else self._known
+			found = _readAfter(f, known) if self.monitor_external_changes else None
+			if found and (found[2] or codec or found[0][:1] in (b'', b'\n')):  # (else it may go on the last line)
+				f.seek(0)
+				read = f.read(known[1])
+				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and
+									   any(self.header), self.correctColumnNum, self.strict and not self._followedWidening)
+				# (else: an empty file got another header, or part of what was appended is not taken in)
+				if self._applyAppended(f, found[0], known[1], read) == (None, False):
+					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
+					return True
+		except Exception:
+			pass  # (written over with the one warning, as before 5.20)
+		return False
+
+	def _applyAppended(self, f, rest, size, read=None):
 		"""Apply ``rest``, what follows the first ``size`` bytes of the open legacy file ``f`` (a compressed one read member
 		by member), to memory as a read of the file applies it: the last change of a key wins, a key deleted and set
-		again moves to the end, a key still queued keeps memory's row. Returns ``(header, torn)``: ``header`` None when
+		again moves to the end, a key still queued keeps memory's row, and with ``read``, what those first bytes say
+		(_readLines; _takeAppended), so does one memory holds otherwise, and a last line with no newline is left out (``torn``).
+		Returns ``(header, torn)``: ``header`` None when
 		applied; else, after bytes that hold nothing, their first line, which is not this store's header (an append to
 		an empty file writes it first), or True when a row was queued meanwhile (not while the file is damaged): what
 		follows would go before it in memory. ``torn`` when a compressed member is cut short or does not decode."""
@@ -7708,13 +7820,16 @@ memoryOnly:{self.memoryOnly}
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
+			if read:  # (not a line still being written: read as it stands, a key alone deletes that key's row)
+				whole = rest.rfind(b'\n') + 1
+				rest, damage = rest[:whole], damage or whole < len(rest)
 			if any(self.header) and self.verifyHeader and _holdsNothing(f, codec, size):
 				first, _, rest = rest.partition(b'\n')
 				line = first.decode(self.encoding or 'utf8', errors='replace').rstrip()
 				if first and not _headerMatches(self.header, line, self.delimiter):
 					return line, False
-			defaults = list(self.defaults)
-			given = self._givenDefaults
+			defaults = list(read[2] if read else self.defaults)
+			given = None if read and (self._readWhole or self.defaults != defaults) else self._givenDefaults  # (None: the program's stay)
 			changes = _TSVZedMerge(self, self.correctColumnNum, list(defaults))
 			width = _legacyReadLoop(io.BytesIO(rest), '', changes, self.correctColumnNum, 0,
 									self.strict and not self._followedWidening,  # (as the whole read took this file)
@@ -7723,13 +7838,13 @@ memoryOnly:{self.memoryOnly}
 			reporter.flush()
 		with self._memLock:
 			# No set or delete is half done, or made in here (_StoreLock).
-			if self.appendQueue and not self._damaged:
+			if self.appendQueue and not self._damaged and not read:
 				return True, False
-			queued = set(row[0] for row in self.appendQueue if row)
+			queued = set(row[0] for row in list(self.appendQueue) if row)  # (a list: as in _dropQueued)
 			for key, (row, readded) in changes.items():
-				if key in queued:
-					continue
 				held = dict.get(self, key)
+				if key in queued or (read and read[0].get(key) is not (None if held is None else True)):
+					continue
 				if row is None:
 					if held is not None:
 						OrderedDict.__delitem__(self, key)  # not OrderedDict.pop: on 3.6 it calls TSVZed.__delitem__
@@ -7885,7 +8000,7 @@ memoryOnly:{self.memoryOnly}
 					  'hardMapToFile() is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
 					  self.teeLogger)
 			return self
-		self._call(self._hardMapToFile, False, True)
+		self._call(self._hardMapToFile, 'appended', True)
 		return self
 
 	def _hardMapToFile(self, sync=False, explicit=False, commit=False):
@@ -7906,7 +8021,7 @@ memoryOnly:{self.memoryOnly}
 					  'mapToFile() is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
 					  self.teeLogger)
 			return self
-		self._call(self._mapToFile, False, True)
+		self._call(self._mapToFile, 'appended', True)
 		return self
 
 	def _mapToFile(self, sync=False, explicit=False):
@@ -8013,10 +8128,9 @@ memoryOnly:{self.memoryOnly}
 		The calls put off are made as jobs of their own, and their callers have gone on, so an error is reported, not
 		raised. A KeyboardInterrupt goes up, and drops the calls it did not reach (a commit's rows stay queued; a put-off
 		reload, rewrite, move or clear is not made, the handler having been told it was done), as a running store's _call
-		takes back a job it has not begun. One that ended the job drops them all, since it was cut where the job was: a
-		write cut just as it took writeLock can leave it held (the approved known limitation), and a put-off call made
-		while the Ctrl-C goes up would wait for it for ever (a Ctrl-C at each step of a put-off commit, clear(), rewrite or
-		move: 5 to 9 hung steps a sweep without the drop, on Python 3.14 and 3.6; 5.17 design check). A SystemExit
+		takes back a job it has not begun. One that ended the job drops them all, since it was cut where the job was: until
+		5.20 a write cut just as it took writeLock left it held (on Python 3.6 to 3.9 one cut as it ends still can:
+		docs/limitations.md), and a put-off call made while the Ctrl-C goes up would wait for it for ever. A SystemExit
 		(sys.exit()) still drains: a forked child that ends that way runs no exit hook, so the drain is what writes the
 		handler's row. What the job's frame leaves open is not the locked file: a write is under its clean-up from the
 		step that takes the file, and closes it whatever cut the clean-up (_openLocked, _commitOnceStarted,
@@ -8163,12 +8277,19 @@ memoryOnly:{self.memoryOnly}
 			self._workerDone.set()
 
 	def _appendWork(self):
-		while not self.shutdownEvent.is_set():
-			self._wake.clear()
-			self._runRequests()
+		busy = _specClock()  # when the store last had something to do
+		while True:
+			self._wake.clear()  # (before the looks at the stop and at the jobs: one that comes after them sets it again)
+			if self.shutdownEvent.is_set():
+				break
+			if self._requests:
+				self._runRequests()
+				busy = _specClock()  # (a program that asks for something is not idle)
 			if not self.memoryOnly:
 				try:  # nothing stops the thread: the store would stop writing
 					self.checkExternalChanges()
+					if self.appendQueue or self.deSynced:
+						busy = _specClock()
 					if self._spec:
 						self._specSync()
 					elif not self._failing('sync'):
@@ -8179,11 +8300,36 @@ memoryOnly:{self.memoryOnly}
 						self.commitAppendToFile()
 				except Exception as e:
 					self._failed('sync', f"Failed to write at sync() to {self._fileName}: {e}")
-			self._wake.wait(self.append_check_delay)
+			self._rest(busy)
 		self._runRequests()
 		if self.verbose:
 			self.__teePrintOrNot(f"Append worker for {self._fileName} shut down")
 		self.commitAppendToFile()
+
+	def _rest(self, busy):
+		"""The writer thread's wait between two ticks, append_check_delay; a job ends it. A store that has had nothing to do
+		since ``busy`` waits one part in _IDLE_SHARE of that time where that is longer, up to _IDLE_DELAYS delays and
+		_IDLE_WAIT, so one that has just been used is looked at as often as ever. The first line queued ends that longer
+		wait (_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as
+		many in one commit, as if the thread had not slept."""
+		delay, now = self.append_check_delay, _specClock()
+		quiet = min((now - busy) / _IDLE_SHARE, delay * _IDLE_DELAYS, _IDLE_WAIT)
+		if quiet <= delay:
+			self._wake.wait(delay)
+			return
+		self._idle = True  # (before the look at the queue: a line queued meanwhile is seen there, or its set sees this)
+		woken = self.appendQueue or self._wake.wait(quiet)
+		self._idle = False
+		if woken:
+			self._wake.clear()  # (before the looks: a job, or the stop, that comes after them sets it again)
+			if not (self._requests or self.shutdownEvent.is_set()):
+				self._wake.wait(delay - (_specClock() - now) % delay)
+
+	def _rouse(self):
+		"""Wake the writer thread, which waits with nothing to do (_rest), after a change (one kept in memory only queues no
+		line: its wake costs an early tick). A Ctrl-C in here costs a queued line at most what is left of the wait."""
+		self._idle = False  # (first: the lines queued before the thread runs again need not wake it)
+		self._wake.set()
 
 	def commitAppendToFile(self):
 		if self._spec:
@@ -8243,7 +8389,8 @@ memoryOnly:{self.memoryOnly}
 			if missing:
 				return self
 			self.dirty = True  # failed or refused: the rewrite that gets through makes the file again
-		with self.writeLock:
+
+		def append():
 			known = looked = None
 			try:
 				if self.verbose:
@@ -8293,7 +8440,7 @@ memoryOnly:{self.memoryOnly}
 				if known is None and not self._damaged:
 					# Another process's change is not known until it is read: the next tick reads all of it, whatever
 					# the file's time says (a time that ticks coarsely may not have moved).
-					self._unseen, self.externalFileUpdateTime = True, 0
+					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known,), 0
 				rows = list(self.appendQueue)  # (listed in one call: a set only appends)
 				if not self._closing:
 					# Only what comes before a drop item: a row after it must stay after the lines the drop takes out.
@@ -8350,12 +8497,18 @@ memoryOnly:{self.memoryOnly}
 					_unlockFile(f)
 				finally:  # (closed whatever the unlock did: as _writeFileStarted's)
 					f.close()
-		return self
-	
+			return self
+		return self._underWriteLock(append)
+
 	def stopAppendThread(self):
-		# Stopped already (a second close(), __del__ after a with block): it writes nothing (a row set since waits for a
-		# commit) and says nothing again (5.19).
+		# Stopped already (a second close(), __del__ after a with block, the exit's _sayNotWritten): it does not say so again (5.19),
+		# and writes nothing: a loop that empties a closed store in memory keeps its file. What waits in the queue is said once
+		# (5.20; a forked child whose first close() said so, _commitsAtClose, says nothing here).
 		if self._closed and not self._letGo:
+			if self.appendQueue and not self.memoryOnly:
+				_warnOnce(self, 'not-written', self._fileName, 'this store is closed, and {} queued change(s) are not written to the '
+						  'file (set or deleted after close(), or left by a write that failed); commitAppendToFile() writes '
+						  'them'.format(len(self.appendQueue)), self.teeLogger)
 			return
 		try:
 			# Once the exit let go of the store, a close() (another exit handler's) still writes what is queued, here.
@@ -8419,7 +8572,7 @@ memoryOnly:{self.memoryOnly}
 		only append, and the parent's merge rule takes the rows in. So a forked child no longer compacts the file at its
 		exit, and does not make the file again after a failed rewrite of the parent's that the parent never gets through
 		(a compressed file stays unreadable: docs/limitations.md): a program that wants either sets rewrite_on_exit again
-		in the child, or opens the store after the fork.
+		in the child.
 
 		A grandchild learns of an ancestor's hold too (_parentHeldFile holds the warning's text for it): the child's own hook
 		had set its _fileObjHeld to False, so its child took it for one that holds nothing, and its exit waited for ever
@@ -8452,7 +8605,7 @@ memoryOnly:{self.memoryOnly}
 		if self._workerPid == os.getpid() or (self._forkReset == os.getpid() and not self._parentHeldFile):
 			return True
 		if self.appendQueue:
-			_warnOnce(self, 'fork-close', self._fileName, 'the rows this forked child set are not written at its close or '
+			_warnOnce(self, 'not-written', self._fileName, 'the rows this forked child set are not written at its close or '
 					  'exit: ' + (self._parentHeldFile or 'no fork hook ran in it') + '; commitAppendToFile() writes them',
 					  self.teeLogger)
 		return False
@@ -8467,19 +8620,20 @@ memoryOnly:{self.memoryOnly}
 				_waited(self._workerDone, 0.1)  # in steps: a Ctrl-C stops the wait on every platform (not join(): _workerRuns)
 		_LIVE_STORES.pop(id(self), None)
 
+	def _followsAtExit(self):
+		"""True when the exit makes a rewrite of a legacy file, which may wait to take in another process's change first:
+		rewrite_on_exit, or one that is due (_rewrite). (A .tsvz store is never rewritten: only its queue is written.)"""
+		return not self._spec and bool(self.rewrite_on_exit or ((self.dirty or self._damaged) and self._rewriteDue()))
+
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
-		write job handed to its writer thread or under way there; a legacy one also not dirty, damaged or to be made
-		again, no rewrite_on_exit) is let go of without waiting for that thread, a daemon, which may be waiting for another
-		process's lock to read the file: a program whose store waits in its load ends at one Ctrl-C. From then on the
-		thread starts no write (_startWrite), so none is cut short as the interpreter ends."""
+		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
+		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file: a
+		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
+		none is cut short as the interpreter ends."""
 		self._exiting = True
-		with self._memLock:
-			if self._spec:  # (a .tsvz store is never rewritten at exit: only its queue is written)
-				self._letGo = not (self.appendQueue or self._requests or self._writing)
-			else:
-				self._letGo = not (self.appendQueue or self.dirty or self._damaged or self._remake or self.rewrite_on_exit
-								   or self._requests or self._writing)
+		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
+			self._letGo = not (self.appendQueue or self._followsAtExit() or self._requests or self._writing)
 		if self._letGo:
 			self.shutdownEvent.set()
 			self._wake.set()
@@ -8498,12 +8652,12 @@ memoryOnly:{self.memoryOnly}
 		write) while it holds it: that store's thread waits for this lock, for ever.
 
 		When it fails, or (from Python 3.11) a Ctrl-C is caught inside it, it unlocks the file with nothing more written to
-		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock. Left: a Ctrl-C just as it takes writeLock
-		(docs/limitations.md)."""
-		self.writeLock.acquire()
-		self._fileObjHeld = True  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
+		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock."""
 		file = locked = None
+		took = []
 		try:
+			took.extend(map(self.writeLock.acquire, (True,)))  # (the take and its record in one call: _underWriteLock)
+			self._fileObjHeld = True  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
 			if 'w' in modes:
 				_requireCodec(_fileCodec(self._fileName))
 				file = _openUntruncated(self._fileName)
@@ -8548,10 +8702,11 @@ memoryOnly:{self.memoryOnly}
 						except Exception:
 							pass
 				finally:
-					self._fileObjHeld = False
-					self.writeLock.release()
-			if not isinstance(e, Exception):
-				raise
+					if took:  # (else the wait for the lock was cut)
+						self._fileObjHeld = False
+						self.writeLock.release()
+			if not took or not isinstance(e, Exception):
+				raise  # (nothing taken: a signal handler's error cut the wait, and it is the caller's)
 			self._failed('append' if 'a' in modes else 'rewrite', f"Failed to open file {self._fileName}: {e}", trace=False)
 			return None
 
@@ -8561,8 +8716,7 @@ memoryOnly:{self.memoryOnly}
 
 		From Python 3.11 a Ctrl-C caught inside it still writes what was written through the file, under the lock (but
 		not a compressed member whose codec writer it cut as it closed), and lets go of the file lock and writeLock; the
-		file is closed unless a Ctrl-C cuts the close. Left: a Ctrl-C at this function's entry, and just after
-		get_file_obj() takes writeLock (docs/limitations.md)."""
+		file is closed unless a Ctrl-C cuts the close. Left: a Ctrl-C at this function's entry (docs/limitations.md)."""
 		if file is None or not self._fileObjHeld:  # (outside the try: a guard cut inside it would let go of a lock it refused)
 			return
 		try:  # (attribute reads, no call: from Python 3.11 no signal lands between the entry and the first step below)
@@ -8581,8 +8735,8 @@ memoryOnly:{self.memoryOnly}
 		except Exception as e:
 			file = None  # (a write that failed is not tried again)
 			self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
-			if isinstance(raw, io.TextIOBase):
-				raise  # (a text file's failed write raises, as its close did before 5.20)
+			if isinstance(e, OSError) and isinstance(raw, io.TextIOBase):
+				raise  # (a text file's failed write raises, as its close did before 5.20; one the program closed does not)
 		finally:
 			# Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that
 			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first
