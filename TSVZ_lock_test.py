@@ -790,66 +790,6 @@ def test_ctrl_c_during_a_tsvz_load_ends_the_program_at_once(tmp_path):
 		_kill(store)
 
 
-#: A TSVZed whose writer thread takes a minute to read its file again once another process changed it (a 1.5M-row store
-#: takes seconds; this one's 1,200 rows are read slowly), and which sets a row as the Ctrl-C comes.
-SLOW_FOLLOW = r'''
-p, how = ARGS[0], ARGS[1]
-signal = __import__('signal')
-signal.signal(signal.SIGINT, signal.default_int_handler)
-def slow(real, said=[]):
-	def read(*args, **kwargs):
-		if not said:
-			said.append(1)
-			say('reading')
-		time.sleep(0.05)
-		return real(*args, **kwargs)
-	return read
-def run(t):
-	T._CHUNK = 64  # (a .tsvz read looks for the stop once a chunk)
-	T._processLine, T._specProcessRecord = slow(T._processLine), slow(T._specProcessRecord)
-	say('open')
-	try:
-		time.sleep(600)
-	except KeyboardInterrupt:
-		t['last'] = ['last', 'L']
-		raise
-if how == 'with':
-	with T.TSVZed(p, header='id\tv', verbose=False) as t:
-		run(t)
-else:
-	t = T.TSVZed(p, header='id\tv', verbose=False)
-	run(t)
-'''
-
-
-@pytest.mark.parametrize('how', ['exit', 'with'])
-@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_ctrl_c_while_the_writer_thread_reads_another_processs_change_ends_the_program_with_its_last_row_written(tmp_path, ext, how):
-	# Until 5.20 the program, with a row to write, lived on until the read was over (a .tsvz store then read the file again).
-	p = _tsv(tmp_path, 1200, 'f.' + ext)
-	store = _child(SLOW_FOLLOW, p, how, env=dict(os.environ, PYTHONUNBUFFERED='1'))
-	try:
-		_expect(store, 'open')
-		with open(p, 'rb') as f:
-			held = f.read()
-		with open(p + '.new', 'wb') as f:
-			f.write(held + b'other\tO\n')
-		os.replace(p + '.new', p)
-		_expect(store, 'reading')
-		store.send_signal(signal.SIGINT)
-		try:
-			# 30 s: the exit takes well under a second, the rest of the read a minute.
-			out, err = store.communicate(timeout=30)
-		except subprocess.TimeoutExpired:
-			raise AssertionError('one Ctrl-C did not end the program during its writer thread\'s read')
-		assert b'KeyboardInterrupt' in err and b'being finished' not in err, err
-	finally:
-		_kill(store)
-	rows = TSVZ.readTabularFile(p, header='id\tv', strict=False)
-	rows.pop('id', None)  # (line 1: in a .tsvz file, where it is no comment, a row)
-	assert len(rows) == 1202 and rows['last'] == ['last', 'L'] and rows['other'] == ['other', 'O']
-
-
 def test_a_tsvz_commit_notes_its_write_so_the_exit_never_lets_go_of_one_under_way(tmp_path):
 	# The writer thread's own tick commits inline, with no job: without a note of the write (_startWrite) its commit, the
 	# queue already taken, looked like nothing to write, and the exit let go of the store in the middle of its append.
