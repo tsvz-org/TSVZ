@@ -353,7 +353,7 @@ those bytes, nothing this store set is still waiting to be written, and
 applied to memory, as a read of the file applies it: memory keeps an order set by
 `move_to_end`. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
-which a `.tsv`-family file does not hold, in their places (5.20); `reload()` drops them.
+which a `.tsv`-family file does not hold (5.20); `reload()` drops them.
 
 A rewrite writes over the file and then cuts it to its new length, so a reader never
 meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot

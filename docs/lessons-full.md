@@ -680,7 +680,8 @@ entries go last, in the same commit as the change:
 - Changed: a `TSVZed`'s set, `del`, `pop`, `popitem`, `move_to_end`, `setDefaults()` or marker changes memory and queues its
   line in one call of a C function. A Ctrl-C leaves it made or not made. A signal handler that uses the store finds memory
   and the queue agreeing wherever it lands, and its own change is never undone, doubled or put out of order. `del` of a key
-  that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there.
+  that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there
+  (but for a move to the beginning that a handler keeps changing the store under: `RecursionError`).
   The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
   more (README, "Upgrading to 5.20").
 - Why we had to change: memory and the queue changed one after the other under a lock. A caught Ctrl-C between the two left

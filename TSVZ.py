@@ -5721,9 +5721,10 @@ class _SectionLock(_RLock):
 	again alone whose call a signal handler made give None once more: it takes _alone's section a second time. A thread that
 	holds it as it enters one, or as it waits for the writer thread (letGo), lets go of it first: the hold is a Ctrl-C's, or
 	that outer change's, which has nothing left to do in it. Another thread waits for a Ctrl-C's hold until its holder next
-	does either, or the exit does. In a TSVZed a set, a delete, a pop or a move holds no lock (5.20, _StoreLock) but where it
-	is made again alone, which lets go of its own hold (_alone); what else can leave one where the main thread does it is the
-	writer thread's work, after close() and in a forked child (_runHere lets go of it as the Ctrl-C goes up).
+	does either, or the exit does. In a TSVZed a set, a delete, a pop or a move holds no lock (5.20, _StoreLock), but a move
+	to the beginning and a change made again alone do, and each lets go of its own hold (_alone); what else can leave one
+	where the main thread does it is the writer thread's work, after close() and in a forked child (_runHere lets go of it as
+	the Ctrl-C goes up).
 
 	A signal handler that uses the store is not TSVZ's code: it runs inside the section it interrupted, and its wait for
 	the writer thread lets go of that section's hold. The exit of the interrupted section then finds the lock not held,
@@ -5762,7 +5763,8 @@ class _StoreLock(_SectionLock):
 	**A change whose call gave None is made again alone** (TSVZed._alone), in a section of its own thread: no other section
 	and no other thread's change comes in between, however long it takes to make ready, so it ends. Only what that thread
 	runs meanwhile can (a signal handler, a teeLogger): its changes pass a gate of their own (open()), and shut this one
-	only where they change what rows are shaped by.
+	only where they change what rows are shaped by. (Not popitem(): after a section its key may no longer be at that end,
+	so it looks for the key there again, with a new gate.)
 
 	(One C call is one step only under the interpreter's lock: not on a free-threaded build, which setup.py does not claim.)"""
 	__slots__ = ('gate', 'mark')  # gate: the open gate, None while it is shut; mark: what each gate not yet shut looks for in it
