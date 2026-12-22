@@ -1990,7 +1990,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L25 | A `TSVZed` rewrite writes its defaults line after the rows: a compacting rewrite after the file's lines and before the rows memory adds, only when the file does not already end with those defaults; a rewrite from memory after every row. 3.39 wrote it after the header. |
 | L26 | `TSVZed` no longer rewrites the file when it opens it: `rewrite_on_load` defaults to `False`; every rewrite is written whole. |
 | L27 | `move_to_end` appends a deletion line and the row; 3.39 reordered memory and rewrote the file. |
-| L28 | One rule names a key for every lookup, set and delete, by the classes, the `tsvz` command and a server (5.20): the live key a reader makes of it once it is written (`'a '` is `a`; `'a\n'` is the line `a<LF>`), else the key right-stripped. A `TSVZed` right-strips the keys it reads from these files, so `a<LF>` is `a` to it. |
+| L28 | One rule names a key (5.20): the live key a reader makes of it once it is written (`'a '` is `a`; `'a\n'` is the line `a<LF>`), else the key right-stripped. `delete`, by the `tsvz` command or a server (so by a `TSVZClient` too), never falls back to the right-stripped key; `tsvz set`, and `tsvz setdefault` of a missing key, write KEY as given. A `TSVZed` right-strips the keys it reads from these files, so `a<LF>` is `a` to it. |
 
 ### `.tsvz`, `.csvz`, `.nsvz`, `.psvz`: now tsvz-spec-v1
 

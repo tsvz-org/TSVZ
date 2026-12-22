@@ -3785,7 +3785,7 @@ def _keyNames(key, delimiter, strip=None):
 	"""The keys that a requested ``key`` may name; the first that is live is the one it names (_namedKey): what a reader makes
 	of it once it is written (_keyAsRead), then ``key`` right-stripped, which is the key a class sets for it. One key when the
 	two are the same. The one rule for every lookup and delete, by the classes in any store and by the command line in a
-	legacy file; in a .tsvz store the command line's is the spec's alone (_specNameKey)."""
+	legacy file, whose ``delete`` takes the first alone; in a .tsvz store the command line's is the spec's (_specNameKey)."""
 	if _plainKey(key):
 		return (key,)
 	name, stripped = _keyAsRead(key, delimiter, strip), key.rstrip()
@@ -10188,23 +10188,22 @@ class _ServeStore(object):
 		"""Append the tombstones of ``delete`` (``[(cells, marker), ...]``) as one batch (spec §20.2.7), or in a loose file
 		of one column take the keys' lines out (_dropKeys).
 
-		Naming a key a reader would strip, or in a loose file one that may name two keys (_keyNames), needs the store as it
-		is now, read under the lock, so that delete is atomic (spec §21.8.2). Returns False, having written nothing, when
-		that read could not be completed. In a loose file a key of only whitespace names nothing.
+		Naming a key a reader would strip needs the store as it is now, read
+		under the lock, so that delete is atomic (spec §21.8.2). Returns False,
+		having written nothing, when that read could not be completed.
+
+		A loose file's delete takes each key only as a reader makes of it (the
+		first of _keyNames), never right-stripped: it reads nothing, and run
+		again it takes no other row. A key that a reader makes nothing of
+		(blanks alone) names nothing.
 		"""
 		with self.lock:
-			if self.spec:
-				reads = _specNamesKeys(rows, self.delimiter)
-			else:
-				names = [_keyNames(cells[0], self.delimiter) for cells, marker in rows]
-				reads = any(len(keys) > 1 for keys in names)
-			if reads:
+			if not self.spec:
+				rows = [([key], False) for key in (_keyNames(cells[0], self.delimiter)[0] for cells, marker in rows) if key]
+			elif _specNamesKeys(rows, self.delimiter):
 				self._fresh(log)
 				if self.unreadable:
 					return False
-			if not self.spec:
-				rows = [([key], False) for key in (_namedKey(keys, self.data) for keys in names) if key]
-			elif reads:
 				rows = _specDeleteRows(rows, self.delimiter, self.state.strip, self.data)
 			rows, first = self._dropKeys(rows, log)
 			queued = self._submit(rows, sync, log, first)
@@ -11284,12 +11283,13 @@ class TSVZClient(MutableMapping):
 		self._request(['set'] + self._fields(cells), write=True)
 
 	def __delitem__(self, key):
-		"""Delete ``key``; a missing key is not an error (as in ``TSVZed``)."""
+		"""Delete ``key``; a missing key is not an error (as in ``TSVZed``). In a legacy file the handler takes ``key``
+		only as a reader makes of it, never right-stripped (_ServeStore.delete)."""
 		key, absent = self._named(key)
 		if absent:
 			return  # no such key: a missing key is not an error
-		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7, _keyNames).
-		retry = not _specStrippable(key, self.delimiter) if self._spec else len(_keyNames(key, self.delimiter)) == 1
+		# Resending the delete of a key ending in whitespace could name, and delete, the stripped key (spec §20.2.7).
+		retry = not (self._spec and _specStrippable(key, self.delimiter))
 		self._request(['delete', _serveEncode(key)], write=True, retry=retry)
 
 	_marker = object()
