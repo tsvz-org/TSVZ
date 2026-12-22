@@ -7869,7 +7869,8 @@ memoryOnly:{self.memoryOnly}
 		"""Before mapToFile() or hardMapToFile() writes memory over the open legacy file ``f``: take in what was appended to it
 		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
 		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
-		change cannot be read or is not followed: memory is written over it."""
+		change cannot be read or is not followed, or ends in a line with no newline or in a member cut short or damaged (what
+		is whole before it is taken in): memory is written over it."""
 		try:
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
@@ -7879,7 +7880,10 @@ memoryOnly:{self.memoryOnly}
 				read = f.read(known[1])
 				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and
 									   any(self.header), self.correctColumnNum, self.strict and not self._followedWidening)
-				if self._applyAppended(f, found[0], known[1], read)[0] is None:  # (else an empty file got another header)
+				# (not a line still being written: read as it stands, a key alone deletes that key's row)
+				rest = found[0] if codec else found[0][:found[0].rfind(b'\n') + 1]
+				# (else: an empty file got another header, or part of what was appended is not taken in)
+				if self._applyAppended(f, rest, known[1], read) == (None, False) and rest == found[0]:
 					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
 					return True
 		except Exception:

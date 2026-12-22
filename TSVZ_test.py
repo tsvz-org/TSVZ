@@ -23199,6 +23199,60 @@ def test_a_whole_write_a_program_asks_for_after_a_last_line_with_no_newline_and_
 		t.close()
 
 
+@pytest.mark.parametrize('before', [b'', b'other\t1\n'], ids=['alone', 'after-a-whole-line'])
+@pytest.mark.parametrize('cut', [b'k\t', b'k\tne', b'k'], ids=['before-the-value', 'in-the-value', 'in-the-key'])
+@pytest.mark.parametrize('state', ['running', 'closed'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_a_program_asks_for_does_not_take_in_a_line_another_process_has_not_finished(tmp_path, capsys, method, state, cut, before):
+	# (by a writer that takes no lock. Read as it stands, 'k' and a tab delete k's row, 'k\tne' gives it part of a value, and 'k'
+	# alone, the start of a line of k2, deletes it too. The whole lines before are taken in; the rest is written over.)
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		t['k'] = ['k', 'old']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		if state == 'closed':
+			t.close()
+		_append_store(p, before + cut)
+		capsys.readouterr()
+		getattr(t, method)()
+		expected = {'k': ['k', 'old']}
+		if before:
+			expected['other'] = ['other', '1']
+		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
+		assert capsys.readouterr().out.count('Overwriting external changes') == 1
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('how', ['cut-short', 'fails-its-check'])
+@pytest.mark.parametrize('state', ['running', 'closed'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_a_program_asks_for_warns_over_a_damaged_member_another_process_appended(tmp_path, capsys, method, state, how):
+	# (the members before it are taken in)
+	p = str(tmp_path / 's.tsv.gz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		t['k'] = ['k', 'old']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		if state == 'closed':
+			t.close()
+		_append_store(p, b'other\t1\n')
+		member = gzip.compress(b'k\tnew\n')
+		member = member[:-6] if how == 'cut-short' else member[:-8] + bytes(4) + member[-4:]
+		with open(p, 'ab') as f:
+			f.write(member)
+		capsys.readouterr()
+		getattr(t, method)()
+		expected = {'k': ['k', 'old'], 'other': ['other', '1']}
+		assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
+		assert capsys.readouterr().out.count('Overwriting external changes') == 1
+	finally:
+		t.close()
+
+
 def test_a_whole_write_a_program_asks_for_keeps_its_new_defaults_and_fills_appended_rows_as_the_file_does(tmp_path):
 	# A row another process appended with an empty cell has the default in effect in the file where it stands, not the one the
 	# program has set since; and the program's new defaults stay, whether set as a row (queued) or by setDefaults() (not).
