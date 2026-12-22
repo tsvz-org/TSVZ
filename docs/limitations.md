@@ -173,6 +173,17 @@ line below is that entry's history.
   `sys.exit()` inside the store's own commit (the file's lines `a b c c h`; the last copy wins and every read is right;
   5.16 waited for ever there); the user chose "Widen it (Recommended)".
 
+### A close() the program calls after a Ctrl-C waits for a read of another process's change
+- Kind: deferred
+- What the operator sees: a program that ends by `finally: t.close()` waits after its Ctrl-C until its store has read
+  another process's change (seconds for a store of a million rows); a second Ctrl-C ends the wait. The exit and a
+  `with` block no longer wait for such a read (5.20).
+- Why: `close()` leaves memory as the file is, and cannot tell that the program is ending.
+- Plan: decide whether `close()` needs that read at all. Without it, `close()`, the exit and the `with` block do the
+  same, and `__exit__`'s own case goes.
+- Revisit when: 5.21.
+- Noted: 2026-12-21, when 5.20 stopped the exit's own wait for that read; a deferral, not asked.
+
 ### A Ctrl-C caught inside a set, delete, pop or move can leave that one key apart
 - Kind: deferred
 - What the operator sees: a program that catches a Ctrl-C and goes on. When the Ctrl-C lands inside a set, delete,

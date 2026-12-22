@@ -656,17 +656,20 @@ entries go last, in the same commit as the change:
   the thread, so the first answer set the cost of a store with no rows to write. Most of that cost was the wake itself,
   not the work done in it: a cheaper tick would have saved under half.
 - Lesson: work a program hands over itself wakes the thread that does it; only what nothing can announce (another
-  process's change) is polled for, and the poll slows down while it finds nothing. Measure the empty wake before making
-  the work in it cheaper. A waker tests one plain attribute, and the waiter's longer wait still ends by itself, so a wake
-  lost to a Ctrl-C costs a delay, never a hang.
+  process's change) is polled for, and the poll slows down while it finds nothing. It slows down slowly, at a small share
+  of the idle time: a program that waits for another process to change a file and then uses it sees that change no later
+  than that share of its wait. Measure the empty wake before making the work in it cheaper. A waker tests one plain
+  attribute, and the waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
 
 ## 2026-12-21 TSVZ 5.20: at exit a store reads another process's change only where its last write needs it
 - Changed: when a program ends (its exit, or a `with` block that a Ctrl-C or `sys.exit()` leaves), a read of another
-  process's change that a `TSVZed`'s writer thread has under way stops, and the exit makes none of its own, unless what
-  is still to be written needs it: a rewrite (`rewrite_on_exit`, one that is due, a one-column file's delete) or a row for
-  a compressed loose file. What is queued is written as before. Memory then lacks that change, which only an exit handler
-  that runs after TSVZ's, or a program that catches the exception outside the block, could see. A `close()` the program
-  calls itself still leaves memory as the file is.
+  process's change that a `TSVZed`'s writer thread has under way stops, and the exit makes none of its own, unless it
+  still owes the file a rewrite from memory (`rewrite_on_exit`, or one that is due), which reads first. What is queued is
+  written as before; a commit that needs what another process wrote (a replaced compressed file, a one-column file's
+  delete) reads it itself, under the file lock. A loose file that only holds superseded lines is let go of without waiting.
+  Memory then lacks the change, which only an exit handler that runs after TSVZ's, or a program that catches the exception
+  outside the block, could see. A `close()` the program calls itself still waits for a read under way; it does not look for
+  a change the writer thread has not yet seen.
 - Why we had to change: a Ctrl-C while the thread read a big store again waited for the whole read where the store had a
   row queued, or was loose and held superseded lines, and in every `with` block; a `.tsvz` store then read the file a
   second time itself. The limitations entry had measured only a store with nothing to write, whose exit waits for no

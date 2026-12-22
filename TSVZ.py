@@ -6305,7 +6305,7 @@ class TSVZed(OrderedDict):
 		if self.verbose:
 			self.__teePrintOrNot(f"Loading {self._fileName}")
 		reporter = _Reporter(self._fileName, self.teeLogger)
-		reporter.stop = self._loadJob  # (the read stops once this is marked: _stopLoad)
+		reporter.stop = self._stoppableJob()  # (the read stops once this is marked: _stopLoad)
 		load = None
 		with self.writeLock:
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
@@ -7059,7 +7059,11 @@ class TSVZed(OrderedDict):
 
 	def __exit__(self,exc_type,exc_value,traceback):
 		if not self._closed and exc_type is not None and issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
-			self._atExit()  # (the program is ending: a read of another process's change stops, what is queued is written)
+			try:
+				self._atExit()  # (the program is ending: a read of another process's change stops, what is queued is written)
+			except BaseException:  # (a second Ctrl-C, which the program may catch: the store runs on, as one whose close() it cut)
+				self._exiting = self._closing = False
+				raise
 		self.close()  # (None: an exception raised in the with block goes on to the caller; close() returns the store)
 
 	def __repr__(self):
@@ -7717,6 +7721,8 @@ memoryOnly:{self.memoryOnly}
 		if not self._startWrite():
 			return False
 		try:
+			if threading.current_thread() is self.appendThread:
+				self._loadJob = None  # (a tick's rewrite: no stop reaches a read it makes once it may write)
 			return self._writeFileStarted(sync, snapshot, commit)
 		finally:
 			self._endWrite()
@@ -7942,7 +7948,7 @@ memoryOnly:{self.memoryOnly}
 		if f is not None:
 			codec = _fileCodec(self._fileName)
 			reader = _HashingReader(f)
-			job = self._loadJob
+			job = self._stoppableJob()
 			if job is not None:  # (a load that can be stopped: _stopLoad swaps the reader's file for _STOPPED)
 				self._loadReader = reader
 				if job[5]:
@@ -8138,6 +8144,12 @@ memoryOnly:{self.memoryOnly}
 		if job[4] is not None:
 			raise job[4]
 		return job[3]
+
+	def _stoppableJob(self):
+		"""The load whose stop (_stopLoad) a read in this thread obeys: the writer thread's own (_loadJob), on that thread.
+		A read another thread makes meanwhile (a reload() on a store the exit let go of, in an exit handler that runs after
+		TSVZ's) has no waiter to leave it, and reads to its end."""
+		return self._loadJob if threading.current_thread() is self.appendThread else None
 
 	def _stopLoad(self, job):
 		"""Stop ``job`` at its next read when it is a load, begun or not (a write job has nothing that looks at the mark)."""
@@ -8668,32 +8680,28 @@ memoryOnly:{self.memoryOnly}
 		_LIVE_STORES.pop(id(self), None)
 
 	def _followsAtExit(self):
-		"""True when something the exit writes must read another process's change first: a rewrite (a one-column file's queued
-		delete is one), or a row for a compressed loose file, whose append looks through that change for damage."""
-		return not self._spec and bool(self.rewrite_on_exit or self._rewriteDue() or self._dropQueued()
-									   or (self.appendQueue and _isCompressedFile(self._fileName)))
+		"""True when the exit rewrites the legacy file from memory, which first takes in another process's change:
+		rewrite_on_exit, or a rewrite that is due. (A queued row, and a one-column file's queued delete, read what they need
+		under the file lock as they are committed.)"""
+		return not self._spec and bool(self.rewrite_on_exit or self._rewriteDue())
 
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
-		write job handed to its writer thread or under way there; a legacy one also not dirty, damaged or to be made
-		again, no rewrite_on_exit) is let go of without waiting for that thread, a daemon, which may be waiting for another
-		process's lock to read the file: a program whose store waits in its load ends at one Ctrl-C. From then on the
-		thread starts no write (_startWrite), so none is cut short as the interpreter ends.
+		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
+		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file: a
+		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
+		none is cut short as the interpreter ends.
 
-		Memory ends with the program, so it follows another process's change only where what is written here needs it
+		Memory ends with the program, so it follows another process's change only where a rewrite it owes needs it
 		(_followsAtExit): else a read of one that the thread's tick has under way stops (until 5.20 the exit waited for it,
 		seconds for a big store), and what is queued is written."""
 		self._exiting = True
-		follows = self._followsAtExit()
-		with self._memLock:
-			if self._spec:  # (a .tsvz store is never rewritten at exit: only its queue is written)
-				self._letGo = not (self.appendQueue or self._requests or self._writing)
-			else:
-				self._letGo = not (self.appendQueue or self.dirty or self._damaged or self._remake or self.rewrite_on_exit
-								   or self._requests or self._writing)
+		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
+			follows = self._followsAtExit()
+			self._letGo = not (self.appendQueue or follows or self._requests or self._writing)
 			job = self._loadJob
-			if job is not None and job[2] is None and not follows and (self._spec or not self._writing):
-				self._stopLoad(job)  # (the tick's own, which no one waits for; a loose store's write can hold a read, part of it)
+			if job is not None and job[2] is None and not follows:
+				self._stopLoad(job)  # (the tick's own, which no one waits for)
 		if self._letGo:
 			self.shutdownEvent.set()
 			self._wake.set()
