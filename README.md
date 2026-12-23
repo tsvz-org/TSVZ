@@ -554,7 +554,7 @@ What changes:
   now:
   - [a handler on an SMB mount of a Linux client before 7.0](docs/limitations.md#on-an-smb-mount-of-an-older-linux-client-commands-do-not-reach-tsvz-serve-and-a-read-can-fail-beside-an-append):
     such a mount keeps every other process from reading a file that the server holds locked. With a lock that lets the
-    commands through, the server's own reads failed beside every append. A command there warns and uses the files, where 5.20
+    commands through, the server's own reads could fail while another program appended. A command there warns and uses the files, where 5.20
     failed with `Permission denied`; `tsvz stop` cannot reach the server, so stop it with SIGTERM;
   - [a `pop` whose row is lost when the server or the client is killed](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment):
     an acknowledgement by the client turned some lost rows into rows given twice. Where one program takes the rows, to be

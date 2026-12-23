@@ -1214,7 +1214,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mount, mount it with `nobrl`: the locks then stay in that mount, and the server is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler holds on its
   pointer file, and the append's (§18.6), which covers byte 1, which every read reads. A handler that locks a byte nobody reads was
-  built for 5.21 and taken out: commands reached it, and its own reads then failed beside every append.
+  built for 5.21 and taken out: commands reached it, and its own reads could then fail while another program appended.
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
 - Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a server), 2026-12-23, not the user's
   words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
