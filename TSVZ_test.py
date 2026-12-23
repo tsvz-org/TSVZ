@@ -26127,10 +26127,10 @@ def test_a_whole_write_a_program_asks_for_looks_at_the_file_though_a_read_failed
 		t.close()
 
 
-@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), MemoryError()], ids=['io', 'memory'])
 @pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
-def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_cannot_be_read(tmp_path, monkeypatch, capsys, ext, method, error):
+def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_cannot_be_read(tmp_path, monkeypatch, capsys, ext, method):
+	# (not for want of memory, from 5.21: test_a_whole_write_without_the_memory_to_take_in_what_was_appended_keeps_it)
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 	try:
@@ -26141,7 +26141,7 @@ def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_canno
 		t['a'][1] = 'mine'
 
 		def fails(*args):
-			raise error
+			raise OSError(errno.EIO, 'Input/output error')
 		with monkeypatch.context() as m:
 			m.setattr(TSVZ, '_readAfter', fails)
 			getattr(t, method)()
@@ -27315,3 +27315,524 @@ def test_a_second_ctrl_c_as_a_cut_rewrite_puts_the_old_bytes_back_leaves_no_lock
 	assert raised.tb is not None and TSVZ._fileIdentity(os.stat(p)) not in TSVZ._heldHere()
 	assert not TSVZ._pathLock(p)._is_owned()
 	assert wrote == [3, 3] and made
+
+
+# --------------------------------------------------------------------------
+# 5.21: a handler, or a client without one, follows what is appended to a compressed store
+# --------------------------------------------------------------------------
+FOLLOWED = [pytest.param(kind + codec, marks=pytest.mark.skipif(codec == '.zst' and not _has_zstd(), reason='zstd needs Python 3.14'))
+			for kind in ('.tsv', '.tsvz') for codec in ('.gz', '.bz2', '.xz', '.zst')]
+
+
+def _whole_reads(monkeypatch):
+	"""A list that gets each store of the handler's engine that is read whole, once a read."""
+	reads, reload = [], TSVZ._ServeStore.reload
+	monkeypatch.setattr(TSVZ._ServeStore, 'reload', lambda self, log: reads.append(self) or reload(self, log))
+	return reads
+
+
+def _as_read_afresh(store, header=''):
+	"""The rows ``store`` shows now, which must be what a new one that reads the file from its start shows."""
+	rows, fresh = store.read(None), TSVZ._ServeStore(store.path, header=header)
+	try:
+		assert rows == fresh.read(None)
+		assert (store.width, store.unreadable, store.header, store.lineNo) == (fresh.width, fresh.unreadable, fresh.header, fresh.lineNo)
+		if store.spec:
+			assert (store.state.defaults, store.state.onCorruption) == (fresh.state.defaults, fresh.state.onCorruption)
+		else:
+			assert store.legacyDefaults == fresh.legacyDefaults
+		return rows
+	finally:
+		fresh.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_follows_what_is_appended_to_a_compressed_store(tmp_path, monkeypatch, suffix):
+	# Each set of its own made the next get read the whole file again: 0.17 to 0.35 s at 100,000 rows (5.20).
+	p = str(tmp_path / ('s' + suffix))
+	big = 'x' * 5000  # (the text is then longer than the file, as a large store's is)
+	_touch(p, _member(suffix, b'a\t1\nb\t' + big.encode() + b'\n'))
+	reads = _whole_reads(monkeypatch)
+	store = TSVZ._ServeStore(p)
+	store.write([(['c', '3'], False)], False, None, True)
+	assert store.read(None) == [['a', '1'], ['b', big], ['c', '3']]
+	_append_external(p, _member(suffix, b'a\t9\nb\n') + _member(suffix, b'd\t4\n'))  # (another writer's, two members)
+	assert store.read(None) == [['a', '9'], ['c', '3'], ['d', '4']]
+	assert store.pop('c', False, None) == ['c', '3'] and _as_read_afresh(store) == [['a', '9'], ['d', '4']]
+	assert reads.count(store) == 1 and os.path.getsize(p) < store.offset
+	store.close()
+
+
+@pytest.mark.parametrize('first', ['', '.gz'])
+def test_engine_follows_the_last_of_several_parts(tmp_path, monkeypatch, first):
+	p = str(tmp_path / 's.tsvz')
+	older, last, newer = p + first, p + '.1.xz', p + '.2.gz'
+	text = b'a\t1\n#_defaults_#\tq\n'
+	_touch(older, _member(first, text) if first else text)
+	_touch(last, _member('.xz', b'b\t2\n'))
+	reads = _whole_reads(monkeypatch)
+	store = TSVZ._ServeStore(older)  # (a store is named by the file that is its part 0)
+	_append_external(last, _member('.xz', b'c\t3\na\n'))
+	assert _as_read_afresh(store) == [['b', '2'], ['c', '3']]
+	store.write([(['d', '4'], False)], False, None, True)
+	assert _as_read_afresh(store)[-1] == ['d', '4'] and reads.count(store) == 1
+	_append_external(older, _member(first, b'e\t5\n') if first else b'e\t5\n')  # (not the last part: read whole)
+	_as_read_afresh(store)
+	assert reads.count(store) == 2
+	_touch(newer, _member('.gz', b'f\t6\n'))  # (a part begun: read whole, and followed from then on)
+	assert _as_read_afresh(store)[-1] == ['f', '6'] and reads.count(store) == 3
+	_append_external(newer, _member('.gz', b'f\t7\n'))
+	assert _as_read_afresh(store)[-1] == ['f', '7'] and reads.count(store) == 3
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_follows_only_what_its_whole_read_parsed(tmp_path, monkeypatch, suffix):
+	# A writer that takes no lock rewrites the file to the same size once it is parsed, and a member is appended before the next
+	# look. A .tsv file's bytes were read a second time for the compare to come, and the old row stayed until another rewrite.
+	p = str(tmp_path / ('s' + suffix))
+	rest = _member(suffix, b''.join(b's%d\t%d\n' % (i, i * i) for i in range(30)))
+	old, new = _member(suffix, b'a\t1\nb\t2\n') + rest, _member(suffix, b'a\t7\nb\t2\n') + rest
+	assert len(old) == len(new)
+	_touch(p, old)
+	done = []
+
+	def rewritten(read):
+		def call(*args, **kwargs):
+			result = read(*args, **kwargs)
+			if not done:
+				done.append(1)
+				_touch(p, new)  # (in place: the same file)
+			return result
+		return call
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_legacyReadLoop', rewritten(TSVZ._legacyReadLoop))
+		m.setattr(TSVZ, '_specLoad', rewritten(TSVZ._specLoad))
+		store = TSVZ._ServeStore(p)
+	assert done
+	_append_external(p, _member(suffix, b'e\t5\n'))
+	assert _as_read_afresh(store)[0] == ['a', '7']
+	store.close()
+
+
+@pytest.mark.parametrize('door', ['readTabularFile', 'TSVZed', 'handler'])
+def test_a_part_cut_back_as_its_damaged_member_is_read_is_read_again(tmp_path, monkeypatch, door):
+	# Another process's scrub makes the file shorter than where the cut member began: the read raised "ValueError: read length
+	# must be non-negative or -1" (5.20).
+	p = str(tmp_path / 's.tsvz.gz')
+	_touch(p, _member('.gz', b'a\t1\n') + _member('.gz', b'a\t0\n') + _member('.gz', b'x\ty\n')[:-3])
+	find, done = TSVZ._nextMemberStart, []
+
+	def scrubbed(*args):
+		found = find(*args)
+		if not done:
+			done.append(1)
+			_touch(p, _member('.gz', b'a\t2\n'))
+		return found
+	monkeypatch.setattr(TSVZ, '_nextMemberStart', scrubbed)
+	if door == 'readTabularFile':
+		rows = list(TSVZ.readTabularFile(p, verbose=False).values())
+	else:
+		store = TSVZ.TSVZed(p, verbose=False) if door == 'TSVZed' else TSVZ._ServeStore(p)
+		rows = list(store.values()) if door == 'TSVZed' else store.read(None)
+		store.close()
+	assert done and rows == [['a', '2']]
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_goes_on_following_past_a_killed_writers_member(tmp_path, monkeypatch, suffix):
+	# A handler killed in a write leaves its member cut short for good: read whole as it is met, not after each set from then on.
+	p = str(tmp_path / ('s' + suffix))
+	cut = _member(suffix, b'k\tK\n')[:-3]
+	_touch(p, _member(suffix, b'a\t1\n') + cut + _member(suffix, b'b\t2\n'))
+	reads = _whole_reads(monkeypatch)
+	store = TSVZ._ServeStore(p)
+
+	def sets(key):
+		for i in range(4):
+			store.write([([key, str(i)], False)], False, None, True)
+			assert _as_read_afresh(store)[-1] == [key, str(i)]
+	sets('c')
+	assert reads.count(store) == 1
+	_append_external(p, cut)
+	_as_read_afresh(store)
+	sets('d')
+	assert reads.count(store) == 3  # (at the cut member, the last one, which may still grow; and once a member follows it)
+	store.close()
+
+
+def _what_others_do(suffix):
+	"""``(old, {what: the file at each look after it})``: a compressed store's bytes, and what other programs can make of them
+	beside appending whole members of whole lines."""
+	first = _member(suffix, b'a\t1\nb\t2\n')
+	start = first + _member(suffix, b''.join(b's%d\t%d\n' % (i, i * i) for i in range(30)))  # (longer than a plain file's check)
+	old, new, more = start + _member(suffix, b'c\t3\n'), _member(suffix, b'a\t9\nd\t4\n'), _member(suffix, b'e\t5\n')
+	half, same = new[:len(new) // 2], start + _member(suffix, b'c\t8\n')
+	early = _member(suffix, b'a\t7\nb\t2\n') + old[len(first):]
+	grown = _member(suffix, b''.join(b'z%d\t%d\n' % (i, i * i) for i in range(200)))
+	assert len(same) == len(early) == len(old) < len(grown)
+	zeros, begun = b'\0' * 8, old + _member(suffix, b'a\t9\nb')
+	ended = begun + _member(suffix, b'\t8\n')
+	return old, {
+		'rewritten to the same size': [same, same + more],
+		'rewritten to the same size and appended to': [same + more],  # (what follows the old size decodes)
+		'its first member rewritten to the same size': [early, early + more],
+		'its first member rewritten to the same size, and appended to': [early + more],  # (its size and its last bytes say nothing)
+		'rewritten and grown': [grown, grown + more],
+		'cut back': [start, start + new],
+		'cut back and grown': [start + new + more],
+		'half a member, then all of it': [old + half, old + new, old + new + more],
+		'half a member, taken back': [old + half, old, old + more],  # (as a writer does whose write fails)
+		'half a member for good': [old + half, old + half + more, old + half + more + new],
+		'two halves': [old + half + half, old + half + half + more],
+		'zero bytes': [old + zeros, old + zeros + more, old + zeros + more + new],
+		'garbage': [old + b'garbage\n', old + b'garbage\n' + more, old + b'garbage\n' + more + new],
+		'a line that goes on in the next member': [begun, ended, ended + more],
+		'a line that goes on after zero bytes': [begun + zeros + more],  # (in a .tsv.xz file; a .tsvz.xz part's ends there unread)
+		'an empty member': [old + _member(suffix, b''), old + _member(suffix, b'') + more],
+	}
+
+
+@pytest.mark.parametrize('how', ['in place', 'replaced'])
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_shows_what_a_compressed_store_holds_whatever_others_make_of_it(tmp_path, suffix, how):
+	p = str(tmp_path / ('s' + suffix))
+	old, made = _what_others_do(suffix)
+	for what, looks in made.items():
+		_touch(p, old)
+		store = TSVZ._ServeStore(p)
+		for data in looks:
+			with open(p if how == 'in place' else p + '.new', 'wb') as f:
+				f.write(data)
+				f.flush()
+				_touch_mtime(f)
+			if how == 'replaced':
+				os.replace(p + '.new', p)
+			_as_read_afresh(store)
+		store.write([(['n', what], False)], False, None, True)
+		assert ['n', what] in _as_read_afresh(store) or 'garbage' in what or 'zero bytes' in what, what  # (a .tsv file's read can end there)
+		store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+@pytest.mark.parametrize('policy', ['recover', 'skip', 'stop'])
+def test_engine_meets_damage_in_a_compressed_store_as_the_whole_read_does(tmp_path, suffix, policy):
+	# (zero bytes between two xz streams are padding in a .tsv.xz file, and in a .tsvz.xz one a member cut short that holds no line)
+	p = str(tmp_path / ('s' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n') + _member(suffix, b'#_on_corruption_#\t' + policy.encode() + b'\n'))
+	store = TSVZ._ServeStore(p)
+	failed = _member(suffix, b'd\t4\n')
+	for data in (b'\0' * 32 + _member(suffix, b'b\t2\n'), _member(suffix, b'c\t3\n'), failed[:-1] + b'\x55', _member(suffix, b'e\t5\n')):
+		_append_external(p, data)
+		_as_read_afresh(store)
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_reads_line_1_of_a_compressed_store_from_the_start(tmp_path, suffix):
+	# A store that held no line: a byte order mark is taken off the start of the text, whatever bytes come before it; a header given
+	# is line 1 or no header.
+	p = str(tmp_path / ('s' + suffix))
+	for start in (b'', _member(suffix, b'')):
+		_touch(p, start)
+		store, headed = TSVZ._ServeStore(p), TSVZ._ServeStore(p, header='k\tv')
+		for text in (b'\xef\xbb\xbfk\tv\n', b'a\t1\n', b'b\t2\n'):
+			_append_external(p, _member(suffix, text))
+			_as_read_afresh(store)
+			_as_read_afresh(headed, 'k\tv')
+		store.close()
+		headed.close()
+
+
+def test_engine_reads_a_store_whole_in_a_codec_this_python_lacks(tmp_path, monkeypatch):
+	_block_zstd(monkeypatch)
+	p = str(tmp_path / 's.tsv.zst')
+	_touch(p)
+	store = TSVZ._ServeStore(p)
+	for data in (b'b\t2', b'\n', b'a\t1\n'):  # (plain text under the codec's name is read as it is)
+		_append_external(p, data)
+		_as_read_afresh(store)
+	_touch(p, ZST_JUNK * 3)  # (its own bytes were shown as rows, and tsvz read exited with 0: 5.20)
+	for read in (lambda: store.read(None), lambda: TSVZ.readTabularFile(p, verbose=False), lambda: TSVZ.TSVZedLite(p, verbose=False)):
+		with pytest.raises(ImportError, match='no zstd support in this Python'):
+			read()
+	assert _run('read', p)[0] == 1
+	store.close()
+
+
+@pytest.mark.parametrize('seed', range(60))
+def test_engine_that_follows_a_compressed_store_shows_what_a_fresh_one_shows(tmp_path, seed):
+	rng = random.Random(seed)
+	suffix = rng.choice(['.tsv', '.tsvz']) + rng.choice(['.gz', '.bz2', '.xz'] + (['.zst'] if _has_zstd() else []))
+	p, given = str(tmp_path / ('s' + suffix)), rng.choice(['', 'k\tv'])
+	if rng.random() < 0.7:
+		_touch(p, _member(suffix, rng.choice([b'', b'k\tv\n', b'#k\tv\n', b'#_defaults_#\tq\n']) + b'k1\t1\nk2\t2\n'))
+	store = TSVZ._ServeStore(p, header=given, create=True)
+	for step in range(12):
+		key = 'k%d' % rng.randrange(6)
+		what = rng.choice(['set', 'set', 'set', 'delete', 'defaults', 'policy', 'scrub', 'clear', 'theirs', 'theirs', 'two', 'empty',
+						   'no newline', 'cut', 'cut', 'garbage', 'zeros'])
+		try:
+			if what in ('set', 'defaults', 'policy'):
+				cells = {'set': [key, 'mine%d' % step], 'defaults': ['#_defaults_#', 'd%d' % step],
+						 'policy': ['#_on_corruption_#', rng.choice(['recover', 'skip', 'stop'])]}[what]
+				store.write([(cells, what != 'set')], False, None, True)
+			elif what == 'delete':
+				store.delete([([key], False)], False, None, True)
+			elif what in ('scrub', 'clear'):
+				getattr(TSVZ, what + 'TabularFile')(p, header=given, verbose=False)
+			else:
+				text = {'two': key + '\tA\n' + key + '\n', 'empty': '', 'no newline': key + '\tno end'}.get(what, '%s\ttheirs%d\n' % (key, step))
+				data = _member(suffix, text.encode())
+				_append_external(p, {'cut': data[:rng.randrange(1, len(data))], 'garbage': b'garbage\n', 'zeros': b'\0' * 4}.get(what, data))
+		except TSVZ._DamagedStream:
+			pass  # (a write whose header check met the damage in line 1: refused, as before)
+		if rng.random() < 0.75:
+			_as_read_afresh(store, given)
+	_as_read_afresh(store, given)
+	store.close()
+
+
+# --------------------------------------------------------------------------
+# 5.21: what says nothing of what a compressed file holds is raised: no memory, and a file that cannot be opened
+# --------------------------------------------------------------------------
+#: What a failed allocation inside a decompressor raises: Python's own, zlib's, zstd's (each as measured).
+NO_MEMORY = [MemoryError(), zlib.error('Error -4 while decompressing data'),
+			 Exception('Unable to decompress Zstandard data: Allocation error : not enough memory')]
+
+
+@pytest.mark.parametrize('error', NO_MEMORY, ids=['python', 'zlib', 'zstd'])
+@pytest.mark.parametrize('where', ['a member', 'a cut member'])
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsvz.bz2'])
+def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, where, error):
+	# The decompressor's lack of memory counted as a corrupt member: memory got fewer rows, which a TSVZed then wrote over the
+	# file (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	rng = random.Random(1)  # (a file above the size one is decoded at to tell whether it holds anything: _EMPTY_STREAMS_MAX)
+	first = _member(suffix, b'a\tA\n' + b''.join(b's%d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(400)))
+	cut, last = _member(suffix, b'k\tK\n')[:-3], _member(suffix, b'b\tB\n')
+	_touch(p, first + cut + last)
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)  # (no tick reads)
+	store = TSVZ._ServeStore(p)
+	rows, held = dict(t), _bytes(p)
+	assert {'a', 'b'} <= set(rows) and len(held) > TSVZ._EMPTY_STREAMS_MAX
+	new = TSVZ._newDecompressor
+
+	class NoMemory(object):
+		def __init__(self, codec):
+			self.real = new(codec)
+
+		def decompress(self, data, *args):
+			# (the whole member as it is met; the cut one's own bytes, decoded alone)
+			if bytes(data).startswith(last) if where == 'a member' else bytes(data) == cut:
+				raise error
+			return self.real.decompress(data, *args)
+
+		def __getattr__(self, name):
+			return getattr(self.real, name)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_newDecompressor', NoMemory)
+		for read in (t.reload, lambda: store.reload(None), lambda: TSVZ.readTabularFile(p, verbose=False)):
+			with pytest.raises(MemoryError):
+				read()
+		assert dict(t) == rows and _bytes(p) == held
+	assert store.read(None) == list(rows.values())
+	t['c'] = ['c', 'C']
+	t.close()
+	store.close()
+	assert dict(TSVZ.readTabularFile(p, verbose=False)) == dict(rows, c=['c', 'C'])
+
+
+#: The codecs whose module makes the decompressor, and which take no '+' mode.
+NOT_GZIP = ['tsv.bz2', 'tsv.xz', ALL_SUFFIXES[-1]]
+
+
+@pytest.mark.parametrize('suffix', NOT_GZIP)
+def test_no_memory_for_a_decompressor_is_no_damage(tmp_path, monkeypatch, suffix):
+	# zstd says it in an error of its own as its decompressor is made, which counted as damage too (5.20).
+	p, codec = str(tmp_path / ('s.' + suffix)), suffix.rpartition('.')[2]
+	rng = random.Random(1)  # (above _EMPTY_STREAMS_MAX: a read then makes one decompressor a member)
+	_touch(p, _member(suffix, b''.join(b's%d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(400))) + _member(suffix, b'b\tB\n'))
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)  # (no tick reads)
+	store = TSVZ._ServeStore(p)
+	rows, held = dict(t), _bytes(p)
+	module, name = TSVZ._codecModule(codec), TSVZ._CODECS[TSVZ._CODEC_NAMES[codec]][1]
+	real, made = getattr(module, name), []
+
+	def make(*args, **kwargs):
+		made.append(1)
+		if len(made) == 2:
+			raise Exception('Unable to create ZSTD_DCtx instance.')
+		return real(*args, **kwargs)
+	with monkeypatch.context() as m:
+		m.setattr(module, name, make)
+		for read in (t.reload, lambda: store.reload(None), lambda: TSVZ.readTabularFile(p, verbose=False)):
+			del made[:]
+			with pytest.raises(MemoryError):
+				read()
+	assert 'b' in rows and dict(t) == rows and _bytes(p) == held
+	t.close()
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('how', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_without_the_memory_to_take_in_what_was_appended_keeps_it(tmp_path, monkeypatch, how, suffix):
+	# It wrote memory over the other process's row (5.20), as over a change it cannot read.
+	p = str(tmp_path / ('s.' + suffix))
+	t = _stopped(p)
+	t['a'] = ['a', 'A']
+	t.commitAppendToFile()
+	_append_external(p, _compressedAs(suffix, b'b\tB\n'))
+	real, failed = TSVZ.TSVZed._readLines, []
+
+	def short(*args):
+		if not failed:  # (what it holds then is let go of: the write itself has the memory it needs)
+			failed.append(1)
+			raise MemoryError
+		return real(*args)
+	monkeypatch.setattr(TSVZ.TSVZed, '_readLines', short)
+	getattr(t, how)()
+	assert failed and sorted(_back(p)) == ['a', 'b']
+	getattr(t, how)()
+	assert sorted(t) == ['a', 'b'] == sorted(_back(p))
+	t.close()
+
+
+@pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14')
+@pytest.mark.parametrize('suffix', ['tsv.zst', 'tsvz.zst'])
+def test_a_zstd_file_made_with_a_long_window_is_read(tmp_path, suffix):
+	# `zstd --long=28` and more, over a big file: zstd's default limit refused it as needing too much memory, which counted as
+	# damage, and a TSVZed's first set left only that row in a .tsv.zst file (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	text = b'a\tA\nb\tB\n'
+	_touch(p, b'\x28\xb5\x2f\xfd\x00\x90' + (len(text) << 3 | 1).to_bytes(3, 'little') + text)  # (a window of 2 ** 28, one raw block)
+	t = TSVZ.TSVZed(p, verbose=False)
+	t['c'] = ['c', 'C']
+	t.close()
+	assert sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c']
+
+
+def _the_next_open_fails(monkeypatch, codec, mode):
+	"""The next open openFileAsCompressed() makes of a file in ``codec`` and ``mode`` fails: no descriptor is free."""
+	failed = []
+
+	def once(real, ours):
+		def call(*args, **kwargs):
+			if not failed and ours(sys._getframe(1).f_code):
+				failed.append(1)
+				raise OSError(errno.EMFILE, 'Too many open files')
+			return real(*args, **kwargs)
+		return call
+	module = TSVZ._codecModule(codec)
+	if 'r' in mode and '+' not in mode:  # (a read opens the plain file, and decompresses by member)
+		monkeypatch.setattr(TSVZ, 'open', once(open, lambda code: code is TSVZ.openFileAsCompressed.__code__), raising=False)
+	else:
+		monkeypatch.setattr(module, 'open', once(module.open, lambda code: code is TSVZ.openFileAsCompressed.__code__))
+	return failed
+
+
+@pytest.mark.parametrize('how', ['r', 'rb', 'w', 'wb', 'a', 'ab', 'readTabularFile', 'scrubTabularFile'])
+@pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
+def test_one_failed_open_of_a_compressed_file_raises(tmp_path, monkeypatch, suffix, how):
+	# openFileAsCompressed() went on with the plain file after any error: a read gave the compressed bytes for rows, which a
+	# scrub wrote over the file, and a write put plain bytes into it (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	data = _member(suffix, b'a\tA\nb\tB\n')
+	_touch(p, data)
+	failed = _the_next_open_fails(monkeypatch, suffix.rpartition('.')[2], 'rb' if how.endswith('File') else how)
+	with pytest.raises(OSError, match='Too many open files'):
+		if how == 'readTabularFile':
+			TSVZ.readTabularFile(p, verbose=False)
+		elif how == 'scrubTabularFile':
+			TSVZ.scrubTabularFile(p, verbose=False)
+		else:
+			TSVZ.openFileAsCompressed(p, how)
+	assert failed and _bytes(p) == data
+
+
+@pytest.mark.parametrize('suffix', NOT_GZIP)
+def test_a_plus_mode_a_codec_refuses_gives_the_plain_file_only_for_an_update(tmp_path, suffix):
+	# (bz2, xz and zstd take no '+' mode: get_file_obj('r+b') of such a store is the file itself.) What was written through the
+	# plain file in an 'a+' or 'w+' mode was read by no one, nor was any row appended after it (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	data = _member(suffix, b'a\tA\n')
+	_touch(p, data)
+	with TSVZ.openFileAsCompressed(p, 'r+b') as f:
+		assert f.read() == data
+	for mode in ('a+', 'a+b', 'w+', 'w+b', 'x+b'):
+		with pytest.raises(ValueError):
+			TSVZ.openFileAsCompressed(p, mode)
+	t = TSVZ.TSVZed(p, verbose=False)
+	assert t.get_file_obj('a+') is None and _bytes(p) == data
+	t['b'] = ['b', 'B']  # (the hold is let go of)
+	t.close()
+	assert sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b']
+
+
+def test_a_level_a_codec_refuses_leaves_the_file_as_it_is(tmp_path):
+	# bz2 takes levels 1 to 9: at 0 the plain file was opened for writing instead, which emptied it (5.20).
+	p = str(tmp_path / 's.tsv.bz2')
+	data = _member('tsv.bz2', b'a\tA\n')
+	_touch(p, data)
+	with pytest.raises(ValueError):
+		TSVZ.openFileAsCompressed(p, 'wb', compressLevel=0)
+	assert _bytes(p) == data
+
+
+# --------------------------------------------------------------------------
+# 5.21: what was appended to a compressed file is read as what follows its start
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
+@pytest.mark.parametrize('how', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_keeps_a_row_appended_after_a_killed_writers_member(tmp_path, how, suffix):
+	# What was appended was read as a file of its own, whose first member cut short ends the read: the good row after it was
+	# written over (5.20), unless the store's thread had looked at the file before.
+	whole, good = _compressedAs(suffix, b'killed\tK\n'), _compressedAs(suffix, b'good\tG\n')
+	for cut in range(1, len(whole) - 1):  # (a bzip2 stream that lacks its last byte alone can end with the next one's first)
+		p = str(tmp_path / ('%d.%s' % (cut, suffix)))
+		t = _stopped(p)
+		t['a'] = ['a', 'A']
+		t.commitAppendToFile()
+		_append_external(p, whole[:cut] + good)
+		getattr(t, how)()
+		assert sorted(t) == ['a', 'good'] == sorted(_back(p)), cut
+		t.close()
+
+
+@pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
+def test_a_whole_write_takes_nothing_from_after_a_killed_rewrites_first_member(tmp_path, suffix):
+	# (a member cut short at the file's start is a killed whole rewrite's, and the file's old bytes follow it: read by no one)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p)
+	t = _stopped(p, header='')
+	_append_external(p, _compressedAs(suffix, b'new\tN\n')[:-3] + _compressedAs(suffix, b'old\tO\n'))
+	t['a'] = ['a', 'A']
+	t.mapToFile()
+	assert list(t) == ['a'] == list(TSVZ.readTabularFile(p, verbose=False))
+	t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.21: a TSVZClient whose file was removed
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsv.gz', 'tsvz.gz'])
+def test_client_of_a_removed_file_answers_as_of_an_empty_store(tmp_path, suffix):
+	# len() raised IndexError, and so did bool() and list(), which ask for it (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	c = TSVZ.TSVZClient(p)
+
+	def removed(ask):
+		c['a'] = ['a', 'A']
+		os.remove(p)
+		return ask(c)
+	for ask, answer in ((len, 0), (bool, False), (list, []), (dict, {}), (lambda c: c.keys(), []), (lambda c: c.values(), []),
+						(lambda c: c.items(), []), (lambda c: 'a' in c, False), (lambda c: c.get('a', 'none'), 'none'),
+						(lambda c: c.setdefault('a'), None), (lambda c: c.setdefault('b', 'B'), ['b', 'B'])):
+		assert removed(ask) == answer
+	for ask, error in ((lambda c: c['a'], KeyError), (lambda c: c.pop('a', None), OSError), (lambda c: c.popitem(), OSError)):
+		with pytest.raises(error, match='a' if error is KeyError else 'no such store'):  # (pop and popitem say that nothing was popped)
+			removed(ask)
+	c['b'] = ['b', 'B']
+	assert len(c) == 1 and c
+	c.close()

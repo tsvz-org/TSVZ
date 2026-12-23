@@ -85,7 +85,10 @@ class _DamagedStream(Exception):
 
 
 def _streamDamage(e):
-	"""The note a read makes for the error ``e`` reading a compressed legacy file."""
+	"""The note a read makes for the error ``e`` reading a compressed legacy file. One that says nothing of what the file
+	holds is raised instead (an I/O error, which has an errno where a codec's error has none; no memory)."""
+	if getattr(e, 'errno', None) or isinstance(e, MemoryError):
+		raise e
 	if isinstance(e, _DamagedStream):
 		return 'compressed stream is damaged: {}'.format(e)
 	return 'compressed stream is damaged ({}: {}); read up to the damage'.format(type(e).__name__, e)
@@ -107,7 +110,7 @@ def _skipZeros(src):
 			return
 
 
-def _checkedMembers(f, codec, damage):
+def _checkedMembers(f, codec, damage, first=True):
 	"""Yield the text of each member (gzip member, bzip2 or xz stream, zstd frame) of ``codec`` in the open binary
 	file ``f`` (at offset 0; it is seeked) once that member has decoded to its end and passed its check, and append
 	to ``damage`` a note for each member left out.
@@ -126,7 +129,7 @@ def _checkedMembers(f, codec, damage):
 	- The first member of the file damaged stops the reading there, as a codec's reader does: nothing is read. A
 	  whole rewrite killed part way leaves its new first member cut short and then the old file's bytes, its old
 	  members among them, which hold rows as they were (deleted keys too); a killed append can leave it only to a
-	  file that held nothing.
+	  file that held nothing. (``first``: False where ``f`` holds only what follows other bytes of the file.)
 	- A later member whose bytes, decoded on their own, merely end before the member does, is a member cut short:
 	  what a killed append leaves, whose rows its writer was never told were saved. It is left out whole and
 	  reading goes on at the next member. A rewrite killed inside a later member's write leaves the same shape, and
@@ -143,7 +146,6 @@ def _checkedMembers(f, codec, damage):
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
-	first = True  # no member read yet
 	cut = None  # where the member cut short just left out begins, while no member has been read after it
 	extended = 0
 	while True:
@@ -238,6 +240,7 @@ class _MemberStream(io.RawIOBase):
 
 	def _restart(self):
 		self.damage = []
+		self.noted = 0  # the notes in ``damage`` as the last member was handed out: at the end all of them, when that one was whole
 		self._members = _checkedMembers(self.f, self.codec, self.damage)
 		self._out = memoryview(b'')
 		self._pos = 0
@@ -253,7 +256,7 @@ class _MemberStream(io.RawIOBase):
 			output = next(self._members, None)
 			if output is None:
 				return 0
-			self._out = memoryview(output)
+			self._out, self.noted = memoryview(output), len(self.damage)
 		n = min(len(b), len(self._out))
 		b[:n] = self._out[:n]
 		self._out = self._out[n:]
@@ -709,13 +712,13 @@ def _readAfter(f, known):
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n'
 
 
-def _decodeMembers(codec, data):
+def _decodeMembers(codec, data, first=True):
 	"""``(text, damage)``: what ``data`` (members or frames of ``codec`` one after another, such as what other
 	processes appended to a legacy file after a damage) holds, read as a compressed legacy file is read
-	(_checkedMembers: the members that pass their check), and a note for each place it is damaged (an empty list
-	when it is not)."""
+	(_checkedMembers, ``first`` too: the members that pass their check), and a note for each place it is damaged (an
+	empty list when it is not)."""
 	damage = []
-	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage)), damage
+	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage, first)), damage
 
 # What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL and EROFS ("fd is
 # bound to a special file which does not support synchronization"), ENOTSUP / EOPNOTSUPP (some FUSE and network
@@ -784,7 +787,16 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 				reader = _MemberReader(_MemberStream(raw, codec, owned=True), 1 << 16)
 				return reader if 'b' in mode else io.TextIOWrapper(reader, encoding=encoding)
 			return _codecModule(codec).open(fileName, mode, **kwargs)
-		except Exception:
+		except (ImportError, ValueError):
+			# The plain file stands in for 'r+', which bz2, xz and zstd refuse, and in a read for a codec this Python lacks, unless
+			# the file begins as the codec's do. Not for 'a+' or 'w+', which they refuse too: no read finds what is written there,
+			# nor what is appended after it. Any other error is raised: it says nothing of what the file holds.
+			if 'r' not in mode:
+				raise
+			if '+' not in mode:
+				with open(fileName, 'rb') as raw:
+					if raw.read(6).startswith(_CODECS[codec][3]):
+						_requireCodec(codec)  # (compressed bytes are no rows)
 			__teePrintOrNot(f"Failed to open {fileName} with {codec}, trying bin",teeLogger=teeLogger)
 	if 't' in mode:
 		mode = mode.replace('t','')
@@ -4145,6 +4157,8 @@ class _PartInfo(object):
 		self.rawHead = b''
 		self.rawEnd = 0
 		self.rawCheck = b''
+		self.whole = False  # a compressed part was read to its end, its last member whole
+		self.known = None  # then, with its last line whole too: its bytes as read, for what is appended to follow (_readAfter)
 		self.skipped = False  # not read: a later snapshot part holds the store's state (spec §19.10.3)
 
 
@@ -4153,7 +4167,16 @@ def _newDecompressor(codec):
 	if name == 'gzip':
 		import zlib
 		return zlib.decompressobj(wbits=31)  # one gzip member; the caller starts the next
-	return getattr(_codecModule(name), _CODECS[name][1])()
+	module = _codecModule(name)
+	make = getattr(module, _CODECS[name][1])
+	if name == 'zstd':
+		# Any window: zstd's own limit, 2 ** 27, refuses a whole file made with `zstd --long=28` or more, which then counted as damage.
+		window = module.DecompressionParameter.window_log_max
+		make = functools.partial(make, options={window: window.bounds()[1]})
+	try:
+		return make()
+	except Exception as e:  # (it has read nothing of the file: there is no memory, which zstd says in an error of its own)
+		raise MemoryError(str(e))
 
 
 class _PartBytes(object):
@@ -4204,6 +4227,14 @@ def _gzipPadding(piece, codec):
 	return len(piece) - len(bytes(piece).lstrip(b'\0'))
 
 
+def _raiseNoMemory(e):
+	"""Raise MemoryError when the decompressor's error ``e`` says there is no memory: that says nothing of what a member
+	holds, and is no damage. zlib and zstd each report a failed allocation of their own as their codec's error."""
+	text = str(e)
+	if isinstance(e, MemoryError) or text.startswith('Error -4 ') or text.endswith(': Allocation error : not enough memory'):
+		raise MemoryError(text)
+
+
 def _readMember(src, codec):
 	"""Decode the member at the current offset of ``src`` (a ``_PartBytes``): ``(status, output, start, end, error)``.
 
@@ -4231,6 +4262,7 @@ def _readMember(src, codec):
 		try:
 			out.append(decompressor.decompress(piece))
 		except Exception as e:
+			_raiseNoMemory(e)
 			return 'bad', b'', start, src.offset(), str(e)
 		if decompressor.eof:
 			src.giveBack(len(decompressor.unused_data))
@@ -4342,6 +4374,7 @@ def _decodeAlone(raw, codec):
 			try:
 				out.append(decompressor.decompress(piece))
 			except Exception as e:
+				_raiseNoMemory(e)
 				return out, pos, str(e)
 			pos += len(piece)
 			if decompressor.eof:
@@ -4369,7 +4402,8 @@ def _decompressChunks(f, info):
 	try:
 		while True:
 			status, out, start, end, error = _readMember(src, info.codec)
-			if status == 'none':
+			if status == 'none':  # (never just after a damaged member: a member begins where it ends)
+				info.whole = True
 				break
 			if status == 'complete':
 				if out:
@@ -4378,7 +4412,7 @@ def _decompressChunks(f, info):
 			following = _nextMemberStart(f, info.codec, start + 1)
 			stop = f.seek(0, os.SEEK_END) if following is None else following
 			f.seek(start)
-			raw = f.read(stop - start)
+			raw = f.read(max(stop - start, 0))  # (the file may be cut back meanwhile: the part is then read again)
 			if _CODEC_NAMES[info.codec] == 'gzip':
 				raw = _gzipUnpad(raw)  # zero padding before the next member (spec §16.6)
 			cutShort, out, error = _decodeAlone(raw, info.codec)
@@ -4432,7 +4466,8 @@ def _iterPartLines(info, reporter, label=''):
 	rest = b''
 	atStart = True
 	with f:
-		chunks = _decompressChunks(f, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
+		raw = _HashingReader(f) if info.codec else None
+		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
 		offset = 0
 		try:
 			for chunk in chunks:
@@ -4476,6 +4511,8 @@ def _iterPartLines(info, reporter, label=''):
 	if rest:
 		info.tail = rest
 		reporter.note('tail', None, 'ignored uncommitted bytes after the last newline: {!r}'.format(rest[:80]))
+	elif info.whole:
+		info.known = (None, None), raw.size, raw.digest
 	_reportPartDamage(info, reporter)
 
 
@@ -7872,7 +7909,7 @@ memoryOnly:{self.memoryOnly}
 		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
 		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
 		change cannot be read or is not followed, or ends in a line with no newline or in a member cut short or damaged (what
-		is whole before it is taken in): memory is written over it."""
+		is whole before it is taken in): memory is written over it. MemoryError is raised: nothing is written then."""
 		try:
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
@@ -7886,6 +7923,8 @@ memoryOnly:{self.memoryOnly}
 				if self._applyAppended(f, found[0], known[1], read) == (None, False):
 					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
 					return True
+		except MemoryError:
+			raise
 		except Exception:
 			pass  # (written over with the one warning, as before 5.20)
 		return False
@@ -7905,7 +7944,7 @@ memoryOnly:{self.memoryOnly}
 		damage = None
 		try:  # what it notes is reported however it ends
 			if codec:
-				rest, damage = _decodeMembers(codec, rest)
+				rest, damage = _decodeMembers(codec, rest, first=not size)
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
@@ -10026,6 +10065,7 @@ class _ServeStore(object):
 		self.tailSeen = info.tail if info is not None else b''
 		self.label = os.path.basename(self.parts[-1]) + ' ' if len(self.parts) > 1 else ''
 		self.check = info.check if info is not None else b''  # as read: the part may be rewritten since
+		self.known = info.known if info is not None else None
 
 	def _loadLegacy(self, reporter, log):
 		self.parts = [self.path] if os.path.isfile(self.path) else []
@@ -10033,11 +10073,16 @@ class _ServeStore(object):
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
 		self.width, self.offset, self.lineNo, self.tailSeen, self.check = -1, 0, 0, b'', b''
+		self.known = None  # a compressed part's bytes as parsed (for _readAfter), when whole members that follow them are followed
 		self.header = self.given  # (no line 1: a write puts the header first)
 		# A compressed file with no byte, or only empty streams, is an empty store, as readTabularFile reads it.
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
 			try:
-				with _readLock(self.path), openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger) as f:
+				codec = _fileCodec(self.path)
+				# A compressed file's bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
+				with _readLock(self.path), open(self.path, 'rb') as src, (
+						_openStreams(codec, _HashingReader(src)) if codec and _codecSupported(codec) else
+						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:
 							raw = f.readline()
@@ -10054,6 +10099,9 @@ class _ServeStore(object):
 						f, self.path, self.data, self.width, self.lineNo, self.strict, self.delimiter,
 						self.legacyDefaults, False, 'utf8', reporter)
 					self.check = self._readCheck()  # under the READ lock: of the bytes the view was read from
+					# (not where the last member is damaged or its line goes on in the next, nor with a codec this Python lacks)
+					if isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted and self.offset == f.tell():
+						self.known = _fileIdentity(os.fstat(src.fileno())), f.raw.f.size, f.raw.f.digest
 			except OSError as e:
 				reporter.note('unreadable', None, 'could not read {} ({})'.format(self.path, e))
 		self.label = ''
@@ -10092,24 +10140,42 @@ class _ServeStore(object):
 					return self.reload(log)
 
 	def _follow(self, path, stamp, log):
-		"""Replay what was appended to the active part; False when it changed some other way."""
+		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
+		not whole (cut short, damaged or still being written)."""
 		old = self.stamps.get(path)
-		if (self.stopped or _parsePartName(path).codec or old is None or stamp[0] != old[0]
-				or stamp[1] < self.offset or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
+		codec = _parsePartName(path).codec
+		if (self.stopped or old is None or stamp[0] != old[0] or (stamp[1] < self.offset and not codec)
+				or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
 			# (a loose file's line 1 is read by a reload, which tells whether it is the header, also once it is whole)
 			return False  # an append always grows the part; anything else is a rewrite (and a stopped read is read again)
 		try:
 			# A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
 			with (contextlib.suppress() if self.spec else _readLock(path)), open(path, 'rb') as f:
-				f.seek(self.offset - len(self.check))
-				if f.read(len(self.check)) != self.check:
-					return False
-				data = f.read()
+				if codec:
+					# All the bytes read so far are compared: a rewrite can keep a compressed part's length and its last ones.
+					found = _readAfter(f, self.known)
+					if found is None:
+						return False
+					data, known, _ = found
+					size = known[1]
+				else:
+					f.seek(self.offset - len(self.check))
+					if f.read(len(self.check)) != self.check:
+						return False
+					data = f.read()
+					size = self.offset + len(data)
 		except OSError:
 			return False
+		if codec:
+			# (as a whole read decodes them: zero bytes between two xz streams are padding in a loose file only)
+			info, f = _PartInfo(path), io.BytesIO(data)
+			members = list(_decompressChunks(f, info) if self.spec else _checkedMembers(f, codec, info.damaged))
+			if info.damaged:
+				return False
+			data = b''.join(members)
 		end = data.rfind(b'\n') + 1
-		if not self.spec and end < len(data):
-			return False  # 3.39 reads an unterminated last line as a record; a reload does too
+		if (codec or not self.spec) and end < len(data):
+			return False  # 3.39 reads an unterminated last line as a record; a reload does too (a member's may go on in the next)
 		reporter = _Reporter(self.path, log)
 		try:
 			if end and self.spec:
@@ -10124,8 +10190,11 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
-		self.stamps[path] = stamp[:1] + (self.offset + len(data) - end,) + stamp[2:]
+		if codec:
+			self.known = known
+		else:
+			self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
+		self.stamps[path] = stamp[:1] + (size,) + stamp[2:]
 		return True
 
 	def _apply(self, raw, reporter):
@@ -10151,7 +10220,7 @@ class _ServeStore(object):
 		if self.offset == 0 and lines[0][0].startswith(b'\xef\xbb\xbf'):  # only at the start of a part (spec §4.7)
 			lines[0] = (lines[0][0][3:], 3)
 			reporter.note('bom', '{}line {}'.format(self.label, self.lineNo + 1), 'stripped a UTF-8 byte order mark')
-		info = _PartInfo(path, '')  # a follower follows plain parts only
+		info = _PartInfo(path, '')  # (a compressed part's lines are decoded already)
 		for _, _, _, record in _specReplayLines(lines, info, self.label, self.state, self.delimiter, reporter, self.lineNo):
 			if record is None:
 				continue
@@ -11447,7 +11516,7 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells, and after a write to a compressed file that look reads all of it."""
+		itself is live only a look at the store tells."""
 		return _setCells(key, value, self.delimiter, str.rstrip)[1]
 
 	@staticmethod
@@ -11520,7 +11589,8 @@ class TSVZClient(MutableMapping):
 		return self._request(['has', _serveEncode(name)])[1] == 0
 
 	def __len__(self):
-		return int(self._request(['len'])[0][0])
+		lines = self._request(['len'])[0]
+		return int(lines[0]) if lines else 0  # (none: the file was removed, or the request failed and was warned of; keys() is empty too)
 
 	def __iter__(self):
 		return iter(self.keys())

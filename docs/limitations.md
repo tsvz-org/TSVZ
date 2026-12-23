@@ -829,6 +829,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)"; 2026-11-05, "Known limitation
   (Recommended)" again on the default-tick figures.
 
+### A handler on a file that is not compressed can keep an old row after another program rewrites it
+- Kind: deferred
+- What the operator sees: a `tsvz serve` handler, or a `TSVZClient` with none, goes on answering with a row's old value, also
+  after its own set. It takes another program that, between two requests, sets an early row to a value as long as the old one,
+  writes the file whole (`mapToFile()`; for a `.tsvz` file a scrub) and appends a row. It happened in every forced round on
+  `.tsv`, `.csv` and `.tsvz` files, 5.20 the same, and in none on a compressed file.
+- The way out: `touch` the file (after any change that does not make it longer, the handler reads it whole), or start the
+  handler again (a client without one: a new client). More appends do not mend it.
+- Why: to follow a file that is not compressed, the handler compares only the last 64 bytes before where it stopped reading.
+- Plan (5.22): compare everything read, as for a compressed file, though not after the handler's own appends.
+- Revisit when: 5.22.
+- Noted: 2026-12-23, a deferral, not asked.
+
 ### A row changed in place and not set can be lost when the store follows another process's change
 - Kind: known limitation
 - What the operator sees: `t['a'][1] = 'X'` changes memory only. After another process changed the file, the store's next look (after 10 ms by default, up to 0.1 s in an idle store) or `rewrite(force=True)` can read the file over it, without a message: when the file was replaced, compacted or emptied, and also after an append to the same key or while a row of the program's own waits to be written. Setting a new row instead (`t['a'] = ['a', 'X']`) keeps it.
@@ -1129,9 +1142,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `a` too, though `keys()` lists `a<LF>`: with no row `a`, `dict(c)` raises `KeyError`, as in 5.19. The same goes for a key
   that ends in a tab, in a tab-delimited file, and for the set of a row `a ` in a `.tsvz` file whose stripping is off.
   `TSVZedLite`, and a `TSVZed` on a `.tsvz` file, set `a<LF>`.
-- Why: to know, each set would first have to look at the store, which on a compressed file reads all of it, in the one use
-  likely to pass such keys: a loop over a file's lines, which means `a`.
-- Revisit when: a handler follows its own writes to a compressed file, or a user meets it.
+- Why: a look before each set would change which row the set writes, and the one use likely to pass such keys, a loop over
+  a file's lines, means `a`.
+- Revisit when: a user meets it.
 - Approved: chief's decision C1029, 2026-12-22, not the user's words. To undo, the user says: "a TSVZ client must set a key with
   its line break where the file has one".
 
@@ -1180,34 +1193,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program that begins parts beside an open store turns up.
 - Approved: chief's decision C1077, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must look for the highest part at
   every write".
-
-### A handler, or a client without one, reads a compressed store whole again after each of its own writes
-- Kind: deferred
-- What the operator sees: through `tsvz serve`, or a `TSVZClient` alone, a set and then a get of a compressed store of 100,000
-  rows takes 230 ms: the get reads the whole file. 5.19 the same.
-- Why: its follow does not read what it appended itself to a compressed file; a `TSVZed`'s does.
-- Plan (5.21): follow its own appended member as `TSVZed` does.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, a deferral, not asked.
-
-### A row appended after a cut member of a .tsv.gz file can be written over by mapToFile() or hardMapToFile()
-- Kind: deferred
-- What the operator sees: a writer was killed in the middle of an append to a compressed file, and another process then appended a
-  good row. A `mapToFile()` or `hardMapToFile()` that comes before the store has looked at the file writes over that row, with
-  the warning `Overwriting external changes`. Once the store's thread has looked, the row is kept. 5.19 the same.
-- Why: what was appended is decoded as a file of its own, where a cut first member stops the read.
-- Plan (5.21): decode it as what follows a file's start.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, a deferral, not asked.
-
-### len() of a TSVZClient whose file was removed raises IndexError
-- Kind: deferred
-- What the operator sees: `len(client)` raises `IndexError: list index out of range` where 0 is expected, once another process
-  has removed the file (`.tsv` and `.tsvz`). 5.19 the same.
-- Why: it takes the first line of an answer that has none.
-- Plan (5.21): 0, and the client's other calls looked at for the same.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, a deferral, not asked.
 
 ### A pop or popitem through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
