@@ -635,8 +635,9 @@ What changes:
 - **Mended in 5.22 (above):** a handler on a file that is not compressed could keep a row's old value when another program
   rewrote the file and appended a row between two requests (`touch` the file, or start the handler again); `pop` was atomic only
   through a server, so workers that went on calling it once the server had stopped could take the same row; a look that failed at
-  the first open, in a one-shot read or in a rewrite, and a `TSVZedLite`'s rows then (but for an I/O error as a `.tsv` rewrite
-  reads the file, and a store of several parts whose directory cannot be listed).
+  the first open, in a one-shot read or in a rewrite, and a `TSVZedLite`'s rows then. Two parts of that stay, as known limitations:
+  [an I/O error as a `.tsv` rewrite reads the file](docs/limitations.md#a-disk-that-gives-a-read-error-can-cost-a-tsv-file-the-lines-that-memory-does-not-hold)
+  and [a store of several parts whose directory cannot be listed](docs/limitations.md#a-tsvz-store-of-several-parts-in-a-directory-that-cannot-be-listed-is-its-named-file-alone).
 
 ## Upgrading to 5.20 from 5.19
 
