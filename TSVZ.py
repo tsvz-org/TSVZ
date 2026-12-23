@@ -4804,6 +4804,16 @@ def _storeParts(path, reporter=None):
 	return parts, (parts[-1] if numbered else path)
 
 
+def _storeMissing(store):
+	"""True when ``store`` has no part (spec §17.1, §20.2.2). A look that failed does not say so: its error is raised."""
+	look = _Reporter(store)  # (never flushed)
+	if _storeParts(store, look)[0] if _isSpecPath(store) else _fileThere(store, look):
+		return False
+	if look.failed:
+		raise look.failed
+	return True
+
+
 #: Reads of a store that changes under them (spec §19.8) before the last one is kept as possibly torn.
 _SPEC_READS = 3
 
@@ -10400,7 +10410,7 @@ class _ServeStore(object):
 		"""True when the store has no part (spec §20.2.2); the store is not read for it."""
 		with self.lock:
 			self.writer.barrier()
-			return not (_storeParts(self.path)[0] if self.spec else os.path.isfile(self.path))
+			return _storeMissing(self.path)
 
 	def resolve(self, key):
 		"""The key a requested key names (spec §20.2.7; _keyNames for a loose file)."""
@@ -10803,6 +10813,8 @@ def _serveDispatch(store, line, bulk, log):
 		raise _ServeUsage('a KEY must not be empty')
 	if operation in _SERVE_NEED_STORE and store.missing(log):
 		return 1, [], 'no such store'  # spec §20.2.2
+	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec and _noFile(store.path):
+		store._create()  # (removed since: made as a command makes it, with a line 1, or a key deleted would be that line, a row)
 	if operation in ('read', 'get', 'has', 'len', 'keys'):
 		# The status is taken under the store lock the read ran under: another request's reload may change
 		# ``unreadable`` once the lock is free.
@@ -12236,13 +12248,6 @@ def _cliDelimiter(args, logger):
 	return given
 
 
-def _cliStoreExists(store):
-	"""True when STORE exists; a spec store may consist of numbered parts only (spec §17.1)."""
-	if _isSpecPath(store):
-		return bool(_storeParts(store)[0])
-	return os.path.isfile(store)
-
-
 def _cliStdinLines(stdin, reporter):
 	"""The committed lines of ``stdin`` (spec §4.3, §20.3), decoded as UTF-8, without terminators.
 
@@ -12382,7 +12387,7 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 	atomic against other writers (§20.2.5).
 	"""
 	operation = args.operation
-	exists = _cliStoreExists(args.store)
+	exists = not _storeMissing(args.store)
 	if not exists and operation not in _CLI_CREATES:
 		raise _CliStoreMissing()
 	if operation == 'setdefault' and not exists:

@@ -28060,6 +28060,47 @@ def test_client_of_a_removed_file_answers_as_of_an_empty_store(tmp_path, suffix)
 	c.close()
 
 
+# --------------------------------------------------------------------------
+# 5.22: a store the command or a handler may not look at is not a missing one, and a removed file is made as a command makes it
+# --------------------------------------------------------------------------
+_COMMANDS = [['read'], ['get', 'a'], ['has', 'a'], ['len'], ['keys'], ['pop', 'a'], ['popitem'], ['scrub'], ['verify'], ['parts'],
+			 ['set', 'n', 'N'], ['append', 'n', 'N'], ['delete', 'a'], ['setdefault', 'n', 'N'], ['clear']]
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_a_store_in_a_directory_that_may_not_be_entered_is_not_called_missing(tmp_path, monkeypatch, suffix):
+	# "no such store" (5.21), or for a write of the command "Failed to create".
+	p = _store_of(tmp_path, suffix)
+	before, store = _bytes(p), TSVZ._ServeStore(p)
+	failing = _looks_fail(monkeypatch, str(tmp_path), 'stat open write', PermissionError(errno.EACCES, 'Permission denied', p))
+	for command in _COMMANDS:
+		status, out, err = _run(command[0], p, *command[1:])
+		assert (status, out) == (1, '') and err.count('Permission denied') == 1 and len(err.splitlines()) == 1, command
+		answer = TSVZ._serveRespond(store, '\t'.join((['--x-written'] if command[0] in ('set', 'append', 'delete') else []) + command))
+		assert answer[-1].startswith('#1\t') and 'Permission denied' in ''.join(answer), command
+	del failing[:]
+	assert _bytes(p) == before and TSVZ._serveRespond(store, 'len')[-2:] == ['3', '#0']
+	os.remove(p)
+	assert TSVZ._serveRespond(store, 'len')[-1] == '#1\tno such store'
+	assert _run('len', p) == (1, '', 'tsvz: {}: no such store\n'.format(p))
+	store.close()
+
+
+@pytest.mark.parametrize('line, bulk, made', [
+	('delete\tk', None, b'\n'), ('delete\t-', ['k', 'l'], b'\n'), ('set\tk\tv', None, b'\nk\tv\n'), ('set\tk', None, b'\nk\n'),
+	('setdefault\tk\tv', None, b'\nk\tv\n')])
+def test_a_write_through_a_handler_to_a_removed_tsv_file_makes_it_as_the_command_does(tmp_path, line, bulk, made):
+	# The deletion was line 1 of a new file, a row to every reader; a set's row was too, which a reader given a header skips (5.21).
+	p, q = str(tmp_path / 's.tsv'), str(tmp_path / 'q.tsv')
+	_touch(p, b'id\tv\na\t1\n')
+	store = TSVZ._ServeStore(p)
+	os.remove(p)
+	assert TSVZ._serveRespond(store, '--x-written\t' + line, bulk)[-1] == '#0'
+	store.close()
+	assert _run(line.split('\t')[0], q, *line.split('\t')[1:], stdin='\n'.join(bulk or []) + '\n')[0] == 0
+	assert _bytes(p) == _bytes(q) == made
+
+
 # ==========================================================================
 # 5.21: a look at the file that fails changes nothing, and is made again; a store that is always written looks too
 # ==========================================================================
