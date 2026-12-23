@@ -215,6 +215,10 @@ status stay the same.
   row is lost
   ([known](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment)):
   to be sure of a row, `get` it, use it, then `delete` it.
+  Only through a server is a `pop` atomic: on the files, so also once the server
+  has stopped, two processes can take the same row. A `TSVZClient` that went on
+  with the files stays there when a server starts again: open a new one
+  ([deferred](docs/limitations.md#workers-that-go-on-after-a-server-stopped-take-rows-twice)).
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`

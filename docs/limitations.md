@@ -1233,6 +1233,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
 - Noted: 2026-12-23, a deferral, not asked.
 
+### Workers that go on after a server stopped take rows twice
+- Kind: deferred
+- What the operator sees: several `TSVZClient`s call `pop()` or `popitem()` in a loop through `tsvz serve`, and the server stops.
+  Each raises once, goes on with the files, where a `pop` is not atomic, and stays there when a server starts again: two of them
+  take the same row (four of them over 2,500 rows: a third to a half of the rows given twice; 5.20 as many or more).
+- The way out: open a new `TSVZClient` once the server runs again; without a server, one worker.
+- Why: on the files a `pop` reads and then deletes, and the spec (§20.2.5) leaves it to the tool whether another writer can
+  come between.
+- Plan (5.22): a client on the files looks for the pointer file before a request, or a `pop` on the files is made atomic under
+  the store's write lock.
+- Revisit when: 5.22.
+- Noted: 2026-12-23, a deferral, not asked.
+
 ### On an SMB mount of an older Linux client, a read of the files can fail while another process appends
 - Kind: deferred
 - What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), a command or
