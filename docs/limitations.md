@@ -151,7 +151,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### What is set or deleted after close() is not written by a second close() or the exit
 - Kind: known limitation
-- What the operator sees: rows set or deleted in a `TSVZed` after `close()` are in memory and in the store's queue, and
+- What the operator sees: rows set or deleted in a `TSVZed` after `close()` (or by a daemon thread once the exit has closed
+  the store) are in memory and in the store's queue, and
   only `commitAppendToFile()` (or, for a `.tsv`-family file, `mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, or a
   plain `rewrite()` when one is due) writes them. A second `close()`, the program's exit and the end of the store do not
   (nor those of a process forked since), and say so once: "this store is closed, and N queued change(s) are not written to
@@ -160,7 +161,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the queue holds deletes as well as rows. Written there, it would save a row set too late, but a loop that empties a
   closed store in memory (`popitem()` until it is empty) would then empty its file too, which no version has done.
 - Revisit when: someone loses a row this way although the store said so.
-- Approved: chief's decision C1006, 2026-12-22, not the user's words.
+- Approved: chief's decision, 2026-12-22 (C1006, widened by C1062), not the user's words.
 
 ### A write after close(), or in a forked child, can be cut by a Ctrl-C
 - Kind: known limitation
@@ -501,14 +502,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stop at where it is the file's first. Ending it needs a codec close of TSVZ's own, or the release on another thread, which
   waited for ever where a signal handler let go of the file inside the program's own write.
 - Revisit when: someone writes through a compressed hold.
-- Approved: chief's decision C1041, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must survive a signal at
-  any instant in a closed store and a compressed hold".
+- Approved: chief's decision, 2026-12-22 (C1041, widened by C1062), not the user's words. To undo, the user says: "TSVZ must
+  survive a signal at any instant in a closed store and a compressed hold".
 
 ### A store of a relative path can miss its file while another thread changes directory, or once its directory is renamed and the program has left it
 - Kind: known limitation
 - What the operator sees: a program opens a store by a relative path. If another thread calls `os.chdir()` in the
   instant a write opens the file, that row can land in a new file in the other directory, with no message (a client
-  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). If the thread leaves in the
+  writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). The store's own writer thread
+  is such a thread: a one-thread program that sets a row and then changes directory can meet it too (6 of 2,297 rows of a
+  `.tsv.gz` store; 5.19: about half). If the thread leaves in the
   instant an open or a reload looks for the file, the store can come up empty, or show the other directory's store of
   that name, until it is read again (a client with no handler: once a file is made or removed in its directory). A strict
   store can raise "Header mismatch" or `FileNotFoundError` there instead, and one being made in that instant can start
@@ -521,8 +524,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the working directory belongs to the whole process, and following it exactly needs an open directory handle
   passed through every open. 5.19 was wrong in both cases after any `os.chdir()`.
 - Revisit when: someone hits it. An absolute path avoids the first case.
-- Approved: chief's decision C1028, 2026-12-22, not the user's words. To undo, the user says: "a TSVZ store opened by a relative
-  path must never lose its file".
+- Approved: chief's decision, 2026-12-22 (C1028, widened by C1062), not the user's words. To undo, the user says: "a TSVZ
+  store opened by a relative path must never lose its file".
 
 ### A parent that forks and ends by os._exit does not write the rows it queued last
 - Kind: known limitation
@@ -1113,7 +1116,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (`a<sep>`).
 - Why: files must read as they did; a `TSVZed` that kept the two apart would show new keys in old files.
 - Revisit when: a file with such keys turns up.
-- Approved: chief's decision C1007, 2026-12-22, not the user's words.
+- Approved: chief's decision, 2026-12-22 (C1007, widened by C1062), not the user's words.
 
 ### A TSVZClient's set writes the key without its line break, even where the file holds the key with it
 - Kind: known limitation
@@ -1217,3 +1220,24 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   sees the other's lock otherwise; the full plan is in tsvz-rs's docs/limitations.md.
 - Revisit when: 5.21.
 - Noted: 2026-11-25, a deferral, not asked.
+
+### Two programs that make the same new .tsvz store at the same moment can raise "Header mismatch"
+- Kind: deferred
+- What the operator sees: two programs open a `.tsvz` store that is not there yet, at the same moment, each with a header and
+  `strict=True`: one of them can raise "Header mismatch" (48 of 6,000 paired opens; 5.19: 55). The store is made, and the
+  next open works. 5.19 the same.
+- Why: the file is there before its header is in it.
+- Plan (5.21): the file takes its name with its header already in it.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.
+
+### A Ctrl-C while a .tsv file's last line is read can leave its read lock held until the traceback goes
+- Kind: deferred
+- What the operator sees: on Python 3.12 and later, a program reads a `.tsv`-family file's last line
+  (`read_last_valid_line()`, or a reader given `lastLineOnly=True`), catches a Ctrl-C that lands in that read's loop, and
+  rewrites the file from its `except` clause: the rewrite waits for ever. 5.19 the same.
+- Why: the clean-up of the `with` around each of the two loops does not cover the loop's jump back, so the file stays open
+  and locked while the traceback lives.
+- Plan (5.21): each of the two loops in a function of its own.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.

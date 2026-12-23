@@ -36,8 +36,9 @@ compressed member can lose every record in it (spec §16.4.2).
 `appendLinesTabularFile`, `clearTabularFile`, `scrubTabularFile` (and the
 `*TSV` aliases) work on both dialects. `t.dialect` tells you which one a store
 uses. A `TSVZed`, `TSVZedLite` or `TSVZClient` opened by a relative path stays
-with its file after a later `os.chdir()`. Open it by an absolute path if other
-threads change directory.
+with its file after a later `os.chdir()`. Open it by an absolute path if the program
+changes directory right after it changes the store (a `TSVZed` writes on a thread of
+its own), or if other threads do.
 
 ## Quick start
 
@@ -211,9 +212,9 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 
 `TSVZClient` has `TSVZed`'s semantics for reading and setting keys, `del`, `in`,
 `len`, iteration, `pop`, `popitem`, `setdefault`, `update`, `clear` and
-`setDefaults`, but for a key that ends in a line break: its set always right-strips it, and in
-a `.tsv`-family file its lookups and `pop` do too, also where the file holds the key with the
-line break ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
+`setDefaults`, but for a key that ends in a line break (in a `.tsv` file, also a tab): its set
+always right-strips it, and in a `.tsv`-family file its lookups and `pop` do too, also where
+the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
@@ -419,8 +420,9 @@ The file formats are unchanged. **Restart a running `tsvz serve` after upgrading
 `.tsv` file as 5.19 did, and a `TSVZClient`'s `del c['a\n']` can take the row `a` of a file that also holds `a<LF>`. A
 program may need a change where it
 
-- goes on using a `TSVZed` as a plain dict after its `close()`: the store now warns once that those changes are not in the
-  file (`t.memoryOnly = True` after the `close()` keeps it silent);
+- goes on using a `TSVZed` as a plain dict after its `close()`, or still sets rows in a daemon thread as the program ends:
+  the store now warns once that those changes are not in the file (`t.memoryOnly = True` after the `close()` keeps it
+  silent);
 - calls `mapToFile()` or `hardMapToFile()` to write over the rows another process appended: they are kept now. A store opened
   with `monitor_external_changes=False` still writes over them;
 - reads or changes a row of a `TSVZed` right after another process wrote it: a store idle for over a minute can take up to
@@ -439,7 +441,8 @@ What changes:
   with no handler, put their later rows in a new file in the new directory, and a `TSVZedLite`'s `reload()` and `clear_file()`
   went there. While the program is in another directory (on Windows, always, where `tsvz parts` and `tsvz verify` print it
   too), messages, `repr()` and a `TSVZedLite`'s pickle name the absolute path. A set with its commit takes about 6 µs longer on
-  such a store (42 to 48 µs on Python 3.14). Open the store by an absolute path if other threads change directory
+  such a store (42 to 48 µs on Python 3.14). Open the store by an absolute path if the program changes directory right
+  after it changes the store (a `TSVZed` writes on a thread of its own), or if other threads do
   ([known](docs/limitations.md#a-store-of-a-relative-path-can-miss-its-file-while-another-thread-changes-directory-or-once-its-directory-is-renamed-and-the-program-has-left-it)).
 - **A `TSVZed`'s set, `del`, `pop`, `popitem` or `move_to_end` is one step.** A Ctrl-C that the program catches leaves it
   made or not made, in memory and in the file alike, and a signal handler that uses the store there finds and leaves the two
@@ -517,10 +520,12 @@ What changes:
 - **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
   [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents);
   [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-close-the-program-calls-after-a-ctrl-c-waits-for-a-read-of-another-processs-change);
-  a `TSVZedLite` that goes on appending below a `.tsvz` part another process began; a file removed just as a commit opens it;
-  a handler that reads a compressed store whole after each of its own writes; a row appended after a cut member, which
-  `mapToFile()` can write over; `len()` of a `TSVZClient` whose file was removed; and, together with tsvz-rs, a `pop` whose
-  answer is lost and a handler on an SMB mount.
+  a `TSVZedLite` that goes on appending below a `.tsvz` part another process began, and a commit of either class that waits
+  for the file lock as the next part begins; a file removed just as a commit opens it; a handler that reads a compressed
+  store whole after each of its own writes; a row appended after a cut member, which `mapToFile()` can write over; `len()` of
+  a `TSVZClient` whose file was removed; "Header mismatch" where two programs make the same new `.tsvz` store at once; a
+  Ctrl-C as a `.tsv` file's last line is read, which keeps its read lock while the traceback lives; and, together with
+  tsvz-rs, a `pop` whose answer is lost and a handler on an SMB mount.
 
 ## Upgrading to 5.19 from 5.18
 

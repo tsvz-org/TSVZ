@@ -6153,7 +6153,7 @@ class TSVZed(OrderedDict):
 	----------
 	fileName : str
 		Path to the TSV file to be managed. A store opened by a relative one stays with its file after a later os.chdir() (5.20);
-		give an absolute one if other threads change directory.
+		give an absolute one if the program changes directory right after a change, or in another thread.
 	teeLogger : object, optional
 		Logger object with a teelog method for logging messages. If None, uses print.
 	header : str, optional
