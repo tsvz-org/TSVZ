@@ -1220,6 +1220,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
   on a Windows share mounted by an older Linux".
 
+### A write under way as tsvz serve stops fails for a user who may use its socket but not write the files
+- Kind: known limitation
+- What the operator sees: a store served with `--x-group`, and a user of that group who may not write the store's files. Their
+  `set`, `append` or `delete` that is under way just as the server stops exits 1 with `Permission denied` (5.20 exited 1 too,
+  with other words), though a server started again a moment later would have taken it.
+- The way out: run the command again once a server runs.
+- Why: such a write is made on the files once the server is gone, which this user may not do. Waiting and trying again for a server
+  that may never come was built for 5.21 and taken out.
+- Revisit when: someone who shares a store this way meets it.
+- Approved: chief's decision C1118, 2026-12-23, not the user's words. To undo, the user says: "a write at a server's stop must try
+  again for a user of its socket only". Asked for: no.
+
 ### A look that fails at the first open, in a one-shot read or in a rewrite is taken for what it says
 - Kind: deferred
 - What the operator sees: a file cannot be looked at (no file descriptor free, an I/O error) just as a `.tsvz` store is
