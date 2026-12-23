@@ -690,8 +690,9 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-21 TSVZ 5.20: a set, delete, pop or move is one step
 - Changed: a `TSVZed`'s set, `del`, `pop`, `popitem`, `move_to_end`, `setDefaults()` or marker changes memory and queues its
-  line in one call of a C function. A Ctrl-C leaves it made or not made. A signal handler that uses the store finds memory
-  and the queue agreeing wherever it lands, and its own change is never undone, doubled or put out of order. `del` of a key
+  line in one call of a C function. A Ctrl-C leaves it made or not made. A signal handler that uses a running store finds
+  memory and the queue agreeing wherever it lands, and its own change is never undone, doubled or put out of order (a
+  closed store's and a forked child's own writes: docs/limitations.md). `del` of a key
   that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there
   (but for a move to the beginning that a handler keeps changing the store under: `RecursionError`).
   The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
@@ -749,6 +750,8 @@ entries go last, in the same commit as the change:
   next look, 10 ms, and with 5.20's longer idle waits up to 0.1 s.
 - Original design was wrong because: the part to write was kept from the last read, and only a later read corrected it;
   the write itself asked nothing.
+- Left: the part is chosen before the wait for the file lock, so a commit that waits while another process begins the next
+  part still appends below it (docs/limitations.md, deferred to 5.21).
 - Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
   memory. A directory's time does not vouch for a cached listing: a pooled file system shows one branch's, which a file
   made on another does not move.

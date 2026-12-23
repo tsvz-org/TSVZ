@@ -494,8 +494,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   member). Caught Ctrl-Cs in a tight loop of small `.tsv.gz` holds, 960 a run: 138 lost their row on Python 3.14 and 81 on
   3.11, as in 5.19.
   - From 5.20, on Python 3.11 and later, a Ctrl-C anywhere else in `release_file_obj()` after its entry still writes the
-    rows under the lock: a plain file's hold, and a compressed one cut before its codec writer's close began or after its
-    writes ended.
+    rows under the lock: a plain file's hold, and a compressed one cut before its codec writer's close began (with gzip on
+    Python 3.12.10, 3.13.3 and later, also one that lands as that close marks itself closed).
 - Why: a codec writer's close (`GzipFile`, `BZ2File`, `LZMAFile`, `ZstdFile`) that a Ctrl-C cut cannot be run again: it
   marks itself closed whatever its writes did. Writing what it left would put a member cut short in the file, which reads
   stop at where it is the file's first. Ending it needs a codec close of TSVZ's own, or the release on another thread, which
@@ -600,6 +600,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: closing the window needs a second way of opening the file, and the failure-injection tests all use that
   open as their seam (a prototype broke 33 of them); the window is microseconds wide and needs a removal by
   another process.
+- Plan (5.21, the append's half): the commit's open tells a file it makes from one it finds, and then writes memory whole.
 - Revisit when: someone removes or rotates store files while they are written and loses rows this way.
 - Approved: 2026-10-29, the user chose "Record both (Recommended)".
 
@@ -1108,7 +1109,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a line of a `.tsv`-family file whose key ends in a line break (written `a<LF>`) is a row of its own
   to every reader but a `TSVZed`, which reads it as `a`, as in 5.19. In a one-column file `tsvz delete F a` takes out only the
   lines of `a` (5.19 took both), so a `TSVZed` goes on showing `a` while a line `a<LF>` is there. `tsvz keys F` lists that
-  line, and `tsvz delete F $'a\n'` takes it out.
+  line, and `tsvz delete F $'a\n'` takes it out. The same goes for a key that ends in a tab, in a tab-delimited file
+  (`a<sep>`).
 - Why: files must read as they did; a `TSVZed` that kept the two apart would show new keys in old files.
 - Revisit when: a file with such keys turns up.
 - Approved: chief's decision C1007, 2026-12-22, not the user's words.
@@ -1118,7 +1120,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: where a file holds `a<LF>` (from `tsvz set`, or an append function given an unstripped line), a
   client's `c['a\n'] = v` sets `a`, adding or overwriting it, and `a<LF>` keeps its value, as in 5.19. So
   `for k in c: c[k] = v` misses that row. In a `.tsvz` file `c['a\n']` then still reads `a<LF>`. A `del c['a\n']` then
-  takes `a<LF>` first, and `a` only when run again. In a `.tsv` file the client's `c['a\n']`, `in`, `get` and `pop` look up
+  takes `a<LF>` first, and `a` only when run again (in a one-column file 5.19's one `del` took both). In a `.tsv` file the
+  client's `c['a\n']`, `in`, `get` and `pop` look up
   `a` too, though `keys()` lists `a<LF>`: with no row `a`, `dict(c)` raises `KeyError`, as in 5.19. The same goes for a key
   that ends in a tab, in a tab-delimited file, and for the set of a row `a ` in a `.tsvz` file whose stripping is off.
   `TSVZedLite`, and a `TSVZed` on a `.tsvz` file, set `a<LF>`.
@@ -1157,22 +1160,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone hits it.
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
 
-### A TSVZedLite of a .tsvz store goes on appending to the part it read when it opened
+### A .tsvz commit can still land below a part another process has just begun
 - Kind: deferred
 - What the operator sees: another process begins a higher `.tsvz` part (by hand, or a program that is not TSVZ). An open
   `TSVZedLite` still appends to the older part, so the higher part's row for the same key, or its snapshot, wins and the
-  Lite's row is lost. With it, a commit of either class chooses its part before it waits for the file lock. 5.19 the same.
+  Lite's row is lost. With it, a commit of either class chooses its part before it waits for the file lock, so a row
+  committed while such a program begins the next part is lost too. 5.19 the same.
 - Why: found while 5.20 mended the same in `TSVZed`.
 - Plan (5.21): its append asks for the highest part, as a `TSVZed`'s commit does, and both ask again under the lock.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, a deferral, not asked.
-
-### A file removed between a commit's look and its open is made again with the queued rows alone
-- Kind: deferred
-- What the operator sees: another process removes a `.tsv` file in the instant a `TSVZed` is about to append to it. The commit
-  makes the file with its own rows only, and memory then drops the earlier rows too. 5.19 the same (forced by a test).
-- Why: the commit cannot tell a file it makes from one it finds.
-- Plan (5.21): the commit's open tells them apart, and then writes memory whole.
 - Revisit when: 5.21.
 - Noted: 2026-12-22, a deferral, not asked.
 

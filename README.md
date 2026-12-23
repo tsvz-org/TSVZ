@@ -211,8 +211,9 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 
 `TSVZClient` has `TSVZed`'s semantics for reading and setting keys, `del`, `in`,
 `len`, iteration, `pop`, `popitem`, `setdefault`, `update`, `clear` and
-`setDefaults`, but for one thing: its set always right-strips the key, also where the
-file holds a row whose key ends in a line break ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
+`setDefaults`, but for a key that ends in a line break: its set always right-strips it, and in
+a `.tsv`-family file its lookups and `pop` do too, also where the file holds the key with the
+line break ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
@@ -422,19 +423,23 @@ program may need a change where it
   file (`t.memoryOnly = True` after the `close()` keeps it silent);
 - calls `mapToFile()` or `hardMapToFile()` to write over the rows another process appended: they are kept now. A store opened
   with `monitor_external_changes=False` still writes over them;
+- reads or changes a row of a `TSVZed` right after another process wrote it: a store idle for over a minute can take up to
+  0.1 s to see it, so call `reload()` first;
 - counts on a store opened by a relative path to follow `os.chdir()`: it stays with its file;
 - gives `tsvz set FILE.tsv -` lines that begin with a name like `#_name_#`: they are comments now, but for `#_defaults_#`;
-- deletes the row `a` of a one-column file as `tsvz delete FILE $'a\n'`: that now names `a<LF>` alone;
+- deletes the row `a` of a one-column file as `tsvz delete FILE $'a\n'` (in a `.tsv` file also `$'a\t'`): that now names that
+  key alone;
 - runs on a Python without its global lock (a free-threaded build): that is not supported, a change made while the store
   reads its file again can be lost there now, and opening one warns once
   ([known](docs/limitations.md#a-python-running-without-its-global-lock-is-not-supported)). `PYTHON_GIL=1` turns the lock on.
 
 What changes:
 
-- **A store opened by a relative path stays with its file.** After an `os.chdir()`, a `TSVZed`, and a `TSVZClient` with no
-  handler, put their later rows in a new file in the new directory, and a `TSVZedLite`'s `reload()` and `clear_file()` went
-  there. While the program is in another directory (on Windows, always), messages, `repr()` and a `TSVZedLite`'s pickle name
-  the absolute path. Open the store by an absolute path if other threads change directory
+- **A store opened by a relative path stays with its file.** In 5.19, after an `os.chdir()`, a `TSVZed`, and a `TSVZClient`
+  with no handler, put their later rows in a new file in the new directory, and a `TSVZedLite`'s `reload()` and `clear_file()`
+  went there. While the program is in another directory (on Windows, always, where `tsvz parts` and `tsvz verify` print it
+  too), messages, `repr()` and a `TSVZedLite`'s pickle name the absolute path. A set with its commit takes about 6 µs longer on
+  such a store (42 to 48 µs on Python 3.14). Open the store by an absolute path if other threads change directory
   ([known](docs/limitations.md#a-store-of-a-relative-path-can-miss-its-file-while-another-thread-changes-directory-or-once-its-directory-is-renamed-and-the-program-has-left-it)).
 - **A `TSVZed`'s set, `del`, `pop`, `popitem` or `move_to_end` is one step.** A Ctrl-C that the program catches leaves it
   made or not made, in memory and in the file alike, and a signal handler that uses the store there finds and leaves the two
@@ -451,7 +456,8 @@ What changes:
 - **A signal no longer leaves a store's write lock held** (Python 3.10 and later). A signal handler's `sys.exit()`, or a
   Ctrl-C that the program catches, could land just as a closed store's or a forked child's write, or `get_file_obj()`, took
   the lock; the next write of that store then waited for ever. A Ctrl-C at the first step of `release_file_obj()` still does
-  that ([known](docs/limitations.md#a-ctrl-c-caught-as-release_file_obj-begins-can-leave-writelock-held-and-the-stores-next-commit-then-waits-for-ever)).
+  that, and on Python 3.10 one elsewhere in it or in `get_file_obj()` can too
+  ([known](docs/limitations.md#a-ctrl-c-caught-as-release_file_obj-begins-can-leave-writelock-held-and-the-stores-next-commit-then-waits-for-ever)).
 - **A cut write leaves less behind.** A Ctrl-C that cuts a rewrite after `close()` or in a forked child no longer drops the
   queued rows (Python 3.12 and later); one that lands between the parts of a short write, as on a full disk, no longer skips
   its clean-up (3.13); one in a `TSVZedLite`'s set no longer leaves its file locked after another process renamed it; and one
@@ -482,14 +488,16 @@ What changes:
   ([known](docs/limitations.md#a-tsvzed-shows-a-tsv-files-key-that-ends-in-a-line-break-as-the-key-without-it)), and a
   `TSVZClient` still sets, and in a `.tsv` file looks up, `a`
   ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
+  In a `.tsv` file a key that ends in a tab, the row `a<sep>`, is treated the same way.
 - **`tsvz set FILE.tsv -` and `delete FILE.tsv -` read their lines as the file's own are read.** A line shaped like a
   `.tsvz` marker (`#_name_#`) was written to the file, and one with more cells than the rows widened every row beside it.
 - **A `TSVZed` nobody uses costs about a seventh of the CPU it did.** One that has had nothing to do for more than a minute
   (reading rows does not count) looks for another process's change less often, by default every 0.1 s from ten minutes on, not
   every 10 ms. A row set reaches the file as soon as before. A program that needs another process's change right away calls
   `reload()` first.
-- **A `.tsvz` row set or deleted just after another process began a new part is no longer lost.** It went to the part the
-  store had last read, below the new part's row for the key; it now goes to the highest part there is.
+- **A `.tsvz` row that a `TSVZed` sets or deletes just after another process began a new part is no longer lost.** It went to
+  the part the store had last read, below the new part's row for the key; it now goes to the highest part there is. For that,
+  each `.tsvz` commit lists the store's directory: about 2 ms more a commit beside 10,000 other files.
 - **A strict `.tsvz` store given a header no longer raises "Header mismatch" over a first line that another program was
   rewriting at that moment**: it reads the file again first.
 - **A `.tsv`-family store keeps its `#` keys when it follows another process's change**; `reload()` still drops them. A
