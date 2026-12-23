@@ -29205,9 +29205,30 @@ def test_tsvzedlite_a_switch_that_fails_writes_nothing_more_to_the_file_it_left(
 	with pytest.raises(ValueError):  # (its file is closed. After a compressed one the row went into b: 5.21.)
 		t['m'] = ['m', 'mine']
 	assert _bytes(a) == before and _bytes(b) == b'#other\tz\nz\tZ\n'
+	assert 'file_descriptor:None' in repr(t)  # (it raised for a closed Lite: 5.21)
 	_touch(b, b'#id\tv\nz\tZ\n')
 	t.reload()  # (the way out)
 	assert _rows_of(t) == {'z': ['z', 'Z']}
+	t.close()
+
+
+def test_tsvzedlite_a_switch_that_cannot_write_its_defaults_lists_no_row(tmp_path, monkeypatch):
+	# (its file is closed by then: a get of a row it listed raised "seek of closed file")
+	a, b = _store_of(tmp_path, 'tsvz', b''), str(tmp_path / 'b.tsvz')
+	_touch(b, b'z\tZ\n')
+	t = TSVZ.TSVZedLite(a, defaults=['#_defaults_#', 'dflt'])
+
+	def full(fd, data):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_writeAll', full)
+		with pytest.raises(OSError):
+			t.switchFile(b)
+	assert not len(t)
+	with pytest.raises(ValueError):
+		t['m'] = ['m', 'mine']
+	t.reload()
+	assert _rows_of(t) == {'z': ['z', 'Z']} and _bytes(b) == b'z\tZ\n#_defaults_#\tdflt\n'
 	t.close()
 
 
@@ -29240,6 +29261,17 @@ def test_tsvzedlite_one_column_delete_that_cannot_look_at_its_file_deletes_nothi
 		del t['a']
 	del failing[:]
 	assert list(t) == ['a', 'b'] and _bytes(p) == b'a\nb\n'
+	t.close()
+
+
+def test_tsvzedlite_delete_that_cannot_look_at_its_file_is_a_line_at_two_columns(tmp_path, monkeypatch):
+	# (a program that gave up its right to enter the directory goes on deleting, as it goes on setting: through the file it holds)
+	p = _store_of(tmp_path, 'tsv')
+	t = TSVZ.TSVZedLite(p)
+	_looks_fail(monkeypatch, str(tmp_path), 'stat open write', PermissionError(errno.EACCES, 'Permission denied'))
+	del t['a']
+	assert t.pop('b') == ['b', 'B']
+	assert _rows_of(t) == {'c': ['c', 'C']} and _bytes(p) == b'a\tA\nb\tB\nc\tC\na\nb\n'
 	t.close()
 
 

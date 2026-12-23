@@ -8996,8 +8996,8 @@ memoryOnly:{self.memoryOnly}
 			return None
 
 	def release_file_obj(self,file):
-		"""Flush, sync, unlock and close ``file`` from get_file_obj(), note the file's time as this object's own unless it was
-		held for reading (what was written through it is not known: _known), and let go of writeLock.
+		"""Flush, sync, unlock and close ``file`` from get_file_obj(), note the file's time as this object's own (what was
+		written through it is not known: _known) unless it was held for reading, and let go of writeLock.
 
 		From Python 3.11 a Ctrl-C caught inside it still writes what was written through the file, under the lock (but
 		not a compressed member whose codec writer it cut as it closed), and lets go of the file lock and writeLock; the
@@ -9417,9 +9417,9 @@ class TSVZedLite(MutableMapping):
 			self._constructorDefaults = list(defaults)  # (the defaults a whole read starts from)
 
 	def load(self):
-		"""Read the file anew, as an open does (reload() is the same). Where it cannot be read, or not be opened for writing,
-		that raises, and the Lite goes on with the rows and the file it has (with the new ones where only the defaults given
-		could not be written to it). While it reads, both indexes are in memory."""
+		"""Read the file anew, as an open does (reload() is the same). Where it cannot be read, or (not compressed) not be
+		opened for writing, that raises, and the Lite goes on with the rows and the file it has (with the new ones where only the
+		defaults given could not be written to it). While it reads, both indexes are in memory."""
 		if self._spec and os.path.basename(self._activePath) != os.path.basename(self._fileName):
 			# (a store of several parts: raises where they cannot be listed, as a read would then take the named file for the store)
 			os.listdir(os.path.dirname(self._fileName) or '.')
@@ -9436,6 +9436,7 @@ class TSVZedLite(MutableMapping):
 		try:
 			self.load()
 		except BaseException:
+			self.indexes.clear()  # (filled already where only the defaults given could not be written)
 			if self.fileObj is None:  # (a compressed file, which a set opens by its path)
 				self.fileObj = io.BytesIO()
 			self.fileObj.close()
@@ -9504,8 +9505,8 @@ class TSVZedLite(MutableMapping):
 		return getListView(self,header=self.header,delimiter=self.delimiter)
 
 	def clear_file(self):
-		"""Clear the store, the file first; where the file is not cleared, memory stays as it is. For .tsvz, raise OSError when
-		the clear was refused (the reason is reported as a warning), with memory reloaded from the store."""
+		"""Clear the store, the file first: a clear that fails before that leaves memory as it is. A .tsvz clear that is refused
+		(the reason is reported as a warning) raises OSError, with memory reloaded from the store."""
 		if self._spec:
 			columns = self.correctColumnNum
 			if not _specClearTabularFile(self._fileName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
@@ -9601,9 +9602,10 @@ class TSVZedLite(MutableMapping):
 			if self.verbose:
 				eprint(f"Key {key} deleted in memory")
 			return
-		# (asked of the file unless the program gave a count of two or more: correctColumnNum is only what the last read took)
-		if self._givenColumns <= 1 and _legacyDropKeys(self._fileName, [key], self.header, self.verifyHeader,
-													   self.encoding, self.delimiter):
+		# (asked of the file unless the program gave a count of two or more: correctColumnNum is only what the last read took. It
+		# decides where the file cannot be looked at: at one column the ask then raises, else a line is written to the file held)
+		if self._givenColumns <= 1 and (self.correctColumnNum == 1 or os.path.isfile(self._fileName)) and _legacyDropKeys(
+				self._fileName, [key], self.header, self.verifyHeader, self.encoding, self.delimiter):
 			# A lone key is a row in a one-column file: its lines went instead, and every offset after them moved.
 			held = [(k, v) for k, v in self.indexes.items() if k.startswith('#') and k != DEFAULTS_INDICATOR_KEY]  # (the rows memory alone holds)
 			self._anew()
@@ -9829,7 +9831,7 @@ delimiter:{self.delimiter}
 defaults:{self.defaults}
 verbose:{self.verbose}
 encoding:{self.encoding}
-file_descriptor:{self.fileObj.fileno() if self.fileObj is not None else None}
+file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.fileObj.fileno()}
 )"""
 
 	def __str__(self):
