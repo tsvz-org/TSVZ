@@ -4380,7 +4380,7 @@ def _decompressChunks(f, info):
 			following = _nextMemberStart(f, info.codec, start + 1)
 			stop = f.seek(0, os.SEEK_END) if following is None else following
 			f.seek(start)
-			raw = f.read(stop - start)
+			raw = f.read(max(stop - start, 0))  # (the file may be cut back meanwhile: the part is then read again)
 			if _CODEC_NAMES[info.codec] == 'gzip':
 				raw = _gzipUnpad(raw)  # zero padding before the next member (spec §16.6)
 			cutShort, out, error = _decodeAlone(raw, info.codec)
@@ -10039,12 +10039,16 @@ class _ServeStore(object):
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
 		self.width, self.offset, self.lineNo, self.tailSeen, self.check = -1, 0, 0, b'', b''
-		self.known = None  # a compressed part's bytes as read (_fileKnown), when whole members that follow them are followed
+		self.known = None  # a compressed part's bytes as parsed (for _readAfter), when whole members that follow them are followed
 		self.header = self.given  # (no line 1: a write puts the header first)
 		# A compressed file with no byte, or only empty streams, is an empty store, as readTabularFile reads it.
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
 			try:
-				with _readLock(self.path), openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger) as f:
+				codec = _fileCodec(self.path)
+				# A compressed file's bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
+				with _readLock(self.path), open(self.path, 'rb') as src, (
+						_openStreams(codec, _HashingReader(src)) if codec and _codecSupported(codec) else
+						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:
 							raw = f.readline()
@@ -10063,7 +10067,7 @@ class _ServeStore(object):
 					self.check = self._readCheck()  # under the READ lock: of the bytes the view was read from
 					# (not where the last member is damaged or its line goes on in the next, nor with a codec this Python lacks)
 					if isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted and self.offset == f.tell():
-						self.known = _fileKnown(f.fileno(), f.raw.f.tell())
+						self.known = _fileIdentity(os.fstat(src.fileno())), f.raw.f.size, f.raw.f.digest
 			except OSError as e:
 				reporter.note('unreadable', None, 'could not read {} ({})'.format(self.path, e))
 		self.label = ''

@@ -26292,7 +26292,11 @@ def _as_read_afresh(store, header=''):
 	rows, fresh = store.read(None), TSVZ._ServeStore(store.path, header=header)
 	try:
 		assert rows == fresh.read(None)
-		assert (store.width, store.unreadable, store.header) == (fresh.width, fresh.unreadable, fresh.header)
+		assert (store.width, store.unreadable, store.header, store.lineNo) == (fresh.width, fresh.unreadable, fresh.header, fresh.lineNo)
+		if store.spec:
+			assert (store.state.defaults, store.state.onCorruption) == (fresh.state.defaults, fresh.state.onCorruption)
+		else:
+			assert store.legacyDefaults == fresh.legacyDefaults
 		return rows
 	finally:
 		fresh.close()
@@ -26302,16 +26306,93 @@ def _as_read_afresh(store, header=''):
 def test_engine_follows_what_is_appended_to_a_compressed_store(tmp_path, monkeypatch, suffix):
 	# Each set of its own made the next get read the whole file again: 0.17 to 0.35 s at 100,000 rows (5.20).
 	p = str(tmp_path / ('s' + suffix))
-	_touch(p, _member(suffix, b'a\t1\nb\t2\n'))
+	big = 'x' * 5000  # (the text is then longer than the file, as a large store's is)
+	_touch(p, _member(suffix, b'a\t1\nb\t' + big.encode() + b'\n'))
 	reads = _whole_reads(monkeypatch)
 	store = TSVZ._ServeStore(p)
 	store.write([(['c', '3'], False)], False, None, True)
-	assert store.read(None) == [['a', '1'], ['b', '2'], ['c', '3']]
+	assert store.read(None) == [['a', '1'], ['b', big], ['c', '3']]
 	_append_external(p, _member(suffix, b'a\t9\nb\n') + _member(suffix, b'd\t4\n'))  # (another writer's, two members)
 	assert store.read(None) == [['a', '9'], ['c', '3'], ['d', '4']]
 	assert store.pop('c', False, None) == ['c', '3'] and _as_read_afresh(store) == [['a', '9'], ['d', '4']]
-	assert reads.count(store) == 1
+	assert reads.count(store) == 1 and os.path.getsize(p) < store.offset
 	store.close()
+
+
+@pytest.mark.parametrize('first', ['', '.gz'])
+def test_engine_follows_the_last_of_several_parts(tmp_path, monkeypatch, first):
+	p = str(tmp_path / 's.tsvz')
+	older, last, newer = p + first, p + '.1.xz', p + '.2.gz'
+	text = b'a\t1\n#_defaults_#\tq\n'
+	_touch(older, _member(first, text) if first else text)
+	_touch(last, _member('.xz', b'b\t2\n'))
+	reads = _whole_reads(monkeypatch)
+	store = TSVZ._ServeStore(older)  # (a store is named by the file that is its part 0)
+	_append_external(last, _member('.xz', b'c\t3\na\n'))
+	assert _as_read_afresh(store) == [['b', '2'], ['c', '3']]
+	store.write([(['d', '4'], False)], False, None, True)
+	assert _as_read_afresh(store)[-1] == ['d', '4'] and reads.count(store) == 1
+	_append_external(older, _member(first, b'e\t5\n') if first else b'e\t5\n')  # (not the last part: read whole)
+	_as_read_afresh(store)
+	assert reads.count(store) == 2
+	_touch(newer, _member('.gz', b'f\t6\n'))  # (a part begun: read whole, and followed from then on)
+	assert _as_read_afresh(store)[-1] == ['f', '6'] and reads.count(store) == 3
+	_append_external(newer, _member('.gz', b'f\t7\n'))
+	assert _as_read_afresh(store)[-1] == ['f', '7'] and reads.count(store) == 3
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_follows_only_what_its_whole_read_parsed(tmp_path, monkeypatch, suffix):
+	# A writer that takes no lock rewrites the file to the same size once it is parsed, and a member is appended before the next
+	# look. A .tsv file's bytes were read a second time for the compare to come, and the old row stayed until another rewrite.
+	p = str(tmp_path / ('s' + suffix))
+	rest = _member(suffix, b''.join(b's%d\t%d\n' % (i, i * i) for i in range(30)))
+	old, new = _member(suffix, b'a\t1\nb\t2\n') + rest, _member(suffix, b'a\t7\nb\t2\n') + rest
+	assert len(old) == len(new)
+	_touch(p, old)
+	done = []
+
+	def rewritten(read):
+		def call(*args, **kwargs):
+			result = read(*args, **kwargs)
+			if not done:
+				done.append(1)
+				_touch(p, new)  # (in place: the same file)
+			return result
+		return call
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_legacyReadLoop', rewritten(TSVZ._legacyReadLoop))
+		m.setattr(TSVZ, '_specLoad', rewritten(TSVZ._specLoad))
+		store = TSVZ._ServeStore(p)
+	assert done
+	_append_external(p, _member(suffix, b'e\t5\n'))
+	assert _as_read_afresh(store)[0] == ['a', '7']
+	store.close()
+
+
+@pytest.mark.parametrize('door', ['readTabularFile', 'TSVZed', 'handler'])
+def test_a_part_cut_back_as_its_damaged_member_is_read_is_read_again(tmp_path, monkeypatch, door):
+	# Another process's scrub makes the file shorter than where the cut member began: the read raised "ValueError: read length
+	# must be non-negative or -1" (5.20).
+	p = str(tmp_path / 's.tsvz.gz')
+	_touch(p, _member('.gz', b'a\t1\n') + _member('.gz', b'a\t0\n') + _member('.gz', b'x\ty\n')[:-3])
+	find, done = TSVZ._nextMemberStart, []
+
+	def scrubbed(*args):
+		found = find(*args)
+		if not done:
+			done.append(1)
+			_touch(p, _member('.gz', b'a\t2\n'))
+		return found
+	monkeypatch.setattr(TSVZ, '_nextMemberStart', scrubbed)
+	if door == 'readTabularFile':
+		rows = list(TSVZ.readTabularFile(p, verbose=False).values())
+	else:
+		store = TSVZ.TSVZed(p, verbose=False) if door == 'TSVZed' else TSVZ._ServeStore(p)
+		rows = list(store.values()) if door == 'TSVZed' else store.read(None)
+		store.close()
+	assert done and rows == [['a', '2']]
 
 
 @pytest.mark.parametrize('suffix', FOLLOWED)
