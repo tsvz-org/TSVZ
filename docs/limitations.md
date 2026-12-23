@@ -86,8 +86,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   TSVZ store of the same file in the same process (its `reload()`, `close()`, a write, or its constructor's load)
   hangs: that store's writer thread waits for the lock this thread holds, which is let go of only at
   `release_file_obj()`. 5.2 hung the same way when the other store's job was a write; from 5.3 its reads wait too
-  (on Linux only for the rewrite lock: a `get_file_obj()` in an `a` mode holds the append lock, which reads do not
-  wait for). A `readTabularFile` of the file in the holding thread itself does not wait.
+  (on Linux only for the rewrite lock: a `get_file_obj()` in an `a` or `r` mode holds a lock that reads do not wait
+  for, though under an `r` one they wait behind a rewrite that waits for it). A `readTabularFile` of the file in the holding thread itself does not wait.
 - Why: the lock is held for the caller across calls, which TSVZ cannot see into; telling another store's thread
   that this thread's lock is its own would need a lock table across stores, the kind of in-process gate that 4.9
   removed after its hangs.

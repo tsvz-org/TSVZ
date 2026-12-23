@@ -988,7 +988,7 @@ entries go last, in the same commit as the change:
   opening it with `TSVZed` or `TSVZedLite`, and `readTabularFile()`, `scrubTabularFile()` and `clearTabularFile()`, raise that
   `OSError`, whatever `strict` is, as they do for a `.tsv` file. For a part in a codec this Python lacks they raise
   `ImportError` (spec §16.5). In a directory that may not be entered, every one of them, and `appendTabularFile()`, raises
-  `PermissionError`, for a `.tsv` file too, and at a link loop its `OSError`. The rows read before the error are in the
+  `PermissionError`, for a `.tsv` file too, and at a link loop its `OSError` (with `strict=True`: `FileNotFoundError` before). The rows read before the error are in the
   `taskDic` the caller gave. `tsvz` and a handler print or send what they could read, with status 1, as before.
 - Why we had to change: `readTabularFile()` gave `{}`, with a line on stderr, for a file the user may not read; with
   `strict=False`, in a directory the user may not enter, it gave `{}` and `appendTabularFile()` dropped its row, both without a
@@ -1005,8 +1005,9 @@ entries go last, in the same commit as the change:
   the two take the old ones' place, with what says how the rows read. Where any of it fails it raises, and the Lite goes on
   as it was: so too where the file is gone and may not be made, as at an open, and where the parts of a store of several
   cannot be listed (5.21 warned and returned). `clear()` empties the index only once the file is cleared, and `clear_file()` of
-  a `.tsv` file, which left it with the old offsets, is the same now. `load()` added the
-  file's rows to the index. As an open does, `reload()` now takes the column count the file has, writes the defaults given to
+  a `.tsv` file, which left it with the old offsets, is the same now. Where the read after a clear, a one-column delete or a
+  switch fails, the Lite has no row and a closed file, so a set raises. `switchFile()` takes its two arguments before it reads,
+  not after. `load()` added the file's rows to the index. As an open does, `reload()` now takes the column count the file has, writes the defaults given to
   a file without them, and opens a closed Lite's file again.
 - Why we had to change: the index was emptied before the read, so a read that failed left fewer rows, or none; a file put in
   its place that was refused left the new index over the old file, where a get raised `KeyError`; a part of the other kind
@@ -1016,8 +1017,8 @@ entries go last, in the same commit as the change:
 - Lesson: state that has a meaning only together is read together and taken over together, after the last step that can fail.
 
 ## 2026-12-23 TSVZ 5.22: a hold for reading takes the reader's lock
-- Changed: `get_file_obj('rb')` and `('r')` take the READ lock, as a reader does (on Windows its one lock, as before). Other
-  processes' reads go on meanwhile, on Linux their appends too; a rewrite waits. `release_file_obj()` of such a hold notes
+- Changed: `get_file_obj('rb')` and `('r')` take the READ lock, as a reader does. Other processes' reads go on meanwhile, on Linux
+  their appends too, until a rewrite waits. On Windows it is the one lock there is, which keeps both out, as before. `release_file_obj()` of such a hold notes
   nothing of the file, so what was appended meanwhile is read.
 - Why we had to change: on Linux they returned None ("Failed to open file ...: Bad file descriptor") for every store since 5.0:
   an exclusive lock needs a descriptor open for writing. 3.39 to 4.9 printed the same and handed the file out, not locked.

@@ -3648,7 +3648,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		kept = _legacyDropLines(raw, dict.fromkeys(keys, len(raw)), consumed and not lineOneIsRow,
 								fromLines, delimiter, encoding, lineOneIsRow, True)
 		return None if kept == raw else b''.join(line + b'\n' for line in kept)
-	if not os.path.isfile(fileName):
+	if _noFile(fileName):
 		return False
 	_specRewriteInPlace(fileName, None, build=build)
 	return done[0]
@@ -7552,7 +7552,7 @@ memoryOnly:{self.memoryOnly}
 	_loadJob = None  # the load job (reload()'s) the writer thread runs: it stops once its waiter left (_call)
 	_idle = False  # the writer thread waits with nothing to do (_rest): the next line queued wakes it (_rouse)
 	_forkReset = None  # the pid of the forked child whose fork hook reset the store (_afterFork); a job's frame keeps it (_jobHere)
-	_fileObjHeld = False  # the mode of the lock get_file_obj() holds on the file, with writeLock, until release_file_obj()
+	_fileObjHeld = False  # what get_file_obj() holds the file for (_READ, _APPEND, _REWRITE), with writeLock, until release_file_obj()
 	_parentHeldFile = False  # in a forked child: what the warning says when its parent or an ancestor held the file (get_file_obj) at a fork
 	_loadReader = None  # that load's reader of a loose file, whose file _call swaps for _STOPPED
 
@@ -8927,20 +8927,22 @@ memoryOnly:{self.memoryOnly}
 		a writer through its codec over the locked file (a new member at the end for 'a'). None when it cannot be opened or locked (reported).
 
 		'a' modes take the append lock, so on Linux other processes' readers go on while it is held (with flock,
-		elsewhere, they wait); 'r' without '+' the read lock, as a reader does (readers go on, and on Linux appends); other modes
+		elsewhere, they wait); 'r' without '+' the read lock, as a reader does (readers go on, and on Linux appends, until a rewrite
+		waits for it: then they wait behind that; Windows has one lock, which keeps both out); other modes
 		the rewrite lock, which readers wait for (_lockFile). The calling thread reads the file (readTabularFile) without
-		waiting for its own lock, but must not wait on another store of the same file (its reload(), close() or a
-		write) while it holds it: that store's thread waits for this lock, for ever.
+		waiting for its own lock, but must not write the file another way, nor wait on another store of it (its reload(), close()
+		or a write), while it holds it: that write, or that store's thread, waits for this lock, for ever.
 
 		When it fails, or (from Python 3.11) a Ctrl-C is caught inside it, it unlocks the file with nothing more written to
 		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock."""
+		reads = not set(modes) & set('awx+')
 		# (Linux gives a descriptor open for reading no exclusive lock: EBADF. Windows has no other.)
-		mode = _APPEND if 'a' in modes else _REWRITE if set(modes) & set('wx+') or os.name == 'nt' else _READ
+		mode = _APPEND if 'a' in modes else _READ if reads and os.name != 'nt' else _REWRITE
 		file = locked = None
 		took = []
 		try:
 			took.extend(map(self.writeLock.acquire, (True,)))  # (the take and its record in one call: _underWriteLock)
-			self._fileObjHeld = mode  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
+			self._fileObjHeld = _READ if reads else mode  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
 			if 'w' in modes:
 				_requireCodec(_fileCodec(self._fileName))
 				file = _openUntruncated(self._fileName)
@@ -8994,8 +8996,8 @@ memoryOnly:{self.memoryOnly}
 			return None
 
 	def release_file_obj(self,file):
-		"""Flush, sync, unlock and close ``file`` from get_file_obj(), note the file's time as this object's own (what was
-		written through it is not known: _known), and let go of writeLock.
+		"""Flush, sync, unlock and close ``file`` from get_file_obj(), note the file's time as this object's own unless it was
+		held for reading (what was written through it is not known: _known), and let go of writeLock.
 
 		From Python 3.11 a Ctrl-C caught inside it still writes what was written through the file, under the lock (but
 		not a compressed member whose codec writer it cut as it closed), and lets go of the file lock and writeLock; the
@@ -9416,7 +9418,8 @@ class TSVZedLite(MutableMapping):
 
 	def load(self):
 		"""Read the file anew, as an open does (reload() is the same). Where it cannot be read, or not be opened for writing,
-		that raises, and the Lite goes on with the rows and the file it has. While it reads, both indexes are in memory."""
+		that raises, and the Lite goes on with the rows and the file it has (with the new ones where only the defaults given
+		could not be written to it). While it reads, both indexes are in memory."""
 		if self._spec and os.path.basename(self._activePath) != os.path.basename(self._fileName):
 			# (a store of several parts: raises where they cannot be listed, as a read would then take the named file for the store)
 			os.listdir(os.path.dirname(self._fileName) or '.')
@@ -9425,6 +9428,18 @@ class TSVZedLite(MutableMapping):
 		self.indexes.update(index)
 		self._specFlushPendingDefaults()
 		return self
+
+	def _anew(self):
+		"""load() of the file this Lite just cleared, took lines out of or switched to: what it held says nothing of it. Where
+		that fails the Lite has no row and a closed file, so a set raises, whichever file it would go into, until a reload()."""
+		self.indexes.clear()
+		try:
+			self.load()
+		except BaseException:
+			if self.fileObj is None:  # (a compressed file, which a set opens by its path)
+				self.fileObj = io.BytesIO()
+			self.fileObj.close()
+			raise
 
 	def _read(self, hold=True):
 		"""The index of the file as it is now: key -> offset, or the row itself where an offset cannot address it. What says
@@ -9489,16 +9504,17 @@ class TSVZedLite(MutableMapping):
 		return getListView(self,header=self.header,delimiter=self.delimiter)
 
 	def clear_file(self):
-		"""Clear the store, the file first; a clear that fails leaves memory as it is. For .tsvz, raise OSError when
+		"""Clear the store, the file first; where the file is not cleared, memory stays as it is. For .tsvz, raise OSError when
 		the clear was refused (the reason is reported as a warning), with memory reloaded from the store."""
 		if self._spec:
-			cleared = _specClearTabularFile(self._fileName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
-											errors=self.errors)
-			if cleared:
-				self.indexes.clear()  # (those rows are gone, whatever the read below meets)
-			self.load()
-			if not cleared:
+			columns = self.correctColumnNum
+			if not _specClearTabularFile(self._fileName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
+										 errors=self.errors):
+				self.load()
 				raise OSError('{} was not cleared: the clear was refused (see the warning above)'.format(self._fileName))
+			self._anew()
+			if self.correctColumnNum == -1:
+				self.correctColumnNum = columns  # (an emptied file gives none: the store's stays, as a .tsv one's does)
 			return self
 		if self.verbose:
 			eprint(f"Clearing {self._fileName}")
@@ -9511,10 +9527,10 @@ class TSVZedLite(MutableMapping):
 		return self
 
 	def switchFile(self,newFileName,createIfNotExist = ...,verifyHeader = ...):
-		if createIfNotExist is ...:
-			createIfNotExist = self.createIfNotExist
-		if verifyHeader is ...:
-			verifyHeader = self.verifyHeader
+		if createIfNotExist is not ...:
+			self.createIfNotExist = createIfNotExist
+		if verifyHeader is not ...:
+			self.verifyHeader = verifyHeader
 		if self.fileObj is not None:
 			self.fileObj.close()
 		self._fileName = newFileName
@@ -9524,10 +9540,7 @@ class TSVZedLite(MutableMapping):
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(newFileName).ext]
 			self._specState = _SpecState(self._constructorDefaults)
 			self._activePath = self._fileName
-		self.indexes.clear()  # (the old file's rows are none of the new one's, whatever the read below meets)
-		self.load()
-		self.createIfNotExist = createIfNotExist
-		self.verifyHeader = verifyHeader
+		self._anew()
 		return self
 
 	# Private methods for reading and writing values for TSVZedLite
@@ -9593,8 +9606,7 @@ class TSVZedLite(MutableMapping):
 													   self.encoding, self.delimiter):
 			# A lone key is a row in a one-column file: its lines went instead, and every offset after them moved.
 			held = [(k, v) for k, v in self.indexes.items() if k.startswith('#') and k != DEFAULTS_INDICATOR_KEY]  # (the rows memory alone holds)
-			self.indexes.clear()  # (no old offset is right, whatever the read below meets)
-			self.reload()
+			self._anew()
 			self.indexes.update(held)
 			return
 		if self.verbose:
