@@ -859,12 +859,14 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-23 TSVZ 5.21: a fallback names the failure it is for
 - Changed: `openFileAsCompressed()` raises the error of an open that fails, where it went on with the plain file after any
-  error. The plain file still stands in for a codec this Python lacks, and for a `+` mode, which bz2, xz and zstd refuse. A
-  decompressor's lack of memory is raised as `MemoryError` by every read of a compressed file, where it counted as a corrupt
-  member (zlib and zstd report a failed allocation of their own as their codec's error).
+  error. The plain file still stands in for `r+`, and in a read for a codec this Python lacks, unless the file begins as the
+  codec's do. An `a+` or `w+` mode, which bz2, xz and zstd refuse, raises too. A decompressor's lack of memory is raised as
+  `MemoryError` by every read of a compressed file, where it counted as a corrupt member (zlib and zstd report a failed
+  allocation of their own as their codec's error).
 - Why we had to change: after one open that failed (no descriptor free) and a good one, a read gave the compressed bytes as
-  rows, `scrubTabularFile` wrote them over the file, and a write put plain bytes into it. A `TSVZed` short of memory read
-  fewer rows of a `.tsv.gz` file, and wrote that over it.
+  rows, `scrubTabularFile` wrote them over the file, and a write put plain bytes into it. A row written in an `a+` mode on
+  `.bz2`, `.xz` or `.zst` was read by no one, nor was any appended after it. A `TSVZed` short of memory read fewer rows of a
+  `.tsv.gz` file, and wrote that over it.
 - Original design was wrong because: `except Exception` gave one failure's answer (no codec here) to every failure, and
   whatever a decompressor raised was read as a statement about the file's bytes.
 - Lesson: a fallback names the failure it is for. A catch-all around it turns every other failure into that one's answer.

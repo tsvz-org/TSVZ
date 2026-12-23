@@ -787,11 +787,16 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 				reader = _MemberReader(_MemberStream(raw, codec, owned=True), 1 << 16)
 				return reader if 'b' in mode else io.TextIOWrapper(reader, encoding=encoding)
 			return _codecModule(codec).open(fileName, mode, **kwargs)
-		except Exception as e:
-			# The plain file stands in for a codec this Python lacks, and for a '+' mode, which bz2, xz and zstd refuse.
-			# Any other error says nothing of what the file holds: its compressed bytes are not handed out for rows.
-			if not (isinstance(e, ImportError) or isinstance(e, ValueError) and '+' in mode):
+		except (ImportError, ValueError):
+			# The plain file stands in for 'r+', which bz2, xz and zstd refuse, and in a read for a codec this Python lacks, unless
+			# the file begins as the codec's do. Not for 'a+' or 'w+', which they refuse too: no read finds what is written there,
+			# nor what is appended after it. Any other error is raised: it says nothing of what the file holds.
+			if 'r' not in mode:
 				raise
+			if '+' not in mode:
+				with open(fileName, 'rb') as raw:
+					if raw.read(6).startswith(_CODECS[codec][3]):
+						_requireCodec(codec)  # (compressed bytes are no rows)
 			__teePrintOrNot(f"Failed to open {fileName} with {codec}, trying bin",teeLogger=teeLogger)
 	if 't' in mode:
 		mode = mode.replace('t','')
@@ -4161,7 +4166,16 @@ def _newDecompressor(codec):
 	if name == 'gzip':
 		import zlib
 		return zlib.decompressobj(wbits=31)  # one gzip member; the caller starts the next
-	return getattr(_codecModule(name), _CODECS[name][1])()
+	module = _codecModule(name)
+	make = getattr(module, _CODECS[name][1])
+	if name == 'zstd':
+		# Any window: zstd's own limit, 2 ** 27, refuses a whole file made with `zstd --long=28` or more, which then counted as damage.
+		window = module.DecompressionParameter.window_log_max
+		make = functools.partial(make, options={window: window.bounds()[1]})
+	try:
+		return make()
+	except Exception as e:  # (it has read nothing of the file: there is no memory, which zstd says in an error of its own)
+		raise MemoryError(str(e))
 
 
 class _PartBytes(object):
@@ -7894,7 +7908,7 @@ memoryOnly:{self.memoryOnly}
 		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
 		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
 		change cannot be read or is not followed, or ends in a line with no newline or in a member cut short or damaged (what
-		is whole before it is taken in): memory is written over it."""
+		is whole before it is taken in): memory is written over it. MemoryError is raised: nothing is written then."""
 		try:
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
@@ -7908,6 +7922,8 @@ memoryOnly:{self.memoryOnly}
 				if self._applyAppended(f, found[0], known[1], read) == (None, False):
 					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
 					return True
+		except MemoryError:
+			raise
 		except Exception:
 			pass  # (written over with the one warning, as before 5.20)
 		return False

@@ -836,7 +836,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   writes the file whole (`mapToFile()`; for a `.tsvz` file a scrub) and appends a row. It happened in every forced round on
   `.tsv`, `.csv` and `.tsvz` files, 5.20 the same, and in none on a compressed file.
 - The way out: `touch` the file (after any change that does not make it longer, the handler reads it whole), or start the
-  handler again (a client without one: a new client). More appends and a scrub with nothing to drop do not mend it.
+  handler again (a client without one: a new client). More appends do not mend it.
 - Why: to follow a file that is not compressed, the handler compares only the last 64 bytes before where it stopped reading.
 - Plan (5.22): compare everything read, as for a compressed file, though not after the handler's own appends.
 - Revisit when: 5.22.

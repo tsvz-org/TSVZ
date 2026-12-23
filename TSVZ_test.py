@@ -25086,10 +25086,10 @@ def test_a_whole_write_a_program_asks_for_looks_at_the_file_though_a_read_failed
 		t.close()
 
 
-@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), MemoryError()], ids=['io', 'memory'])
 @pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
-def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_cannot_be_read(tmp_path, monkeypatch, capsys, ext, method, error):
+def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_cannot_be_read(tmp_path, monkeypatch, capsys, ext, method):
+	# (not for want of memory, from 5.21: test_a_whole_write_without_the_memory_to_take_in_what_was_appended_keeps_it)
 	p = str(tmp_path / ('s.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 	try:
@@ -25100,7 +25100,7 @@ def test_a_whole_write_a_program_asks_for_is_made_though_what_was_appended_canno
 		t['a'][1] = 'mine'
 
 		def fails(*args):
-			raise error
+			raise OSError(errno.EIO, 'Input/output error')
 		with monkeypatch.context() as m:
 			m.setattr(TSVZ, '_readAfter', fails)
 			getattr(t, method)()
@@ -26505,9 +26505,14 @@ def test_engine_reads_a_store_whole_in_a_codec_this_python_lacks(tmp_path, monke
 	p = str(tmp_path / 's.tsv.zst')
 	_touch(p)
 	store = TSVZ._ServeStore(p)
-	for data in (ZST_JUNK, b'\n', b'a\t1\n'):
+	for data in (b'b\t2', b'\n', b'a\t1\n'):  # (plain text under the codec's name is read as it is)
 		_append_external(p, data)
 		_as_read_afresh(store)
+	_touch(p, ZST_JUNK * 3)  # (its own bytes were shown as rows, and tsvz read exited with 0: 5.20)
+	for read in (lambda: store.read(None), lambda: TSVZ.readTabularFile(p, verbose=False), lambda: TSVZ.TSVZedLite(p, verbose=False)):
+		with pytest.raises(ImportError, match='no zstd support in this Python'):
+			read()
+	assert _run('read', p)[0] == 1
 	store.close()
 
 
@@ -26594,6 +26599,76 @@ def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, whe
 	assert dict(TSVZ.readTabularFile(p, verbose=False)) == dict(rows, c=['c', 'C'])
 
 
+#: The codecs whose module makes the decompressor, and which take no '+' mode.
+NOT_GZIP = ['tsv.bz2', 'tsv.xz', ALL_SUFFIXES[-1]]
+
+
+@pytest.mark.parametrize('suffix', NOT_GZIP)
+def test_no_memory_for_a_decompressor_is_no_damage(tmp_path, monkeypatch, suffix):
+	# zstd says it in an error of its own as its decompressor is made, which counted as damage too (5.20).
+	p, codec = str(tmp_path / ('s.' + suffix)), suffix.rpartition('.')[2]
+	rng = random.Random(1)  # (above _EMPTY_STREAMS_MAX: a read then makes one decompressor a member)
+	_touch(p, _member(suffix, b''.join(b's%d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(400))) + _member(suffix, b'b\tB\n'))
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)  # (no tick reads)
+	store = TSVZ._ServeStore(p)
+	rows, held = dict(t), _bytes(p)
+	module, name = TSVZ._codecModule(codec), TSVZ._CODECS[TSVZ._CODEC_NAMES[codec]][1]
+	real, made = getattr(module, name), []
+
+	def make(*args, **kwargs):
+		made.append(1)
+		if len(made) == 2:
+			raise Exception('Unable to create ZSTD_DCtx instance.')
+		return real(*args, **kwargs)
+	with monkeypatch.context() as m:
+		m.setattr(module, name, make)
+		for read in (t.reload, lambda: store.reload(None), lambda: TSVZ.readTabularFile(p, verbose=False)):
+			del made[:]
+			with pytest.raises(MemoryError):
+				read()
+	assert 'b' in rows and dict(t) == rows and _bytes(p) == held
+	t.close()
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('how', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_without_the_memory_to_take_in_what_was_appended_keeps_it(tmp_path, monkeypatch, how, suffix):
+	# It wrote memory over the other process's row (5.20), as over a change it cannot read.
+	p = str(tmp_path / ('s.' + suffix))
+	t = _stopped(p)
+	t['a'] = ['a', 'A']
+	t.commitAppendToFile()
+	_append_external(p, _compressedAs(suffix, b'b\tB\n'))
+	real, failed = TSVZ.TSVZed._readLines, []
+
+	def short(*args):
+		if not failed:  # (what it holds then is let go of: the write itself has the memory it needs)
+			failed.append(1)
+			raise MemoryError
+		return real(*args)
+	monkeypatch.setattr(TSVZ.TSVZed, '_readLines', short)
+	getattr(t, how)()
+	assert failed and sorted(_back(p)) == ['a', 'b']
+	getattr(t, how)()
+	assert sorted(t) == ['a', 'b'] == sorted(_back(p))
+	t.close()
+
+
+@pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14')
+@pytest.mark.parametrize('suffix', ['tsv.zst', 'tsvz.zst'])
+def test_a_zstd_file_made_with_a_long_window_is_read(tmp_path, suffix):
+	# `zstd --long=28` and more, over a big file: zstd's default limit refused it as needing too much memory, which counted as
+	# damage, and a TSVZed's first set left only that row in a .tsv.zst file (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	text = b'a\tA\nb\tB\n'
+	_touch(p, b'\x28\xb5\x2f\xfd\x00\x90' + (len(text) << 3 | 1).to_bytes(3, 'little') + text)  # (a window of 2 ** 28, one raw block)
+	t = TSVZ.TSVZed(p, verbose=False)
+	t['c'] = ['c', 'C']
+	t.close()
+	assert sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c']
+
+
 def _the_next_open_fails(monkeypatch, codec, mode):
 	"""The next open openFileAsCompressed() makes of a file in ``codec`` and ``mode`` fails: no descriptor is free."""
 	failed = []
@@ -26632,16 +26707,23 @@ def test_one_failed_open_of_a_compressed_file_raises(tmp_path, monkeypatch, suff
 	assert failed and _bytes(p) == data
 
 
-@pytest.mark.parametrize('suffix', ['tsv.bz2', 'tsv.xz'])
-@pytest.mark.parametrize('mode', ['r+b', 'a+b'])
-def test_a_plus_mode_a_codec_refuses_still_gives_the_plain_file(tmp_path, suffix, mode):
-	# (bz2, xz and zstd take no '+' mode: get_file_obj('r+b') of such a store is the file itself)
+@pytest.mark.parametrize('suffix', NOT_GZIP)
+def test_a_plus_mode_a_codec_refuses_gives_the_plain_file_only_for_an_update(tmp_path, suffix):
+	# (bz2, xz and zstd take no '+' mode: get_file_obj('r+b') of such a store is the file itself.) What was written through the
+	# plain file in an 'a+' or 'w+' mode was read by no one, nor was any row appended after it (5.20).
 	p = str(tmp_path / ('s.' + suffix))
 	data = _member(suffix, b'a\tA\n')
 	_touch(p, data)
-	with TSVZ.openFileAsCompressed(p, mode) as f:
-		f.seek(0)
+	with TSVZ.openFileAsCompressed(p, 'r+b') as f:
 		assert f.read() == data
+	for mode in ('a+', 'a+b', 'w+', 'w+b', 'x+b'):
+		with pytest.raises(ValueError):
+			TSVZ.openFileAsCompressed(p, mode)
+	t = TSVZ.TSVZed(p, verbose=False)
+	assert t.get_file_obj('a+') is None and _bytes(p) == data
+	t['b'] = ['b', 'B']  # (the hold is let go of)
+	t.close()
+	assert sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b']
 
 
 def test_a_level_a_codec_refuses_leaves_the_file_as_it_is(tmp_path):
