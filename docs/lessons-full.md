@@ -878,3 +878,22 @@ entries go last, in the same commit as the change:
   still follows the others.
 - Lesson: "could not look" is an answer of its own. It never stands for "nothing there", nor a full queue for "writes fail":
   keep what is known, look again later, and note a look as made only once it was.
+
+## 2026-12-23 TSVZ 5.21: an empty .tsvz file is a store nobody has begun
+- Changed: whoever first writes to a `.tsvz` file that holds nothing writes the header and the defaults it was given before its
+  rows, under the append lock: a `TSVZed` (a closed one's and a forked child's too), a `TSVZedLite`, a handler given
+  `--x-header`, `tsvz set`, `appendTabularFile`. Making a missing file is that same append with no rows. A reader takes such a
+  file for an empty store with the header it was given; a strict one raised "Header mismatch". No open, read or look writes
+  to such a file.
+- Why we had to change: a file that was removed or emptied beside an open store came back with the next row alone, and a
+  strict open of it then raised over the store's own file. `touch s.tsvz` did the same, and so did two programs that made
+  the store at the same moment: one found the file the other had made and not yet written its header to.
+- Original design was wrong because: the header was the maker's to write, in a step of its own without the lock, so "the file
+  is there" was taken for "the store has been begun". A file can be there without that in three ways: another program made
+  it, emptied it, or is just making it.
+- A prototype also had an open begin a file that it found empty. That put a header into a file another program had
+  truncated and was about to fill, which its text then half overwrote, needed a rule for which opens may write, and one
+  look more at each open. Reading the empty file as what it is needs none of it, and is what a `.tsv` file's readers
+  already did (README, L9).
+- Lesson: that a file exists says nothing of whether it was begun. Who finds it empty under the write lock begins it, and
+  making it is that same write; until then every reader reads an empty store, and says nothing is wrong.

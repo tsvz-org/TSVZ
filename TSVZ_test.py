@@ -4950,7 +4950,8 @@ def test_cli_bulk_set_is_one_batch(tmp_path, monkeypatch):
 	real = TSVZ._specAppendPayload
 
 	def spy(path, payload, reporter, **kwargs):
-		payloads.append(payload)
+		if payload:  # (an append of no rows makes the store)
+			payloads.append(payload)
 		return real(path, payload, reporter, **kwargs)
 	monkeypatch.setattr(TSVZ, '_specAppendPayload', spy)
 	data = ''.join('k{}\tv{}\n'.format(i, i) for i in range(10000))
@@ -26579,3 +26580,151 @@ def test_spec_a_store_written_all_the_time_reads_for_a_tenth_of_its_time_at_most
 	_tick(t)
 	assert 'last' in t
 	t.close()
+
+
+# ==========================================================================
+# 5.21: a .tsvz file that holds nothing is a store nobody has begun: the first append to it writes its beginning
+# ==========================================================================
+_BEGUN = b'#id\tv\n#_defaults_#\tq\n'
+_GIVEN = {'header': 'id\tv', 'defaults': ['#_defaults_#', 'q']}
+
+
+@pytest.mark.parametrize('suffix', ['tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('gone', ['removed', 'emptied'])
+@pytest.mark.parametrize('kind', ['running', 'closed', 'lite', 'engine'])
+def test_spec_a_file_removed_or_emptied_beside_a_store_is_begun_again_by_the_next_row(tmp_path, engines, kind, gone, suffix):
+	# The append made the file again, or wrote to the empty one, with the row alone: no header line, no defaults, and a later open
+	# with that header and strict=True raised "Header mismatch" over the store's own file (5.19, and 5.20 a little more often).
+	if kind == 'lite' and gone == 'removed' and suffix == 'tsvz':
+		pytest.skip('a TSVZedLite writes on in the file it keeps open')
+	p = str(tmp_path / ('s.' + suffix))
+	if kind == 'engine':
+		store = engines(p, create=True, **_GIVEN)
+	else:
+		store = TSVZ.TSVZedLite(p, **_GIVEN) if kind == 'lite' else TSVZ.TSVZed(p, append_check_delay=60, **_GIVEN)
+
+	def write(key):
+		if kind == 'engine':
+			store.write([([key, 'V'], False)], False, None, True)
+			return
+		store[key] = [key, 'V']
+		if kind != 'lite':
+			store.commitAppendToFile()
+	write('a')
+	if kind == 'closed':
+		store.close()
+	os.remove(p) if gone == 'removed' else _touch(p)
+	write('n')
+	store.close()
+	assert _content(p) == _BEGUN + b'n\tV\n'
+	assert TSVZ.readTabularFile(p, header='id\tv', strict=True, verbose=False) == {'n': ['n', 'V']}
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork')
+def test_spec_a_forked_child_begins_the_file_it_makes_again(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', append_check_delay=0.001)
+	_stop(t)  # (or its first look could find the file gone, and make it)
+	os.remove(p)
+	pid = os.fork()
+	if not pid:
+		t['n'] = ['n', 'N']
+		t.commitAppendToFile()
+		os._exit(0)
+	os.waitpid(pid, 0)
+	t.close()
+	assert _bytes(p) == b'#id\tv\nn\tN\n'
+
+
+def test_spec_a_part_that_others_precede_is_not_begun(tmp_path):
+	# Its header is the first part's (spec §11): the highest part, removed and made again by the next row, gets none.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#id\tv\na\tA\n')
+	_touch(p + '.1', b'b\tB\n')
+	t = TSVZ.TSVZed(p, header='id\tv', append_check_delay=60)
+	os.remove(p + '.1')
+	t['n'] = ['n', 'N']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == b'#id\tv\na\tA\n' and _bytes(p + '.1') == b'n\tN\n'
+
+
+@pytest.mark.parametrize('suffix', ['tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'library', 'command'])
+def test_spec_a_file_that_holds_nothing_is_an_empty_store_that_its_first_row_begins(tmp_path, capsys, kind, suffix):
+	# touch s.tsvz, then a strict open with a header: "Header mismatch" over a file that says nothing (5.20); a .tsv file's
+	# readers took it for an empty store. An open and a read leave it as it is: another program may be about to fill it.
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p) if suffix == 'tsvz' else _empty_stream(p)
+	empty = _bytes(p)
+	command = ('--x-header', 'id\\tv', '--x-strict')
+	if kind == 'library':
+		assert TSVZ.readTabularFile(p, createIfNotExist=True, strict=True, verbose=False, **_GIVEN) == {}
+	elif kind == 'command':
+		assert _run('read', p, *command)[:2] == (0, '')
+	else:
+		t = getattr(TSVZ, kind)(p, strict=True, **_GIVEN)
+		assert t.correctColumnNum == 2 and t.defaults == ['#_defaults_#', 'q']
+		if kind == 'TSVZed':
+			t.commitAppendToFile()  # (nothing is queued: no defaults line either)
+	assert _bytes(p) == empty
+	if kind == 'library':
+		TSVZ.appendTabularFile(p, ['n', 'N'], header='id\tv', strict=True, verbose=False)
+	elif kind == 'command':
+		assert _run('set', p, 'n', 'N', *command)[0] == 0
+	else:
+		t['n'] = ['n', 'N']
+		assert t['n'] == ['n', 'N']
+		t.close()
+	assert _content(p) == (b'#id\tv\n' if kind in ('library', 'command') else _BEGUN) + b'n\tN\n'
+	said = capsys.readouterr()
+	assert 'mismatch' not in said.out + said.err
+
+
+def test_spec_two_programs_that_make_the_same_store_at_the_same_moment_both_open_it(tmp_path, monkeypatch):
+	# One had made the file and not yet written its header; the other, given that header and strict, found a file without it and
+	# raised "Header mismatch" (48 of 6,000 paired opens on 3.14).
+	p = str(tmp_path / 's.tsvz')
+	others = []
+
+	def opened(name, *args, **kwargs):
+		f = open(name, *args, **kwargs)
+		if name == p and not others:  # the first has just made the file: the second opens the store now, and writes
+			others.append(None)
+			others[0] = TSVZ.TSVZedLite(p, header='id\tv', strict=True)
+			others[0]['b'] = ['b', 'B']
+		return f
+	monkeypatch.setattr(TSVZ, 'open', opened, raising=False)
+	t = TSVZ.TSVZed(p, header='id\tv', strict=True)
+	assert list(t) == ['b']
+	t['a'] = ['a', 'A']
+	t.close()
+	others[0].close()
+	assert _bytes(p) == b'#id\tv\nb\tB\na\tA\n'
+
+
+@pytest.mark.parametrize('strict', [False, True])
+def test_spec_a_store_that_finds_its_file_emptied_does_not_write_to_it_by_itself(tmp_path, strict):
+	# Another program may be writing it anew (opened with 'w', its text not flushed yet): the defaults line 5.20 put there was half
+	# overwritten. The next row begins the file, with one #_defaults_# line.
+	p = str(tmp_path / 's.tsvz')
+	t = TSVZ.TSVZed(p, strict=strict, append_check_delay=0.001, **_GIVEN)
+	t['a'] = ['a', 'A']
+	t.commitAppendToFile()
+	_touch(p)
+	assert _wait_for(lambda: not len(t))
+	time.sleep(0.05)
+	assert _bytes(p) == b''
+	t['n'] = ['n', 'N']
+	t.close()
+	assert _bytes(p) == _BEGUN + b'n\tN\n'
+
+
+def test_spec_a_header_line_with_no_line_break_is_written_whole_by_the_first_row(tmp_path):
+	# (made by hand: uncommitted bytes, which an append cuts off, spec §4.3; the row then stood there alone)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#id\tv')
+	t = TSVZ.TSVZed(p, header='id\tv')
+	t['a'] = ['a', 'A']
+	t.close()
+	assert _bytes(p) == b'#id\tv\na\tA\n'

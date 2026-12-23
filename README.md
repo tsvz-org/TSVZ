@@ -118,6 +118,10 @@ tsvz -V
   again, soon at first, then up to a minute apart; a `reload()` the program
   calls raises. A `.tsvz` store whose rows come faster than its disk syncs
   gives these reads a tenth of its time at most.
+- **An empty file** is an empty store with the header and the defaults a program
+  gives, for a strict one too, as an empty `.tsv` file is (L9). A read or an open
+  leaves it as it is, and the first append writes them before its rows. So a
+  file that another program removed or emptied begins with them again.
 
 ## Command line
 
@@ -521,11 +525,11 @@ What changes:
   - not new, and written down now:
     [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change),
     and [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun).
-- **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
+- **Planned for 5.21**, each as in 5.19 until then, with an entry in 5.20's docs/limitations.md:
   [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents)
   and a `close()` after a Ctrl-C, which waits for a read of another process's change (both stay as they are, known
   limitations from 5.21); a file removed just as a commit opens it, or, in a `.tsvz` store, since its last look, which comes back
-  [without its header line](docs/limitations.md#a-tsvz-file-removed-beside-an-open-store-can-come-back-without-its-header-line);
+  without its header line;
   a handler that reads a compressed store whole after each of its own writes; a row
   appended after a cut member, which `mapToFile()` can write over; `len()` of a `TSVZClient` whose file was removed; "Header
   mismatch" where two programs make the same new `.tsvz` store at once; and, together with tsvz-rs, a `pop` whose answer is

@@ -1753,14 +1753,17 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	held by the caller: locked (_lockedAppend, TSVZed.commitAppendToFile) or, for TSVZedLite, which never locks a
 	legacy file, owned alone. What is written depends on what the file holds:
 
+	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
+	  legacy reader it is a record) or cut off ('truncate': spec, those bytes were never committed, spec §4.3), noted on
+	  ``reporter``; a compressed file's last line is not looked at;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
-	  a legacy store's header line without its newline, or a function that makes it, called only then (a header
-	  that cannot be encoded refuses only an append that would write it). An append to an empty file writes the header first, as creating the file does: a file a
+	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for
+	  nothing, or a function that makes it, called only then (a header that cannot be encoded refuses only an append
+	  that would write it). An append to an empty file writes the header first, as creating the file does: a file a
 	  rewrite cut short (a full disk, a KeyboardInterrupt) or another process emptied is left empty, and rows
-	  there with no header would read with the first one taken for the header (a mismatch, the row lost);
-	- else, for a file that is not compressed, a last line with no b'\\n' is terminated first (``tailPolicy``
-	  'newline': to a legacy reader it is a record) or cut off ('truncate': spec, those bytes were never
-	  committed, spec §4.3), noted on ``reporter``; a compressed file's last line is not looked at.
+	  there with no header would read with the first one taken for the header (a mismatch, the row lost).
+
+	An empty ``payload`` only begins a file that holds nothing (_specEnsureStore), and leaves any other as it is.
 
 	For a ``codec`` the bytes are compressed as whole members (_compressBytes; ``memberSize``): no codec writer is
 	made, whose close would write a member of its own. They are written with os.write, past any buffer of ``f``
@@ -1772,9 +1775,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	f.flush()
 	size = f.seek(0, os.SEEK_END)
 	prefix = b''
-	if header is not None and _holdsNothing(f, codec, size):
-		prefix = (header() if callable(header) else header) + b'\n'
-	elif size and not codec:
+	if size and payload and not codec:
 		f.seek(size - 1)
 		if f.read(1) != b'\n':
 			if tailPolicy == 'newline':
@@ -1786,9 +1787,15 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 				f.seek(keep)
 				tail = f.read(size - keep)
 				f.truncate(keep)
+				size = keep
 				if reporter is not None:
 					reporter.note('truncated-tail', None, 'removed uncommitted tail {!r} before appending'.format(tail[:80]))
+	if header is not None and _holdsNothing(f, codec, size):
+		prefix = header() if callable(header) else header
+		prefix = prefix and prefix + b'\n'
 	data = prefix + payload
+	if not data:
+		return size
 	if codec:
 		data = _compressBytes(codec, data, memberSize=memberSize)
 	fd = f.fileno()
@@ -4940,7 +4947,13 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 			data[key] = offset
 		else:
 			data[key] = row
-	if headerPending and not (len(result.infos) > start and (result.infos[start].unreadable or result.infos[start].lost)):
+	if active == fileName and not any(info.lines or info.tail or info.damaged or info.unreadable for info in result.infos):
+		# The file holds nothing: an empty store with the header and the defaults given, which its first append writes
+		# (_specBeginning). There is no header to compare, and no defaults line for a store to add.
+		state.sawDefaults = True
+		if headerPending and width == -1:
+			width = len(header)
+	elif headerPending and not (len(result.infos) > start and (result.infos[start].unreadable or result.infos[start].lost)):
 		# No line to compare (part 0 could not be read, or was damaged before any line is no mismatch):
 		# said, or raised on, for the read kept only (_specLoad).
 		result.headerChecked = ''
@@ -5034,12 +5047,28 @@ def _specHeaderComment(header, delimiter):
 	return line if line.startswith('#') else '#' + line
 
 
+def _specBeginning(part, store, header, defaults, delimiter, errors='strict'):
+	"""What the part ``part`` of the store ``store`` (their names alone count) begins with, written by the first append
+	that finds it holding nothing (_appendOpen's ``header``): the header comment and, when ``defaults`` carry a value, the
+	``#_defaults_#`` marker, as bytes without the last newline. b'' with neither, and for a part that others may precede
+	(spec §11: the header is the store's first line)."""
+	lines = []
+	if os.path.basename(part) == os.path.basename(store):
+		if header and any(header):
+			_checkRow(header, delimiter, 'utf-8', errors, what='header')
+			lines.append(_specHeaderComment(header, delimiter))
+		if defaults and any(defaults[1:]):
+			_checkRow(defaults, delimiter, 'utf-8', errors, what='defaults')
+			lines.append(_specFormatRecord(defaults, delimiter, marker=True))
+	return _encodeText('\n'.join(lines), 'utf-8', errors)
+
+
 def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict', unread=None):
 	"""Make sure the store exists (3.39 ``_verifyFileExistence`` semantics).
 
-	A new file starts with the header comment and, when ``defaults`` carry a
-	value, the ``#_defaults_#`` marker; with neither it is 0 bytes. Returns
-	False when the store is missing and may not be created (non-strict).
+	A new file is made by an append of no rows, which begins it (_specBeginning) unless another program's append came
+	first: with neither header nor defaults it is 0 bytes. A file that is there is left as it is, one that holds
+	nothing too. Returns False when the store is missing and may not be created (non-strict).
 	``unread``: as a _Reporter's, for the look that finds whether it exists.
 	"""
 	parts, _ = _storeParts(fileName, _Reporter(fileName, unread=unread))
@@ -5050,28 +5079,15 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
 			raise FileNotFoundError("File not found")
 		return False
-	lines = []
-	if header and any(header):
-		_checkRow(header, delimiter, 'utf-8', errors, what='header')
-		lines.append(_specHeaderComment(header, delimiter))
-	if defaults and any(defaults[1:]):
-		_checkRow(defaults, delimiter, 'utf-8', errors, what='defaults')
-		lines.append(_specFormatRecord(defaults, delimiter, marker=True))
-	content = _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors)
-	codec = _parsePartName(fileName).codec
+	beginning = _specBeginning(fileName, fileName, header, defaults, delimiter, errors)  # (one that cannot be written makes no file)
 	try:
-		_requireCodec(codec)  # not even an empty file in a codec this Python lacks
-	except ImportError as e:
+		_specAppendPayload(fileName, b'', _Reporter(fileName), header=beginning)
+		__teePrintOrNot('Created '+fileName,teeLogger=teeLogger)
+	except ImportError as e:  # not even an empty file in a codec this Python lacks
 		__teePrintOrNot('Failed to create {}: {}'.format(fileName, e),'error',teeLogger=teeLogger)
 		if strict:
 			raise
 		return False
-	try:
-		with open(fileName, 'xb') as f:
-			f.write(_compressBytes(codec, content) if codec and content else content)
-		__teePrintOrNot('Created '+fileName,teeLogger=teeLogger)
-	except FileExistsError:
-		pass
 	except Exception:
 		__teePrintOrNot('Failed to create '+fileName,'error',teeLogger=teeLogger)
 		if strict:
@@ -5171,7 +5187,7 @@ def _specBackupPart(path, reporter):
 	return backup
 
 
-def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proceed=None):
+def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proceed=None, header=None):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4).
 
 	Uncompressed: an uncommitted tail is truncated first. Compressed: the
@@ -5183,6 +5199,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 	Where one that takes no lock did (``echo >> s.tsvz``), ``before`` is (), which
 	is no stamp: ``after`` is not then what the caller knows and wrote.
 	``proceed``: called once the lock is taken; False writes nothing and returns None.
+	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
 	lock = _pathLock(path)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
@@ -5193,7 +5210,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 				if proceed is not None and not proceed():
 					return None
 				before, written = _specStamp(os.fstat(f.fileno())), []
-				offset = _appendOpen(f, payload, _parsePartName(path).codec, None, 'truncate', reporter, fsync, memberSize, written)
+				offset = _appendOpen(f, payload, _parsePartName(path).codec, header, 'truncate', reporter, fsync, memberSize, written)
 				after = _specStamp(os.fstat(f.fileno()))
 				return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
 			finally:
@@ -5207,11 +5224,11 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 		raise
 
 
-def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, proceed=None):
+def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, proceed=None, header=None):
 	"""``_specAppendTo`` the part ``path``; a missing part is created."""
 	_requireCodec(_parsePartName(path).codec)
 	with open(path, 'a+b') as f:
-		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, proceed)
+		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, proceed, header)
 
 
 #: Reads a scrub or clear makes before it gives up on a store that keeps changing.
@@ -5457,9 +5474,10 @@ def _specFirstLines(path):
 def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 	"""3.39 header verification against the first non-marker, non-blank line of part 0.
 
-	Skipped, as a read skips it, when the start of part 0 cannot be read.
+	Skipped, as a read skips it, when the start of part 0 cannot be read, and for
+	a file that holds nothing, which the next append begins (_specBeginning).
 	"""
-	parts, _ = _storeParts(fileName)
+	parts, active = _storeParts(fileName)
 	line = ''
 	if parts:
 		reporter = _Reporter(fileName)  # not flushed: the full read reports these
@@ -5474,6 +5492,8 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 			return True
 		finally:
 			lines.close()
+	if not line and active == fileName and (not parts or _fileHoldsNothing(fileName)):
+		return True
 	candidate = line[1:] if line.startswith('#') else line
 	return _lineContainHeader(header, candidate, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter)
 
@@ -5527,7 +5547,8 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 		_specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger)
 	reporter.unread = ()  # (a listing that fails ends the append: the rows could go below a part it did not see)
 	_, active = _storeParts(fileName, reporter)
-	_specAppendPayload(active, _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors), reporter)
+	_specAppendPayload(active, _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors), reporter,
+					   header=lambda: _specBeginning(active, fileName, header, None, delimiter, errors))
 	if verbose:
 		__teePrintOrNot(f"Appended {len(records)} lines to {fileName}",teeLogger=teeLogger)
 	return True
@@ -7038,7 +7059,9 @@ class TSVZed(OrderedDict):
 			payload = _encodeText(''.join(item + '\n' for item in items), 'utf-8', self.errors)  # checked when set
 			# The exit abandoned the store while this waited for the lock: nothing is written (_unattended).
 			written = _specAppendPayload(part, payload, reporter, fsync=True,
-										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended())
+										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended(),
+										 header=lambda: _specBeginning(part, self._keptName[0], self.header, self._constructorDefaults,
+																	   self.delimiter, self.errors))
 			if written is None:
 				reporter.flush()
 				return False
@@ -9268,11 +9291,14 @@ class TSVZedLite(MutableMapping):
 		file, as 5.17's did. The kept fileObj drops what it read ahead."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
+
+		def header():
+			return _specBeginning(reporter.path, self._keptName[0], self.header, self._constructorDefaults, self.delimiter, self.errors)
 		try:
 			if self.fileObj is None:
-				_specAppendPayload(reporter.path, data, reporter, memberSize=self._specState.memberSize)
+				_specAppendPayload(reporter.path, data, reporter, memberSize=self._specState.memberSize, header=header)
 				return None
-			size = self._specAppendOwn(data, reporter)
+			size = self._specAppendOwn(data, reporter, header)
 		finally:
 			try:
 				if self.fileObj is not None:
@@ -9284,7 +9310,7 @@ class TSVZedLite(MutableMapping):
 			self._transStates.append(self._specState.rowState)
 		return size
 
-	def _specAppendOwn(self, data, reporter):
+	def _specAppendOwn(self, data, reporter, header):
 		"""``_specAppendTo`` the kept part: through a descriptor of its own while the path names that file (opened without
 		creating), else through the kept ``fileObj``. A part that cannot be opened (made read-only, or gone) takes the
 		second way too. The part's path is the one ``reporter`` was made with: each look at _activePath is one at the
@@ -9296,9 +9322,9 @@ class TSVZedLite(MutableMapping):
 		if own is not None:
 			with own:  # (its close drops the lock whatever step a Ctrl-C cuts)
 				if os.path.sameopenfile(own.fileno(), self.fileObj.fileno()):  # (device and inode; raises for a closed Lite)
-					return _specAppendTo(own, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
+					return _specAppendTo(own, reporter.path, data, reporter, memberSize=self._specState.memberSize, header=header)[0]
 		try:
-			return _specAppendTo(self.fileObj, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
+			return _specAppendTo(self.fileObj, reporter.path, data, reporter, memberSize=self._specState.memberSize, header=header)[0]
 		except BaseException:  # (a Ctrl-C can cut the append's own unlock, and this file lives on: let go of its lock here)
 			_unlockFile(self.fileObj, _LOCK_KIND)
 			raise
@@ -9952,9 +9978,10 @@ class _ServeStore(object):
 	takes ``self.lock``; ``log`` is the teeLogger its messages go to.
 
 	``header`` and ``createDefaults`` (default ``defaults``) are what a missing store is created with
-	(``create``). ``header`` is also the CLI's ``--x-header``: a spec store's writes and ``clear`` check it as
-	3.39 did, and a loose file takes it by one rule for every request (``_legacyHeader``). ``lazy``: the store is
-	read at the first request that needs it, not here.
+	(``create``), and what a write puts first in a spec store that holds nothing (``_specBeginning``). ``header`` is
+	also the CLI's ``--x-header``: a spec store's writes and ``clear`` check it as 3.39 did, and a loose file takes it
+	by one rule for every request (``_legacyHeader``). ``lazy``: the store is read at the first request that needs it,
+	not here.
 	"""
 
 	path = _keptPath
@@ -9982,19 +10009,18 @@ class _ServeStore(object):
 		self.given = _formatHeader(header, teeLogger=teeLogger, delimiter=self.delimiter) if header else ['']
 		self.header = self.given  # a loose file's: the header in effect, as _legacyHeader last found it
 		self.mismatch = None  # the line 1 last warned of (_legacyHeader)
+		self.createDefaults = _normalizeDefaults(self.defaults if createDefaults is None else createDefaults, self.delimiter)
 		if create:
-			self._create(header, self.defaults if createDefaults is None else createDefaults)
+			self._create()
 		if not lazy:
 			self.reload(teeLogger)
 		self.writer = _ServeWriter(self)
 
-	def _create(self, header, defaults):
-		header = _formatHeader(header, teeLogger=self.teeLogger, delimiter=self.delimiter)
+	def _create(self):
 		if self.spec:
-			_specEnsureStore(self.path, True, header, _normalizeDefaults(defaults, self.delimiter), False,
-							 self.teeLogger, self.delimiter)
+			_specEnsureStore(self.path, True, self.given, self.createDefaults, False, self.teeLogger, self.delimiter)
 		else:
-			_verifyFileExistence(self.path, createIfNotExist=True, teeLogger=self.teeLogger, header=header,
+			_verifyFileExistence(self.path, createIfNotExist=True, teeLogger=self.teeLogger, header=self.given,
 								 strict=False, delimiter=self.delimiter)
 
 	# -- reading the files ---------------------------------------------------
@@ -10509,7 +10535,8 @@ class _ServeStore(object):
 		try:
 			if self.spec:
 				active = _storeParts(self.path, _Reporter(self.path, unread=()))[1]  # (a look that fails is a write that failed)
-				_specAppendPayload(active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None))
+				_specAppendPayload(active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None),
+								   header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter))
 			else:
 				codec = _fileCodec(self.path)
 				_requireCodec(codec)
