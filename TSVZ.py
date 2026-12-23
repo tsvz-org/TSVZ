@@ -683,7 +683,10 @@ class _HashingReader(object):
 		return line
 
 	def tell(self):
-		return self.f.tell()
+		return self.at
+
+	def close(self):
+		pass  # (``f`` is its opener's)
 
 
 def _fileKnown(fd, end=None):
@@ -1842,22 +1845,12 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	return start if codec else start + len(prefix)
 
 
-def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None, codec=None, memberSize=None):
-	"""Append ``payload`` (whole records ending in b'\\n') to the file ``path`` (_appendOpen), compressed in
-	``codec`` when given, under its locks: ``_pathLock`` and the file lock (``_lockFile``), so that no other writer
-	that takes them writes between the look at what the file holds and the write. A missing file is created."""
-	lock = _pathLock(path)
-	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-		with lock:
-			with open(path, 'a+b') as f:
-				_lockFile(f, mode=_APPEND)
-				try:
-					_appendOpen(f, payload, codec, header, tailPolicy, reporter, fsync, memberSize)
-				finally:
-					_unlockFile(f)
-	except BaseException:
-		lock.letGo()
-		raise
+def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None):
+	"""``_specAppendTo`` the loose file ``path``, whose uncommitted last line ``tailPolicy`` is for (_appendOpen). A missing
+	file is created."""
+	_requireCodec(_fileCodec(path))
+	with open(path, 'a+b') as f:
+		return _specAppendTo(f, path, payload, reporter, fsync, header=header, tailPolicy=tailPolicy)
 
 
 _CODEC_SUPPORT = {}
@@ -2564,6 +2557,8 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 		correctColumnNum, _ = _processLine(text,taskDic,correctColumnNum,strict = strict,delimiter=delimiter,defaults = defaults,storeOffset=storeOffset,offset=position-len(line),reporter=reporter)
 		if line.endswith(b'\n'):
 			committed = position
+		elif not _isCompressedFile(fileName):  # (a compressed one's reader has the damage it met still to say)
+			break  # (the file's last line: what another process appends to it meanwhile is its rest, no line of its own)
 	return correctColumnNum, committed, lineNo
 
 def appendTSV(fileName,lineToAppend,teeLogger = None,header = '',createIfNotExist = False,verifyHeader = True,verbose = False,encoding = 'utf8', strict = True, delimiter = '\t', errors = 'strict'):
@@ -2671,13 +2666,11 @@ def _legacyWritePayload(fileName, payload, count, teeLogger, verbose, encoding, 
 		if verbose:
 			__teePrintOrNot(f"No lines to append to {fileName}",teeLogger=teeLogger)
 		return
-	codec = _fileCodec(fileName)
-	_requireCodec(codec)
 	# L1: a last line without '\n' is a record to the 3.39 reader; terminate it
 	# instead of gluing the new record onto it. Compressed or not, under the file's locks.
 	reporter = _Reporter(fileName, teeLogger)
 	try:
-		_lockedAppend(fileName, payload, 'newline', reporter, header=header, codec=codec)
+		_lockedAppend(fileName, payload, 'newline', reporter, header=header)
 	finally:
 		reporter.flush()
 	if verbose:
@@ -4177,6 +4170,11 @@ def _cellText(item):
 		return str(e)
 
 
+#: How many of the last bytes read of a part (and of a compressed one's first) must still be there as a read of the store ends
+#: (_specUnsteady).
+_SERVE_CHECK_BYTES = 64
+
+
 class _PartInfo(object):
 	"""What reading one part found: its codec, uncommitted tail and damage."""
 
@@ -4202,7 +4200,9 @@ class _PartInfo(object):
 		self.rawEnd = 0
 		self.rawCheck = b''
 		self.whole = False  # a compressed part was read to its end, its last member whole
-		self.known = None  # then, with its last line whole too: its bytes as read, for what is appended to follow (_readAfter)
+		# Once a part is read to its end, its bytes as read, for what is appended to follow (_readAfter): a plain part's committed
+		# lines, a compressed one's members where the last one and its last line are whole.
+		self.known = None
 		self.skipped = False  # not read: a later snapshot part holds the store's state (spec §19.10.3)
 
 
@@ -4509,6 +4509,7 @@ def _iterPartLines(info, reporter, label=''):
 		return
 	rest = b''
 	atStart = True
+	digest = hashlib.sha256()  # of a plain part's committed lines
 	with f:
 		raw = _HashingReader(f) if info.codec else None
 		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
@@ -4532,6 +4533,7 @@ def _iterPartLines(info, reporter, label=''):
 						continue
 					atStart = False
 					if data.startswith(b'\xef\xbb\xbf'):
+						digest.update(data[:3])
 						data = data[3:]
 						offset = 3
 						reporter.note('bom', '{}line 1'.format(label), 'stripped a UTF-8 byte order mark')
@@ -4545,6 +4547,7 @@ def _iterPartLines(info, reporter, label=''):
 					start = nl + 1
 				rest = data[start:]
 				if start and not info.codec:
+					digest.update(memoryview(data)[:start])
 					info.check = (info.check + data[max(0, start - _SERVE_CHECK_BYTES):start])[-_SERVE_CHECK_BYTES:]
 		except OSError as e:
 			info.unreadable = True
@@ -4556,7 +4559,9 @@ def _iterPartLines(info, reporter, label=''):
 	if rest:
 		info.tail = rest
 		reporter.note('tail', None, 'ignored uncommitted bytes after the last newline: {!r}'.format(rest[:80]))
-	elif info.whole:
+	if not info.codec:
+		info.known = (None, None), offset, digest
+	elif info.whole and not rest:
 		info.known = (None, None), raw.size, raw.digest
 	_reportPartDamage(info, reporter)
 
@@ -5272,7 +5277,7 @@ def _specBackupPart(path, reporter):
 	return backup
 
 
-def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proceed=None, header=None):
+def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proceed=None, header=None, tailPolicy='truncate'):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4).
 
 	Uncompressed: an uncommitted tail is truncated first. Compressed: the
@@ -5285,6 +5290,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 	is no stamp: ``after`` is not then what the caller knows and wrote.
 	``proceed``: called once the lock is taken; False writes nothing and returns None.
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
+	``tailPolicy``: a loose file's (_lockedAppend).
 	"""
 	lock = _pathLock(path)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
@@ -5295,7 +5301,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 				if proceed is not None and not proceed():
 					return None
 				before, written = _specStamp(os.fstat(f.fileno())), []
-				offset = _appendOpen(f, payload, _parsePartName(path).codec, header, 'truncate', reporter, fsync, memberSize, written)
+				offset = _appendOpen(f, payload, _fileCodec(path), header, tailPolicy, reporter, fsync, memberSize, written)
 				after = _specStamp(os.fstat(f.fileno()))
 				return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
 			finally:
@@ -9927,8 +9933,6 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 # ===========================================================================
 # Write handler (tsvz-spec-v1 §21): the store engine
 # ===========================================================================
-#: Bytes before the read offset that must be unchanged for an incremental read.
-_SERVE_CHECK_BYTES = 64
 #: A directory modified less than this long ago may change again within the same
 #: timestamp tick, so its part list is checked on every sync until it is older.
 _SERVE_RACY_SECONDS = 2.0
@@ -10121,6 +10125,7 @@ class _ServeStore(object):
 		self.unreadable = False
 		self.stopped = False
 		self.parts = self.state = None  # not read yet
+		self.mine = None  # the active part's _specStamp while only this store's own appends came after what was read of it (_append)
 		self.given = _formatHeader(header, teeLogger=teeLogger, delimiter=self.delimiter) if header else ['']
 		self.header = self.given  # a loose file's: the header in effect, as _legacyHeader last found it
 		self.mismatch = None  # the line 1 last warned of (_legacyHeader)
@@ -10228,24 +10233,25 @@ class _ServeStore(object):
 		self.lineNo = info.lines if info is not None else 0
 		self.tailSeen = info.tail if info is not None else b''
 		self.label = os.path.basename(self.parts[-1]) + ' ' if len(self.parts) > 1 else ''
-		self.check = info.check if info is not None else b''  # as read: the part may be rewritten since
-		self.known = info.known if info is not None else None
+		self.known = info.known if info is not None else None  # as read: the part may be rewritten since
+		self.mine = self.stamps.get(self.parts[-1]) if self.parts else None
 
 	def _loadLegacy(self, reporter, log):
 		self.parts = [self.path] if _fileThere(self.path, reporter) else []
 		self.stamps = self._stamps(self.parts)
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
-		self.width, self.offset, self.lineNo, self.tailSeen, self.check = -1, 0, 0, b'', b''
-		self.known = None  # a compressed part's bytes as parsed (for _readAfter), when whole members that follow them are followed
+		self.width, self.offset, self.lineNo, self.tailSeen = -1, 0, 0, b''
+		self.mine = self.stamps.get(self.path)
+		self.known = None  # the file's bytes as parsed (for _readAfter), when they end with a whole line, and a whole member
 		self.header = self.given  # (no line 1: a write puts the header first)
 		# A compressed file with no byte, or only empty streams, is an empty store, as readTabularFile reads it.
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
 			try:
 				codec = _fileCodec(self.path)
-				# A compressed file's bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
-				with _readLock(self.path), open(self.path, 'rb') as src, (
-						_openStreams(codec, _HashingReader(src)) if codec and _codecSupported(codec) else
+				# The bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
+				with _readLock(self.path), open(self.path, 'rb') as src, contextlib.closing(
+						_HashingReader(src) if not codec else _openStreams(codec, _HashingReader(src)) if _codecSupported(codec) else
 						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:
@@ -10262,79 +10268,58 @@ class _ServeStore(object):
 					self.width, self.offset, self.lineNo = _legacyReadLoop(
 						f, self.path, self.data, self.width, self.lineNo, self.strict, self.delimiter,
 						self.legacyDefaults, False, 'utf8', reporter)
-					self.check = self._readCheck()  # under the READ lock: of the bytes the view was read from
-					# (not where the last member is damaged or its line goes on in the next, nor with a codec this Python lacks)
-					if isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted and self.offset == f.tell():
-						self.known = _fileIdentity(os.fstat(src.fileno())), f.raw.f.size, f.raw.f.digest
+					# (not where the last member is damaged or the last line has no newline, nor with a codec this Python lacks)
+					if self.offset == f.tell() and (not codec or isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted):
+						hashed = f.raw.f if codec else f
+						self.known = (None, None), hashed.size, hashed.digest
 			except OSError as e:
 				reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
 		self.label = ''
 
-	def _readCheck(self):
-		"""The bytes just before the read offset of the active part ('' when compressed or empty)."""
-		if not self.parts or _parsePartName(self.parts[-1]).codec or not self.offset:
-			return b''
-		try:
-			with open(self.parts[-1], 'rb') as f:
-				start = max(0, self.offset - _SERVE_CHECK_BYTES)
-				f.seek(start)
-				return f.read(self.offset - start)
-		except OSError:
-			return b''
-
 	def sync(self, log):
 		"""Bring the view up to date with the files: follow appends, reload on anything else."""
 		with self.lock:
-			if self.parts is None:
-				return self.reload(log)
-			dirMtime = _dirMtimeNs(self.path)
-			if dirMtime != self.dirMtime or self.dirRacy:
-				look = _Reporter(self.path)  # (never flushed)
-				parts = _storeParts(self.path, look)[0] if self.spec else ([self.path] if _fileThere(self.path, look) else [])
-				if not look.failed:  # (else it is listed again at the next request)
-					if parts != self.parts:
-						return self.reload(log)
-					self._noteDirMtime(dirMtime)
-			for path in self.parts:
-				try:
-					stamp = _specStamp(os.stat(path))
-				except OSError:
-					return self.reload(log)
-				if stamp == self.stamps.get(path):
-					continue
-				if path != self.parts[-1] or not self._follow(path, stamp, log):
-					return self.reload(log)
+			if self.parts is None or not self._current(log):
+				self.reload(log)
+
+	def _current(self, log):
+		"""Follow what was appended to the files since they were last read; False when they changed in any other way."""
+		dirMtime = _dirMtimeNs(self.path)
+		if dirMtime != self.dirMtime or self.dirRacy:
+			look = _Reporter(self.path)  # (never flushed)
+			parts = _storeParts(self.path, look)[0] if self.spec else ([self.path] if _fileThere(self.path, look) else [])
+			if not look.failed:  # (else it is listed again at the next request)
+				if parts != self.parts:
+					return False
+				self._noteDirMtime(dirMtime)
+		for path in self.parts:
+			try:
+				stamp = _specStamp(os.stat(path))
+			except OSError:
+				return False
+			if stamp != self.stamps.get(path) and (path != self.parts[-1] or not self._follow(path, stamp, log)):
+				return False
+		return True
 
 	def _follow(self, path, stamp, log):
 		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
 		not whole (cut short, damaged or still being written)."""
-		old = self.stamps.get(path)
 		codec = _parsePartName(path).codec
-		if (self.stopped or old is None or stamp[0] != old[0] or (stamp[1] < self.offset and not codec)
-				or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
+		if self.known is None or self.stopped or (not self.spec and self.lineNo <= 1 and any(self.given)):
 			# (a loose file's line 1 is read by a reload, which tells whether it is the header, also once it is whole)
-			return False  # an append always grows the part; anything else is a rewrite (and a stopped read is read again)
+			return False
 		try:
 			# A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
 			with (contextlib.suppress() if self.spec else _readLock(path)), open(path, 'rb') as f:
-				if codec:
-					# All the bytes read so far are compared: a rewrite can keep a compressed part's length and its last ones.
-					found = _readAfter(f, self.known)
-					if found is None:
-						return False
-					data, known, _ = found
-					size = known[1]
-				else:
-					f.seek(self.offset - len(self.check))
-					if f.read(len(self.check)) != self.check:
-						return False
-					data = f.read()
-					size = self.offset + len(data)
+				raw = self._rest(f, stamp)
 		except OSError:
 			return False
+		if raw is None:
+			return False
+		data = raw
 		if codec:
 			# (as a whole read decodes them: zero bytes between two xz streams are padding in a loose file only)
-			info, f = _PartInfo(path), io.BytesIO(data)
+			info, f = _PartInfo(path), io.BytesIO(raw)
 			members = list(_decompressChunks(f, info) if self.spec else _checkedMembers(f, codec, info.damaged))
 			if info.damaged:
 				return False
@@ -10342,6 +10327,10 @@ class _ServeStore(object):
 		end = data.rfind(b'\n') + 1
 		if (codec or not self.spec) and end < len(data):
 			return False  # 3.39 reads an unterminated last line as a record; a reload does too (a member's may go on in the next)
+		took = raw if codec else raw[:end]  # (a plain .tsvz part's unfinished last line is read again)
+		known = (None, None), self.known[1] + len(took), self.known[2].copy()
+		known[2].update(took)
+		parts, self.parts = self.parts, None  # (until all of it is done: after an error, or a Ctrl-C that the program catches, it is read whole)
 		reporter = _Reporter(self.path, log)
 		try:
 			if end and self.spec:
@@ -10356,12 +10345,24 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		if codec:
-			self.known = known
-		else:
-			self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
-		self.stamps[path] = stamp[:1] + (size,) + stamp[2:]
+		self.known = known
+		self.stamps[path] = self.mine = stamp
+		self.parts = parts
 		return True
+
+	def _rest(self, f, stamp):
+		"""What the active part, open as ``f``, holds after the bytes read so far; None when it does not begin with them. ``stamp``:
+		its _specStamp just before.
+
+		They are all compared, as neither its inode, its size and times nor its last bytes tell an append from a rewrite in place
+		that a row was appended to; but not where only this store's own appends came since (``mine``)."""
+		if stamp == self.mine:
+			f.seek(self.known[1])
+			rest = f.read()
+			if _specStamp(os.fstat(f.fileno())) == stamp:
+				return rest
+		found = _readAfter(f, self.known)
+		return found and found[0]
 
 	def _apply(self, raw, reporter):
 		"""Replay one line appended to a loose file into the view, as a 3.39 read does."""
@@ -10678,20 +10679,22 @@ class _ServeStore(object):
 
 	# -- called by the writer thread -----------------------------------------------
 	def _append(self, payload, fsync):
+		"""Append ``payload`` to the active part. ``mine`` goes on naming it where nobody came between the last look, or the
+		last of these, and this one."""
 		reporter = _Reporter(self.path, self.teeLogger)
 		try:
 			if self.spec:
 				active = _storeParts(self.path)[1]
-				_specAppendPayload(active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None),
-								   header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter))
+				_, before, after = _specAppendPayload(
+					active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None),
+					header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter))
 			else:
-				codec = _fileCodec(self.path)
-				_requireCodec(codec)
 				header = None  # a file that holds nothing gets the header given first (_appendOpen)
 				if any(self.given):
 					header = functools.partial(_encodeRow, _sanitize(self.given, delimiter=self.delimiter),
 											   self.delimiter, 'utf8', 'strict', what='header')
-				_lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header, codec=codec)
+				_, before, after = _lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header)
+			self.mine = after if before == self.mine else None
 		finally:
 			reporter.flush()
 

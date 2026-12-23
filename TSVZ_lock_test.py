@@ -1188,19 +1188,25 @@ def test_a_tsvz_write_abandoned_at_exit_does_not_start_once_the_lock_comes_free(
 	assert open(p, 'rb').read() == before, 'the abandoned write started after the exit let go of it'
 
 
-def test_a_handler_takes_its_check_bytes_under_the_read_lock(tmp_path, monkeypatch, kind):
-	# The bytes a handler follows appends from must be of the file its view was read from: taken under the READ lock.
+def test_a_handler_reads_a_loose_file_and_compares_it_under_the_read_lock(tmp_path, monkeypatch, kind):
 	p = _tsv(tmp_path, 20)
 	seen = []
-	real = TSVZ._ServeStore._readCheck
 
-	def checking(self):
-		seen.append(len(TSVZ._HELD))
-		return real(self)
-	monkeypatch.setattr(TSVZ._ServeStore, '_readCheck', checking)
+	def locked(name):
+		real = getattr(TSVZ, name)
+
+		def call(*args):
+			seen.append((name, len(TSVZ._HELD)))
+			return real(*args)
+		monkeypatch.setattr(TSVZ, name, call)
+	locked('_legacyReadLoop')
+	locked('_readAfter')
 	store = TSVZ._ServeStore(p, create=True)
-	store.reload(None)
-	assert seen and seen[-1] == 1, seen
+	with open(p, 'ab') as f:
+		f.write(b'theirs\t1\n')
+	assert store.has('theirs', None)
+	assert seen == [('_legacyReadLoop', 1), ('_readAfter', 1)]
+	store.close()
 
 
 def test_a_held_read_lock_makes_an_older_lockf_writer_wait(tmp_path):
