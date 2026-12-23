@@ -8809,6 +8809,7 @@ memoryOnly:{self.memoryOnly}
 			raw = None  # (a file get_file_obj() did not hand out: taken as the locked file)
 		if raw is None:
 			raw = file
+		held = file  # (what the program holds: a text file, plain or over a codec's writer, or bytes; ``file`` changes below)
 		try:
 			if raw is not file:
 				file.close()  # the codec's writer writes all it holds, and its trailer, into the file
@@ -8820,8 +8821,9 @@ memoryOnly:{self.memoryOnly}
 		except Exception as e:
 			file = None  # (a write that failed is not tried again)
 			self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
-			if isinstance(e, OSError) and isinstance(raw, io.TextIOBase):
-				raise  # (a text file's failed write or sync; 5.19 raised a failed write, from its close; one the program closed: no)
+			if isinstance(e, OSError) and isinstance(held, io.TextIOBase):
+				raise  # (a text hold's failed write or sync, a compressed file's too; 5.19 raised a plain one's failed write from its
+				# close; one the program closed: no)
 		finally:
 			# Each step of the clean-up runs in the finally of the one before, writeLock let go of last, so a Ctrl-C that
 			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first

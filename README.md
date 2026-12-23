@@ -467,7 +467,7 @@ What changes:
   store's first message ended its write and then its writer thread, and no later row reached the file. Such a message is
   dropped now, and one that stdout cannot encode (a directory's name in a path) is printed escaped.
 - **`release_file_obj()` of a file held as text raises whenever its write or its sync fails**, as the rows may not be on disk.
-  5.19 raised for some failed writes and only reported the others.
+  5.19 raised for some failed writes and only reported the others, and a compressed file's hold was only reported.
 - **More ways now take the row `a<LF>` for a key that ends in a line break.** A file holds the key `'a\n'` as `a<LF>`. Asked
   for `'a\n'`, the classes, and for a `.tsv` file `tsvz get`, `has`, `pop` and `setdefault`, take the row `a<LF>` where
   there is one, else `a`; `tsvz set` and `tsvz delete` mean `a<LF>` alone. In 5.19

@@ -16793,18 +16793,22 @@ def test_an_error_a_signal_handler_raises_while_get_file_obj_waits_for_writelock
 	t.close()
 
 
-@pytest.mark.parametrize('mode', ['a', 'r+'])
-def test_release_file_obj_raises_for_a_text_hold_whose_write_fails(tmp_path, capsys, mode):
-	# 5.19 raised it from the file's close: reported alone, a caller would take rows that are not on disk for written.
-	p = str(tmp_path / 's.tsv')
+@pytest.mark.parametrize('suffix, mode', [('tsv', 'a'), ('tsv', 'r+'), ('tsv.gz', 'a'), ('tsv.bz2', 'a'), ('tsv.xz', 'a'),
+										  pytest.param('tsv.zst', 'a', marks=pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14'))])
+def test_release_file_obj_raises_for_a_text_hold_whose_write_fails(tmp_path, capsys, suffix, mode):
+	# 5.19 raised a plain file's from its close: reported alone, a caller would take rows that are not on disk for written.
+	p = str(tmp_path / ('s.' + suffix))
 	t = _stopped(p)
 	f = t.get_file_obj(mode)
-	f.seek(0, 2)
+	if suffix == 'tsv':
+		f.seek(0, 2)
 	f.write('a\t1\n')
 
 	def failing():
 		raise OSError(errno.ENOSPC, 'No space left on device')
-	f.flush = failing  # as on a full disk: the text is still buffered, and every try to write it fails
+	# As on a full disk: the text is still buffered, and every try to write it fails. A compressed hold writes into the locked
+	# file under its codec's writer.
+	(f if suffix == 'tsv' else f._tsvzRaw).flush = failing
 	with pytest.raises(OSError, match='No space left'):
 		t.release_file_obj(f)
 	assert 'Failed to release file' in capsys.readouterr().out
