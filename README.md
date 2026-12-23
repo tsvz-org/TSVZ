@@ -486,8 +486,8 @@ What changes:
   - a delete in a one-column file took both rows;
   - `t['a\n'] = v` wrote to `a`, so `for k in t: t[k] = v` missed `a<LF>`;
   - a `TSVZClient`'s `del`, and in a `.tsvz` file its lookups and `pop`, missed the row that its own set of `'a\n'` wrote.
-    The `del` now looks the key up first, which reads a compressed or a one-column file whole after each write (0.3 to 0.5 s
-    at 100,000 rows): strip the keys before a loop of deletes.
+    The `del` now looks the key up first, which reads a one-column file whole after each write, and in 5.20 a compressed one too
+    (0.3 to 0.5 s at 100,000 rows): strip the keys before a loop of deletes.
 
   A `TSVZed` still reads a `.tsv` file's `a<LF>` as `a`
   ([known](docs/limitations.md#a-tsvzed-shows-a-tsv-files-key-that-ends-in-a-line-break-as-the-key-without-it)), and a
@@ -517,7 +517,7 @@ What changes:
   - not new, and written down now:
     [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change),
     and [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun).
-- **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
+- **Planned for 5.21**, each as in 5.19 until then (what 5.21 leaves has an entry in [docs/limitations.md](docs/limitations.md)):
   [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents);
   [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-close-the-program-calls-after-a-ctrl-c-waits-for-a-read-of-another-processs-change);
   a file removed just as a commit opens it, or, in a `.tsvz` store, since its last look, which comes back
