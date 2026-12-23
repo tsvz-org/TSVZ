@@ -1452,15 +1452,16 @@ _OFD_COMMANDS = ((getattr(fcntl, 'F_OFD_SETLKW', 38), getattr(fcntl, 'F_OFD_SETL
 				 if os.name == 'posix' and sys.platform.startswith('linux') else None)
 
 
-def _ofdLock(f, kind, start=0, length=0):
+def _ofdLock(f, kind, start=0, length=0, wait=True):
 	"""Set a shared (``fcntl.F_RDLCK``), exclusive (``fcntl.F_WRLCK``) or no (``fcntl.F_UNLCK``) lock owned by the
-	open file description on ``length`` bytes from ``start`` (0: to the end, whatever it grows to), waiting for it.
+	open file description on ``length`` bytes from ``start`` (0: to the end, whatever it grows to), waiting for it
+	(``wait``; else a lock another holds is an OSError).
 	Returns False when the kernel lacks such locks (EINVAL: before Linux 3.15, or a file system without them)."""
 	import struct
 	# struct flock: l_type, l_whence, l_start, l_len, l_pid (0 for these locks); trailing padding added.
 	request = struct.pack('@hhqqi', kind, os.SEEK_SET, start, length, 0) + b'\0' * 8
 	try:
-		fcntl.fcntl(f.fileno(), _OFD_COMMANDS[1] if kind == fcntl.F_UNLCK else _OFD_COMMANDS[0], request)
+		fcntl.fcntl(f.fileno(), _OFD_COMMANDS[0] if wait and kind != fcntl.F_UNLCK else _OFD_COMMANDS[1], request)
 	except OSError as e:
 		if e.errno != errno.EINVAL:
 			raise
@@ -1613,15 +1614,20 @@ def _readLock(path):
 			f.close()
 
 
-def _tryLockFile(f):
+def _tryLockFile(f, far=False):
 	"""Take an exclusive whole-file lock without waiting; return False when another handle holds it.
 
 	POSIX uses ``flock``: it belongs to the open file description, so closing
 	another descriptor of the same file in this process does not drop it.
 	Windows locks are mandatory, so there one byte far past the content is
-	locked and readers can still read the file.
+	locked and readers can still read the file. ``far`` does that on Linux, in
+	place of the ``flock`` ``f`` holds: for a mount that enforces it (cifs before
+	Linux 7.0), where the two exclude each other. On a local file system they do not.
 	"""
 	try:
+		if far:
+			fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+			return _ofdLock(f, fcntl.F_WRLCK, 1 << 62, 1, wait=False)
 		if os.name == 'posix':
 			fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 		elif os.name == 'nt':
@@ -10754,7 +10760,10 @@ def _serveReadPointer(path):
 		st = os.fstat(f.fileno())
 		if not stat.S_ISREG(st.st_mode):
 			return None, st, '{} is not a regular file'.format(path)
-		data = f.read(_SERVE_POINTER_LIMIT + 1)
+		try:
+			data = f.read(_SERVE_POINTER_LIMIT + 1)
+		except OSError as e:  # (an older handler's lock keeps it from being read on some SMB mounts, _ServeHandle.lock)
+			return None, st, '{} cannot be read ({})'.format(path, e.strerror or e)
 	if len(data) > _SERVE_POINTER_LIMIT:
 		return None, st, '{} is too large to be a pointer file'.format(path)
 	lines = data.decode('utf-8', 'replace').split('\n')
@@ -10991,7 +11000,9 @@ class _ServeHandle(object):
 		An existing pointer file must be a regular file. When no handler holds
 		its lock it is stale and is removed, never written into: the handler
 		then creates its own with O_EXCL, without following symbolic links.
-		Errors other than "busy" (a file system without locks) raise OSError.
+		The lock is ``flock``, unless that keeps the clients from reading the file
+		(_tryLockFile's ``far``). Errors other than "busy" (a file system without
+		locks) raise OSError.
 		"""
 		try:
 			fd = os.open(self.pointer, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
@@ -11022,12 +11033,18 @@ class _ServeHandle(object):
 		f = os.fdopen(fd, 'r+b')
 		try:
 			locked = _tryLockFile(f)
+			if locked and _OFD_COMMANDS:
+				# (the first line names nobody yet; a read of an empty file need not meet the lock)
+				_writeAll(fd, b'tsvz-handler\t%d\n' % _SERVE_PROTOCOL_VERSION)
+				if self._isUnreadable():
+					locked = _tryLockFile(f, far=True)  # (a serve that comes between the two takes the file over: seen below)
 		except OSError:
-			f.close()
 			try:
-				os.unlink(self.pointer)
+				if self._isPointer(f):
+					os.unlink(self.pointer)
 			except OSError:
 				pass
+			f.close()
 			raise
 		if not locked or not self._isPointer(f):
 			f.close()
@@ -11040,6 +11057,21 @@ class _ServeHandle(object):
 			return os.lstat(self.pointer).st_ino == os.fstat(f.fileno()).st_ino
 		except OSError:
 			return False
+
+	def _isUnreadable(self):
+		"""True where the lock held on the pointer file keeps others from reading it: a read through a second open is refused.
+		An open that fails says nothing of the lock."""
+		try:
+			fd = os.open(self.pointer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+		except OSError:
+			return False
+		try:
+			os.read(fd, 1)
+		except OSError as e:
+			return e.errno == errno.EACCES
+		finally:
+			os.close(fd)
+		return False
 
 	def start(self, store):
 		"""Bind the socket for ``store`` and write the pointer file."""

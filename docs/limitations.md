@@ -1233,15 +1233,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
 - Noted: 2026-12-23, a deferral, not asked.
 
-### A handler on a cifs (SMB) mount is unreachable for the command line, on older client kernels
+### On an SMB mount of an older Linux client, a read of the files can fail while another process appends
 - Kind: deferred
-- What the operator sees: while `tsvz serve` runs on a store on an SMB mount of a Linux client older than 7.0 (measured with 5.18
-  on 6.1 and 4.18; not with `nobrl`), every other `tsvz` command on that store fails with `[Errno 13] Permission denied`.
-- Why: the handler holds its pointer file with `flock`, which such a client turns into a lock that keeps others from reading it.
-- Plan (5.21, with tsvz-rs): the handler locks one byte far past the pointer file's content, in both tools at once, as neither
-  sees the other's lock otherwise; the full plan is in tsvz-rs's docs/limitations.md.
-- Revisit when: 5.21.
-- Noted: 2026-11-25, a deferral, not asked.
+- What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), a command or
+  a program that reads the files while another process appends to them can fail with `Permission denied`, or read them
+  incompletely. Run again, it reads them.
+- The way out: `tsvz serve` on the store; commands on its host then ask it and do not read the files. `verify`, `parts` and
+  `--x-direct` still read them.
+- Why: such a client turns the append's lock (§18.6) into one that keeps others from reading the bytes it covers, and it covers
+  one that every read reads.
+- Revisit when: the layout of the store's locks changes, in both tools, or someone meets it.
+- Noted: 2026-11-25, as part of the entry on the handler's pointer file, which 5.21 settled; a deferral, not asked.
 
 ### A .tsvz file removed beside an open store can come back without its header line
 - Kind: deferred

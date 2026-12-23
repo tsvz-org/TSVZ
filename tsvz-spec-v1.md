@@ -1393,11 +1393,14 @@ implementations.
 
 21.2.3 A handler MUST hold an exclusive advisory lock on its pointer file (on
 POSIX, `flock(2)` on the whole file) for as long as it serves, and MUST refuse to
-start while another process holds that lock. It never writes through a symbolic
-link or into a file it did not create: it takes over a stale pointer file by
-locking it, removing it and creating a new one exclusively. Its pointer file is
-never writable by users other than its owner, and it removes the file when it
-stops cleanly.
+start while another process holds that lock. Where that lock keeps other
+processes from reading the file (some network file systems enforce it), a handler
+SHOULD hold instead an exclusive lock, owned by its open file description, on the
+one byte at offset 2^62, which there excludes the lock on the whole file. It never
+writes through a symbolic link or into a file it did not create: it takes over a
+stale pointer file by locking it, removing it and creating a new one exclusively.
+Its pointer file is never writable by users other than its owner, and it removes
+the file when it stops cleanly.
 
 21.2.4 A client MUST NOT use a pointer file that:
 

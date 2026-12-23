@@ -212,6 +212,10 @@ status stay the same.
   the rows of another width. It does not start when line 1 is not H then. The
   table of a routed `read --format table` shows no H line: its first row is set
   as the table's header, as with no `--x-header`.
+- **SMB mounts.** On an SMB mount of a Linux client before 7.0, a read of the
+  files during another process's append can fail with `Permission denied`: run it
+  again, or serve the store, whose commands on the server's host then ask it
+  ([known](docs/limitations.md#on-an-smb-mount-of-an-older-linux-client-a-read-of-the-files-can-fail-while-another-process-appends)).
 
 ```python
 import TSVZ

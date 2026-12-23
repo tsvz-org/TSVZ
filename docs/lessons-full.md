@@ -890,3 +890,16 @@ entries go last, in the same commit as the change:
 - Lesson: an operation that hands over the only copy of something puts it back when the handing over fails, at every step where
   that can be seen; say what a kill can still cost, and name the way that loses nothing.
 
+## 2026-12-23 TSVZ 5.21: the pointer file's lock where a mount enforces it
+- Changed: a handler holds `flock` on its pointer file as before. Where a read of the file through a second open is then refused
+  with EACCES (an SMB mount of a Linux client before 7.0), it holds a write lock of its open file description on the one byte at
+  offset 2^62 in its place. A pointer file that cannot be read sends a command to the files, with a warning.
+- Why we had to change: such a client turns `flock` into a lock that the server enforces on every byte, so no command could read
+  where the handler was, and every one of them failed.
+- Original design was wrong because: it counted on an advisory lock being advisory. That is up to the mount.
+- Not the byte lock everywhere, as first planned: on a local file system the two do not exclude each other, and a handler of an
+  older version would start beside a new one. Only a refused read counts: a file that cannot be opened says nothing of the lock.
+  The file is written once it is locked, and removed after an error only while it is still this handler's. Between the two locks
+  there is a moment with none: a handler that comes then takes the file over, and the first sees that the name is no longer its.
+- Lesson: where others read a file you hold locked, look through a second open whether they still can, and move the lock to bytes
+  nobody reads only where they cannot, so that everywhere else the versions in use still exclude each other.

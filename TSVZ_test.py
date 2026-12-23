@@ -6674,6 +6674,129 @@ def test_a_put_back_row_that_reads_otherwise_says_what_it_reads(tmp_path, served
 
 
 # ==========================================================================
+# Write handler: the pointer file's lock where a mount enforces it (spec §21.2.3)
+# ==========================================================================
+_LINUX = sys.platform.startswith('linux')
+
+
+def _byte_locked(path, start, length):
+	"""Whether another open file holds a lock of its own on these bytes of ``path`` (F_OFD_GETLK)."""
+	import fcntl
+	import struct
+	with open(path, 'r+b') as f:
+		got = fcntl.fcntl(f.fileno(), 36, struct.pack('@hhqqi', fcntl.F_WRLCK, os.SEEK_SET, start, length, 0) + b'\0' * 8)
+	return struct.unpack('@h', got[:2])[0] != fcntl.F_UNLCK
+
+
+def _flock_held(path):
+	import fcntl
+	with open(path, 'rb') as f:
+		try:
+			fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+			return False
+		except OSError:
+			return True
+
+
+@pytest.mark.skipif(not _LINUX, reason='open file description locks')
+def test_a_handler_locks_a_byte_past_the_pointer_file_s_content_where_its_flock_keeps_readers_out(tmp_path, served, monkeypatch):
+	# (a cifs mount before Linux 7.0: a read of a file that another descriptor holds the flock of is refused, and so is any lock)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	read, refused = os.read, []
+
+	def enforced(fd, size):
+		if os.readlink('/proc/self/fd/%d' % fd) == p + '.serve':
+			refused.append(os.fstat(fd).st_size)
+			raise PermissionError(errno.EACCES, 'Permission denied')
+		return read(fd, size)
+	with monkeypatch.context() as patch:
+		patch.setattr(os, 'read', enforced)
+		handle = served(p)
+	assert refused == [len(b'tsvz-handler\t1\n')]  # (not empty: a read of an empty file need not meet the lock)
+	assert _byte_locked(p + '.serve', 1 << 62, 1) and not _byte_locked(p + '.serve', 0, 1 << 62) and not _flock_held(p + '.serve')
+	assert _run('get', p, 'a') == (0, 'a\t1\n', '') and TSVZ._serveFind(p)['address'] == handle.address
+
+
+@pytest.mark.skipif(not _LINUX, reason='open file description locks')
+def test_a_handler_on_a_local_file_system_holds_the_flock(tmp_path, served, monkeypatch):
+	# There the two locks do not exclude each other: a byte lock would let an older handler in. A pointer file that cannot be opened
+	# says nothing of the lock.
+	p = str(tmp_path / 's.tsvz')
+	served(p)
+	assert _flock_held(p + '.serve') and not _byte_locked(p + '.serve', 1 << 62, 1)
+	q, real = str(tmp_path / 'q.tsvz'), os.open
+
+	def unopened(path, flags, *args, **kwargs):
+		if path == q + '.serve' and not flags & os.O_CREAT and os.path.exists(path):
+			raise PermissionError(errno.EACCES, 'Permission denied')
+		return real(path, flags, *args, **kwargs)
+	handle = TSVZ._ServeHandle(q)
+	with monkeypatch.context() as patch:
+		patch.setattr(os, 'open', unopened)
+		handle.lock()
+	try:
+		assert _flock_held(q + '.serve') and not _byte_locked(q + '.serve', 1 << 62, 1)
+	finally:
+		handle.close()
+
+
+@pytest.mark.skipif(not _LINUX, reason='open file description locks')
+def test_of_two_handlers_only_one_serves_when_the_second_comes_between_the_first_s_two_locks(tmp_path, monkeypatch):
+	import fcntl
+	p = str(tmp_path / 's.tsvz')
+	first, second, real = TSVZ._ServeHandle(p), TSVZ._ServeHandle(p), TSVZ._tryLockFile
+	monkeypatch.setattr(first, '_isUnreadable', lambda: True)
+
+	def between(f, far=False):
+		if far:
+			fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+			second.lock()
+		return real(f, far)
+	monkeypatch.setattr(TSVZ, '_tryLockFile', between)
+	with pytest.raises(TSVZ._ServeBusy):
+		first.lock()
+	assert first.pointerFile is None and second._isPointer(second.pointerFile) and _flock_held(p + '.serve')
+	second.close()
+	assert not os.path.exists(p + '.serve')
+
+
+@pytest.mark.skipif(not _LINUX, reason='open file description locks')
+def test_a_handler_that_fails_to_lock_removes_no_pointer_file_but_its_own(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsvz')
+	for taken in (False, True):
+		handle = TSVZ._ServeHandle(p)
+
+		def failing(fd, data):
+			if taken:  # (another handler took the file over)
+				os.unlink(p + '.serve')
+				_touch(p + '.serve', b'another\n')
+			raise PermissionError(errno.EACCES, 'Permission denied')
+		with monkeypatch.context() as patch:
+			patch.setattr(TSVZ, '_writeAll', failing)
+			with pytest.raises(PermissionError):
+				handle.lock()
+		assert os.path.exists(p + '.serve') == taken
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='the open flags of a pointer file')
+def test_a_pointer_file_that_cannot_be_read_sends_a_command_to_the_files(tmp_path, monkeypatch):
+	# (beside a 5.20 handler on such a mount; 5.20's commands failed)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	_touch(p + '.serve', b'tsvz-handler\t1\n')
+	real = os.fdopen
+
+	class Refused(io.FileIO):
+		def readinto(self, b):
+			raise PermissionError(errno.EACCES, 'Permission denied')
+	monkeypatch.setattr(os, 'fdopen', lambda fd, mode='r', *args, **kwargs: io.BufferedReader(Refused(fd)) if mode == 'rb' else real(
+		fd, mode, *args, **kwargs))
+	status, out, err = _run('get', p, 'a')
+	assert (status, out) == (0, 'a\t1\n') and 'cannot be read (Permission denied); using the files directly' in err
+
+
+# ==========================================================================
 # Write handler: Unix-domain sockets only
 # ==========================================================================
 def test_serve_has_no_tcp_option():
