@@ -24869,8 +24869,8 @@ def test_a_whole_write_a_program_asks_for_keeps_its_own_changes_and_the_rows_ano
 			assert memory == expected and rows == expected, (own, method, memory, rows)
 			# (the keys both changed that the program holds otherwise than the other process's rows, and so writes over)
 			over = sum(key in kept and value != kept[key] for key, value in mine.items()) if kept else 0
-			if own == 'committed-then-in-place' and their == 'appended':
-				over = 1  # (one too many: the store's own row of a, committed over theirs unread, is in what is read)
+			if own == 'committed-then-in-place' and their in ('touched', 'appended'):
+				over = 1  # (one too many: the commit met a change not read yet, so the store's own row of a is in what is read)
 			assert out.count('Overwriting external changes') == (kept is None or over > 0), (own, method, out)
 			assert ('appended %d row(s) for keys' % over in out) == (over > 0), (own, method, out)
 			assert 'Failed' not in out and 'Traceback' not in out, (own, method, out)
