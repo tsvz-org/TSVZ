@@ -424,8 +424,8 @@ program may need a change where it
 - counts on a store opened by a relative path to follow `os.chdir()`: it stays with its file;
 - gives `tsvz set FILE.tsv -` lines that begin with a name like `#_name_#`: they are comments now, but for `#_defaults_#`;
 - deletes the row `a` of a one-column file as `tsvz delete FILE $'a\n'`: that now names `a<LF>` alone;
-- runs on a Python without its global lock (a free-threaded build): that is not supported, a store's writes can fail there
-  now, and opening one warns once
+- runs on a Python without its global lock (a free-threaded build): that is not supported, a change made while the store
+  reads its file again can be lost there now, and opening one warns once
   ([known](docs/limitations.md#a-python-running-without-its-global-lock-is-not-supported)). `PYTHON_GIL=1` turns the lock on.
 
 What changes:
@@ -465,6 +465,8 @@ What changes:
 - **A message that no stream takes no longer ends a write.** In a program that had closed stdout and stderr, a `verbose=True`
   store's first message ended its write and then its writer thread, and no later row reached the file. Such a message is
   dropped now, and one that stdout cannot encode (a directory's name in a path) is printed escaped.
+- **`release_file_obj()` of a file held as text raises whenever its write or its sync fails**, as the rows may not be on disk.
+  5.19 raised for some failed writes and only reported the others.
 - **More ways now take the row `a<LF>` for a key that ends in a line break.** A file holds the key `'a\n'` as `a<LF>`. Asked
   for `'a\n'`, the classes, and for a `.tsv` file `tsvz get`, `has`, `pop` and `setdefault`, take the row `a<LF>` where
   there is one, else `a`; `tsvz set` and `tsvz delete` mean `a<LF>` alone. In 5.19
@@ -504,7 +506,7 @@ What changes:
     and [one line that a compaction can keep](docs/limitations.md#a-compaction-can-keep-a-strict-readers-first-line-of-a-key-where-no-other-key-competes-for-its-place);
   - not new, and written down now:
     [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change).
-- **Planned for 5.21**, each as in 5.19 until then:
+- **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
   [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents);
   [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-close-the-program-calls-after-a-ctrl-c-waits-for-a-read-of-another-processs-change);
   a `TSVZedLite` that goes on appending below a `.tsvz` part another process began; a file removed just as a commit opens it;

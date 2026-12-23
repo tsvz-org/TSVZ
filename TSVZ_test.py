@@ -11044,6 +11044,23 @@ def test_a_python_without_its_global_lock_is_warned_of_once_as_a_store_is_opened
 	assert capsys.readouterr().err.count('runs without its global lock') == (lock == 'off')
 
 
+def test_the_queue_is_copied_again_when_a_set_cuts_the_copy():
+	# Without Python's global lock another thread's set can land in the middle of a copy: the writer thread's commit failed there, and
+	# said so, where a second copy is right. (Run on the real thing, 3.13 and 3.14 free-threaded; this stands in for it.)
+	from collections import deque
+
+	class Cut(deque):
+		copies = 0
+
+		def copy(self):
+			self.copies += 1
+			if self.copies < 3:
+				raise RuntimeError('deque mutated during iteration')
+			return list(self)
+	queue = Cut(['a\t1', 'b\t2'])
+	assert TSVZ._listed(queue) == ['a\t1', 'b\t2'] and queue.copies == 3
+
+
 @pytest.mark.parametrize('error', [ValueError, KeyboardInterrupt])
 @pytest.mark.parametrize('rows', [0, 1])
 @pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])

@@ -1130,12 +1130,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: from Python 3.13 there is a second build, free-threaded, that runs without the global lock. TSVZ
   installs there, and opening a store (`TSVZed`, `TSVZedLite`, `TSVZClient`, `tsvz serve`) while the lock is off warns once a
-  process. A change made just as the store reads its file again can be lost without a word, and the writer thread's commits
-  can fail beside a program that sets rows without pause ("deque mutated during iteration"; they are tried again: seen in
-  each of 16 stores in 3 s of sets beside `reload()`, on 3.13 and 3.14, with no row lost there). `PYTHON_GIL=1` in the
-  environment turns the lock on, and neither happens.
+  process. A change made just as the store reads its file again can be lost without a word (by reading; none was in 32,000 keys
+  set beside `reload()`), and a rewrite of a `.tsv`-family file (`mapToFile()`) beside a program that sets rows without pause can
+  fail, is reported and tried again (38 of 70 calls on 3.14, no row lost). `PYTHON_GIL=1` in the environment turns the lock
+  on, and neither happens.
 - Why: from 5.20 a change of a store is one C call, which is one step only under that lock. Until 5.20 a lock of TSVZ's own
-  was around each change (the same run of 5.19: no commit failed); it would slow each set on every Python.
+  was around each change (the same runs of 5.19: no rewrite failed); it would slow each set on every Python.
 - Revisit when: someone runs TSVZ there, or a free-threaded Python becomes the usual one.
 - Approved: chief's decision C1025, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must support a Python
   without the global lock".

@@ -1400,7 +1400,7 @@ def _warnNoGil(teeLogger=None):
 	if not _saidNoGil and not getattr(sys, '_is_gil_enabled', lambda: True)():
 		_saidNoGil = True
 		_warn('TSVZ warning: this Python runs without its global lock, which TSVZ does not support: a change can be lost, and a '
-			  'write can fail. PYTHON_GIL=1 in its environment turns the lock on', teeLogger)
+			  'rewrite can fail. PYTHON_GIL=1 in its environment turns the lock on', teeLogger)
 
 
 _PATH_LOCKS = {}
@@ -4897,10 +4897,20 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 	return result
 
 
+def _listed(queue):
+	"""``queue`` as a list, in one step: a change that lands meanwhile is after it. (Without Python's global lock an append can cut
+	the copy: it is made again.)"""
+	while True:
+		try:
+			return list(queue.copy())
+		except RuntimeError:
+			pass
+
+
 def _specReplayQueued(load, records, delimiter):
 	"""Replay formatted ``records`` not yet committed on ``load`` (a ``_SpecLoad``), as a read after their commit would."""
 	quiet = _Reporter('')  # never flushed: they were checked when they were queued
-	for record in list(records):
+	for record in _listed(records):
 		for line in record.split('\n'):
 			replayed = _specProcessRecord(line, load.state, delimiter, quiet, None)
 			if replayed is None:
@@ -6923,9 +6933,11 @@ class TSVZed(OrderedDict):
 		is listed at every commit, as `tsvz serve` lists it at every batch: its time does not vouch for an earlier listing
 		(a pooled file system shows one branch's, which a file made on another does not move). Where no numbered part is
 		listed, which a listing that failed says too, it is the part last read."""
-		path = self._fileName  # (once: another thread's os.chdir() can change it)
+		path = self._fileName  # (one look for the listing and the compare: another thread's os.chdir() can change it)
 		part = _storeParts(path)[1]
-		return self._activePath if part == path else part
+		if part == path:
+			return self._activePath
+		return os.path.join(os.path.dirname(self._fileName), os.path.basename(part))  # (where the directory is now)
 
 	def _specCommitLocked(self, items=None):
 		"""Append ``items``, the queue's first len(items) records (None: the whole queue), to the active part; the caller
@@ -6942,7 +6954,7 @@ class TSVZed(OrderedDict):
 			self.appendQueue.clear()
 			return True
 		if items is None:
-			items = list(self.appendQueue)  # (listed in one call: a set only appends)
+			items = _listed(self.appendQueue)  # (in one step: a set only appends)
 		if not items:
 			return True
 		reporter = _Reporter(self._fileName, self.teeLogger)
@@ -6987,7 +6999,7 @@ class TSVZed(OrderedDict):
 			if dropRows:
 				with self._memLock:
 					OrderedDict.clear(self)
-					items = list(self.appendQueue)
+					items = _listed(self.appendQueue)
 			if not self._specCommitLocked(items):  # (the rows queued before the clear: their markers outlive it)
 				self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
 				self.deSynced = True
@@ -7041,7 +7053,7 @@ class TSVZed(OrderedDict):
 			if dropRows:
 				with self._memLock:
 					OrderedDict.clear(self)
-					kept = [row for row in self.appendQueue if row and row[0] == DEFAULTS_INDICATOR_KEY]
+					kept = [row for row in _listed(self.appendQueue) if row and row[0] == DEFAULTS_INDICATOR_KEY]
 					self.appendQueue.clear()
 					self.appendQueue.extend(kept)
 			return header, [], ()
@@ -7905,7 +7917,7 @@ memoryOnly:{self.memoryOnly}
 			# No set or delete is half done, or made in here (_StoreLock).
 			if self.appendQueue and not self._damaged and not read:
 				return True, False
-			queued = set(row[0] for row in list(self.appendQueue) if row)  # (a list: as in _dropQueued)
+			queued = set(row[0] for row in _listed(self.appendQueue) if row)  # (a list: as in _dropQueued)
 			for key, (row, readded) in changes.items():
 				held = dict.get(self, key)
 				if key in queued or (read and read[0].get(key) is not (None if held is None else True)):
@@ -7990,7 +8002,7 @@ memoryOnly:{self.memoryOnly}
 				loaded.columns = width  # (the queue is replayed as reading it back will: at the width the read took)
 			elif self.correctColumnNum == 1:
 				loaded.columns = 1  # (no line read, an emptied store: its rows read back at one column, not as deletions)
-			loaded.replay(list(self.appendQueue))
+			loaded.replay(_listed(self.appendQueue))
 			self._replaceRows(self._withNotes(loaded) if notes else loaded)
 			if self._givenDefaults is given:  # (not when setDefaults() gave others during the read: they stay)
 				self._readWhole = False
@@ -8421,7 +8433,7 @@ memoryOnly:{self.memoryOnly}
 
 	def _dropQueued(self):
 		"""True when a drop item (_DropKey) is queued: the next commit rewrites, as soon as it may (_rewriteAllowed)."""
-		return any(isinstance(row, _DropKey) for row in list(self.appendQueue))  # (listed in one call)
+		return any(isinstance(row, _DropKey) for row in _listed(self.appendQueue))  # (listed in one call)
 
 	def _commitOnce(self):
 		"""_commitOnceStarted, unless nothing is queued or the exit has let go of the store (nothing is written)."""
@@ -8506,7 +8518,7 @@ memoryOnly:{self.memoryOnly}
 					# Another process's change is not known until it is read: the next tick reads all of it, whatever
 					# the file's time says (a time that ticks coarsely may not have moved).
 					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known,), 0
-				rows = list(self.appendQueue)  # (listed in one call: a set only appends)
+				rows = _listed(self.appendQueue)  # (in one step: a set only appends)
 				if not self._closing:
 					# Only what comes before a drop item: a row after it must stay after the lines the drop takes out.
 					rows = list(itertools.takewhile(lambda row: not isinstance(row, _DropKey), rows))
