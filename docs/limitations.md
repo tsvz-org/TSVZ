@@ -802,19 +802,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)"; 2026-11-05, "Known limitation
   (Recommended)" again on the default-tick figures.
 
-### A handler on a file that is not compressed can keep an old row after another program rewrites it
-- Kind: deferred
-- What the operator sees: a `tsvz serve` handler, or a `TSVZClient` with none, goes on answering with a row's old value, also
-  after it has set other rows. It takes another program that, between two requests, sets an early row to a value as long as the old one,
-  writes the file whole (`mapToFile()`; for a `.tsvz` file a scrub) and appends a row. It happened in every forced round on
-  `.tsv`, `.csv` and `.tsvz` files, 5.20 the same, and in none on a compressed file.
-- The way out: `touch` the file (after any change that does not make it longer, the handler reads it whole), or start the
-  handler again (a client without one: a new client). More appends do not mend it.
-- Why: to follow a file that is not compressed, the handler compares only the last 64 bytes before where it stopped reading.
-- Plan (5.22): compare everything read, as for a compressed file, though not after the handler's own appends.
-- Revisit when: 5.22.
-- Noted: 2026-12-23, a deferral, not asked.
-
 ### A row changed in place and not set can be lost when the store follows another process's change
 - Kind: known limitation
 - What the operator sees: `t['a'][1] = 'X'` changes memory only. After another process changed the file, the store's next look (after 10 ms by default, up to 0.1 s in an idle store) or `rewrite(force=True)` can read the file over it, without a message: when the file was replaced, compacted or emptied, and also after an append to the same key or while a row of the program's own waits to be written. Setting a new row instead (`t['a'] = ['a', 'X']`) keeps it.
@@ -1190,19 +1177,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
 - Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
   popped row is put back".
-
-### Workers that go on after a server stopped take rows twice
-- Kind: deferred
-- What the operator sees: several `TSVZClient`s call `pop()` or `popitem()` in a loop through `tsvz serve`, and the server stops.
-  Each raises once, goes on with the files, where a `pop` is not atomic, and stays there when a server starts again: two of them
-  take the same row (four of them over 2,500 rows: a third to a half of the rows given twice; 5.20 as many or more).
-- The way out: open a new `TSVZClient` once the server runs again; without a server, one worker.
-- Why: on the files a `pop` reads and then deletes, and the spec (§20.2.5) leaves it to the tool whether another writer can
-  come between.
-- Plan (5.22): a client on the files looks for the pointer file before a request, or a `pop` on the files is made atomic under
-  the store's write lock.
-- Revisit when: 5.22.
-- Noted: 2026-12-23, a deferral, not asked.
 
 ### On an SMB mount of an older Linux client, commands do not reach tsvz serve, and a read can fail beside an append
 - Kind: known limitation

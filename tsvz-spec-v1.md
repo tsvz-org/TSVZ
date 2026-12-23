@@ -936,7 +936,9 @@ and append locks below and the gate described after them:
      part open, which makes exclusive access mean that no other handle has the
      part open. A handle that holds it only while it reads SHOULD check, before it
      continues from what it read earlier, that the part was not rewritten in
-     between (for example by its identity, its size, and the bytes it last read);
+     between: that it still begins with all the bytes read, or with bytes of the same
+     digest. Its identity, its size and the bytes last read do not tell an append from
+     a rewrite in place that was appended to since;
    - the **append lock** — held exclusively for the duration of one batch append
      (§18.2), so appends from different handles never interleave.
 
@@ -1234,8 +1236,12 @@ MUST exit with status 1.
 has nothing to check and `parts` lists the file itself.
 
 20.2.5 `pop`, `popitem` and `setdefault` read and then write, and so can `delete`
-(§20.2.7). A tool that performs them on the files need not make them atomic with
-respect to other writers; through a handler they are atomic (§21.8).
+(§20.2.7). A tool that performs a `pop`, `popitem` or `setdefault` on the files
+SHOULD make it one step: under the append lock (§18.6) it looks at the store again,
+follows what was appended since it read it, and only then decides and writes. No two
+programs that do so are given the same row. A `delete` that reads need not be atomic
+with respect to other writers. Through a handler all four are atomic with respect to
+its other requests (§21.8).
 
 20.2.6 `serve` and `stop` are defined by §21.13. A tool that does not provide a
 handler MUST exit with status 1 and a diagnostic for them.
@@ -1489,7 +1495,8 @@ received the request, subject to the file system's visibility rules.
 
 21.8.2 `pop`, `popitem` and `setdefault` are atomic: no other request's write is
 applied between their read and their write. So is a `delete` that reads the store
-to name a key (§20.2.5, §20.2.7).
+to name a key (§20.2.5, §20.2.7). A handler SHOULD make its `pop`, `popitem` and
+`setdefault` one step for the programs that work on the files too, as §20.2.5 says.
 
 21.8.3 Writes received on one connection are applied in the order received.
 

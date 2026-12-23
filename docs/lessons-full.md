@@ -1026,3 +1026,35 @@ entries go last, in the same commit as the change:
   hold's own whatever the hold could have written.
 - Lesson: ask for no stronger lock than the handle can write, and let the end of a hold that could not write leave what it did
   not do for the next look.
+
+## 2026-12-23 TSVZ 5.22: a follower compares all it has read
+- Changed: a handler, and a `TSVZClient` without one, that finds another program's write in a file that is not compressed compares
+  every byte it has read of it (a SHA-256, as for a compressed file since 5.21) before it reads on; after its own writes it
+  compares nothing. Spec §18.6 gave the identity, the size and the last bytes as the check to make. While it takes in what was
+  appended it counts as not read, so a Ctrl-C that the program catches there makes it read the file again. `tsvz` and a handler
+  report a store in a directory they may not enter as that error, where they said "no such store".
+- Why we had to change: another program set an early row to a value of the same length, rewrote the file in place and appended
+  a row. The last 64 bytes were the same and the file longer, so the handler went on with the old value, for good: in 20 of 20
+  forced rounds on `.tsv`, `.csv` and `.tsvz`.
+- Original design was wrong because: it took "longer, and its last bytes are there" for "appended to". No mark that another
+  program leaves on a file (inode, size, times, any part of its bytes) says that the rest of it is as it was. What a store does itself
+  under the lock it does know: the file's stamps just before and after its own append.
+- What it costs: about 0.45 ms per MB, at the first look after each write of another program. A limit on how often it compares
+  would keep a wrong value for that long; a memory map saved nothing that could be measured, and a file cut short while it is
+  mapped kills the process.
+- Lesson: a reader that goes on from what it read before compares all of that, or knows from its own writes under the lock that
+  nobody else wrote.
+
+## 2026-12-23 TSVZ 5.22: a pop is one step on the files too
+- Changed: `pop`, `popitem` and `setdefault` of `tsvz`, a `TSVZClient` and a handler take the store's append lock (in a file of one
+  column the rewrite lock), follow what was appended since the last look, decide again, and write, all under it. In 5.21 they
+  were one step only between the requests of one handler, and the spec (§20.2.5) asked no more. Another client's request
+  waits while a pop is written, where a `set` was acknowledged.
+- Why we had to change: workers that go on after a server stops work on the files, and stay there when a server starts again.
+  Four of them were given 3,931 of 4,500 rows twice.
+- Original design was wrong because: it read, decided, and only then took the lock that it wrote under. What was
+  decided was of a file that others had changed since.
+- A trial wrote only where the file was as the pop had read it, and else tried again. Beside a program that appends all the
+  time, on a file that takes longer to compare than the next row takes to come, that need never end. Under the lock the
+  file stands still, so one more look is enough; only a file rewritten in place is read whole first, without the lock.
+- Lesson: decide under the lock you write under. Look again there and decide again; do not try until nothing moved.
