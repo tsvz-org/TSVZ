@@ -1166,16 +1166,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A .tsvz commit can still land below a part another process has just begun
 - Kind: deferred
-- What the operator sees: another process begins a higher `.tsvz` part (by hand, or a program that is not TSVZ). An open
-  `TSVZedLite` still appends to the older part, so the higher part's row for the same key, or its snapshot, wins and the
-  Lite's row is lost. With it, a commit of either class chooses its part before it waits for the file lock, so a row
-  committed while such a program begins the next part is lost too. And a `TSVZed`'s commit looks for a newer part only when
-  the directory's time has moved: where it has not for this machine (NFS caches it; a pooled file system can show one
-  disk's), its row is lost the same way. 5.19 the same.
-- Why: found while 5.20 mended the same in `TSVZed`.
-- Plan (5.21): its append asks for the highest part, as a `TSVZed`'s commit does, and both ask again under the lock, by a
-  listing where that costs little.
-- Revisit when: 5.21.
+- What the operator sees: another program, or a person, begins a higher `.tsvz` part beside an open store (neither TSVZ nor
+  tsvz-rs ever begins one above the part appends go to). A row that the store then commits before it has found that part goes
+  to the older one, where the new part's row for the same key, or its snapshot, wins: the row is lost. A `TSVZed` in use
+  finds the part at its next look, 10 ms later at most, and moves to it once no row is queued (an idle one looks before it
+  writes); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look, and a
+  `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is
+  made (NFS caches it; a pooled file system can show one disk's), no look finds it. 5.19 the same.
+- Why: no program is known to begin such a part. 5.20 first had each commit ask for the highest part, and took it out again:
+  the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
+  (docs/lessons-full.md, 2026-12-21).
+- Plan (5.21): to be settled first whether this stays as it is. If not, one place in the append, for both classes, asks for
+  the highest part under the file lock.
+- Revisit when: 5.21, or a program that begins parts beside an open store turns up.
 - Noted: 2026-12-22, a deferral, not asked.
 
 ### A handler, or a client without one, reads a compressed store whole again after each of its own writes

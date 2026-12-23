@@ -4646,15 +4646,14 @@ def _specSnapshotStart(parts, delimiter):
 	return 0
 
 
-def _storeParts(path, reporter=None, unlisted=None):
+def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
 	``parts`` lists existing parts in replay order: the unnumbered file (part
 	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
 	parts are excluded. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
-	read alone (with a warning). ``unlisted``: a list that gets the error when
-	the directory could not be listed (no numbered part is then in ``parts``).
+	read alone (with a warning).
 	"""
 	name = _parsePartName(path)
 	if name.ordinal is not None or name.rotated:
@@ -4666,10 +4665,8 @@ def _storeParts(path, reporter=None, unlisted=None):
 	own = os.path.basename(path)
 	try:
 		entries = os.listdir(directory or '.')
-	except OSError as e:
+	except OSError:
 		entries = []
-		if unlisted is not None:
-			unlisted.append(e)
 	numbered = []
 	for entry in entries:
 		if entry == own or not (entry == base or entry.startswith(base + '.')):
@@ -6503,12 +6500,10 @@ class TSVZed(OrderedDict):
 
 		def read():
 			load = None
+			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
-				exists = _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-										  self.strict, self.teeLogger, self.delimiter, self.errors)
-				# Before the read: a part created during it is a change. After the store is made: its own creation is none.
-				dirMtime = _dirMtimeNs(self._fileName)
-				if exists:
+				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
+									self.strict, self.teeLogger, self.delimiter, self.errors):
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
@@ -6574,17 +6569,19 @@ class TSVZed(OrderedDict):
 		self._specSeen = stamp
 		self.externalFileUpdateTime = stamp[2] if stamp else 0
 
-	def _specSync(self, reloadInternalFromFile=None):
-		"""The part of 3.39's rewrite() that .tsvz keeps: reload after an external change."""
+	def _specSync(self, reloadInternalFromFile=None, commit=True):
+		"""The part of 3.39's rewrite() that .tsvz keeps: reload after an external change. ``commit``: what is queued is
+		appended first; else it stays queued, and the reload replays it on what it reads."""
 		if not self.deSynced:
 			return False
 		if reloadInternalFromFile is None:
 			reloadInternalFromFile = self.monitor_external_changes
 		if reloadInternalFromFile:
 			try:
-				self.commitAppendToFile()
-				if self.appendQueue:
-					return False  # writes are failing: keep the queue in memory, retry next tick
+				if commit:
+					self.commitAppendToFile()
+					if self.appendQueue:
+						return False  # writes are failing: keep the queue in memory, retry next tick
 				self.reload()
 			except Exception as e:
 				self.__teePrintOrNot(f"Failed to reload {self._fileName} after an external change: {e}; keeping the in-memory state",'error')
@@ -6593,13 +6590,9 @@ class TSVZed(OrderedDict):
 				if self._specTorn:
 					self._specTornWait = min(max(1.0, self._specTornWait * 2), 60.0)
 					self._specTornAt = _specClock() + self._specTornWait
-				dirMtime, unlisted = _dirMtimeNs(self._fileName), []
-				self._parts, active = _storeParts(self._fileName, unlisted=unlisted)
-				if active != self._fileName:  # (the highest part: with the time noted, a commit appends to _activePath)
-					self._activePath = active
-				if not unlisted:  # (the read may have failed for what failed the listing, as with no descriptor free)
-					self._dirMtimeNs = dirMtime
 				self._specNoteSeen(_specFileStamp(self._activePath))
+				self._dirMtimeNs = _dirMtimeNs(self._fileName)
+				self._parts = _storeParts(self._fileName)[0]
 				self.deSynced = False
 				return False
 		self.deSynced = False
@@ -6613,11 +6606,9 @@ class TSVZed(OrderedDict):
 			return True
 		dirMtime = _dirMtimeNs(self._fileName)
 		if dirMtime != self._dirMtimeNs:
-			unlisted = []
-			if _storeParts(self._fileName, unlisted=unlisted)[0] != self._parts:
-				return True  # (not noted here: a commit made before the read that follows must list, and find the new part)
-			if not unlisted:  # (a listing that failed lists a store of one file whatever is there: nothing is known)
-				self._dirMtimeNs = dirMtime
+			self._dirMtimeNs = dirMtime
+			if _storeParts(self._fileName)[0] != self._parts:
+				return True
 		return False
 
 	def _checkWritable(self, cells, what='row'):
@@ -6953,26 +6944,6 @@ class TSVZed(OrderedDict):
 		finally:
 			self._endWrite()
 
-	def _appendPart(self):
-		"""(.tsvz) The part a commit appends to: the highest there is (spec §17.7). Another process may have begun a higher
-		one since this store last read, and a row appended below it loses to that part's. The directory is listed only when
-		its time is another than the noted one. It is noted by the store's read, by a read that failed (which takes the highest
-		part then listed), and by a look or a commit whose listing found the parts noted with it. Else the part is _activePath,
-		as where no numbered part is listed, which a listing that failed says too. So where the directory's time has not moved
-		for this machine as a part is made (NFS caches it; a pooled file system can show one branch's), a row goes to the part
-		last read. A store that does not monitor and has a newer part than it read lists at each commit."""
-		path = self._fileName  # (one look for the time, the listing and the compare: another thread's os.chdir() can change it)
-		dirMtime = _dirMtimeNs(path)
-		if dirMtime == self._dirMtimeNs:
-			return self._activePath
-		unlisted = []
-		parts, part = _storeParts(path, unlisted=unlisted)
-		if parts == self._parts and not unlisted:  # (nothing new there, as a look notes: a store that does not monitor has none)
-			self._dirMtimeNs = dirMtime
-		if part == path:
-			return self._activePath
-		return os.path.join(os.path.dirname(self._fileName), os.path.basename(part))  # (where the directory is now)
-
 	def _specCommitLocked(self, items=None):
 		"""Append ``items``, the queue's first len(items) records (None: the whole queue), to the active part; the caller
 		holds self.writeLock (a non-reentrant lock). True when they are on disk, or there were none.
@@ -6995,7 +6966,6 @@ class TSVZed(OrderedDict):
 		part = self._activePath
 		try:
 			payload = _encodeText(''.join(item + '\n' for item in items), 'utf-8', self.errors)  # checked when set
-			part = self._appendPart()  # (not _activePath, which is the part this store last read)
 			# The exit abandoned the store while this waited for the lock: nothing is written (_unattended).
 			written = _specAppendPayload(part, payload, reporter, fsync=True,
 										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended())
@@ -8429,7 +8399,8 @@ memoryOnly:{self.memoryOnly}
 		since ``busy`` waits one part in _IDLE_SHARE of that time where that is longer, up to _IDLE_DELAYS delays and
 		_IDLE_WAIT, so one that has just been used is looked at as often as ever. The first line queued ends that longer
 		wait (_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as
-		many in one commit, as if the thread had not slept."""
+		many in one commit, as if the thread had not slept. What the looks left out would have found in a .tsvz store is read first,
+		as they would have read it: a part that another program has begun is then the one the rows go to (spec §17.7)."""
 		delay, now = self.append_check_delay, _specClock()
 		quiet = min((now - busy) / _IDLE_SHARE, delay * _IDLE_DELAYS, _IDLE_WAIT)
 		if quiet <= delay:
@@ -8440,6 +8411,9 @@ memoryOnly:{self.memoryOnly}
 		self._idle = False
 		if woken:
 			self._wake.clear()  # (before the looks: a job, or the stop, that comes after them sets it again)
+			if self._spec and not self.memoryOnly and (self.appendQueue or self._requests):  # (the stop alone needs no read)
+				self.checkExternalChanges()
+				self._specSync(commit=False)
 			if not (self._requests or self.shutdownEvent.is_set()):
 				self._wake.wait(delay - (_specClock() - now) % delay)
 

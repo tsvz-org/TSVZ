@@ -742,27 +742,24 @@ entries go last, in the same commit as the change:
   that is longer). Measure the empty wake before making the work in it cheaper. A waker tests one plain attribute, and the
   waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
 
-## 2026-12-21 TSVZ 5.20: a .tsvz commit appends to the highest part there is when it writes
-- Changed: a `TSVZed`'s commit appends to the highest-numbered part its `.tsvz` store has (spec §17.7), where it appended
-  to the part the store had last read. It asks for the directory's time, and lists the directory only when that is another
-  than the noted one. The read notes it, and a look or a commit notes it only when its listing was made and shows the
-  parts the store already has.
-- Why we had to change: another process can begin a higher part between two reads. A row appended below it loses to that
-  part's row for the key, so a set or a delete was lost without a word: before 5.20 one made before the writer thread's
-  next look, 10 ms, and with 5.20's longer idle waits up to 0.1 s.
-- Original design was wrong because: the part to write was kept from the last read, and only a later read corrected it;
-  the write itself asked nothing.
-- Why the listing at every commit, the first cure, went: a busy store beside 10,000 to 30,000 other files spent a third to
-  half of a core on it (5.19: 4%).
-- Left: where the directory's time stands still as a file is made in it (a pooled file system can show one branch's), the
-  row goes to the part last read, as in 5.19. The part is chosen before the wait for the file lock, so a commit that waits
-  while another process begins the next part still appends below it (docs/limitations.md, deferred to 5.21). A store
-  with `monitor_external_changes=False` never looks, so its commit notes the time itself; one that has a newer part than
-  it read still lists at each commit.
-- Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
-  memory. Ask at every write only what costs about a stat, and note its answer as seen only where the look could be made
-  and what it stands for is held already: a look that noted the time before the new part was read sent the next commit
-  below that part.
+## 2026-12-21 TSVZ 5.20: an idle .tsvz store makes up for the look it put off before it writes
+- Changed: when a row or a job ends an idle wait, the writer thread of a `.tsvz` store first looks at the file and reads what
+  another process changed, and then writes; in its regular tick it writes first and reads after.
+- Why we had to change: another program can begin a higher part (spec §17) beside an open store, and a row that goes to the part
+  below it loses to its row for the key. In 5.19 the next look, 10 ms later at most, had the part read before most rows came.
+  5.20's idle store looks every 0.1 s: of 480 rows set within 0.1 s of such a part, 236 were lost with the longer waits alone
+  and 32 in 5.19; none now. A store in use is as in 5.19.
+- Original design was wrong because: the longer wait counted only the looks it saved, not what the next write takes from them:
+  the part to write to.
+- What was built first and taken out: each commit asked for the highest part itself. A listing at every commit cost a third to
+  half of a core beside 10,000 to 30,000 other files (5.19: 4%). Asking only when the directory's time had moved cost nothing,
+  but whoever listed then had to note that time, and it was noted too soon (a row below the new part) or not at all (18 to 50%
+  of a core again): three reviews in a row found something in this part. A shorter form, a look that moves the commits to the
+  new part at once, stopped a store in use where that part cannot be written; 5.19 goes on in the older one. Who begins such a
+  part was weighed last: neither TSVZ nor tsvz-rs does, and no program that does is known.
+- Lesson: before mending a case, ask who brings it about: that sets what the mend may cost. Where a poll is made slower, make up
+  for the looks it left out once, as the longer wait ends and before what ended it runs, not with a question at every
+  write: the question needs a remembered answer, and each rule for remembering it is a new way to be wrong.
 
 ## 2026-12-22 TSVZ 5.20: mapToFile() and hardMapToFile() take in what another process appended before they write
 - Changed: both look at the file under the lock they write under, and take in the rows another process appended since the

@@ -497,10 +497,6 @@ What changes:
 - **A `TSVZed` nobody uses costs about a seventh of the CPU it did.** One that has had nothing to do for more than a minute
   (reading rows does not count) looks for another process's change less often, by default every 0.1 s from ten minutes on, not
   every 10 ms. A row set reaches the file as soon as before.
-- **A `.tsvz` row that a `TSVZed` sets or deletes just after another process began a new part is no longer lost.** It went to
-  the part the store had last read, below the new part's row for the key; it now goes to the highest part there is, which a
-  commit looks for when the directory's time has moved (where it has not for this machine, as NFS caches it, the row goes
-  where 5.19 put it).
 - **A strict `.tsvz` store given a header no longer raises "Header mismatch" over a first line that another program was
   rewriting at that moment**: it reads the file again first.
 - **A `.tsv`-family store keeps its `#` keys when it follows another process's change**; `reload()` still drops them. A
@@ -521,11 +517,11 @@ What changes:
 - **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
   [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents);
   [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-close-the-program-calls-after-a-ctrl-c-waits-for-a-read-of-another-processs-change);
-  a `TSVZedLite` that goes on appending below a `.tsvz` part another process began, and a commit of either class that waits
-  for the file lock as the next part begins; a file removed just as a commit opens it; a handler that reads a compressed
-  store whole after each of its own writes; a row appended after a cut member, which `mapToFile()` can write over; `len()` of
-  a `TSVZClient` whose file was removed; "Header mismatch" where two programs make the same new `.tsvz` store at once; and,
-  together with tsvz-rs, a `pop` whose answer is lost and a handler on an SMB mount.
+  [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun);
+  a file removed just as a commit opens it; a handler that reads a compressed store whole after each of its own writes; a row
+  appended after a cut member, which `mapToFile()` can write over; `len()` of a `TSVZClient` whose file was removed; "Header
+  mismatch" where two programs make the same new `.tsvz` store at once; and, together with tsvz-rs, a `pop` whose answer is
+  lost and a handler on an SMB mount.
 
 ## Upgrading to 5.19 from 5.18
 
