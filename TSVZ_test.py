@@ -17774,23 +17774,31 @@ def test_tsvzedlite_reload_raises_where_it_may_not_write_the_file_put_there(tmp_
 	assert _bytes(p) == b'b\tB\nm\tmine\n'
 
 
-def test_tsvzedlite_reload_keeps_the_last_part_where_the_parts_cannot_be_listed(tmp_path, monkeypatch):
-	# (the named file is then taken alone, and a row set into it would land below the later part's row for the same key)
+def test_tsvzedlite_reload_changes_nothing_where_the_parts_cannot_be_listed(tmp_path, monkeypatch, capsys):
+	# (5.20 took the named file for the whole store: a get of its rows then read the last part, another row or a KeyError)
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\tA\n')
 	_touch(p + '.1', b'b\tB\n')
-	t = TSVZ.TSVZedLite(p)
+	t = TSVZ.TSVZedLite(p, strict=False)
 	failing = _looks_fail(monkeypatch, str(tmp_path), 'list', OSError(errno.EIO, 'Input/output error'))
 	t.reload()
+	assert 'not read again' in capsys.readouterr().err
 	t['b'] = ['b', 'mine']
+	assert {key: t[key] for key in t} == {'a': ['a', 'A'], 'b': ['b', 'mine']}
 	del failing[:]
 	assert _bytes(p) == b'a\tA\n' and _bytes(p + '.1') == b'b\tB\nb\tmine\n'
 	_touch(p + '.2', b'c\tC\n')  # (a part begun: the last one from now on)
 	t.reload()
 	t['b'] = ['b', 'again']
 	assert {key: t[key] for key in t} == {'a': ['a', 'A'], 'b': ['b', 'again'], 'c': ['c', 'C']}
-	t.close()
 	assert _bytes(p + '.2') == b'c\tC\nb\tagain\n'
+	os.remove(p + '.1')
+	os.remove(p + '.2')  # (listed, and gone: the named file is the store)
+	t.reload()
+	t['b'] = ['b', 'B']
+	assert {key: t[key] for key in t} == {'a': ['a', 'A'], 'b': ['b', 'B']}
+	t.close()
+	assert _bytes(p) == b'a\tA\nb\tB\n'
 
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])

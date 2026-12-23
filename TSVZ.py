@@ -9453,6 +9453,10 @@ class TSVZedLite(MutableMapping):
 		return self.indexes.values()
 
 	def reload(self):
+		name, part = self._fileName, self._activePath if self._spec else self._fileName
+		if os.path.basename(part) != os.path.basename(name) and _storeParts(name)[1] == name and _specFileStamp(part):
+			_warn('TSVZ warning: {}: not read again: its directory cannot be listed, and its last part, {}, is there'.format(name, part))
+			return self  # (a look that fails changes nothing: the named file alone is not the store)
 		self.indexes.clear()
 		self.load()
 		self._openThere()
@@ -9465,14 +9469,10 @@ class TSVZedLite(MutableMapping):
 		if held is None or held.closed or self._inMemoryRows:
 			return
 		held.seek(0, os.SEEK_END)
-		there, inode = _specFileStamp(path), os.fstat(held.fileno()).st_ino
-		if there is None or there[0] == inode:
-			return
-		numbered = [self._spec and _parsePartName(str(name)).ordinal is not None for name in (held.name, path)]
-		if numbered == [True, False] and (_specFileStamp(held.name) or [None])[0] == inode:
-			return  # (the last part is there, and the list of the parts failed: what is set still goes to it)
-		self.fileObj = open(path, 'r+b')
-		held.close()
+		there = _specFileStamp(path)
+		if there is not None and there[0] != os.fstat(held.fileno()).st_ino:
+			self.fileObj = open(path, 'r+b')
+			held.close()
 
 	def getListView(self):
 		return getListView(self,header=self.header,delimiter=self.delimiter)
@@ -11527,10 +11527,10 @@ class TSVZClient(MutableMapping):
 	does not share the loaded store, and ``pop``, ``popitem`` and ``setdefault``
 	are not atomic there. A read, a set or a delete whose handler went away
 	before it answered is made again once that one is gone; a ``pop``,
-	``popitem``, ``setdefault`` or ``clear`` (in a ``.tsvz`` store, also the
-	delete of a key that ends in whitespace) raises ``ConnectionError``, as
-	does any request whose handler is still there 30 s later: it may or may
-	not have been applied.
+	``popitem``, ``setdefault``, ``clear`` or an ``update()`` with a marker in it (in
+	a ``.tsvz`` store, also the delete of a key that ends in whitespace) raises
+	``ConnectionError``, as does any request whose handler is still there 30 s
+	later: it may or may not have been applied.
 
 	- ``c[key]`` returns the row; for a missing key of a ``.tsvz`` store the
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec

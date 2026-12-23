@@ -208,8 +208,9 @@ status stay the same.
   `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
   a Ctrl-C ends the wait for the requests; a write that another process's lock or
   the file system holds up still takes a SIGKILL. `tsvz stop` waits for the
-  requests under way; where the server is still there 30 s after it answered, or
-  did not stop cleanly (killed, or a Ctrl-C ended its wait), it says so and exits 1.
+  requests under way; where the server could not sync the store, did not stop
+  cleanly (killed, or a Ctrl-C ended its wait), or is still there 30 s after it
+  answered, it says so and exits 1.
 - **While it stops, or when it is killed.** A command that only reads uses the
   files. A `set`, `append` or `delete` that got no answer waits up to 30 s for
   the server to be gone and is then made: a command's on the files, a
@@ -227,7 +228,8 @@ status stay the same.
   write) the row is printed on standard error. When the server or the client is
   killed at the wrong moment, the row is lost
   ([known](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment)):
-  to be sure of a row, `get` it, use it, then `delete` it.
+  where one program takes the rows, to be sure of a row `get` it, use it, then
+  `delete` it.
   Only through a server is a `pop` atomic: on the files, so also once the server
   has stopped, two processes can take the same row. A `TSVZClient` on the files
   (opened while no server ran, or gone on after one stopped) stays there when a
@@ -468,8 +470,8 @@ change where it
 
 - calls `reload()` on a `.tsvz` `TSVZed` whose file may be unreadable at that moment, or `TSVZedLite.reload()` after another
   program put a file it may not write in the store's place: they can raise `OSError` now;
-- reads a compressed `.tsv`-family file where an I/O error or a lack of memory can strike: that raises `OSError` or
-  `MemoryError` now, where it gave part of the rows;
+- counts on a read of a compressed file to give what it can: without memory left it raises `MemoryError` now, and on an I/O
+  error in a `.tsv`-family file `OSError`, where it gave part of the rows;
 - opens a compressed file with `openFileAsCompressed()`: an open that fails raises, and on `.bz2`, `.xz` and `.zst` so do the
   modes `a+` and `w+` (below);
 - reads a `.tsv.zst`, `.csv.zst` or other `.zst` file outside the `.tsvz` family on a Python without zstd (before 3.14): that
@@ -497,7 +499,7 @@ What changes:
   warns of, such as writes that fail.
 - **A command that comes while a server stops does its work, or says that it may not have**, as [Serving a
   store](#serving-a-store) says under "While it stops". 5.20 made no command's write again, and sent a `TSVZClient`'s `clear()`,
-  and an `update()` with a marker in it, again, which could remove rows set in between, or read some otherwise. A write by an
+  and an `update()` with a marker in it, again, which could remove rows set in between, or make some read otherwise. A write by an
   older `tsvz`, or by tsvz-rs before 0.2.6, at a 5.21 server's stop can exit 1, not made.
 - **A row that `pop` or `popitem` took and could not hand over goes back into the store:** when the server finds its client
   gone as it answers (it went away, gave up waiting or was cut by a Ctrl-C before that), and when the command cannot print it
@@ -519,8 +521,8 @@ What changes:
   then write what it had read over a `.tsv.gz` file, without the rest. `mapToFile()` and `hardMapToFile()` without the memory
   to take in what another process appended report that they failed; they wrote over its rows. The same goes for a rewrite
   without the memory to list the file's lines: it wrote memory over them, and a row that a `strict=True` store leaves out for its
-  width went. An I/O error in a compressed
-  `.tsv` file is no longer taken for damage either: the read raises, and `tsvz read` prints what it could read and exits 1.
+  width went. An I/O error met while a compressed `.tsv` file is read is no longer taken for damage either (in a rewrite it
+  still is, below): the read raises, and `tsvz read` prints what it could read and exits 1.
 - **`.zst` files:** one made with `zstd --long=28` or more is read; it counted as damaged, and a `TSVZed`'s first set left only
   that row in a `.tsv.zst` file. On a Python without zstd, reading one outside the `.tsvz` family is an error, and `tsvz read`
   exits 1; its compressed bytes were shown as rows.
@@ -539,7 +541,8 @@ What changes:
   `IndexError`. One that goes on with the files keeps the server's delimiter; after a server started with another delimiter
   than the file's name says (`-d comma` on `c.txt`) stopped, 5.20 read the file with tabs and appended tab rows to it. It no
   longer raises the private `_ServeLost`: when tsvz-rs's server stops, a read, set or delete waits and goes on (a `pop`,
-  `popitem`, `setdefault` or `clear` raises `ConnectionError`, or `OSError` where the server answers that it is stopping);
+  `popitem`, `setdefault`, `clear` or an `update()` with a marker raises `ConnectionError`, or `OSError` where the server
+  answers that it is stopping);
   when a server does not answer within `timeout`, it raises `ConnectionError` (a request that may be made twice is sent once
   more first). An exception that your signal handler raises during a request now closes the connection, so the next request
   cannot read the cut one's answer.
@@ -554,8 +557,8 @@ What changes:
     commands through, the server's own reads failed beside every append. A command there warns and uses the files, where 5.20
     failed with `Permission denied`; `tsvz stop` cannot reach the server, so stop it with SIGTERM;
   - [a `pop` whose row is lost when the server or the client is killed](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment):
-    an acknowledgement by the client turned some lost rows into rows given twice. To be sure of a row, `get` it, use it, then
-    `delete` it;
+    an acknowledgement by the client turned some lost rows into rows given twice. Where one program takes the rows, to be
+    sure of a row, `get` it, use it, then `delete` it;
   - [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents):
     no rule was found that is right in every order of the two programs' writes;
   - [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-ctrl-c-while-the-writer-thread-reads-another-processs-change-waits-for-that-read):
@@ -566,7 +569,7 @@ What changes:
   again); `pop` is atomic only through a server, so workers that go on calling it once the server has stopped
   [can take the same row](docs/limitations.md#workers-that-go-on-after-a-server-stopped-take-rows-twice) (open a new
   `TSVZClient` when a server runs again); a look that fails
-  [at the first open or in a one-shot read](docs/limitations.md#a-look-that-fails-at-the-first-open-in-a-one-shot-read-or-in-a-rewrite-is-taken-for-what-it-says),
+  [at the first open, in a one-shot read or in a rewrite](docs/limitations.md#a-look-that-fails-at-the-first-open-in-a-one-shot-read-or-in-a-rewrite-is-taken-for-what-it-says),
   and [a `TSVZedLite`'s rows then](docs/limitations.md#a-tsvzedlite-does-not-keep-its-rows-through-a-look-that-fails).
 
 ## Upgrading to 5.20 from 5.19

@@ -977,7 +977,7 @@ entries go last, in the same commit as the change:
 ## 2026-12-23 TSVZ 5.21: a Lite's reload() holds the file that is there
 - Changed: `TSVZedLite.reload()`, and `clear()` of a `.tsv` one, open the file the path names where it is another than the one
   held, and close the old file object. They raise `OSError` where that file cannot be opened for writing. What was read ahead is
-  dropped.
+  dropped. Where the later parts of a `.tsvz` store cannot be listed, `reload()` changes nothing and says so.
 - Why we had to change: after `mv` or an editor put another file in its place, the next set went into the removed file and was
   lost, and a get raised `KeyError`; after a rewrite in place a get could use the bytes read before it.
 - Original design was wrong because: `reload()` read the index anew by the path and kept the file object it had opened before.

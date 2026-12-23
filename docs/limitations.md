@@ -1184,8 +1184,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `pop` or `popitem` whose answer cannot be sent, or whose row the command cannot print, puts the row
   back. A `delete` or `clear` of that key made between the two is not kept: the row comes back.
-- Why: the put-back is a `setdefault`, which keeps a row set since, but cannot tell a key deleted since from the one the pop itself
-  deleted.
+- Why: the put-back is a `setdefault`, or for a row that is its key alone a `get` and then a `set` (a value set between those
+  two is replaced). Either keeps a row set since, but cannot tell a key deleted since from the one the pop itself deleted.
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
 - Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
   popped row is put back".
@@ -1238,9 +1238,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A TSVZedLite does not keep its rows through a look that fails
 - Kind: deferred
 - What the operator sees: `reload()` of a `.tsvz` `TSVZedLite` with no file descriptor free, or over an I/O error, returns
-  with a warning and holds fewer rows than the file, or none. The way out: `reload()` again once the error is gone. And a Lite
+  with a warning and can hold fewer rows than the file, or none. The way out: `reload()` again once the error is gone. And a Lite
   opened with `createIfNotExist=False, strict=False` whose file another program removed goes on writing into the removed file
-  after a `reload()`: those rows are lost. 5.20 the same, in both.
+  after a `reload()`: those rows are lost. So are the rows set once another program began a compressed part after a plain one;
+  a plain one begun after a compressed one makes a get raise `AttributeError`. 5.20 the same, in all of these.
 - Why: it empties its index before it reads, and keeps the file it holds where the path names none.
 - Plan (5.22): read into a new index that takes the old one's place once the read worked, and let go of a file that is gone.
 - Revisit when: 5.22.
