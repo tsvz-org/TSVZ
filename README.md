@@ -359,8 +359,7 @@ inside a `mapToFile()`, `hardMapToFile()` or `rewrite()` finishes that call with
 memory, as if it had made the call after the fork.
 
 A file another process removed is made
-again from memory by the store's next write, an append included (a removal in the
-microseconds as a write starts is followed as a rotation instead); while that rewrite
+again from memory by the store's next write, an append included; while that rewrite
 fails or is refused, the rows are appended to a new file there, and memory keeps all of
 them for the rewrite that gets through. A compressed file is read member by member, and a
 member's rows are used only once it passes its codec's check (the gzip CRC-32 and length,

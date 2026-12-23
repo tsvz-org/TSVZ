@@ -580,20 +580,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   5.16: a forked child's store follows the file whatever `monitor_external_changes` says (the user chose "Hotfix 5.16
   with M", 2026-11-11).
 
-### A file removed just as a write starts is followed as if rotated
-- Kind: known limitation
-- What the operator sees: when another process removes a `TSVZed`'s `.tsv`-family file, the store's next write
-  makes it again from memory, keeping every row. If the removal lands in the microseconds between a rewrite's or
-  an append's check that the file exists and its open, the store instead makes a new empty file there and reads
-  it over memory, as it follows a rotation that leaves an empty file in place: the rows already in the file go,
-  and the store holds only the rows still waiting to be written when it happened and those set after it.
-- Why: closing the window needs a second way of opening the file, and the failure-injection tests all use that
-  open as their seam (a prototype broke 33 of them); the window is microseconds wide and needs a removal by
-  another process.
-- Plan (5.21, the append's half): the commit's open tells a file it makes from one it finds, and then writes memory whole.
-- Revisit when: someone removes or rotates store files while they are written and loses rows this way.
-- Approved: 2026-10-29, the user chose "Record both (Recommended)".
-
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
 - What the operator sees: a header-less `.tsv`-family file whose line 1 a `TSVZed` changes (after

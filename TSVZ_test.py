@@ -26728,3 +26728,34 @@ def test_spec_a_header_line_with_no_line_break_is_written_whole_by_the_first_row
 	t['a'] = ['a', 'A']
 	t.close()
 	assert _bytes(p) == b'#id\tv\na\tA\n'
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('write', ['commit', 'mapToFile', 'rewrite'])
+def test_tsvzed_legacy_a_file_removed_as_a_write_opens_it_is_made_again_whole(tmp_path, monkeypatch, write, suffix):
+	# Removed between the look for it and its open, the file was made by that open, empty or with the queued rows alone, and read
+	# as another process's rotation: memory dropped every other row (5.20, a known limitation from 2026-10-29 on).
+	p = str(tmp_path / ('gone.' + suffix))
+	t = _stopped(p)
+	for i in range(20):
+		t['k%d' % i] = ['k%d' % i, 'v']
+	t.commitAppendToFile()
+	real, removed = t._openLocked, []
+
+	def removed_first(*args, **kwargs):
+		if not removed:
+			removed.append(os.remove(p))
+		return real(*args, **kwargs)
+	monkeypatch.setattr(t, '_openLocked', removed_first)
+	t['new'] = ['new', 'N']
+	if write == 'commit':
+		t.commitAppendToFile()
+	elif write == 'mapToFile':
+		t.mapToFile()
+	else:
+		t.rewrite(force=True)
+	assert removed and len(t) == 21 and len(_back(p)) == 21
+	t.checkExternalChanges()
+	t.rewrite()
+	assert len(t) == 21
+	t.close()

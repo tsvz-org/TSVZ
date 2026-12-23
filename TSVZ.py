@@ -448,12 +448,28 @@ def _codecWriteOptions(codec, compressLevel):
 
 
 def _openUntruncated(fileName):
-	"""Open ``fileName`` for reading and writing at offset 0, creating it when missing, without emptying it.
+	"""Open ``fileName`` for reading and writing at offset 0, creating it when missing (the file's ``_tsvzMade`` is then
+	True), without emptying it.
 
 	A rewrite opens it so and empties it only once it holds the file lock: opening it with 'wb' empties it
 	before the lock is taken, under another writer that holds it, and for good when the lock then fails.
 	"""
-	return open(fileName, 'r+b', opener=lambda path, flags: os.open(path, flags | os.O_CREAT, 0o666))
+	made = []
+
+	def opener(path, flags):
+		try:
+			return os.open(path, flags)
+		except FileNotFoundError:
+			made.append(True)
+			return os.open(path, flags | os.O_CREAT, 0o666)
+	f = open(fileName, 'r+b', opener=opener)
+	f._tsvzMade = bool(made)
+	return f
+
+
+def _openToAppend(fileName):
+	"""``fileName`` opened as 'a+b' opens it, but never created: a missing file raises FileNotFoundError."""
+	return open(fileName, 'a+b', opener=lambda path, flags: os.open(path, flags & ~os.O_CREAT))
 
 
 def _compressedWriter(fileName, raw, compressLevel=1):
@@ -7812,12 +7828,14 @@ memoryOnly:{self.memoryOnly}
 		queued until they are on disk, so that a write cut anywhere drops none.
 		"""
 		def write(sync):
-			if not os.path.isfile(self._fileName):
+			def removed():
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
 				# there meanwhile is merged, whatever file it is. deSynced: tried again if this one is refused, once the
 				# refusal wait (_refusalWait) is over, without waiting for the file to keep still for rewrite_interval.
 				self.dirty = self.deSynced = self._damaged = True
 				self._known, self._unseen = _KNOWN_NOTHING, False  # merged whatever is there, whichever file it is
+			if not os.path.isfile(self._fileName):
+				removed()
 			started = False
 			end = None
 			try:
@@ -7829,6 +7847,8 @@ memoryOnly:{self.memoryOnly}
 			try:
 				if self._unattended():  # the exit let go of the store (abandoned) while this waited for the lock
 					return False
+				if getattr(f, '_tsvzMade', False):
+					removed()  # (since that look: this open made it)
 				for attempt in range(3):
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
@@ -8553,7 +8573,8 @@ memoryOnly:{self.memoryOnly}
 			self._endWrite()
 
 	def _commitOnceStarted(self):
-		"""_commit(), once: 'remake' when another writer's change it read under the lock is damage (_remakeDue)."""
+		"""_commit(), once: 'remake' when another writer's change it read under the lock is damage (_remakeDue), or when the
+		file was removed just before it was opened: either way the next one makes it again from memory."""
 		if not self.appendQueue:
 			return self
 		if self.memoryOnly:
@@ -8582,8 +8603,11 @@ memoryOnly:{self.memoryOnly}
 					self.__teePrintOrNot(f"Commiting {len(self.appendQueue)} records to {self._fileName}")
 				codec = _fileCodec(self._fileName)
 				_requireCodec(codec)
-				# The file itself, compressed or not (_appendOpen compresses), created when missing.
-				f = self._openLocked(lambda path: open(path, 'a+b'), mode=_APPEND)
+				# The file itself, compressed or not (_appendOpen compresses). Never made here: a file with these rows alone
+				# would read as another process's, which has none of memory's others.
+				f = self._openLocked(_openToAppend, mode=_APPEND)
+			except FileNotFoundError:
+				return 'remake'  # (removed since the look above)
 			except Exception as e:
 				self._failed('append', f"Failed to open file {self._fileName}: {e}", trace=False)
 				self.deSynced = True
