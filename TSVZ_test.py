@@ -18097,8 +18097,8 @@ def test_release_file_obj_of_a_text_hold_the_program_closed_reports_it_and_retur
 @pytest.mark.parametrize('mode', ['r', 'rb'])
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
 def test_release_file_obj_does_not_sync_a_hold_opened_for_reading(tmp_path, monkeypatch, capsys, ext, mode):
-	# Windows locks a file that is open for reading (Linux does not: get_file_obj() returns None there) and refuses to sync it: 5.19 said
-	# so at every release of such a hold, and a text one would raise it. Nothing was written through it, so there is nothing to sync.
+	# Windows refuses to sync a file open for reading: 5.19 said so at every release of such a hold, and a text one would raise
+	# it. Nothing was written through it, so there is nothing to sync.
 	p = str(tmp_path / ('s.' + ext))
 	TSVZ.appendTabularFile(p, ['a', '1'], header='key\tval', createIfNotExist=True, verbose=False)
 	t = _stopped(p)
@@ -18113,6 +18113,24 @@ def test_release_file_obj_does_not_sync_a_hold_opened_for_reading(tmp_path, monk
 	t.release_file_obj(f)
 	assert 'Failed to release file' not in capsys.readouterr().out
 	assert f.closed and not t.writeLock.locked() and not t._fileObjHeld
+	t.close()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows keeps other writers out of a hold for reading')
+@pytest.mark.parametrize('mode', ['rb', 'r'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz'])
+def test_an_append_during_a_hold_for_reading_is_seen_after_it(tmp_path, suffix, mode):
+	# (the release of a hold that can write notes the file's time as its own: here the row would never be read)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'a\tA\n') if suffix.endswith('.gz') else b'a\tA\n')
+	t = _stopped(p, header='')
+	f = t.get_file_obj(mode)
+	assert f is not None
+	_append_external(p, _member(suffix, b'x\tX\n') if suffix.endswith('.gz') else b'x\tX\n')
+	t.release_file_obj(f)
+	t.checkExternalChanges()
+	t.rewrite()
+	assert {key: list(row) for key, row in t.items()} == {'a': ['a', 'A'], 'x': ['x', 'X']}
 	t.close()
 
 
@@ -24311,7 +24329,7 @@ if name not in ('entry', 'gap'):
 	setattr(TSVZ, name, real)
 # (Left held, not held just now: the writer thread's look at the file after the commit above can come as late as here, and
 # holds writeLock for its read. Asked with locked(), the test failed so in up to 1 run in 6 on a busy machine, on 3.14.)
-writeLock, held = not t.writeLock.acquire(timeout=3 if name == 'entry' else 10), t._fileObjHeld
+writeLock, held = not t.writeLock.acquire(timeout=3 if name == 'entry' else 10), bool(t._fileObjHeld)
 if not writeLock:
 	t.writeLock.release()
 code = 'import sys\nsys.path.insert(0, %r)\nimport TSVZ\nTSVZ.appendTabularFile(%r, ["o", "1"], header="id\\tv", verbose=False)\n' % (

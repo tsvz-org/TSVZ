@@ -627,6 +627,27 @@ def test_a_get_file_obj_holder_reads_its_file_with_readtabularfile(tmp_path, kin
 	assert out.decode().strip() == 'read 20', err.decode()
 
 
+@pytest.mark.parametrize('mode', ['rb', 'r'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsv.bz2', 'tsv.xz', 'tsvz', 'tsvz.gz'])
+def test_get_file_obj_for_reading_holds_a_readers_lock(tmp_path, capsys, suffix, mode, kind):
+	# It asked for an exclusive lock, which Linux gives no descriptor that is open for reading: None, for every store, from 5.0
+	# on. With flock it kept other readers out.
+	p, rows = str(tmp_path / ('s.' + suffix)), b'a\tA\nb\tB\n'
+	with open(p, 'wb') as f:
+		f.write(TSVZ._compressBytes(TSVZ._fileCodec(p), rows) if TSVZ._fileCodec(p) else rows)
+	t = TSVZ.TSVZed(p, append_check_delay=60)
+	f = t.get_file_obj(mode)
+	assert f is not None, capsys.readouterr().out
+	assert f.read() == (rows if 'b' in mode else rows.decode())
+	reads, appends, rewrites = ('ofdr0', 'ofdw1', 'ofdw') if kind == 'ofd' else ('flock-sh', 'flock', 'flock')
+	assert (_other(p, reads), _other(p, appends), _other(p, rewrites)) == ('free', 'free' if kind == 'ofd' else 'busy', 'busy')
+	t.release_file_obj(f)
+	assert _other(p, rewrites) == 'free' and f.closed and not t.writeLock.locked()
+	t['c'] = ['c', 'C']
+	t.close()
+	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c']
+
+
 def test_a_reader_waiting_on_a_writer_is_released_when_it_unlocks(tmp_path, kind):
 	# H1
 	p = _tsv(tmp_path, 20)

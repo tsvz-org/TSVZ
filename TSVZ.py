@@ -7532,7 +7532,7 @@ memoryOnly:{self.memoryOnly}
 	_loadJob = None  # the load job (reload()'s) the writer thread runs: it stops once its waiter left (_call)
 	_idle = False  # the writer thread waits with nothing to do (_rest): the next line queued wakes it (_rouse)
 	_forkReset = None  # the pid of the forked child whose fork hook reset the store (_afterFork); a job's frame keeps it (_jobHere)
-	_fileObjHeld = False  # get_file_obj() holds the file (writeLock and the file lock) until release_file_obj()
+	_fileObjHeld = False  # the mode of the lock get_file_obj() holds on the file, with writeLock, until release_file_obj()
 	_parentHeldFile = False  # in a forked child: what the warning says when its parent or an ancestor held the file (get_file_obj) at a fork
 	_loadReader = None  # that load's reader of a loose file, whose file _call swaps for _STOPPED
 
@@ -8907,17 +8907,20 @@ memoryOnly:{self.memoryOnly}
 		a writer through its codec over the locked file (a new member at the end for 'a'). None when it cannot be opened or locked (reported).
 
 		'a' modes take the append lock, so on Linux other processes' readers go on while it is held (with flock,
-		elsewhere, they wait); other modes take the rewrite lock, which readers wait for (_lockFile). The calling thread reads the file (readTabularFile) without
+		elsewhere, they wait); 'r' without '+' the read lock, as a reader does (readers go on, and on Linux appends); other modes
+		the rewrite lock, which readers wait for (_lockFile). The calling thread reads the file (readTabularFile) without
 		waiting for its own lock, but must not wait on another store of the same file (its reload(), close() or a
 		write) while it holds it: that store's thread waits for this lock, for ever.
 
 		When it fails, or (from Python 3.11) a Ctrl-C is caught inside it, it unlocks the file with nothing more written to
 		it, closes it unless a Ctrl-C cuts the close, and lets go of writeLock."""
+		# (Linux gives a descriptor open for reading no exclusive lock: EBADF. Windows has no other.)
+		mode = _APPEND if 'a' in modes else _REWRITE if set(modes) & set('wx+') or os.name == 'nt' else _READ
 		file = locked = None
 		took = []
 		try:
 			took.extend(map(self.writeLock.acquire, (True,)))  # (the take and its record in one call: _underWriteLock)
-			self._fileObjHeld = True  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
+			self._fileObjHeld = mode  # (a child forked while it is held writes nothing at its close: _commitsAtClose)
 			if 'w' in modes:
 				_requireCodec(_fileCodec(self._fileName))
 				file = _openUntruncated(self._fileName)
@@ -8928,7 +8931,7 @@ memoryOnly:{self.memoryOnly}
 				file = open(self._fileName, 'ab')  # the codec writes into this locked file, a new member at its end
 			else:
 				file = openFileAsCompressed(self._fileName, mode=modes, encoding=self.encoding, teeLogger=self.teeLogger)
-			_lockFile(file, mode=_APPEND if 'a' in modes else _REWRITE)
+			_lockFile(file, mode=mode)
 			locked = file
 			file._tsvzRaw = None  # (None: this file itself holds the lock; release_file_obj() reads it with no call)
 			if 'w' in modes:
@@ -9005,7 +9008,9 @@ memoryOnly:{self.memoryOnly}
 			# cuts one still lets go of the rest. A Ctrl-C before the write above ended leaves ``file`` set: the first
 			# step writes it then, under the lock, and nothing is written after the unlock.
 			try:
-				self._known = None  # (first: a cut look at the time then leaves a change to read whole, as another's)
+				reading = self._fileObjHeld == _READ  # (it wrote nothing: what was appended meanwhile is another's, still to be read)
+				if not reading:
+					self._known = None  # (first: a cut look at the time then leaves a change to read whole, as another's)
 				if file is not None:
 					try:
 						if raw is not file and not file.closed:
@@ -9019,7 +9024,8 @@ memoryOnly:{self.memoryOnly}
 							_fsync(raw.fileno())
 					except Exception as e:
 						self.__teePrintOrNot(f"Failed to release file {self._fileName}: {e}",'error')
-				self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)  # noted before the unlock
+				if not reading:
+					self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)  # noted before the unlock
 			finally:
 				try:
 					_unlockFile(raw)
