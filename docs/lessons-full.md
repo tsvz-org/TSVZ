@@ -839,3 +839,15 @@ entries go last, in the same commit as the change:
 - Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the
   other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place. A new
   reason to do something again belongs in the loop that already does it again, not in one around it.
+
+## 2026-12-22 TSVZ 5.20: release_file_obj() raises for a text hold whose write or sync fails
+- Changed: `release_file_obj()` of a file held as text, a compressed store's too, raises the `OSError` of a write or a sync
+  that fails, after it has let go of the file and `writeLock`. 5.19 raised for some failed writes and only reported the
+  others, a compressed file's hold among them. A hold of bytes, and a file the program closed itself, are still only
+  reported.
+- Why we had to change: the call returned normally after "Failed to release file", so a program that relies on the
+  exception took rows for written that were not on disk.
+- Original design was wrong because: the call reported whatever failed and returned; and the first 5.20 builds asked the
+  locked file whether the hold was text, which under a codec's writer is the binary file.
+- Lesson: decide what a failed call owes its caller by what the caller holds, not by the object underneath: under a
+  wrapper the two are of different kinds.
