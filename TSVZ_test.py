@@ -6533,7 +6533,7 @@ TSVZ._specScrub = scrub
 				proc.send_signal(signal.SIGINT)
 				time.sleep(0.1)  # (apart, so that they come as two)
 				proc.send_signal(signal.SIGINT)  # (too early: a program that passes a Ctrl-C on sends it twice)
-			elif b'Ctrl-C (SIGINT) again' in line:
+			elif b'Ctrl-C (SIGINT) from now on' in line:
 				break
 		for name in ('SIGTERM', 'SIGHUP'):  # (sent again by a service manager, or as a terminal closes)
 			proc.send_signal(getattr(signal, name))
@@ -6547,7 +6547,7 @@ TSVZ._specScrub = scrub
 		if proc.poll() is None:
 			proc.kill()
 	assert proc.returncode == 1 and b'stopped before the requests under way were done' in err and b'Traceback' not in err
-	assert open(p, 'rb').read() == b'k\tv\n' and not os.path.exists(p + '.serve')
+	assert open(p, 'rb').read() == b'k\tv\n' and os.path.exists(p + '.serve')  # (not a clean stop: `tsvz stop` says so)
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
@@ -6912,9 +6912,9 @@ def test_a_request_that_may_not_be_made_twice_is_not_made_again(tmp_path, short_
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
-@pytest.mark.parametrize('argv, stdin', [(['delete', 'a '], ''), (['delete', '-'], 'b\na \n')])
-def test_the_delete_of_a_key_that_ends_in_whitespace_is_not_made_again(tmp_path, short_dir, argv, stdin):
-	# (the second time it may name the stripped key, spec §20.2.7)
+@pytest.mark.parametrize('argv, stdin', [(['delete', 'a '], ''), (['delete', '-'], 'b\na \n'), (['set', '-'], 'b\t2\n#_defaults_#\tx\ty\n')])
+def test_a_write_that_reads_otherwise_when_made_twice_is_not_made_again(tmp_path, short_dir, argv, stdin):
+	# (the second time a delete may name the stripped key, spec §20.2.7, and a marker binds the rows written before it, §12.4.4)
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\t1\n')
 
@@ -6926,7 +6926,7 @@ def test_the_delete_of_a_key_that_ends_in_whitespace_is_not_made_again(tmp_path,
 	handler = _stand_in(os.path.join(short_dir, 's'), p, read_then_gone)
 	status, out, err = _run(argv[0], p, *argv[1:], stdin=stdin)
 	handler.join(10)
-	assert (status, out) == (1, '') and 'the delete may or may not have been applied' in err
+	assert (status, out) == (1, '') and 'the {} may or may not have been applied'.format(argv[0]) in err
 	assert open(p, 'rb').read() == b'a\t1\n'
 
 
@@ -7154,6 +7154,26 @@ TSVZ._ServeStore._fsync = fsync
 			proc.kill()
 
 
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('killed', [True, False])
+def test_tsvz_stop_tells_a_handler_that_was_killed_from_one_that_stopped(tmp_path, short_dir, killed):
+	# (neither answers: the one is killed under a scrub that the stop waits for, the other was stopping already. 5.20 exited 1 for both)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def ends(listener, held):
+		connection = listener.accept()[0]
+		_request_of(connection)
+		if not killed:
+			os.unlink(p + '.serve')
+		held.close()
+		connection.close()
+	handler = _stand_in(os.path.join(short_dir, 's'), p, ends)
+	status, out, err = _run('stop', p)
+	handler.join(10)
+	assert (status, out, 'left its pointer file, as one that is killed does' in err) == ((1, '', True) if killed else (0, '', False))
+
+
 def _unix_sockets(path):
 	"""How many sockets of this machine have the name ``path``: a listener, and each connection to it, accepted or not."""
 	with open('/proc/net/unix') as f:
@@ -7201,116 +7221,8 @@ def test_commands_that_come_as_the_handler_stops_are_done_once_the_queue_is_in_t
 
 
 # ==========================================================================
-# Write handler: the pointer file's lock where a mount enforces it (spec §21.2.3)
+# Write handler: a pointer file that its lock keeps from being read (an SMB mount of a Linux client before 7.0)
 # ==========================================================================
-_LINUX = sys.platform.startswith('linux')
-
-
-def _byte_locked(path, start, length):
-	"""Whether another open file holds a lock of its own on these bytes of ``path`` (F_OFD_GETLK)."""
-	import fcntl
-	import struct
-	with open(path, 'r+b') as f:
-		got = fcntl.fcntl(f.fileno(), 36, struct.pack('@hhqqi', fcntl.F_WRLCK, os.SEEK_SET, start, length, 0) + b'\0' * 8)
-	return struct.unpack('@h', got[:2])[0] != fcntl.F_UNLCK
-
-
-def _flock_held(path):
-	import fcntl
-	with open(path, 'rb') as f:
-		try:
-			fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-			return False
-		except OSError:
-			return True
-
-
-@pytest.mark.skipif(not _LINUX, reason='open file description locks')
-def test_a_handler_locks_a_byte_past_the_pointer_file_s_content_where_its_flock_keeps_readers_out(tmp_path, served, monkeypatch):
-	# (a cifs mount before Linux 7.0: a read of a file that another descriptor holds the flock of is refused, and so is any lock)
-	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'a\t1\n')
-	read, refused = os.read, []
-
-	def enforced(fd, size):
-		if os.readlink('/proc/self/fd/%d' % fd) == p + '.serve':
-			refused.append(os.fstat(fd).st_size)
-			raise PermissionError(errno.EACCES, 'Permission denied')
-		return read(fd, size)
-	with monkeypatch.context() as patch:
-		patch.setattr(os, 'read', enforced)
-		handle = served(p)
-	assert refused == [len(b'tsvz-handler\t1\n')]  # (not empty: a read of an empty file need not meet the lock)
-	assert _byte_locked(p + '.serve', 1 << 62, 1) and not _byte_locked(p + '.serve', 0, 1 << 62) and not _flock_held(p + '.serve')
-	assert _run('get', p, 'a') == (0, 'a\t1\n', '') and TSVZ._serveLookup(p)[0]['address'] == handle.address
-	info = TSVZ._serveLookup(p)[0]  # (a client whose request went unanswered looks whether the handler is gone: the byte tells)
-	assert not TSVZ._serveWaitGone(p, info, time.monotonic() + 0.2)
-	handle.pointerFile.close()  # (as a kill lets go of it)
-	handle.pointerFile = None
-	assert TSVZ._serveWaitGone(p, info, time.monotonic() + 10)
-
-
-@pytest.mark.skipif(not _LINUX, reason='open file description locks')
-def test_a_handler_on_a_local_file_system_holds_the_flock(tmp_path, served, monkeypatch):
-	# There the two locks do not exclude each other: a byte lock would let an older handler in. A pointer file that cannot be opened
-	# says nothing of the lock.
-	p = str(tmp_path / 's.tsvz')
-	served(p)
-	assert _flock_held(p + '.serve') and not _byte_locked(p + '.serve', 1 << 62, 1)
-	q, real = str(tmp_path / 'q.tsvz'), os.open
-
-	def unopened(path, flags, *args, **kwargs):
-		if path == q + '.serve' and not flags & os.O_CREAT and os.path.exists(path):
-			raise PermissionError(errno.EACCES, 'Permission denied')
-		return real(path, flags, *args, **kwargs)
-	handle = TSVZ._ServeHandle(q)
-	with monkeypatch.context() as patch:
-		patch.setattr(os, 'open', unopened)
-		handle.lock()
-	try:
-		assert _flock_held(q + '.serve') and not _byte_locked(q + '.serve', 1 << 62, 1)
-	finally:
-		handle.close()
-
-
-@pytest.mark.skipif(not _LINUX, reason='open file description locks')
-def test_of_two_handlers_only_one_serves_when_the_second_comes_between_the_first_s_two_locks(tmp_path, monkeypatch):
-	import fcntl
-	p = str(tmp_path / 's.tsvz')
-	first, second, real = TSVZ._ServeHandle(p), TSVZ._ServeHandle(p), TSVZ._tryLockFile
-	monkeypatch.setattr(first, '_isUnreadable', lambda: True)
-
-	def between(f, far=False):
-		if far:
-			fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-			second.lock()
-		return real(f, far)
-	monkeypatch.setattr(TSVZ, '_tryLockFile', between)
-	with pytest.raises(TSVZ._ServeBusy):
-		first.lock()
-	assert first.pointerFile is None and second._isPointer(second.pointerFile) and _flock_held(p + '.serve')
-	second.close()
-	assert not os.path.exists(p + '.serve')
-
-
-@pytest.mark.skipif(not _LINUX, reason='open file description locks')
-def test_a_handler_that_fails_to_lock_removes_no_pointer_file_but_its_own(tmp_path, monkeypatch):
-	p = str(tmp_path / 's.tsvz')
-	for taken in (False, True):
-		handle = TSVZ._ServeHandle(p)
-
-		def failing(fd, data):
-			if taken:  # (another handler took the file over)
-				os.unlink(p + '.serve')
-				_touch(p + '.serve', b'another\n')
-			raise PermissionError(errno.EACCES, 'Permission denied')
-		with monkeypatch.context() as patch:
-			patch.setattr(TSVZ, '_writeAll', failing)
-			with pytest.raises(PermissionError):
-				handle.lock()
-		assert os.path.exists(p + '.serve') == taken
-
-
 @pytest.mark.skipif(os.name != 'posix', reason='the open flags of a pointer file')
 def test_a_pointer_file_that_cannot_be_read_sends_a_command_to_the_files(tmp_path, monkeypatch):
 	# (beside a 5.20 handler on such a mount; 5.20's commands failed)
@@ -26512,15 +26424,18 @@ def test_a_store_of_a_relative_path_stays_with_its_file_from_a_directory_that_ca
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
 def test_a_client_of_a_relative_path_finds_its_handler_again_after_a_chdir(home_and_away, served):
-	# The connection ends (here its socket is shut down) and the client connects anew: it looked for the pointer file beside
-	# the path as given, so after a chdir it found none, and worked on a new file in the new directory (5.19).
+	# Another handler takes over and the client connects anew: it looked for the pointer file beside the path as given, so
+	# after a chdir it found none, and worked on a new file in the new directory (5.19).
 	home, away, go = home_and_away
-	served(os.path.join(home, 'rel.tsvz'))
+	first = served(os.path.join(home, 'rel.tsvz'))
 	with contextlib.redirect_stderr(io.StringIO()):
 		with TSVZ.TSVZClient('rel.tsvz') as client:
 			client['a'] = ['a', 'A']
 			go(away)
-			client._backend.sock.shutdown(2)  # (SHUT_RDWR)
+			first.stop()
+			first.thread.join(10)
+			first.close()
+			served(os.path.join(home, 'rel.tsvz'))
 			assert client['a'] == ['a', 'A']
 			assert isinstance(client._backend, TSVZ._ServeConnection)
 	assert os.listdir(away) == []

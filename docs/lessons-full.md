@@ -860,7 +860,7 @@ entries go last, in the same commit as the change:
 ## 2026-12-23 TSVZ 5.21: a stopping handler ends its connections last
 - Changed: a `tsvz serve` that stops finishes the requests it has taken, writes its queue, removes its pointer file, closes its
   listener, and ends the open connections, in that order. A request that comes after it began to stop is not taken. The stop
-  lasts as long as a `scrub` under way does; once it has said that it waits, another Ctrl-C ends it, with exit status 1. A
+  lasts as long as a `scrub` under way does; once it has said that it waits, a Ctrl-C ends it, with exit status 1. A
   `stop` is noted before its flush: a handler that cannot make its writes durable (a store made read-only) stops all the same
   and answers status 1, which `tsvz stop` says (5.20: the connection ended and the handler served on).
 - Why we had to change: 5.20 closed the listener and cut the connections first, and wrote its queue after that. A client that
@@ -892,29 +892,18 @@ entries go last, in the same commit as the change:
 - Lesson: an operation that hands over the only copy of something puts it back when the handing over fails, at every step where
   that can be seen; say what a kill can still cost, and name the way that loses nothing.
 
-## 2026-12-23 TSVZ 5.21: the pointer file's lock where a mount enforces it
-- Changed: a handler holds `flock` on its pointer file as before. Where a read of the file through a second open is then refused
-  with EACCES (an SMB mount of a Linux client before 7.0), it holds a write lock of its open file description on the one byte at
-  offset 2^62 in its place. A pointer file that cannot be read sends a command to the files, with a warning.
-- Why we had to change: such a client turns `flock` into a lock that the server enforces on every byte, so no command could read
-  where the handler was, and every one of them failed.
-- Original design was wrong because: it counted on an advisory lock being advisory. That is up to the mount.
-- Not the byte lock everywhere, as first planned: on a local file system the two do not exclude each other, and a handler of an
-  older version would start beside a new one. Only a refused read counts: a file that cannot be opened says nothing of the lock.
-  The file is written once it is locked, and removed after an error only while it is still this handler's. Between the two locks
-  there is a moment with none: a handler that comes then takes the file over, and the first sees that the name is no longer its.
-- Lesson: where others read a file you hold locked, look through a second open whether they still can, and move the lock to bytes
-  nobody reads only where they cannot, so that everywhere else the versions in use still exclude each other.
-
 ## 2026-12-23 TSVZ 5.21: a request whose handler goes away
 - Changed: a `set`, `append` or `delete` that got no answer (a `tsvz` command's or a `TSVZClient`'s) waits until that handler is
   gone, its pointer file no longer naming it or no process holding the file's lock, 30 s at most, and is made again: a command's
   on the files, a `TSVZClient`'s through a new handler or on the files. A command that only reads uses the files at once.
-  `pop`, `popitem`, `setdefault`, `clear`, `scrub` and the `delete` of a key that ends in whitespace are not made again, nor is
-  a request whose handler is still there after the 30 s: they may or may not have been applied (`TSVZClient.clear()` was made
-  again in 5.20). A `TSVZClient` also makes again what a stopping handler answers that it takes no more, and raises
-  `ConnectionError` where 5.20 raised the private `_ServeLost`. `tsvz stop` waits for the requests under way; where the server
-  is still there 30 s after it answered, it says so and exits 1 (5.20: 10 s, then exit 0).
+  (A client's request whose `timeout` ran out is sent again once, at once.) `pop`, `popitem`, `setdefault`, `clear`, `scrub`
+  and, in a `.tsvz` store, the `delete` of a key that ends in whitespace are not made again, nor is a `set -` with a marker
+  line in it (made twice, the marker binds the rows before it too), nor a request whose handler is
+  still there after the 30 s: they may or may not have been applied (`TSVZClient.clear()` was made again in 5.20). A
+  `TSVZClient` also makes again what a stopping handler answers that it takes no more, and raises `ConnectionError` where 5.20
+  raised the private `_ServeLost`. `tsvz stop` waits for the requests under way; where the server is still there 30 s after it
+  answered (5.20: 10 s, then exit 0), or left its pointer file, as one does that was killed or whose wait a Ctrl-C ended, it
+  says so and exits 1.
 - Why we had to change: the stop's new order keeps the listener open until the queue is written, so a command that came meanwhile
   would have exited 1 where 5.20 used the files; and tsvz-rs's handler hangs up on every connection while it stops: a
   `TSVZClient` raised `_ServeLost` in 60 of 60 such stops. A first build made a write again where a connection reset said that

@@ -1452,16 +1452,15 @@ _OFD_COMMANDS = ((getattr(fcntl, 'F_OFD_SETLKW', 38), getattr(fcntl, 'F_OFD_SETL
 				 if os.name == 'posix' and sys.platform.startswith('linux') else None)
 
 
-def _ofdLock(f, kind, start=0, length=0, wait=True):
+def _ofdLock(f, kind, start=0, length=0):
 	"""Set a shared (``fcntl.F_RDLCK``), exclusive (``fcntl.F_WRLCK``) or no (``fcntl.F_UNLCK``) lock owned by the
-	open file description on ``length`` bytes from ``start`` (0: to the end, whatever it grows to), waiting for it
-	(``wait``; else a lock another holds is an OSError).
+	open file description on ``length`` bytes from ``start`` (0: to the end, whatever it grows to), waiting for it.
 	Returns False when the kernel lacks such locks (EINVAL: before Linux 3.15, or a file system without them)."""
 	import struct
 	# struct flock: l_type, l_whence, l_start, l_len, l_pid (0 for these locks); trailing padding added.
 	request = struct.pack('@hhqqi', kind, os.SEEK_SET, start, length, 0) + b'\0' * 8
 	try:
-		fcntl.fcntl(f.fileno(), _OFD_COMMANDS[0] if wait and kind != fcntl.F_UNLCK else _OFD_COMMANDS[1], request)
+		fcntl.fcntl(f.fileno(), _OFD_COMMANDS[1] if kind == fcntl.F_UNLCK else _OFD_COMMANDS[0], request)
 	except OSError as e:
 		if e.errno != errno.EINVAL:
 			raise
@@ -1614,20 +1613,15 @@ def _readLock(path):
 			f.close()
 
 
-def _tryLockFile(f, far=False):
+def _tryLockFile(f):
 	"""Take an exclusive whole-file lock without waiting; return False when another handle holds it.
 
 	POSIX uses ``flock``: it belongs to the open file description, so closing
 	another descriptor of the same file in this process does not drop it.
 	Windows locks are mandatory, so there one byte far past the content is
-	locked and readers can still read the file. ``far`` does that on Linux, in
-	place of the ``flock`` ``f`` holds: for a mount that enforces it (cifs before
-	Linux 7.0), where the two exclude each other. On a local file system they do not.
+	locked and readers can still read the file.
 	"""
 	try:
-		if far:
-			fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-			return _ofdLock(f, fcntl.F_WRLCK, 1 << 62, 1, wait=False)
 		if os.name == 'posix':
 			fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 		elif os.name == 'nt':
@@ -10647,7 +10641,7 @@ def _serveDispatch(store, line, bulk, log):
 		return (1 if not readable else 4 if rows else 0), rows, '' if readable else _SERVE_UNREADABLE
 	if operation == 'parts':
 		return 0, store.partRows(log), ''
-	store.flush()  # stop, the one operation left (spec §21.9.3): where a write cannot be made durable, the error answers it
+	store.flush()  # stop, the one operation left (spec §21.9.3): a store that cannot be synced is answered with status 1
 	return 0, [], ''
 
 
@@ -10774,7 +10768,7 @@ def _serveReadPointer(path):
 			return None, st, '{} is not a regular file'.format(path)
 		try:
 			data = f.read(_SERVE_POINTER_LIMIT + 1)
-		except OSError as e:  # (an older handler's lock keeps it from being read on some SMB mounts, _ServeHandle.lock)
+		except OSError as e:  # (the handler's lock keeps it from being read on an SMB mount of a Linux client before 7.0)
 			return None, st, '{} cannot be read ({})'.format(path, e.strerror or e)
 	if len(data) > _SERVE_POINTER_LIMIT:
 		return None, st, '{} is too large to be a pointer file'.format(path)
@@ -10848,8 +10842,6 @@ def _serveHeld(path):
 		fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 		with os.fdopen(fd, 'rb') as f:  # (closing it lets go of what is taken here)
 			fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-			if _OFD_COMMANDS:  # (the byte a handler holds in place of the flock, _tryLockFile)
-				_ofdLock(f, fcntl.F_RDLCK, 1 << 62, 1, wait=False)
 	except OSError:
 		return True
 	return False
@@ -11038,9 +11030,7 @@ class _ServeHandle(object):
 		An existing pointer file must be a regular file. When no handler holds
 		its lock it is stale and is removed, never written into: the handler
 		then creates its own with O_EXCL, without following symbolic links.
-		The lock is ``flock``, unless that keeps the clients from reading the file
-		(_tryLockFile's ``far``). Errors other than "busy" (a file system without
-		locks) raise OSError.
+		Errors other than "busy" (a file system without locks) raise OSError.
 		"""
 		try:
 			fd = os.open(self.pointer, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
@@ -11071,18 +11061,12 @@ class _ServeHandle(object):
 		f = os.fdopen(fd, 'r+b')
 		try:
 			locked = _tryLockFile(f)
-			if locked and _OFD_COMMANDS:
-				# (the first line names nobody yet; a read of an empty file need not meet the lock)
-				_writeAll(fd, b'tsvz-handler\t%d\n' % _SERVE_PROTOCOL_VERSION)
-				if self._isUnreadable():
-					locked = _tryLockFile(f, far=True)  # (a serve that comes between the two takes the file over: seen below)
 		except OSError:
+			f.close()
 			try:
-				if self._isPointer(f):
-					os.unlink(self.pointer)
+				os.unlink(self.pointer)
 			except OSError:
 				pass
-			f.close()
 			raise
 		if not locked or not self._isPointer(f):
 			f.close()
@@ -11095,21 +11079,6 @@ class _ServeHandle(object):
 			return os.lstat(self.pointer).st_ino == os.fstat(f.fileno()).st_ino
 		except OSError:
 			return False
-
-	def _isUnreadable(self):
-		"""True where the lock held on the pointer file keeps others from reading it: a read through a second open is refused.
-		An open that fails says nothing of the lock."""
-		try:
-			fd = os.open(self.pointer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-		except OSError:
-			return False
-		try:
-			os.read(fd, 1)
-		except OSError as e:
-			return e.errno == errno.EACCES
-		finally:
-			os.close(fd)
-		return False
 
 	def start(self, store):
 		"""Bind the socket for ``store`` and write the pointer file."""
@@ -11178,7 +11147,7 @@ class _ServeHandle(object):
 			self.store.close()
 		if self.pointerFile is not None:
 			try:
-				if self._isPointer(self.pointerFile):
+				if self._isPointer(self.pointerFile) and not self.abandoned:  # (left where what was under way was cut, as a kill leaves it)
 					os.unlink(self.pointer)
 			except OSError:
 				pass
@@ -11207,8 +11176,8 @@ class _ServeHandle(object):
 				self.told = True
 				# (_warn: a terminal that is gone takes no message, and that must not end the wait. An error: -q shows it too, as from
 				# here on a Ctrl-C cuts what is under way.)
-				_warn('tsvz: {}: stopping once the requests under way are done; Ctrl-C (SIGINT) again does not wait for them, and '
-					  'can leave a scrub or clear half done'.format(self.storePath), self.logger, 'error')
+				_warn('tsvz: {}: stopping once the requests under way are done; a Ctrl-C (SIGINT) from now on does not wait for '
+					  'them, and can leave a scrub or clear half done'.format(self.storePath), self.logger, 'error')
 			time.sleep(0.005)
 		self.told, self.abandoned = False, bool(self.taken)  # (a Ctrl-C from here on, or as the last one ended, cuts nothing)
 
@@ -11344,12 +11313,13 @@ class TSVZClient(MutableMapping):
 	can come between.
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
-	does not share the loaded store, and a ``pop`` there is not atomic. A read,
-	a set or a delete whose handler went away before it answered is made again
-	once that one is gone; a ``pop``, ``popitem``, ``setdefault`` or ``clear``
-	(in a ``.tsvz`` store, also the delete of a key that ends in whitespace)
-	raises ``ConnectionError``, as does any request whose handler is still
-	there 30 s later: it may or may not have been applied.
+	does not share the loaded store, and ``pop``, ``popitem`` and ``setdefault``
+	are not atomic there. A read, a set or a delete whose handler went away
+	before it answered is made again once that one is gone; a ``pop``,
+	``popitem``, ``setdefault`` or ``clear`` (in a ``.tsvz`` store, also the
+	delete of a key that ends in whitespace) raises ``ConnectionError``, as
+	does any request whose handler is still there 30 s later: it may or may
+	not have been applied.
 
 	- ``c[key]`` returns the row; for a missing key of a ``.tsvz`` store the
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec
@@ -12289,6 +12259,8 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: the handler (pid {}) has not stopped within {} s{}'.format(
 			args.store, info.get('pid'), _SERVE_STOP_WAIT, ' ({})'.format(why) if why else ''), 'error')
 		return 1
+	if not status and (_serveLookup(args.store)[0] or {}).get('address') == info['address']:  # (one that stops removes it)
+		status, why = 1, 'left its pointer file, as one that is killed does: a scrub or clear under way can be half done'
 	if status:
 		logger.teelog('tsvz: {}: the handler stopped, but {}'.format(args.store, why), 'error')
 	return 1 if status else 0
@@ -12334,7 +12306,10 @@ def _cliHandler(args, delimiter, logger):
 def _cliRepeatable(args, delimiter, bulk):
 	"""Whether this command line, made twice, leaves the store as made once, so that it can be made again where its handler
 	went away before it answered: ``set``, ``append`` and ``delete``, but for the ``delete`` of a key that ends in whitespace
-	in a .tsvz store, which the second time may name the stripped key (spec §20.2.7; as TSVZClient.__delitem__)."""
+	in a .tsvz store, which the second time may name the stripped key (spec §20.2.7; as
+	TSVZClient.__delitem__), and for records with a marker among them, which binds the rows after it only (spec §12.4.4)."""
+	if bulk is not None and any(line.startswith('#') for line in bulk):
+		return False
 	if args.operation != 'delete' or not _isSpecPath(args.store):
 		return args.operation in ('set', 'append', 'delete')
 	keys = args.args if bulk is None else [_serveDecodeLine(line)[0] for line in bulk]

@@ -194,17 +194,18 @@ status stay the same.
   `STORE.serve`. A `scrub` or `clear` under way is waited for, since a cut one
   can leave the store half rewritten: give it time before a SIGKILL (systemd's
   `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
-  another Ctrl-C ends the wait for the requests; a write that another process's
-  lock or the file system holds up still takes a SIGKILL. `tsvz stop` waits for
-  the requests under way; where the server is still there 30 s after it
-  answered, it says so and exits 1.
+  a Ctrl-C ends the wait for the requests; a write that another process's lock or
+  the file system holds up still takes a SIGKILL. `tsvz stop` waits for the
+  requests under way; where the server is still there 30 s after it answered, or
+  did not stop cleanly (killed, or a Ctrl-C ended its wait), it says so and exits 1.
 - **While it stops, or when it is killed.** A command that only reads uses the
   files. A `set`, `append` or `delete` that got no answer waits up to 30 s for
   the server to be gone and is then made: a command's on the files, a
   `TSVZClient`'s (its reads too) through a new server or on the files (one whose
   `timeout` ran out is sent again once, at once). A `pop`, `popitem`,
   `setdefault`, `clear` or `scrub` (in a `.tsvz` store, also a `delete` of a key
-  that ends in whitespace) is not made again, nor is any request whose server is
+  that ends in whitespace), or a `set -` with a marker line in it, is not made
+  again, nor is any request whose server is
   still there after 30 s: the command exits 1, a `TSVZClient` raises
   `ConnectionError`, and it may or may not have been applied.
 - **`pop` and `popitem`.** The answer is the only copy of the row. When it cannot
@@ -216,8 +217,9 @@ status stay the same.
   ([known](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment)):
   to be sure of a row, `get` it, use it, then `delete` it.
   Only through a server is a `pop` atomic: on the files, so also once the server
-  has stopped, two processes can take the same row. A `TSVZClient` that went on
-  with the files stays there when a server starts again: open a new one
+  has stopped, two processes can take the same row. A `TSVZClient` on the files
+  (opened while no server ran, or gone on after one stopped) stays there when a
+  server starts: open a new one
   ([deferred](docs/limitations.md#workers-that-go-on-after-a-server-stopped-take-rows-twice)).
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
@@ -228,11 +230,11 @@ status stay the same.
   the rows of another width. It does not start when line 1 is not H then. The
   table of a routed `read --format table` shows no H line: its first row is set
   as the table's header, as with no `--x-header`.
-- **SMB mounts.** On an SMB mount of a Linux client before 7.0, a read of the
-  files during another process's append can fail with `Permission denied` or come
-  out incomplete: run it again, or serve the store, whose commands on the server's
-  host then ask it
-  ([known](docs/limitations.md#on-an-smb-mount-of-an-older-linux-client-a-read-of-the-files-can-fail-while-another-process-appends)).
+- **SMB mounts.** On an SMB mount of a Linux client before 7.0, commands cannot
+  reach a server: they warn and use the files, and only a signal stops it. A read
+  of the files during another process's append can fail with `Permission denied` or
+  come out incomplete: run it again
+  ([known](docs/limitations.md#on-an-smb-mount-of-an-older-linux-client-commands-do-not-reach-tsvz-serve-and-a-read-can-fail-beside-an-append)).
 
 ```python
 import TSVZ

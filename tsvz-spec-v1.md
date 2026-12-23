@@ -1393,14 +1393,11 @@ implementations.
 
 21.2.3 A handler MUST hold an exclusive advisory lock on its pointer file (on
 POSIX, `flock(2)` on the whole file) for as long as it serves, and MUST refuse to
-start while another process holds that lock. Where that lock keeps other
-processes from reading the file (some network file systems enforce it), a handler
-SHOULD hold instead an exclusive lock, owned by its open file description, on the
-one byte at offset 2^62, which there excludes the lock on the whole file. It never
-writes through a symbolic link or into a file it did not create: it takes over a
-stale pointer file by locking it, removing it and creating a new one exclusively.
-Its pointer file is never writable by users other than its owner, and it removes
-the file when it stops cleanly.
+start while another process holds that lock. It never writes through a symbolic
+link or into a file it did not create: it takes over a stale pointer file by
+locking it, removing it and creating a new one exclusively. Its pointer file is
+never writable by users other than its owner, and it removes the file when it
+stops cleanly.
 
 21.2.4 A client MUST NOT use a pointer file that:
 
@@ -1515,14 +1512,16 @@ delay.
 handler acknowledges a write only after its batch is written and `fsync`'d.
 
 21.9.3 `stop` and a clean shutdown make every acknowledged write durable first.
-A handler that cannot answers `stop` with status 1 and stops all the same.
+A handler that cannot, or has lost one, SHOULD answer `stop` with status 1, and
+stops all the same.
 A handler SHOULD make every write it has taken before it removes its pointer file
 or closes its socket, and SHOULD NOT end a connection while such a write received
 on it is still to be made: a client may take the end of its connection as the end
 of the handler's work. A request that arrives once the handler is stopping MAY be
 left unmade and unanswered. A client that gets no answer MAY make the request
 again only where it may be made twice: not a `pop`, `popitem`, `setdefault`,
-`clear` or `scrub`, nor a `delete` of a key that ends in whitespace (§20.2.7).
+`clear` or `scrub`, nor a `delete` of a key that ends in whitespace (§20.2.7), nor
+records with a marker among them, which binds only those after it (§12.4.4).
 The put-back of a popped row (§21.9.4) is the exception: a client MAY make its
 `setdefault` on the files once the handler is gone. A write that it makes again
 on the files, or through another handler, it SHOULD make only once this one is
@@ -1566,8 +1565,8 @@ pointer lock, and exits with status 0 after a clean stop.
 21.13.2 `stop STORE` sends `stop` to the handler of STORE and waits until it is
 gone (§21.9.3). It then exits with status 0, whether the handler replied `#0` or,
 stopping already, did not reply. It exits with status 1 when there is no handler
-to ask, when the handler replied otherwise, and when the handler is not gone
-after the wait the tool gives it.
+to ask, when the handler replied otherwise, when it did not stop cleanly (its pointer
+file still names it), and when it is not gone after the wait the tool gives it.
 
 ---
 
