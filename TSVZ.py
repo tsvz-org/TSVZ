@@ -4869,6 +4869,8 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 					if width == -1:
 						width = len(header)
 				elif strict:
+					# (read only to here: any change of the part makes the read again, none is taken for appends)
+					result.infos[partIndex].stopped = True
 					break  # (_specLoad raises on it, unless the read is done again)
 		if record is None:
 			if verbose and text.startswith('#_'):

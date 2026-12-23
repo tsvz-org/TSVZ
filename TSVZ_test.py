@@ -4039,6 +4039,21 @@ def test_spec_a_strict_header_mismatch_read_steady_is_raised_at_once(tmp_path):
 	assert len(rows) <= 1, 'raised at the header, not after the read'
 
 
+def test_spec_a_strict_header_mismatch_over_a_part_that_grew_while_it_was_read_is_read_again(tmp_path, monkeypatch):
+	# A rewrite in place that left the part longer, made while its line 1 was looked at: that line was the old one. The read
+	# had gone no further than it, so the change was taken for appends, and the mismatch raised.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#x\ty\na\t1\n')
+	real, rewritten = TSVZ._headerMatches, []
+
+	def matches(header, line, delimiter):
+		if not rewritten:
+			rewritten.append(TSVZ._specRewriteInPlace(p, b'#k\tv\nb\t2\nc\t3\n'))
+		return real(header, line, delimiter)
+	monkeypatch.setattr(TSVZ, '_headerMatches', matches)
+	assert sorted(TSVZ.readTabularFile(p, header='k\tv', strict=True, verbose=False)) == ['b', 'c']
+
+
 @pytest.mark.parametrize('damage', ['cut', 'corrupt'])
 def test_spec_appends_to_a_compressed_part_with_old_damage_do_not_make_it_read_again(tmp_path, monkeypatch, capsys, damage):
 	# Damage from an earlier crash stays in the part: appends after it are appends all the same.
