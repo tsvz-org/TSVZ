@@ -3672,7 +3672,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
 			kept = _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow,
 									fromLines, delimiter, encoding, lineOneIsRow, True)
-			if kept != raw:
+			# (a function is asked again: whoever waits for it may have left as the lines were read)
+			if kept != raw and (named is keys or keys(f) == named):
 				return b''.join(line + b'\n' for line in kept)
 		if done[0] and callable(keys):  # (named from a view that is not of this file: a coarse clock gives two rewrites one stamp)
 			done[0] = None
@@ -10188,7 +10189,7 @@ class _ServeStore(object):
 
 	# -- reading the files ---------------------------------------------------
 	def reload(self, log):
-		"""Replay the whole store. (Whoever calls it has the lock; the writer thread, in _atomic, by the thread that waits for it.)"""
+		"""Replay the whole store. (The caller has the lock; in _atomic the writer thread calls it while the thread that has it waits.)"""
 		reporter = _Reporter(self.path, log)
 		try:
 			self._noteDirMtime(_dirMtimeNs(self.path))
@@ -10569,7 +10570,7 @@ class _ServeStore(object):
 		too (_payload); _UNREAD for a .tsvz store, and where a line was taken out and a reset is left to append (read again).
 
 		``asNow`` (_atomic's) gives the rows again once the file is locked for that; where it gives None, or keys that no line holds,
-		so is ``rows``."""
+		``rows`` is None."""
 		if self.spec:
 			return rows, _UNREAD
 
@@ -10582,8 +10583,10 @@ class _ServeStore(object):
 		if not keys or width is None or width > 1:
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
-		dropped = self.writer.run(lambda: _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8',
-														  self.delimiter, True))
+
+		def drop():
+			return _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8', self.delimiter, True)
+		dropped = self.writer.run(drop) if asNow else drop()  # (a delete's here, where a Ctrl-C ends the wait for another program's lock)
 		if dropped is False:
 			return rows, self._lineOneNow()
 		self.parts = None  # read again at the next request
@@ -10664,8 +10667,6 @@ class _ServeStore(object):
 		def asNow(f):
 			nonlocal rows, answer
 			rows = None
-			if cut:
-				return None  # (nobody waits for the answer any more: the row stays)
 			if self.parts is None or not self._current(log, f):
 				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
 					return None
@@ -10673,6 +10674,8 @@ class _ServeStore(object):
 				if self.parts is not None and os.fstat(f.fileno()).st_ino not in [(_specFileStamp(p) or (0,))[0] for p in self.parts[-1:]]:
 					return None  # (another file was put in its place, or a newer part begun: that one is to be locked)
 			rows, answer = look()
+			if cut:  # (asked last: to compare a big file is nearly all of a pop's time)
+				rows = None  # (nobody waits for the answer any more: the row stays)
 			return rows
 
 		def payload(f):
@@ -10735,10 +10738,10 @@ class _ServeStore(object):
 		with self.lock:
 			row = self._atomic(act, sync, log)
 			if row is None:  # written
-				ours = self.mine
+				size = self.mine and self.mine[1]  # (the file's, as this left it)
 				self.sync(log)
 				row = self.data.get(self.resolve(cells[0]))  # (named again: what was written may be the key it names now)
-				if row is None and self.mine != ours:
+				if row is None and not (self.known and self.known[1] == size):
 					row = cells  # (another program has taken it since)
 				row = list(row) if row is not None else None
 		return row
@@ -11681,8 +11684,9 @@ class TSVZClient(MutableMapping):
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
 	does not share the loaded store. ``pop``, ``popitem`` and ``setdefault`` are
-	one step either way (5.22): no two clients, handlers or ``tsvz`` commands take
-	the same row, or both set a key. A read, a set or a delete whose handler went away
+	one step either way (5.22): no two ``pop``s or ``popitem``s of clients, handlers
+	or ``tsvz`` commands are given the same row, and no two ``setdefault``s both set
+	a key. A read, a set or a delete whose handler went away
 	before it answered is made again once that one is gone; a ``pop``,
 	``popitem``, ``setdefault``, ``clear`` or an ``update()`` with a marker in it (in
 	a ``.tsvz`` store, also the delete of a key that ends in whitespace) raises

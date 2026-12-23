@@ -28571,19 +28571,24 @@ def test_a_pop_of_a_lone_key_that_is_gone_gives_none_where_the_files_time_does_n
 	c.close()
 
 
-@pytest.mark.parametrize('suffix', ['.tsv', '.tsvz'])
-def test_setdefault_answers_with_the_row_it_wrote_where_another_program_takes_that_at_once(tmp_path, monkeypatch, suffix):
+@pytest.mark.parametrize('suffix, when', [('.tsv', 'written'), ('.tsvz', 'written'), ('.tsvz', 'read back')])
+def test_setdefault_answers_with_the_row_it_wrote_where_another_program_takes_that_at_once(tmp_path, monkeypatch, suffix, when):
 	# (it answered as for a key it had not set: a producer beside workers that take the newest row, 2 in 100)
 	p = str(tmp_path / ('s' + suffix))
 	store, other = TSVZ._ServeStore(p, create=True), TSVZ._ServeStore(p)
-	real, took = TSVZ._ServeStore._append, []
+	append, rest, took = TSVZ._ServeStore._append, TSVZ._ServeStore._rest, []
 
-	def append(self, payload, fsync):
-		real(self, payload, fsync)
+	def appends(self, payload, fsync):
+		append(self, payload, fsync)
 		if self is store:
 			took.append(other.popitem(True, False, None))
+
+	def reads(self, f, stamp):  # (taken between the look at the file's time and the read)
+		if self is store and not took:
+			took.append(other.popitem(True, False, None))
+		return rest(self, f, stamp)
 	assert store.setdefault(['#a', 'A'], False, None) == (['#a', 'A'] if suffix == '.tsvz' else None)  # (a comment in a .tsv file)
-	monkeypatch.setattr(TSVZ._ServeStore, '_append', append)
+	monkeypatch.setattr(TSVZ._ServeStore, '_append' if when == 'written' else '_rest', appends if when == 'written' else reads)
 	assert store.setdefault(['n', 'N'], False, None) == ['n', 'N'] and took == [['n', 'N']]
 	assert not store.has('n', None)
 	store.close()
@@ -28597,7 +28602,7 @@ import json, os, signal, sys, threading
 sys.path.insert(0, sys.argv[1])
 import TSVZ
 p, how = sys.argv[2:]
-c, came, real, left = TSVZ.TSVZClient(p), threading.Event(), TSVZ._lockFile, [1]
+c, came, once, real, left = TSVZ.TSVZClient(p), threading.Event(), threading.Lock(), TSVZ._lockFile, [1]
 store = c._backend.store
 
 def locks(f, mode=TSVZ._REWRITE):
@@ -28612,7 +28617,7 @@ def locks(f, mode=TSVZ._REWRITE):
 	return real(f, mode)
 
 def handler(signum, frame):
-	if came.is_set():
+	if not once.acquire(False):  # (one step: a signal sent again can land inside the first one's handler)
 		return
 	came.set()
 	if how == 'raise':
@@ -28652,6 +28657,36 @@ def test_a_signal_handler_that_uses_the_client_inside_its_pop_does_not_wait_for_
 	assert r.returncode == 0, r.stderr.decode()
 	row, left = json.loads(r.stdout.decode().split('\n')[-2])
 	assert left == list(keys) and row == (None if how == 'raise' else ['b'] if name == 'one.tsv' else ['b', 'B'])
+
+
+@pytest.mark.parametrize('name, where, work', [
+	('s.tsvz', TSVZ._ServeStore, '_rest'), ('s.tsv', TSVZ._ServeStore, '_rest'), ('one.tsv', TSVZ._ServeStore, '_rest'), ('one.tsv', TSVZ, '_legacyDropLines')])
+def test_a_ctrl_c_as_the_writer_thread_reads_the_file_for_a_pop_leaves_the_row_there(tmp_path, monkeypatch, name, where, work):
+	# (that is nearly all of a pop's time: 45 ms for 100 MB. The writer thread went on, and the row was gone and given to nobody)
+	p, keys = str(tmp_path / name), ['k%03d' % i for i in range(100)]
+	_touch(p, ''.join(k + ('\n' if name == 'one.tsv' else '\tv\n') for k in keys).encode())
+	store = TSVZ._ServeStore(p)
+	_append_external(p, b'new\n' if name == 'one.tsv' else b'new\tv\n')
+	real, main, reads, over = getattr(where, work), threading.current_thread(), threading.Event(), threading.Event()
+
+	def works(*args):
+		if threading.current_thread() is not main:
+			reads.set()
+			assert over.wait(20)
+		return real(*args)
+
+	def wait(job):
+		assert reads.wait(20)
+		raise KeyboardInterrupt
+	monkeypatch.setattr(where, work, works)
+	monkeypatch.setattr(TSVZ._ServeWriter, 'wait', staticmethod(wait))
+	with pytest.raises(KeyboardInterrupt):
+		store.pop('k050', False, None)
+	monkeypatch.undo()
+	over.set()
+	assert [row[0] for row in store.read(None)] == keys + ['new']
+	_as_read_afresh(store)
+	store.close()
 
 
 @pytest.mark.parametrize('kind', ['native', 'lockf'])

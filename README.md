@@ -236,8 +236,8 @@ status stay the same.
   Workers that take rows with `tsvz` or a `TSVZClient` from 5.22 on, or with tsvz-rs
   from 0.2.7 on, are never given the same row, through a server, on the files, or
   both at once; nor do two `setdefault`s both set a key. Not covered: a `TSVZed`'s
-  or `TSVZedLite`'s own `pop`, and a file system that does not pass locks on to
-  other hosts.
+  or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, and a file system that
+  does not pass locks on to other hosts.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`
@@ -471,9 +471,9 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.22 from 5.21
 
-The file formats are unchanged. **Restart a running `tsvz serve` after upgrading. Stop the programs that take rows with
-`pop()` or `popitem()` before that, and start them again after it:** an older one goes on with the files while the server
-restarts, and can take a row that another was given. A program may need a change where it
+The file formats are unchanged. **Stop the programs that take rows with `pop()` or `popitem()`, or claim keys with
+`setdefault()`; upgrade; restart a running `tsvz serve`; then start them again:** an older one left running can take a row
+that another was given. A program may need a change where it
 
 - opens or reads a `.tsvz` store that it may not be able to read at that moment: `TSVZed`, `TSVZedLite`,
   `readTabularFile()`, `scrubTabularFile()` and `clearTabularFile()` raise `OSError` now, whatever `strict` is, as they do for
@@ -495,11 +495,12 @@ What changes:
 - **`pop`, `popitem` and `setdefault` are one step on the files too.** With `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on,
   and tsvz-rs from 0.2.7 on, no two `pop`s or `popitem`s are given the same row, and no two `setdefault`s both set a key, with a
   server, without one, or both at once. With 5.21, four workers on the files were given 3,931 of 4,500 rows twice. Not covered: a
-  `TSVZed`'s or `TSVZedLite`'s own `pop` (take rows with a `TSVZClient`), older versions, and a file system that does not pass
-  locks on to other hosts. A program killed or cut by a Ctrl-C at the wrong moment still loses the row it was taking. Through a
-  server, another client's request waits while a pop is written. On the files, each row that one worker takes makes the next
-  compare the file, one worker at a time: four took about 20 rows a second from 100 MB, and over 1,000 from 3 MB. Run workers
-  on a big store through `tsvz serve`.
+  `TSVZed`'s or `TSVZedLite`'s own `pop`, `popitem` and `setdefault` (use a `TSVZClient`), older versions, and a file system
+  that does not pass locks on to other hosts. A program killed or cut by a Ctrl-C at the wrong moment still loses the row it
+  was taking. Through a server, another client's request waits while a pop is written. On the files, each row that one worker
+  takes makes the next compare the file, one worker at a time: four took about 20 rows a second from 100 MB, and hundreds from
+  3 MB. Run workers on a big store through `tsvz serve`. A file of one column is rewritten for each row taken and read whole
+  for the next, with a server too, as in 5.21: about one row a second from 3 MB of short keys. Keep a queue in two columns.
 - **A `.tsvz` store that cannot be read raises.** The error is the system's own `OSError` and names the file (no permission,
   an I/O error, no file descriptor free), or `ImportError` for a part in a codec this Python lacks (`.zst` before 3.14). Such
   a store opened and read as empty, or with part of its rows, and a warning; a program that sets what it finds missing then

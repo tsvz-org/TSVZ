@@ -1058,7 +1058,7 @@ entries go last, in the same commit as the change:
   time, on a file that takes longer to compare than the next row takes to come, that need never end. Under the lock the
   file stands still, so one more look is enough; only a file rewritten in place is read whole first, without the lock (with
   `lockf`, and on Windows, until it held still: there it may not be opened again under the lock).
-- The locked step runs on the store's writer thread, as every other write does. Run in the caller's thread it hung a program
+- The locked step runs on the store's writer thread, as a set and a delete do. Run in the caller's thread it hung a program
   whose signal handler set a row: the handler waited for the writer thread, that one for the lock, and the lock for the pop that the
   handler had interrupted; and every other program that appends waited with it.
 - Lesson: decide under the lock you write under. Look again there and decide again; do not try until nothing moved.
