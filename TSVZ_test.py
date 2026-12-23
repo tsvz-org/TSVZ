@@ -26730,6 +26730,45 @@ def test_spec_a_header_line_with_no_line_break_is_written_whole_by_the_first_row
 	assert _bytes(p) == b'#id\tv\na\tA\n'
 
 
+@pytest.mark.parametrize('clear', ['clear', 'clear_file'])
+@pytest.mark.parametrize('suffix', ['tsvz', 'tsvz.gz'])
+def test_spec_a_clear_of_a_file_that_holds_nothing_writes_the_defaults_too(tmp_path, clear, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p) if suffix == 'tsvz' else _empty_stream(p)
+	t = TSVZ.TSVZed(p, append_check_delay=60, header='id\tv', defaults=['#_defaults_#', 'q'])
+	getattr(t, clear)()
+	t['n'] = ['n', 'N']
+	t.close()
+	assert _content(p) == b'#id\tv\n#_defaults_#\tq\nn\tN\n'
+
+
+def test_spec_an_append_that_another_programs_first_row_overtakes_does_not_raise(tmp_path, monkeypatch):
+	# The first lines of a new store were read, then whether it holds nothing was asked: another program's first write between
+	# the two raised "Header mismatch" (5.21's first build; 5.20 had a wider window).
+	p = str(tmp_path / 's.tsvz')
+	_touch(p)
+	holds, lines, others = TSVZ._fileHoldsNothing, TSVZ._specFirstLines, []
+
+	def other():
+		if not others:
+			others.append(None)
+			TSVZ.appendTabularFile(p, ['a', 'A'], header='id\tv', verifyHeader=False)
+
+	def holdsThen(name):
+		result = holds(name)
+		other()
+		return result
+
+	def linesThen(path):
+		result = list(lines(path))
+		other()
+		return (line for line in result)
+	monkeypatch.setattr(TSVZ, '_fileHoldsNothing', holdsThen)
+	monkeypatch.setattr(TSVZ, '_specFirstLines', linesThen)
+	TSVZ.appendTabularFile(p, ['b', 'B'], header='id\tv', strict=True, verbose=False)
+	assert others and _bytes(p) == b'#id\tv\na\tA\nb\tB\n'
+
+
 @pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
 @pytest.mark.parametrize('write', ['commit', 'mapToFile', 'rewrite'])
 def test_tsvzed_legacy_a_file_removed_as_a_write_opens_it_is_made_again_whole(tmp_path, monkeypatch, write, suffix):

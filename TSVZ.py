@@ -5494,6 +5494,12 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 	a file that holds nothing, which the next append begins (_specBeginning).
 	"""
 	parts, active = _storeParts(fileName)
+	if active == fileName:
+		try:  # before a line is read: another program's header, written between, is then read
+			if not parts or _fileHoldsNothing(fileName):
+				return True
+		except OSError:
+			pass  # (the read below says what it can)
 	line = ''
 	if parts:
 		reporter = _Reporter(fileName)  # not flushed: the full read reports these
@@ -5508,8 +5514,6 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 			return True
 		finally:
 			lines.close()
-	if not line and active == fileName and (not parts or _fileHoldsNothing(fileName)):
-		return True
 	candidate = line[1:] if line.startswith('#') else line
 	return _lineContainHeader(header, candidate, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter)
 
@@ -5587,9 +5591,10 @@ def _specClearTabularFile(fileName, **kwargs):
 
 
 def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=False,
-			   encoding='utf8', strict=False, delimiter=..., errors='strict'):
+			   encoding='utf8', strict=False, delimiter=..., errors='strict', defaults=None):
 	"""Clear a spec store (design §5.5, §5.8); return ``(cleared, seen)``: whether it was cleared, and the
 	``_specStamp`` of the part written, taken under its lock right after the write (None when none was).
+	``defaults``: as a read's, for a store that has no line for them yet.
 
 	A single file is read without a lock and rewritten in place only if no
 	other writer changed it since the read (else it is read again, up to
@@ -5615,7 +5620,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
 			parts, stamp = _specSnapshot(fileName)
-			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False,
+			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False, defaults=defaults,
 							 reporter=attempt, teeLogger=teeLogger, verbose=verbose)
 			if attempt.has('torn'):  # read again already: never clear the keys of a torn view
 				attempt.note('changing', None, changing)
@@ -7116,8 +7121,8 @@ class TSVZed(OrderedDict):
 				self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
 				self.deSynced = True
 				return
-			cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
-									   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
+			cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header, verbose=self.verbose,
+									   delimiter=self.delimiter, errors=self.errors, defaults=self._constructorDefaults)
 			if seen is not None:
 				self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
 			self.dirty = False
