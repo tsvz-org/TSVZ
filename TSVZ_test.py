@@ -25403,6 +25403,17 @@ def test_a_relative_path_through_a_link_and_up_opens_the_file_the_system_names(h
 	assert sorted(TSVZ.readTabularFile(os.path.join(away, 'rel.tsv'), verbose=False)) == ['a', 'b']
 
 
+def _skip_unless_the_working_directory_can_be_asked_for(*stores):
+	"""Skip, ``stores`` closed, where os.getcwd() raises below a directory this user may not read (Linux answers there, not every
+	system does): a store cannot keep a path it cannot ask for (docs/limitations.md, the entry on a relative path)."""
+	try:
+		os.getcwd()
+	except OSError as e:
+		for store in stores:
+			store.close()
+		pytest.skip('os.getcwd() raises below a directory this user may not read: %s' % e)
+
+
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a directory this user may not enter (root enters any)')
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_relative_path_still_opens_where_the_working_directorys_own_path_cannot_be_followed(home_and_away, ext):
@@ -25417,6 +25428,7 @@ def test_a_relative_path_still_opens_where_the_working_directorys_own_path_canno
 	_touch(name, b'a\tA\n')
 	os.chmod(home, 0)
 	try:
+		_skip_unless_the_working_directory_can_be_asked_for()
 		with contextlib.redirect_stdout(io.StringIO()):
 			for kind in ('TSVZed', 'TSVZedLite', 'TSVZClient'):
 				with getattr(TSVZ, kind)(name) as t:
@@ -25510,6 +25522,7 @@ def test_a_store_of_a_relative_path_goes_on_where_its_directorys_path_can_no_lon
 			t.commitAppendToFile()
 		os.chmod(home, 0)
 		try:
+			_skip_unless_the_working_directory_can_be_asked_for(t)
 			t['b'] = ['b', 'B']
 			if kind == 'TSVZed':
 				t.commitAppendToFile()
