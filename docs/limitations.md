@@ -804,7 +804,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A handler on a file that is not compressed can keep an old row after another program rewrites it
 - Kind: deferred
 - What the operator sees: a `tsvz serve` handler, or a `TSVZClient` with none, goes on answering with a row's old value, also
-  after its own set. It takes another program that, between two requests, sets an early row to a value as long as the old one,
+  after it has set other rows. It takes another program that, between two requests, sets an early row to a value as long as the old one,
   writes the file whole (`mapToFile()`; for a `.tsvz` file a scrub) and appends a row. It happened in every forced round on
   `.tsv`, `.csv` and `.tsvz` files, 5.20 the same, and in none on a compressed file.
 - The way out: `touch` the file (after any change that does not make it longer, the handler reads it whole), or start the
@@ -1117,7 +1117,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a look before each set would change which row the set writes, and the one use likely to pass such keys, a loop over
   a file's lines, means `a`.
 - Revisit when: a user meets it.
-- Approved: chief's decision C1029, 2026-12-22, not the user's words. To undo, the user says: "a TSVZ client must set a key with
+- Approved: chief's decisions C1029, 2026-12-22, and C1095, 2026-12-23, not the user's words. To undo, the user says: "a TSVZ client must set a key with
   its line break where the file has one".
 
 ### A Python running without its global lock is not supported
@@ -1169,11 +1169,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A pop or popitem through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
 - What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. The handler is killed
-  (SIGKILL, out of memory) after it wrote the deletion and before it answered: the command exits 1 naming no row, and the row is
-  gone. Or the client is killed after the answer was sent and before it used it. An answer that cannot be sent, or a row that the
+  (SIGKILL, out of memory) after it wrote the deletion and before it answered: the command exits 1 (a `TSVZClient` raises
+  `ConnectionError`) naming no row, and the row is gone. Or the client is killed after the answer was sent and before it used it. An answer that cannot be sent, or a row that the
   command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
   printed on standard error.
-- The way out: `get` the row, use it, then `delete` it.
+- The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's acknowledgement was
   measured: it needs a new exchange in both tools, helps only new clients, and turns some losses into rows given twice.
 - Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
@@ -1183,10 +1183,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A delete made while a popped row is put back is undone
 - Kind: known limitation
 - What the operator sees: a `pop` or `popitem` whose answer cannot be sent, or whose row the command cannot print, puts the row
-  back. A `delete` or `clear` of that key made between the two is not kept: the row comes back. In a one-column `.tsv`, where the
-  row is its key alone, a value set for the key between the two is replaced too.
+  back. A `delete` or `clear` of that key made between the two is not kept: the row comes back.
 - Why: the put-back is a `setdefault`, which keeps a row set since, but cannot tell a key deleted since from the one the pop itself
-  deleted. `setdefault` takes two cells, so a row of one is put back with `set`.
+  deleted.
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
 - Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
   popped row is put back".
@@ -1209,12 +1208,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), beside a
   running `tsvz serve` every command warns `ignoring the pointer file: ... cannot be read (Permission denied); using the files
   directly` and does its work on the files (5.20: it failed), and `tsvz stop` fails with the same reason. And a command or a
-  program that reads the files while another process appends to them can fail with `Permission denied`, or read them incompletely.
+  program that reads the files while another process appends to them can fail with `Permission denied`, or warn and read them incompletely.
   After a `scrub` there, commands can exit 1 (`the last part kept changing`) until a tsvz-rs server that has the store open ends.
 - The way out: stop the server with SIGTERM; run a read that failed again. Where one host alone uses the share, through one
   mount, mount it with `nobrl`: the locks then stay in that mount, and the server is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler holds on its
-  pointer file, and the append's (§18.6), which covers one that every read reads. A handler that locks a byte nobody reads was
+  pointer file, and the append's (§18.6), which covers byte 1, which every read reads. A handler that locks a byte nobody reads was
   built for 5.21 and taken out: commands reached it, and its own reads then failed beside every append.
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
 - Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a server), 2026-12-23, not the user's
@@ -1226,20 +1225,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a file cannot be looked at (no file descriptor free, an I/O error) just as a `.tsvz` store is
   opened or read once. `readTabularFile()` returns what it could read, with a warning, where a `.tsv` one raises. A `TSVZed`
   opens the same way and reads again soon after, but with `monitor_external_changes=False` never (5.20: only once the file
-  changed). Where the directory cannot be listed, a store of several parts is the named file alone, and its rows go there,
-  below the others, where a later part's row for the same key wins. A `.tsv` rewrite whose look at the file fails takes the
-  file for removed and merges it whole: a row that another program had taken out comes back. 5.20 the same.
+  changed). Where the directory cannot be listed, a store of several parts is the named file alone, and rows written then go
+  into that file, where a later part's row for the same key still wins over them. A `.tsv` rewrite whose look at the file
+  fails takes the file for removed and merges it whole: a row that another program had taken out comes back. One that meets an
+  I/O error as it reads the file writes memory over it: a row that a `strict=True` store leaves out, for its width, goes. 5.20
+  the same.
 - Why: a first open and a one-shot read take what they can read.
-- Plan (5.22): no descriptor or memory free raises there too, which changes the API.
+- Plan (5.22): with no descriptor or memory free these raise too, which changes the API.
 - Revisit when: 5.22.
 - Noted: 2026-12-23, a deferral, not asked.
 
 ### A TSVZedLite does not keep its rows through a look that fails
 - Kind: deferred
 - What the operator sees: `reload()` of a `.tsvz` `TSVZedLite` with no file descriptor free, or over an I/O error, returns
-  with a warning and holds fewer rows than the file, or none. The way out: `reload()` again once the error is gone. 5.20 the
-  same.
-- Why: it empties its index before it reads.
-- Plan (5.22): read into a new index that takes the old one's place once the read worked.
+  with a warning and holds fewer rows than the file, or none. The way out: `reload()` again once the error is gone. And a Lite
+  opened with `createIfNotExist=False, strict=False` whose file another program removed goes on writing into the removed file
+  after a `reload()`: those rows are lost. 5.20 the same, in both.
+- Why: it empties its index before it reads, and keeps the file it holds where the path names none.
+- Plan (5.22): read into a new index that takes the old one's place once the read worked, and let go of a file that is gone.
 - Revisit when: 5.22.
 - Noted: 2026-12-23, a deferral, not asked.

@@ -7660,6 +7660,8 @@ memoryOnly:{self.memoryOnly}
 			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or not os.path.isfile(self._fileName):
 				return None
 			return _legacyLinesIn(f, self._fileName) or None
+		except MemoryError:
+			raise  # (it says nothing of the file: the rewrite fails, and is tried again)
 		except Exception:
 			return None  # (damage met: memory is the only good copy)
 
@@ -9463,10 +9465,14 @@ class TSVZedLite(MutableMapping):
 		if held is None or held.closed or self._inMemoryRows:
 			return
 		held.seek(0, os.SEEK_END)
-		there = _specFileStamp(path)
-		if there is not None and there[0] != os.fstat(held.fileno()).st_ino:
-			self.fileObj = open(path, 'r+b')
-			held.close()
+		there, inode = _specFileStamp(path), os.fstat(held.fileno()).st_ino
+		if there is None or there[0] == inode:
+			return
+		numbered = [self._spec and _parsePartName(str(name)).ordinal is not None for name in (held.name, path)]
+		if numbered == [True, False] and (_specFileStamp(held.name) or [None])[0] == inode:
+			return  # (the last part is there, and the list of the parts failed: what is set still goes to it)
+		self.fileObj = open(path, 'r+b')
+		held.close()
 
 	def getListView(self):
 		return getListView(self,header=self.header,delimiter=self.delimiter)
@@ -10121,8 +10127,8 @@ class _ServeStore(object):
 					self._loadLegacy(reporter, log)
 				self.unreadable = reporter.incomplete()
 				self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
-			except Exception:
-				self.parts = None  # (a strict header mismatch): the next request reads again, and fails again
+			except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
+				self.parts = None
 				raise
 			finally:
 				reporter.flush()
@@ -10915,16 +10921,20 @@ def _serveGiveBack(backend, line):
 	since (spec §21.9.4). ``line`` is the row as the response held it, and ``backend`` what the request went to (a _ServeLocal
 	or a _ServeConnection). Return what became of the row, to follow "the row was": 'put back', or what else and the row taken,
 	which is nowhere else then."""
-	# (A row of one cell is a key alone, in a one-column loose file. setdefault takes two cells, so it is set, which in such a
-	# file replaces a value set for the key since. It goes as a bulk record: as an argument, the row '-' means a bulk request.)
-	operation, bulk = ('setdefault\t' + line, None) if '\t' in line else ('set\t-', [line])
 	try:
-		rows, _, status, message = backend.request('--sync\t' + operation, bulk)
+		if '\t' in line:
+			rows, _, status, message = backend.request('--sync\tsetdefault\t' + line)
+		else:
+			# A key alone, in a one-column loose file: setdefault takes two cells, so it is looked for, and set where it is gone (as
+			# a bulk record: as an argument, the row '-' means a bulk request).
+			rows, _, status, message = backend.request('get\t' + line)
+			if not rows:
+				rows, _, status, message = backend.request('--sync\tset\t-', [line])
 	except Exception as e:
 		status, message = 1, str(e) or type(e).__name__
 	if status != 0:
 		return 'not put back ({}): {}'.format(message or 'status {}'.format(status), line)
-	if rows[:1] not in ([], [line]):  # (setdefault gives the row its key reads)
+	if rows[:1] not in ([], [line]):  # (the row its key reads)
 		return ('not put back as it was: its key reads {} (written since, or changed as the store now reads it); '
 				'the row taken was: {}').format(rows[0], line)
 	return 'put back'
@@ -11813,7 +11823,8 @@ class TSVZClient(MutableMapping):
 			if cells[0]:
 				bulk.append(_serveRecordLine(cells, bool(_MARKER_RE.match(cells[0]))))
 		if bulk:
-			self._request(['set', '-'], write=True, bulk=bulk)
+			# (with a marker among the records, not made again: _cliRepeatable)
+			self._request(['set', '-'], write=True, bulk=bulk, retry=not any(line.startswith('#') for line in bulk))
 
 	def clear(self):
 		# Not made again where the handler went away: made twice, it takes the rows another client set between the two.
@@ -12452,7 +12463,9 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: the handler does not answer ({})'.format(args.store, e), 'error')
 		return 1
 	try:
-		status, why = connection.request('stop')[2:]
+		_, diagnostics, status, why = connection.request('stop')
+		for text in diagnostics:  # (such as that writes are failing)
+			logger.teelog(text, 'warning')
 	except _ServeLost as e:
 		status, why = 0, str(e)  # (one that was stopping already answers no more)
 	finally:
@@ -12510,7 +12523,7 @@ def _cliRepeatable(args, delimiter, bulk):
 	went away before it answered: ``set``, ``append`` and ``delete``, but for the ``delete`` of a key that ends in whitespace
 	in a .tsvz store, which the second time may name the stripped key (spec §20.2.7; as
 	TSVZClient.__delitem__), and for records with a marker among them, which binds the rows after it only (spec §12.4.4)."""
-	if bulk is not None and any(line.startswith('#') for line in bulk):
+	if bulk is not None and any(line.startswith(('#', '<#>' + DEFAULTS_INDICATOR_KEY[1:])) for line in bulk):  # (a loose file's: _cliBulk)
 		return False
 	if args.operation != 'delete' or not _isSpecPath(args.store):
 		return args.operation in ('set', 'append', 'delete')

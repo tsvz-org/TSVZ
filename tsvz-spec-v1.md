@@ -1512,8 +1512,8 @@ delay.
 handler acknowledges a write only after its batch is written and `fsync`'d.
 
 21.9.3 `stop` and a clean shutdown make every acknowledged write durable first.
-A handler that cannot, or has lost one, SHOULD answer `stop` with status 1, and
-stops all the same.
+A handler that cannot SHOULD answer `stop` with status 1, and MAY where it has
+lost an acknowledged write before (its write failed); it stops all the same.
 A handler SHOULD make every write it has taken before it removes its pointer file
 or closes its socket, and SHOULD NOT end a connection while such a write received
 on it is still to be made: a client may take the end of its connection as the end
