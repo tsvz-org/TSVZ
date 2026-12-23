@@ -6790,18 +6790,26 @@ class TSVZed(OrderedDict):
 	def __getitem__(self, key):
 		key = str(key)
 		row = dict.get(self, key, _NO_ROW)  # one probe for the usual hit
-		return row if row is not _NO_ROW else OrderedDict.__getitem__(self, self._nameKey(key))
+		return row if row is not _NO_ROW else OrderedDict.__getitem__(self, self._nameKey(key) if self._spec else key.rstrip())
+
+	# A loose store's lookups below strip the key themselves, _keyToSet's rule without its call: a lookup by a key that ends
+	# in whitespace then costs what 5.19's did (0.3 µs; with the call, 0.43).
 
 	def __contains__(self, key):
 		# OrderedDict.setdefault asks this before it reads or writes, so it names keys as t[key] does.
 		key = str(key)
+		if not self._spec:
+			return dict.__contains__(self, key) or dict.__contains__(self, key.rstrip())
 		return dict.__contains__(self, key) or (not _plainKey(key) and dict.__contains__(self, self._keyToSet(key)))
 
 	def get(self, key, default=None):
 		key = str(key)
 		row = dict.get(self, key, _NO_ROW)
-		if row is _NO_ROW and not _plainKey(key):
-			row = dict.get(self, self._keyToSet(key), _NO_ROW)
+		if row is _NO_ROW:
+			if not self._spec:
+				row = dict.get(self, key.rstrip(), _NO_ROW)
+			elif not _plainKey(key):
+				row = dict.get(self, self._keyToSet(key), _NO_ROW)
 		return default if row is _NO_ROW else row
 
 

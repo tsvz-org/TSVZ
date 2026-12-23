@@ -2243,11 +2243,13 @@ def test_a_tsvzed_of_a_legacy_file_names_a_key_that_ends_in_whitespace_without_a
 		b = 'b' if delimiter == '\t' else 'b,'  # (a delimiter that is no whitespace stays at a key's end)
 		assert list(t) == ['a', b, 'c', 'd'] and all(key == key.rstrip() for key in t)  # (what the shortcut rests on)
 		monkeypatch.setattr(TSVZ, '_keyNames', lambda *args, **kwargs: pytest.fail('asked what a reader makes of a key'))
-		for key in ('a\n', 'a ', 'a\t', 'a \n'):
-			assert key in t and t[key][0] == 'a' and t.get(key)[0] == 'a'
-		assert 'x\n' not in t and t.get('x ') is None
-		with pytest.raises(KeyError):
-			t['x\n']
+		with monkeypatch.context() as m:  # (a lookup strips the key itself: the call of _keyToSet cost 0.15 µs more)
+			m.setattr(TSVZ.TSVZed, '_keyToSet', lambda self, key: pytest.fail('a lookup called _keyToSet'))
+			for key in ('a\n', 'a ', 'a\t', 'a \n'):
+				assert key in t and t[key][0] == 'a' and t.get(key)[0] == 'a'
+			assert 'x\n' not in t and t.get('x ') is None
+			with pytest.raises(KeyError):
+				t['x\n']
 		t['e\n'] = ['e\n', '2']
 		t['a '] = ['a ', '3']
 		assert t['e'] == ['e', '2'] and t['a'] == ['a', '3']
