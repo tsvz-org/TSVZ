@@ -1217,10 +1217,10 @@ def test_legacy_writes_refuse_a_codec_this_python_lacks(tmp_path, monkeypatch):
 
 def test_spec_constructor_defaults_are_not_written_when_a_part_cannot_be_read(tmp_path, monkeypatch):
 	# The store's own #_defaults_# may be in the part that could not be read.
-	_block_zstd(monkeypatch)
 	base = str(tmp_path / 'm.tsvz')
-	_touch(base + '.1.zst', ZST_JUNK)
+	_touch(base + '.1', b'#_defaults_#\town\n')
 	_touch(base + '.2', b'b\t2\n')
+	_open_fails_for(monkeypatch, base + '.1', PermissionError(errno.EACCES, 'Permission denied'))
 	TSVZ.TSVZed(base, defaults=['k', 'dflt']).close()
 	lite = TSVZ.TSVZedLite(base, defaults=['k', 'dflt'])
 	assert not lite._pendingDefaults
@@ -1244,16 +1244,13 @@ def test_spec_read_then_write_operations_refuse_an_unreadable_store(tmp_path, mo
 
 def test_spec_strict_scrub_reports_an_unreadable_first_part_not_a_header_mismatch(tmp_path, monkeypatch, capsys):
 	# The header lives in part 0: when part 0 cannot be read, there is no header to compare.
-	_block_zstd(monkeypatch)
 	base = str(tmp_path / 'm.tsvz')
-	_touch(base + '.1.zst', ZST_JUNK)
+	_touch(base + '.1', b'#other\n')
 	_touch(base + '.2', b'b\t2\n')
+	_open_fails_for(monkeypatch, base + '.1', PermissionError(errno.EACCES, 'Permission denied'))
 	TSVZ.scrubTabularFile(base, header='key\tvalue', strict=True)
 	assert 'could not be read' in capsys.readouterr().err
-	with open(base + '.1.zst', 'rb') as f:
-		assert f.read() == ZST_JUNK
-	with open(base + '.2', 'rb') as f:
-		assert f.read() == b'b\t2\n'
+	assert _bytes(base + '.1') == b'#other\n' and _bytes(base + '.2') == b'b\t2\n'
 
 
 GZ_CORRUPT = b'\x1f\x8b\x08\x00' + b'\xff' * 40  # a gzip header, then nothing that decodes
@@ -2784,10 +2781,10 @@ def test_engine_follower_removes_a_byte_order_mark_only_at_the_part_start(tmp_pa
 
 def test_spec_lite_clear_raises_when_the_clear_is_refused(tmp_path, monkeypatch):
 	# A refused clear leaves the store as it was; the caller is told, and memory still matches the store.
-	_block_zstd(monkeypatch)
 	base = str(tmp_path / 'm.tsvz')
-	_touch(base + '.1.zst', ZST_JUNK)
+	_touch(base + '.1', b'a\t1\n')
 	_touch(base + '.2', b'b\t2\n')
+	_open_fails_for(monkeypatch, base + '.1', PermissionError(errno.EACCES, 'Permission denied'))
 	lite = TSVZ.TSVZedLite(base)
 	try:
 		with pytest.raises(OSError, match='not cleared'):
@@ -29014,3 +29011,20 @@ def test_spec_a_store_whose_last_part_can_be_read_is_read(tmp_path, monkeypatch,
 	t = TSVZ.TSVZed(p, append_check_delay=60)
 	assert dict(t) == want
 	t.close()
+
+
+@pytest.mark.parametrize('door', sorted(_DOORS))
+@pytest.mark.parametrize('older', [False, True], ids=['only-part', 'older-part'])
+def test_spec_a_store_with_a_part_in_a_codec_this_python_lacks_raises(tmp_path, monkeypatch, capsys, older, door):
+	# (spec §16.5: a reader without a part's codec fails to read the store. The library gave what the other parts hold, with a
+	# warning.)
+	_block_zstd(monkeypatch)
+	p = str(tmp_path / 's.tsvz')
+	z = p + '.1.zst' if older else p + '.zst'
+	_touch(z, ZST_JUNK)
+	if older:
+		_touch(p + '.2', b'b\tB\n')
+	with pytest.raises(ImportError, match='no zstd support in this Python: .*' + os.path.basename(z)):
+		_DOORS[door](p if older else z)
+	assert 'cannot read part' not in capsys.readouterr().err  # (the error says it)
+	assert _bytes(z) == ZST_JUNK and (not older or _bytes(p + '.2') == b'b\tB\n')

@@ -1875,10 +1875,11 @@ def _codecSupported(codec):
 	return _CODEC_SUPPORT[name]
 
 
-def _requireCodec(codec):
-	"""Raise ImportError before any write to a part in a codec this Python lacks (spec §16.5): nothing is written."""
+def _requireCodec(codec, path=None):
+	"""Raise ImportError before any write to a part in a codec this Python lacks (spec §16.5): nothing is written. ``path``:
+	the part, for the message."""
 	if codec and not _codecSupported(codec):
-		raise ImportError('no {} support in this Python'.format(_CODEC_NAMES.get(codec, codec)))
+		raise ImportError('no {} support in this Python'.format(_CODEC_NAMES.get(codec, codec)) + (': {!r}'.format(path) if path else ''))
 
 
 def _compressBytes(codec, data, level=1, memberSize=None):
@@ -4921,8 +4922,8 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 			  verbose=False, now=lambda: None, partial=False):
 	"""Replay the store ``fileName`` names into ``taskDic`` (design §4).
 
-	A read that failed (_Reporter.failure) raises its error, as a legacy file's does; the rows read before it are in
-	``taskDic``. With ``partial`` it returns what it read, and ``reporter`` tells.
+	A read that failed (_Reporter.failure), or met a part in a codec this Python lacks (spec §16.5), raises the error, as a
+	legacy file's does; the rows it read are in ``taskDic``. With ``partial`` it returns them, and ``reporter`` tells.
 
 	``defaults`` is the normalised ``['#_defaults_#', ...]`` preamble. Rows are
 	padded to ``max(W, len(row-bound defaults))`` with the row-bound defaults;
@@ -4944,10 +4945,16 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 							 storeOffset, taskDic, reporter, teeLogger, verbose)
 		return load, load.parts, load.infos
 	load = _specSteadyRead(read, reporter, now)
-	if reporter.failed and not partial:
-		load = given = taskDic = None  # (a traceback kept with the error must not keep the rows read)
-		reporter.discard('unreadable')  # (the error says it)
-		raise reporter.failed
+	if not partial:
+		try:
+			if reporter.failed:
+				raise reporter.failed
+			for info in load.infos:
+				_requireCodec(None if info.skipped else info.codec, info.path)
+		except (OSError, ImportError):
+			load = given = taskDic = None  # (a traceback kept with the error must not keep the rows read)
+			reporter.discard('unreadable')  # (the error says it)
+			raise
 	if load.headerChecked is not None:  # judged silently in each read; said, or raised on, once
 		_lineContainHeader(header, load.headerChecked, verbose=verbose, teeLogger=teeLogger, strict=strict,
 						   delimiter=delimiter)
