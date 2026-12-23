@@ -131,23 +131,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   during that read ends the program only once it is done, if a row or a rewrite is still to be written, or the store is in
   a `with` block or being closed (a `.tsvz` store may then read twice). 1.5M rows on a busy machine: 11 to 19 s; with
   nothing to write, 1 to 1.5 s. No row is lost. At the exit, a further Ctrl-C says what is being finished, and one more
-  abandons it with the queued rows.
+  abandons it with the queued rows. A program that calls `close()` itself after the Ctrl-C waits too, with nothing to write:
+  5.5 s at 500,000 rows, where the exit alone takes 0.5 s. A second Ctrl-C ends that wait at once, and nothing is lost.
 - Why: a stopped read leaves memory without the other process's change, and whatever still uses the store then works on
-  it: a waiting call, an exit handler, code after the `with` block. Finishing the read loses nothing.
+  it: a waiting call, an exit handler, code after the `with` block. Finishing the read loses nothing. `close()` needs the
+  read: the store can be read, changed and written after it.
 - Revisit when: someone waits on it in real use. First route: stop it for `.tsvz` stores only, whose file is never written
   from memory.
-- Approved: chief's decision C1026, 2026-12-22, not the user's words: a known limitation, the exit as in 5.19. To undo,
-  the user says: "a Ctrl-C must end a big TSVZ read at once".
-
-### A close() the program calls after a Ctrl-C waits for a read of another process's change
-- Kind: deferred
-- What the operator sees: a program that ends by `finally: t.close()` gets a Ctrl-C while its store reads another process's
-  change, the read of the entry above. The `close()` waits for that read, also with nothing to write: 7 to 8 s for a replaced
-  `.tsv` file of 1.5M rows on Python 3.14, where the exit alone took about 1 s. 5.19 the same.
-- Why: `close()` leaves memory as the file is, and cannot tell that the program is ending.
-- Plan (5.21): decide whether `close()` needs that read at all.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, found by the 5.20 reviews; a deferral, not asked.
+- Approved: chief's decisions C1026, 2026-12-22, and C1094, 2026-12-23 (the `close()` a program calls itself), not the
+  user's words: a known limitation, the exit as in 5.19. To undo, the user says: "a Ctrl-C must end a big TSVZ read at once".
 
 ### What is set or deleted after close() is not written by a second close() or the exit
 - Kind: known limitation
@@ -386,28 +378,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   bullet after it.)
 
 ### A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's
-- Kind: deferred
-- What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store's commit
-  reads it under the lock and takes the file to be made again (`_remake`), and that remake fails part way (a full disk):
-  `_damaged` and `_remake` are both set. The program then forks. The child's store drops `_damaged` and the failed-write
-  retry (it takes none of its parent's duties, 5.17) but keeps `_remake`, so its commit or close makes the whole file
-  again from its memory. The live parent's close, still `_damaged`, takes that for a change it cannot merge ("Overwriting
-  external changes") and writes over it: the child's row is lost. 5.16 and 5.17 the same, close and exit alike (the 5.17
-  re-review's `g1.py`, Python 3.14: the file reads `a` to `h`, `p2` and `x`, without the child's `c2`); it is the lost
-  child row of the 5.15 re-review, which 5.17's H2 fixed for the failed-write state and not for `_remake`.
-  - With the parent gone (`os._exit` after the child), the child's remake mends the file, in 5.16 and in 5.17: all rows and
-    `c2` read right.
-- Why: not worse than 5.16. Dropping `_remake` in `_afterFork` where the parent was `_damaged`, one line, keeps a live
-  parent's rows and `c2` (a prototype, close and exit alike), but then a child whose parent has ended, which mends the file
-  today, would leave it damaged, as in the entry above.
-- Plan (5.21): with the entry above. A child takes the repair over, the remake too, only while the file is as it was at the
-  fork (the store's own test: the same file, size and time), looked at under the lock its write takes; a parent that
-  mended the file or appended to it keeps it. A prototype was right in every case 5.19 is right in, but one: the child's own
-  row is lost where the parent also appended after another writer's damage. (Until 5.20 the plan was a child whose parent is
-  gone, by `os.getppid()`. A build that asked whether the parent had ended brought deleted rows back.) Tests from `g1.py`:
-  the live parent (the child's row kept) and the dead one (the file mended).
-- Revisit when: 5.21.
-- Noted: 2026-11-12, found by the 5.17 re-review's second opinion; a deferral, not asked.
+- Kind: known limitation
+- What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store makes the
+  file again from memory, that fails part way (a full disk), and the program then forks. The child sets a row, and its
+  commit or close makes the whole file again from its own memory.
+  - A parent that still lives takes that for a change it cannot merge ("Overwriting external changes") and writes its own
+    memory over it: the child's row is lost.
+  - With a parent that has ended, the file stays as the child made it: every row reads right, the child's too.
+- Why: each process holds a good copy and cannot tell which of them will write it. A build that asked whether the parent
+  had ended brought deleted rows back. The best route known is 55 lines more: it is right in 31 more of 200 cases and still
+  wrong in 28, and in four of those it loses the child's own row, which is kept today. Nobody is known to have lost a row
+  this way.
+- The way out: with a parent that lives, let the parent write the row. Where the parent has ended and the file still cannot
+  be read, set `rewrite_on_exit = True` in the child (the entry above).
+- Revisit when: someone loses rows this way.
+- Approved: chief's decision C1093, 2026-12-23, not the user's words; as in 5.16 to 5.20. To undo, the user says: "TSVZ: a
+  forked child leaves the repair to a living parent".
 
 ### A call a signal handler puts off inside a store's own write is lost when the handler ends the process by os._exit
 - Kind: known limitation

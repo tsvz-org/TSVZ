@@ -518,9 +518,9 @@ What changes:
     [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change),
     and [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun).
 - **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
-  [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents);
-  [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-close-the-program-calls-after-a-ctrl-c-waits-for-a-read-of-another-processs-change);
-  a file removed just as a commit opens it, or, in a `.tsvz` store, since its last look, which comes back
+  [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents)
+  and a `close()` after a Ctrl-C, which waits for a read of another process's change (both stay as they are, known
+  limitations from 5.21); a file removed just as a commit opens it, or, in a `.tsvz` store, since its last look, which comes back
   [without its header line](docs/limitations.md#a-tsvz-file-removed-beside-an-open-store-can-come-back-without-its-header-line);
   a handler that reads a compressed store whole after each of its own writes; a row
   appended after a cut member, which `mapToFile()` can write over; `len()` of a `TSVZClient` whose file was removed; "Header
@@ -592,7 +592,7 @@ that `fork()` made connects anew there (below).
   compaction. (5.19 took none of it. 5.20 took the held `writeLock`, the sections' group, the test gaps, the back jumps and
   the relative path. A handler's set inside such a store's own write and what it does after a put-off call, a cut `clear()`,
   a Ctrl-C during the writer thread's own reload, the cut codec writer and the compaction are known limitations from 5.20;
-  the forked child's remake is planned for 5.21.)
+  the forked child's remake is one from 5.21.)
 
 ## Upgrading to 5.17 from 5.16
 
