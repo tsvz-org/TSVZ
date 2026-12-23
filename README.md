@@ -113,7 +113,11 @@ tsvz -V
   no change seen; reading rows does not count) looks less often, down to ten
   times a second from ten minutes on, so another process's row can take up to
   0.1 s to show: a program that reads or changes that row right away calls
-  `reload()` first.
+  `reload()` first. A read that fails (no file descriptor free, an I/O error, a
+  file it may no longer read) leaves memory as it is, says so once and is made
+  again, soon at first, then up to a minute apart; a `reload()` the program
+  calls raises. A `.tsvz` store whose rows come faster than its disk syncs
+  gives these reads a tenth of its time at most.
 
 ## Command line
 

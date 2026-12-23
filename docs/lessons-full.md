@@ -856,3 +856,25 @@ entries go last, in the same commit as the change:
   locked file whether the hold was text, which under a codec's writer is the binary file.
 - Lesson: decide what a failed call owes its caller by what the caller holds, not by the object underneath: under a
   wrapper the two are of different kinds.
+
+## 2026-12-23 TSVZ 5.21: a look that fails changes nothing
+- Changed: where an open `.tsvz` `TSVZed` cannot look at its file, its directory or one of its parts (no file descriptor
+  free, an I/O error, a file it may no longer read), memory stays as it was. The store says so once and reads again after a
+  second, then up to a minute apart, though nothing has changed since; a `reload()` raises, as a `.tsv` store's does. A handler
+  or a client without one answers as before (status 1 and what could be read) and reads again at the next request. An
+  append that cannot list the parts fails. A store that always has a row queued reads other processes' changes too. In a
+  compressed `.tsv` file an I/O error, or no memory, is no longer taken for damage: the read raises, as in a plain one.
+- Why we had to change: with no descriptor free as another process's change was read, the part was skipped and the change
+  noted as read, so a running store showed no row at all until its file changed again. With a listing that failed, a store
+  of several parts took the first for the only one, and its rows went there, below the others. A store whose rows came
+  faster than its disk syncs always had one queued, which it took for writes that fail, so it never read again. And a row
+  that a writer without the lock (`echo >> s.tsvz`) appended during a commit was noted as the store's own, and not read.
+- Original design was wrong because: "I could not look" was given one of the answers a look can have: `os.path.isfile()` says
+  False, a listing that failed was an empty one, a part that did not open held nothing, a queue that is not empty meant
+  that writes fail. And the change was marked as seen before anyone knew whether it had been.
+- Which errors count: only "not there" (`ENOENT`, `ENOTDIR`) says something of the file. A list of the errors that pass
+  would never be complete (a network file system alone gives `EIO`, `ESTALE`, `ETIMEDOUT`, `EACCES` for a ticket that ran out). A part
+  that may not be read keeps memory's rows too; only one that was as unreadable at the last read is passed over, so the store
+  still follows the others.
+- Lesson: "could not look" is an answer of its own. It never stands for "nothing there", nor a full queue for "writes fail":
+  keep what is known, look again later, and note a look as made only once it was.

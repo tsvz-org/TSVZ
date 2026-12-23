@@ -85,7 +85,10 @@ class _DamagedStream(Exception):
 
 
 def _streamDamage(e):
-	"""The note a read makes for the error ``e`` reading a compressed legacy file."""
+	"""The note a read makes for the error ``e`` reading a compressed legacy file. One that says nothing of what the file
+	holds is raised instead (an I/O error, which has an errno where a codec's error has none; no memory)."""
+	if getattr(e, 'errno', None) or isinstance(e, MemoryError):
+		raise e
 	if isinstance(e, _DamagedStream):
 		return 'compressed stream is damaged: {}'.format(e)
 	return 'compressed stream is damaged ({}: {}); read up to the damage'.format(type(e).__name__, e)
@@ -1337,6 +1340,13 @@ def _warn(message, teeLogger=None):
 	eprint(message)
 
 
+#: The errors that say a file is not there. Any other says that a look at it failed, and nothing of the file.
+_MISSING = (FileNotFoundError, NotADirectoryError)
+#: And those that last until somebody changes the file or its directory, which their times show. After any other (no
+#: descriptor free, an I/O error, a network file system's server that does not answer) the next look may be answered.
+_LASTING = _MISSING + (PermissionError, IsADirectoryError)
+
+
 class _Reporter(object):
 	"""Collect tolerance events for one operation and report each kind once.
 
@@ -1345,11 +1355,24 @@ class _Reporter(object):
 	order, with the number of occurrences and the first location.
 	"""
 
-	def __init__(self, path, teeLogger=None):
+	def __init__(self, path, teeLogger=None, unread=None):
 		self.path = path
 		self.teeLogger = teeLogger
 		self._events = OrderedDict()
 		self.stop = None  # a load job (TSVZed._specReload): its reads stop once the job's waiter left (TSVZed._call)
+		self.unread = unread  # for an operation that a failed look ends (failure): the parts known to be unreadable before it
+		self.failed = False  # a look failed that the next one may not (failure)
+
+	def failure(self, error, path, detail):
+		"""A look at the part ``path``, or at the list of the parts, failed with the OSError ``error``. A read goes on
+		without the part, noted 'unreadable'. With ``unread`` it ends here instead, so that what it was made for stays as
+		it is, but for a part that is gone, or that stays as unreadable as it was."""
+		lasting = isinstance(error, _LASTING)
+		if self.unread is not None and not isinstance(error, _MISSING) and not (
+				lasting and os.path.basename(path) in self.unread):
+			raise error
+		self.failed = self.failed or not lasting
+		self.note('unreadable', None, detail)
 
 	def note(self, kind, where, detail):
 		event = self._events.get(kind)
@@ -4420,7 +4443,7 @@ def _iterPartLines(info, reporter, label=''):
 		f = open(info.path, 'rb')
 	except OSError as e:
 		info.unreadable = True
-		reporter.note('unreadable', None, 'skipped unreadable part {} ({})'.format(info.path, e))
+		reporter.failure(e, info.path, 'skipped unreadable part {} ({})'.format(info.path, e))
 		return
 	if info.codec and not _codecSupported(info.codec):
 		# Spec §16.5: a codec this Python lacks makes the part unreadable; it is not damage to repair.
@@ -4468,7 +4491,7 @@ def _iterPartLines(info, reporter, label=''):
 					info.check = (info.check + data[max(0, start - _SERVE_CHECK_BYTES):start])[-_SERVE_CHECK_BYTES:]
 		except OSError as e:
 			info.unreadable = True
-			reporter.note('unreadable', None, 'stopped reading part {} ({})'.format(info.path, e))
+			reporter.failure(e, info.path, 'stopped reading part {} ({})'.format(info.path, e))
 			info.committed = offset
 			return
 	info.committed = offset
@@ -4655,6 +4678,18 @@ def _specSnapshotStart(parts, delimiter):
 	return 0
 
 
+def _fileThere(path, reporter):
+	"""os.path.isfile(``path``), but one that is False because the look failed is a failure for ``reporter``, if any."""
+	try:
+		return stat.S_ISREG(os.stat(path).st_mode)
+	except (ValueError,) + _MISSING:
+		return False
+	except OSError as e:
+		if reporter is not None:
+			reporter.failure(e, path, 'could not look at {} ({})'.format(path, e))
+		return False
+
+
 def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
@@ -4662,20 +4697,24 @@ def _storeParts(path, reporter=None):
 	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
 	parts are excluded. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
-	read alone (with a warning).
+	read alone (with a warning). Where the look fails, parts may be missing:
+	only ``reporter`` learns that (``failure``). A directory that may not be
+	listed is no failure: the named file is then taken alone.
 	"""
 	name = _parsePartName(path)
 	if name.ordinal is not None or name.rotated:
 		if reporter is not None:
 			reporter.note('fragment', None, 'names one part of a multi-part store; reading that part alone')
-		return ([path] if os.path.isfile(path) else []), path
+		return ([path] if _fileThere(path, reporter) else []), path
 	directory = os.path.dirname(name.store)
 	base = os.path.basename(name.store)
 	own = os.path.basename(path)
 	try:
 		entries = os.listdir(directory or '.')
-	except OSError:
+	except OSError as e:
 		entries = []
+		if reporter is not None and not isinstance(e, _LASTING):
+			reporter.failure(e, path, 'could not list the directory of {} ({}): parts may be missing'.format(path, e))
 	numbered = []
 	for entry in entries:
 		if entry == own or not (entry == base or entry.startswith(base + '.')):
@@ -4693,7 +4732,7 @@ def _storeParts(path, reporter=None):
 		for i in range(1, len(numbered)):
 			if numbered[i][0] == numbered[i - 1][0]:
 				reporter.note('ordinal-tie', None, 'parts {} and {} share an ordinal; ordered by name'.format(numbered[i - 1][1], numbered[i][1]))
-	parts = [path] if os.path.isfile(path) else []
+	parts = [path] if _fileThere(path, reporter) else []
 	parts += [os.path.join(directory, entry) for _, entry in numbered]
 	return parts, (parts[-1] if numbered else path)
 
@@ -4995,14 +5034,15 @@ def _specHeaderComment(header, delimiter):
 	return line if line.startswith('#') else '#' + line
 
 
-def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict'):
+def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict', unread=None):
 	"""Make sure the store exists (3.39 ``_verifyFileExistence`` semantics).
 
 	A new file starts with the header comment and, when ``defaults`` carry a
 	value, the ``#_defaults_#`` marker; with neither it is 0 bytes. Returns
 	False when the store is missing and may not be created (non-strict).
+	``unread``: as a _Reporter's, for the look that finds whether it exists.
 	"""
-	parts, _ = _storeParts(fileName)
+	parts, _ = _storeParts(fileName, _Reporter(fileName, unread=unread))
 	if parts:
 		return True
 	if not createIfNotExist:
@@ -5140,6 +5180,8 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 	member (spec §16.6). Returns ``(offset, before, after)``: where the payload
 	begins, and the part's ``_specStamp`` just before and after it is written,
 	both taken under the lock, so no other locked writer's append falls between.
+	Where one that takes no lock did (``echo >> s.tsvz``), ``before`` is (), which
+	is no stamp: ``after`` is not then what the caller knows and wrote.
 	``proceed``: called once the lock is taken; False writes nothing and returns None.
 	"""
 	lock = _pathLock(path)
@@ -5150,9 +5192,10 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 			try:
 				if proceed is not None and not proceed():
 					return None
-				before = _specStamp(os.fstat(f.fileno()))
-				offset = _appendOpen(f, payload, _parsePartName(path).codec, None, 'truncate', reporter, fsync, memberSize)
-				return offset, before, _specStamp(os.fstat(f.fileno()))
+				before, written = _specStamp(os.fstat(f.fileno())), []
+				offset = _appendOpen(f, payload, _parsePartName(path).codec, None, 'truncate', reporter, fsync, memberSize, written)
+				after = _specStamp(os.fstat(f.fileno()))
+				return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
 			finally:
 				try:
 					_seekRawStart(f)
@@ -5482,6 +5525,7 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 		return True
 	if any(header) and verifyHeader:
 		_specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger)
+	reporter.unread = ()  # (a listing that fails ends the append: the rows could go below a part it did not see)
 	_, active = _storeParts(fileName, reporter)
 	_specAppendPayload(active, _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors), reporter)
 	if verbose:
@@ -6245,7 +6289,8 @@ class TSVZed(OrderedDict):
 	load()
 		Load or reload data from the TSV file.
 	reload()
-		Refresh data from the TSV file, discarding in-memory changes. Unsafe after a failed rewrite
+		Refresh data from the TSV file, discarding in-memory changes. Where the file cannot be read it raises, and
+		memory stays. Unsafe after a failed rewrite
 		(see Notes): it replaces memory, the only good copy then, with the damaged file, and warns.
 	rewrite(force=False, reloadInternalFromFile=None)
 		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always
@@ -6402,6 +6447,8 @@ class TSVZed(OrderedDict):
 			self._activePath = self._fileName
 			self._dirMtimeNs = _dirMtimeNs(fileName)
 			self._writeFailing = False
+			self._specUnread = ()  # the names of the parts the last read could not read (_Reporter.unread)
+			self._specBusyUntil = 0.0  # while rows are always queued, no read of another process's change begins before (_specSync)
 			self._specLoaded = False
 		self._requests = deque()  # the jobs _call hands the writer thread
 		self._wake = _Flag()  # set when one is handed: the thread does not wait out its tick
@@ -6480,7 +6527,8 @@ class TSVZed(OrderedDict):
 									 f"file again from memory",'warning')
 			if self.verbose:
 				self.__teePrintOrNot(f"Loading {self._fileName}")
-			if not os.path.isfile(self._fileName) and not _verifyFileExistence(
+			look = _Reporter(self._fileName, unread=() if self._constructed else None)  # (one that fails once open raises: memory stays)
+			if not _fileThere(self._fileName, look) and not _verifyFileExistence(
 					self._fileName, createIfNotExist=self.createIfNotExist, teeLogger=self.teeLogger, header=self.header,
 					encoding=self.encoding, strict=self.strict, delimiter=self.delimiter, errors=self.errors):
 				self._readFrom(None, True)  # missing and not made: empty, until an append makes it
@@ -6501,10 +6549,13 @@ class TSVZed(OrderedDict):
 
 		What is still queued is replayed on what was read, as a read once it is committed sees it: under
 		writeLock no commit of this object's runs meanwhile, and under _memLock no set is half done.
+
+		Once the store is open, a read that fails raises and leaves memory as it is, as a legacy store's does
+		(_Reporter.failure). The first one takes what it can read, and the next check reads again.
 		"""
 		if self.verbose:
 			self.__teePrintOrNot(f"Loading {self._fileName}")
-		reporter = _Reporter(self._fileName, self.teeLogger)
+		reporter = _Reporter(self._fileName, self.teeLogger, self._specUnread if self._constructed else None)
 		reporter.stop = self._loadJob  # (reload()'s job: the read stops once its waiter left)
 
 		def read():
@@ -6512,12 +6563,12 @@ class TSVZed(OrderedDict):
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, self.teeLogger, self.delimiter, self.errors):
+									self.strict, self.teeLogger, self.delimiter, self.errors, reporter.unread):
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
 				unreadable = reporter.incomplete()
-				torn = reporter.has('torn')
+				torn = reporter.has('torn') or reporter.failed
 			finally:
 				reporter.flush()
 			with self._memLock:
@@ -6543,18 +6594,20 @@ class TSVZed(OrderedDict):
 			# after that, even before the read ends, is a change the next check sees.
 			info = load.infos[-1] if load is not None and load.infos else None
 			self._specNoteSeen(info.stamp if info is not None and info.stamp is not None else _specFileStamp(self._activePath))
+			self._specUnread = [os.path.basename(info.path) for info in load.infos if info.unreadable] if load is not None else ()
 			return dirMtime, torn
 		dirMtime, torn = self._underWriteLock(read)
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 		self.lastUpdateTime = self.externalFileUpdateTime
-		# The store kept changing under every read: no part watched need change again for the next
-		# check to read it again (spec §19.8).
+		# The store kept changing under every read, or a look at it failed: no part watched need change again
+		# for the next check to read it again (spec §19.8).
 		self._specTorn = torn
 		self._specTornAt = 0.0
 		self._specTornWait = 0.0  # a load that worked starts the waits over
 		self._dirMtimeNs = dirMtime
 		self._specLoaded = True
+		self._worked('sync')
 		return self
 
 	def __missing__(self, key):
@@ -6589,13 +6642,19 @@ class TSVZed(OrderedDict):
 			try:
 				if commit:
 					self.commitAppendToFile()
-					if self.appendQueue:
-						return False  # writes are failing: keep the queue in memory, retry next tick
+					if self.appendQueue and (self._writeFailing or _specClock() < self._specBusyUntil):
+						return False  # keep the queue in memory, retry next tick
+				start = _specClock()
 				self.reload()
+				# Where rows come faster than the disk syncs, one is always queued: these reads then take a tenth of the time at
+				# most. One of 100,000 rows takes 0.2 s, and at every change they took a whole core and held up a third of the sets.
+				self._specBusyUntil = _specClock() + 9 * (_specClock() - start)
 			except Exception as e:
-				self.__teePrintOrNot(f"Failed to reload {self._fileName} after an external change: {e}; keeping the in-memory state",'error')
-				# Mark the change as seen so the failure is reported once, not every tick. A torn view is
-				# read again after a while (1 s, doubling to a minute), not at every tick.
+				self._failed('sync', f"Failed to reload {self._fileName} after an external change: {e}; keeping the in-memory state",
+							 trace=False, retry=False)
+				# Mark the change as seen so that it is not read again at every tick. A torn view, and a read that failed,
+				# are read again after a while (1 s, doubling to a minute): nothing need change for that one to work.
+				self._specTorn = self._specTorn or isinstance(e, (OSError, MemoryError)) and not isinstance(e, _MISSING)
 				if self._specTorn:
 					self._specTornWait = min(max(1.0, self._specTornWait * 2), 60.0)
 					self._specTornAt = _specClock() + self._specTornWait
@@ -6608,16 +6667,18 @@ class TSVZed(OrderedDict):
 		return True
 
 	def _specExternalChanged(self):
-		"""True when another writer changed the active part or the set of parts, or the last load was torn."""
+		"""True when another writer changed the active part or the set of parts, or the last load was torn or failed."""
 		if self._specTorn and _specClock() >= self._specTornAt:
 			return True
 		if _specFileStamp(self._activePath) != self._specSeen:
 			return True
 		dirMtime = _dirMtimeNs(self._fileName)
 		if dirMtime != self._dirMtimeNs:
-			self._dirMtimeNs = dirMtime
-			if _storeParts(self._fileName)[0] != self._parts:
-				return True
+			reporter = _Reporter(self._fileName)  # (never flushed)
+			parts = _storeParts(self._fileName, reporter)[0]
+			if not reporter.failed:  # (else it is listed again at the next check)
+				self._dirMtimeNs = dirMtime
+				return parts != self._parts
 		return False
 
 	def _checkWritable(self, cells, what='row'):
@@ -9954,7 +10015,8 @@ class _ServeStore(object):
 				raise
 			finally:
 				reporter.flush()
-			if reporter.path != self.path:  # (another thread changed directory meanwhile: what was read may be another file)
+			# (a look failed that the next may not, or another thread changed directory meanwhile: what was read may be another file)
+			if reporter.failed or reporter.path != self.path:
 				self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
@@ -10027,7 +10089,7 @@ class _ServeStore(object):
 		self.check = info.check if info is not None else b''  # as read: the part may be rewritten since
 
 	def _loadLegacy(self, reporter, log):
-		self.parts = [self.path] if os.path.isfile(self.path) else []
+		self.parts = [self.path] if _fileThere(self.path, reporter) else []
 		self.stamps = self._stamps(self.parts)
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
@@ -10054,7 +10116,7 @@ class _ServeStore(object):
 						self.legacyDefaults, False, 'utf8', reporter)
 					self.check = self._readCheck()  # under the READ lock: of the bytes the view was read from
 			except OSError as e:
-				reporter.note('unreadable', None, 'could not read {} ({})'.format(self.path, e))
+				reporter.failure(e, self.path, 'could not read {} ({})'.format(self.path, e))
 		self.label = ''
 
 	def _readCheck(self):
@@ -10076,8 +10138,9 @@ class _ServeStore(object):
 				return self.reload(log)
 			dirMtime = _dirMtimeNs(self.path)
 			if dirMtime != self.dirMtime or self.dirRacy:
-				parts = _storeParts(self.path)[0] if self.spec else ([self.path] if os.path.isfile(self.path) else [])
-				if parts != self.parts:
+				look = _Reporter(self.path)  # (never flushed: the reload says what fails)
+				parts = _storeParts(self.path, look)[0] if self.spec else ([self.path] if _fileThere(self.path, look) else [])
+				if look.failed or parts != self.parts:
 					return self.reload(log)
 				self._noteDirMtime(dirMtime)
 			for path in self.parts:
@@ -10445,8 +10508,8 @@ class _ServeStore(object):
 		reporter = _Reporter(self.path, self.teeLogger)
 		try:
 			if self.spec:
-				_specAppendPayload(_storeParts(self.path)[1], payload, reporter, fsync=fsync,
-								   memberSize=getattr(self.state, 'memberSize', None))
+				active = _storeParts(self.path, _Reporter(self.path, unread=()))[1]  # (a look that fails is a write that failed)
+				_specAppendPayload(active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None))
 			else:
 				codec = _fileCodec(self.path)
 				_requireCodec(codec)
