@@ -195,6 +195,14 @@ status stay the same.
   leaves the store half rewritten: give it time before a SIGKILL (systemd's
   `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
   another Ctrl-C ends it without waiting.
+- **`pop` and `popitem`.** The answer is the only copy of the row. When it cannot
+  be handed over (its client went away, the command cannot print it) the row is
+  put back into the store, at the end, unless its key was set since; where that
+  fails (the server is stopping, the store takes no write) the row is printed on
+  standard error. When the server or the client is killed at the wrong moment, the
+  row is lost
+  ([known](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment)):
+  to be sure of a row, `get` it, use it, then `delete` it.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`

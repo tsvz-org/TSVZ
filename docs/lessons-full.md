@@ -877,3 +877,16 @@ entries go last, in the same commit as the change:
   that work leaves is where the client will look next. A stop waits for the work itself, however long, says so, and lets a person
   who is told what it costs end the wait.
 
+## 2026-12-23 TSVZ 5.21: a popped row nobody got goes back
+- Changed: where the answer to a `pop` or `popitem` cannot be sent, the handler sets the row again unless its key was set since;
+  where `tsvz pop` or `popitem` cannot print the row, the command does so, through the handler or on the files. A `TSVZClient`
+  whose request a Ctrl-C cuts closes its connection at once, so that the handler sees it.
+- Why we had to change: the row was deleted before its answer went out, so a client that went away while it waited, a closed pipe
+  or a full disk lost it, and nothing said which row.
+- Original design was wrong because: an answer that cannot be sent was treated as an answer nobody needs. That of a pop is the
+  only copy of what it took.
+- Not an acknowledgement by the client: it was measured, and it needs a new exchange in every tool, turns some losses into rows
+  given twice, and a program killed just after its pop has lost the row all the same.
+- Lesson: an operation that hands over the only copy of something puts it back when the handing over fails, at every step where
+  that can be seen; say what a kill can still cost, and name the way that loses nothing.
+

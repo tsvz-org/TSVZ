@@ -10693,6 +10693,26 @@ class _ServeLocal(object):
 		self.store.close()
 
 
+def _serveGiveBack(backend, line):
+	"""Put a row that ``pop`` or ``popitem`` took, and that cannot be handed over, back into the store, unless its key was set
+	since (spec §21.9.4). ``line`` is the row as the response held it, and ``backend`` what the request went to (a _ServeLocal
+	or a _ServeConnection). Return what became of the row, to follow "the row was": 'put back', or what else and the row taken,
+	which is nowhere else then."""
+	# (A row of one cell is a key alone, in a one-column loose file. setdefault takes two cells, so it is set, which in such a
+	# file replaces a value set for the key since. It goes as a bulk record: as an argument, the row '-' means a bulk request.)
+	operation, bulk = ('setdefault\t' + line, None) if '\t' in line else ('set\t-', [line])
+	try:
+		rows, _, status, message = backend.request('--sync\t' + operation, bulk)
+	except Exception as e:
+		status, message = 1, str(e) or type(e).__name__
+	if status != 0:
+		return 'not put back ({}): {}'.format(message or 'status {}'.format(status), line)
+	if rows[:1] not in ([], [line]):  # (setdefault gives the row its key reads)
+		return 'put back, its key reads {} (written since, or stripped as the store now strips); the row taken was: {}'.format(
+			rows[0], line)
+	return 'put back'
+
+
 # ===========================================================================
 # Write handler (tsvz-spec-v1 §21): pointer files, connections and the server
 # ===========================================================================
@@ -11163,7 +11183,12 @@ class _ServeHandle(object):
 						self.store.flush()
 					response = ['#0'] if stop else _serveRespond(self.store, line, bulk, self.logger)
 					self.taken[sock] = True
-					self._send(wfile, response)
+					try:
+						self._send(wfile, response)
+					except OSError:
+						self.taken[sock] = False
+						self._putBack(line, response)
+						raise
 				finally:
 					del self.taken[sock]
 				if stop:
@@ -11176,6 +11201,17 @@ class _ServeHandle(object):
 				self.active -= 1
 				self.sockets.discard(sock)
 				self.lastActivity = time.monotonic()
+
+	def _putBack(self, line, response):
+		"""The ``response`` to ``line`` could not be sent, as its client went away. That of a ``pop`` or ``popitem`` is the row's
+		only copy: put the row back, and say what became of it."""
+		rows = _serveParseResponse(response)[0]
+		if not rows or _serveParseRequest(line)[1] not in ('pop', 'popitem'):
+			return
+		became = _serveGiveBack(_ServeLocal(self.store), rows[0])
+		if self.logger is not None:
+			self.logger.teelog('tsvz: {}: the answer to a pop could not be sent (its client went away); the row was {}'.format(
+				self.storePath, became), 'info' if became == 'put back' else 'error')
 
 	def _readLine(self, rfile):
 		"""One request line without its terminator; None at the end of the connection or past the limit."""
@@ -11335,6 +11371,8 @@ class TSVZClient(MutableMapping):
 				except BaseException:
 					# Cut part way (a Ctrl-C): the reply, or the rest of a bulk request, is left on the connection.
 					self._cut = isinstance(self._backend, _ServeConnection)  # (a local engine has no reply to lose)
+					if self._cut:
+						self._backend.close()  # (now, not at the next request: a row popped for nobody goes back into the store)
 					raise
 		except BaseException:
 			self._lock.letGo()
@@ -11997,6 +12035,29 @@ def _cliEmitServed(args, delimiter, logger, stdout, response, header=None):
 	return status
 
 
+def _cliEmitTaken(args, delimiter, logger, stdout, response, backend, header=None):
+	"""_cliEmitServed; a row that ``pop`` or ``popitem`` took and that cannot be printed (a closed pipe, a full disk) goes back
+	into the store, through the ``backend`` it came from."""
+	try:
+		return _cliEmitServed(args, delimiter, logger, stdout, response, header=header)
+	except Exception as e:
+		if args.operation not in ('pop', 'popitem') or not response[0]:
+			raise
+		became = _serveGiveBack(backend, _serveRecordLine(response[0][0], False))
+		_cliDropOutput(stdout)
+		logger.teelog('tsvz: {}: the row taken could not be printed ({}); the row was {}'.format(args.store, e, became), 'error')
+		return 1
+
+
+def _cliDropOutput(stdout):
+	"""What ``stdout`` could not take is dropped: the interpreter's last flush would fail on it again."""
+	try:
+		fd = stdout.fileno()
+		os.dup2(os.open(os.devnull, os.O_WRONLY), fd)
+	except Exception:
+		pass
+
+
 def _cliSetdefaultLookup(args, delimiter, logger, stdout, request):
 	"""``setdefault`` whose arguments hold a byte that is not UTF-8 (spec §20.2.5): it never writes.
 
@@ -12064,9 +12125,10 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout):
 			return _cliSetdefaultLookup(args, delimiter, logger, stdout, request)
 		written = ['--x-written'] if operation in ('set', 'append', 'delete') else []  # a failed write fails
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
+		return _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
+							 header=store.header if any(store.header) else None)
 	finally:
 		store.close()
-	return _cliEmitServed(args, delimiter, logger, stdout, response, header=store.header if any(store.header) else None)
 
 
 def _cliServe(args, delimiter, logger, stdin, stdout):
@@ -12201,7 +12263,7 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: lost the handler ({}); the {} may or may not have been applied'.format(
 			args.store, e, args.operation), 'error')
 		return 1
-	return _cliEmitServed(args, delimiter, logger, stdout, response)
+	return _cliEmitTaken(args, delimiter, logger, stdout, response, connection)
 
 
 def _cliMain(argv, stdin=None, stdout=None, stderr=None):
@@ -12271,12 +12333,7 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 	except _CliStoreMissing:
 		logger.teelog('tsvz: {}: no such store'.format(args.store), 'error')
 	except BrokenPipeError:
-		# The reader went away (``tsvz read big | head -1``). Point stdout at
-		# devnull so the interpreter's final flush cannot raise again.
-		try:
-			os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
-		except Exception:
-			pass
+		_cliDropOutput(stdout)  # the reader went away (``tsvz read big | head -1``)
 	except KeyboardInterrupt:
 		return 130
 	except Exception as e:

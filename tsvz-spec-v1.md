@@ -1518,6 +1518,13 @@ on it is still to be made: a client takes the end of its connection as the end o
 the handler's work. A request that arrives once the handler is stopping MAY be
 left unmade and unanswered.
 
+21.9.4 The answer to a `pop` or `popitem` is the only copy of the row it deleted.
+A handler that cannot send it (its client went away) SHOULD put the row back as
+`setdefault` does (§20.2), which keeps a row written for the key since. A row
+whose answer was sent and never read, or whose handler was killed before it could
+answer, is lost: a program that must not lose one reads it with `get` and deletes
+it once it is done with it.
+
 ### 21.10 Errors
 
 21.10.1 A request that does not parse, names an unknown operation or option, or

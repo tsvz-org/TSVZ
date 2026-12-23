@@ -6519,6 +6519,161 @@ TSVZ._ServeStore.reload = reload
 
 
 # ==========================================================================
+# Write handler: a popped row nobody got (spec §21.9.4)
+# ==========================================================================
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('name, content, request_line, after', [
+	('s.tsvz', b'a\t1\nb\t2\n', b'pop\ta\n', [['b', '2'], ['a', '1']]),
+	('s.tsvz', b'a\t1\n<#>b\tx<sep>y\n', b'popitem\n', [['a', '1'], ['#b', 'x\ty']]),
+	('s.tsv', b'a\t1\nb\t2\n', b'popitem\tfirst\n', [['b', '2'], ['a', '1']]),
+	('s.tsv', b'a\nb\n', b'pop\ta\n', [['b'], ['a']]),  # one column: a row is its key
+	('s.tsv', b'-\na\n', b'pop\t-\n', [['a'], ['-']]),  # (the row `-`: as an argument it means a bulk request)
+])
+def test_a_popped_row_whose_client_went_away_is_put_back(tmp_path, served, name, content, request_line, after):
+	# 5.20 deleted it, and nobody had it.
+	p = str(tmp_path / name)
+	_touch(p, content)
+	said = io.StringIO()
+	handle = served(p, logger=TSVZ._CliLogger(said))
+	with handle.store.lock:  # (the pop waits for it)
+		sock = _socket_to(handle, request_line)
+		assert _wait_for(lambda: handle.taken, 10)
+		sock.close()
+	assert _wait_for(lambda: 'the row was put back' in said.getvalue(), 10)
+	with TSVZ.TSVZClient(p) as client:
+		assert client.values() == after
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_popped_row_is_put_back_where_its_client_goes_away_while_its_deletion_is_written(tmp_path, served, monkeypatch):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	said = io.StringIO()
+	handle = served(p, logger=TSVZ._CliLogger(said))
+	go, came = _held_writes(monkeypatch, handle)
+	sock = _socket_to(handle, b'pop\ta\n')
+	assert _wait_for(lambda: came, 10)
+	sock.close()
+	go.set()
+	assert _wait_for(lambda: 'the row was put back' in said.getvalue(), 10)
+	assert open(p, 'rb').read() == b'a\t1\na\na\t1\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_popped_row_is_not_put_over_one_set_since(tmp_path, served, monkeypatch):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	said = io.StringIO()
+	handle = served(p, logger=TSVZ._CliLogger(said, quiet=True))
+	go, came = _held_writes(monkeypatch, handle)
+	sock = _socket_to(handle, b'pop\ta\n')
+	assert _wait_for(lambda: came, 10)
+	setter = TSVZ._ServeConnection(TSVZ._serveFind(p))
+	assert setter.request('set\ta\t9')[2] == 0  # (answered once queued, behind the pop's deletion)
+	sock.close()
+	go.set()
+	assert _wait_for(said.getvalue, 10)
+	assert 'the row was put back, its key reads a\t9 (written since' in said.getvalue()
+	assert 'the row taken was: a\t1' in said.getvalue()  # with the row, which is nowhere else, also with -q
+	assert setter.request('get\ta')[0] == ['a\t9']
+	setter.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_pop_cut_by_a_ctrl_c_leaves_its_row(tmp_path, served, monkeypatch):
+	# 5.20's client kept the connection open until its next request, so the handler sent the row to nobody.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	handle = served(p)
+	go, came = _held_writes(monkeypatch, handle)
+	client = TSVZ.TSVZClient(p)
+	rfile = client._backend.rfile
+
+	class Cut(object):  # (a Ctrl-C lands while the answer is waited for)
+		def readline(self):
+			assert _wait_for(lambda: came, 10)
+			raise KeyboardInterrupt
+
+		def close(self):
+			rfile.close()
+	client._backend.rfile = Cut()
+	with pytest.raises(KeyboardInterrupt):
+		client.pop('a')
+	go.set()
+	with TSVZ.TSVZClient(p) as other:
+		assert _wait_for(lambda: open(p, 'rb').read() == b'a\t1\na\na\t1\n', 10)
+		assert other.get('a') == ['a', '1']
+	client.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_popped_row_a_client_does_not_read_is_put_back_as_the_handler_stops(tmp_path, served, monkeypatch):
+	monkeypatch.setattr(TSVZ, '_SERVE_FINISH', 0.3)
+	p = str(tmp_path / 's.tsvz')
+	row = b'a\t' + b'v' * (8 << 20) + b'\n'  # more than a socket holds
+	_touch(p, row)
+	said = io.StringIO()
+	handle = served(p, logger=TSVZ._CliLogger(said))
+	sock = _socket_to(handle, b'pop\ta\n')
+	assert _wait_for(lambda: any(list(handle.taken.values())), 10)
+	closer = _closing(handle)
+	try:
+		closer.join(20)
+		assert not closer.is_alive() and 'the row was put back' in said.getvalue()
+	finally:
+		sock.close()  # (without the cut the answer's send ends only here)
+	assert open(p, 'rb').read() == row + b'a\n' + row
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('routed', [True, False])
+@pytest.mark.parametrize('name, content, out', [
+	('s.tsvz', b'a\t1\nb\t2\n', 'pipe'), ('s.tsv', b'a\t1\nb\t2\n', 'full'), ('s.tsv', b'a\nb\n', 'pipe'),
+	('s.tsv', b'-\nb\n', 'pipe')])
+def test_a_popped_row_that_cannot_be_printed_is_put_back(tmp_path, served, routed, name, content, out):
+	# 5.20 lost it, through a handler and on the files.
+	if out == 'full' and not os.path.exists('/dev/full'):
+		pytest.skip('/dev/full')
+	p = str(tmp_path / name)
+	_touch(p, content)
+	if routed:
+		served(p)
+	if out == 'full':
+		fd = os.open('/dev/full', os.O_WRONLY)
+	else:
+		reader, fd = os.pipe()
+		os.close(reader)
+	key = content.split(b'\n')[0].split(b'\t')[0].decode()
+	try:
+		r = subprocess.run([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'pop', p, key], stdout=fd, stderr=subprocess.PIPE,
+						   timeout=60)
+	finally:
+		os.close(fd)
+	assert r.returncode == 1 and b'the row taken could not be printed' in r.stderr and r.stderr.endswith(b'the row was put back\n')
+	with TSVZ.TSVZClient(p) as client:
+		assert client.values() == [line.decode().split('\t') for line in reversed(content.split(b'\n')[:-1])]
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('routed', [True, False])
+def test_a_put_back_row_that_reads_otherwise_says_what_it_reads(tmp_path, served, routed):
+	# (the defaults came after the row was written: written again, it gets their last column)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\tx\n#_defaults_#\tq\tr\n')
+	if routed:
+		served(p)
+	reader, fd = os.pipe()
+	os.close(reader)
+	try:
+		r = subprocess.run([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'pop', p, 'a'], stdout=fd, stderr=subprocess.PIPE,
+						   timeout=60)
+	finally:
+		os.close(fd)
+	assert r.returncode == 1 and b'the row was put back, its key reads a\tx\tr (written since' in r.stderr
+	assert r.stderr.endswith(b'the row taken was: a\tx\n') and _view(p) == [['a', 'x', 'r']]
+
+
+# ==========================================================================
 # Write handler: Unix-domain sockets only
 # ==========================================================================
 def test_serve_has_no_tcp_option():

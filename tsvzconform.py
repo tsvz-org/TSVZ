@@ -2204,6 +2204,32 @@ def check_atomic_pop(cx):
 	return problems
 
 
+@procedural('21.9.4-a-pop-whose-client-went-away-keeps-its-row', 'handler', ['21.9.4'], 'SHOULD',
+	'The answer to a pop is the only copy of its row: when its client goes away without reading it (4 MiB, more than a '
+	'socket holds), the store still has the row, or has it again.', requires=['handler'])
+def check_unread_pop(cx):
+	store, handler = _serving(cx, 'a\t%s\nb\t2\n' % ('v' * (4 << 20)))
+	problems = []
+	try:
+		client = handler.client()
+		client.send(b'pop\ta\n')
+		client.sock.recv(1)  # the answer's first byte: the row is popped, and most of it still waits for its client
+		client.close()
+		client = handler.client()
+		try:
+			deadline = time.monotonic() + cx.timeout
+			while client.request(['has', 'a']).status != 0:
+				if time.monotonic() > deadline:
+					problems.append('the row is gone, and no client has it')
+					break
+				time.sleep(0.05)
+		finally:
+			client.close()
+	finally:
+		problems.extend(handler.stop())
+	return problems
+
+
 @procedural('21.11.1-socket-closed-to-others', 'handler', ['21.11.1'], 'SHOULD',
 	'By default the socket, or a directory on its path, is closed to group and others.', requires=['handler'])
 def check_socket_access(cx):

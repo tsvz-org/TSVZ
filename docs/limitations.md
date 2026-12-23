@@ -1209,14 +1209,29 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 5.21.
 - Noted: 2026-12-22, a deferral, not asked.
 
-### A pop or popitem through a handler can lose its row when its answer does not arrive
+### A pop or popitem through a handler can lose its row when a process is killed at the wrong moment
+- Kind: known limitation
+- What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. The handler is killed
+  (SIGKILL, out of memory) after it wrote the deletion and before it answered: the command exits 1 naming no row, and the row is
+  gone. Or the client is killed after the answer was sent and before it used it. An answer that cannot be sent, or a row that the
+  command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
+  printed on standard error.
+- The way out: `get` the row, use it, then `delete` it.
+- Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's acknowledgement was
+  measured: it needs a new exchange in both tools, helps only new clients, and turns some losses into rows given twice.
+- Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
+- Approved: chief's decision C1092, 2026-12-23, not the user's words. To undo, the user says: "a pop through tsvz serve must never
+  lose its row to a kill".
+
+### A delete made while a popped row is put back is undone
 - Kind: deferred
-- What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. When the handler is
-  killed between the deletion and the answer, or the client before it reads the answer, the row is deleted and nobody has it.
-- Why: the handler deletes and answers; nothing tells it that the answer came.
-- Plan (5.21, with tsvz-rs): the client acknowledges a `pop` and a `popitem` (spec §21.7).
-- Revisit when: 5.21.
-- Noted: 2026-11-25, a deferral, not asked.
+- What the operator sees: a `pop` or `popitem` whose answer cannot be sent, or whose row the command cannot print, puts the row
+  back. A `delete` or `clear` of that key made between the two is not kept: the row comes back. In a one-column `.tsv`, where the
+  row is its key alone, a value set for the key between the two is replaced too.
+- Why: the put-back is a `setdefault`, which keeps a row set since, but cannot tell a key deleted since from the one the pop itself
+  deleted. `setdefault` takes two cells, so a row of one is put back with `set`.
+- Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
+- Noted: 2026-12-23, a deferral, not asked.
 
 ### A handler on a cifs (SMB) mount is unreachable for the command line, on older client kernels
 - Kind: deferred
