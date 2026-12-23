@@ -6781,7 +6781,11 @@ class TSVZed(OrderedDict):
 
 	def _keyToSet(self, key):
 		"""The one of _keyNames that ``key`` names here (_setCells); never a live key a reader would strip (.tsvz, §9.6)."""
-		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip if self._spec else None), dict.keys(self))
+		if not self._spec:
+			# A loose store right-strips every key it reads or sets, so what a reader makes of this one is never live where it
+			# differs from this (but for a reserved token or a leading NUL): no look for it, which made a lookup 12 to 19 times slower.
+			return key.rstrip()
+		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip), dict.keys(self))
 
 	def __getitem__(self, key):
 		key = str(key)

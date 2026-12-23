@@ -2230,6 +2230,34 @@ def test_a_delete_of_a_key_of_only_blanks_writes_nothing(tmp_path):
 	assert _run('delete', p, '\n')[0] == 0 and list(TSVZ.readTabularFile(p)) == ['a']
 
 
+@pytest.mark.parametrize('ext', ['.tsv', '.csv'])
+def test_a_tsvzed_of_a_legacy_file_names_a_key_that_ends_in_whitespace_without_asking_what_a_reader_makes_of_it(
+		tmp_path, monkeypatch, ext):
+	# It right-strips every key it reads or sets, so only the stripped one can be live, and the look made a lookup by a
+	# file's unstripped lines 12 to 19 times slower.
+	delimiter = TSVZ.get_delimiter(..., file_name=ext)
+	p = str(tmp_path / ('n' + ext))
+	_touch(p, ''.join(line + delimiter + '1\n' for line in ('a<LF>', 'b<sep>', 'c ', 'd')).encode())
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=False)
+	try:
+		b = 'b' if delimiter == '\t' else 'b,'  # (a delimiter that is no whitespace stays at a key's end)
+		assert list(t) == ['a', b, 'c', 'd'] and all(key == key.rstrip() for key in t)  # (what the shortcut rests on)
+		monkeypatch.setattr(TSVZ, '_keyNames', lambda *args, **kwargs: pytest.fail('asked what a reader makes of a key'))
+		for key in ('a\n', 'a ', 'a\t', 'a \n'):
+			assert key in t and t[key][0] == 'a' and t.get(key)[0] == 'a'
+		assert 'x\n' not in t and t.get('x ') is None
+		with pytest.raises(KeyError):
+			t['x\n']
+		t['e\n'] = ['e\n', '2']
+		t['a '] = ['a ', '3']
+		assert t['e'] == ['e', '2'] and t['a'] == ['a', '3']
+		del t[b + '\n']
+		assert t.pop('c\t')[0] == 'c' and list(t) == ['a', 'd', 'e']
+	finally:
+		monkeypatch.undo()
+		t.close()
+
+
 def test_a_one_column_delete_takes_only_the_named_keys_lines(tmp_path):
 	# 5.19 took the lines of a<LF> out with those of a, whichever was asked, and a TSVZedLite lost the other from memory.
 	# (alone: what delete 'a\n' leaves of a file with no a<LF>; a class's falls back to `a`, the command and a server do not)
