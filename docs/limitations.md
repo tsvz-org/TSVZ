@@ -369,8 +369,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
   (Recommended)"): the parent writes the file too, and a child that took the failed rewrite to try again made the parent
   overwrite the child's rows. The child cannot tell a parent that will mend the file from one that will not.
-- Revisit when: someone needs it. The next entry, a deferral for 5.21, is the same design question for the remake a failed
-  rewrite leaves, and the two are designed together.
+- Revisit when: someone needs it. The next entry is the same design question for the remake a failed rewrite leaves.
 - Approved: 2026-11-11, the user chose "Known limitation (Recommended)" on the 5.17 final review's question: after a
   parent's failed rewrite, a forked child no longer mends the file; the README and its upgrade note say so, with the
   workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". (What the widening added: the
@@ -380,7 +379,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's
 - Kind: known limitation
 - What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store makes the
-  file again from memory, that fails part way (a full disk), and the program then forks. The child sets a row, and its
+  file again from memory, and that fails part way (a full disk), and the program then forks. The child sets a row, and its
   commit or close makes the whole file again from its own memory.
   - A parent that still lives takes that for a change it cannot merge ("Overwriting external changes") and writes its own
     memory over it: the child's row is lost.
@@ -389,8 +388,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   had ended brought deleted rows back. The best route known is 55 lines more: it is right in 31 more of 200 cases and still
   wrong in 28, and in four of those it loses the child's own row, which is kept today. Nobody is known to have lost a row
   this way.
-- The way out: with a parent that lives, let the parent write the row. Where the parent has ended and the file still cannot
-  be read, set `rewrite_on_exit = True` in the child (the entry above).
+- The way out: with a parent that lives, let the parent write the row. Where the parent has ended, the child's commit or
+  close makes the file again by itself.
 - Revisit when: someone loses rows this way.
 - Approved: chief's decision C1093, 2026-12-23, not the user's words; as in 5.16 to 5.20. To undo, the user says: "TSVZ: a
   forked child leaves the repair to a living parent".
@@ -501,9 +500,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `.tsv.gz` store; 5.19: about half). If a change of directory lands in the
   instant an open or a reload looks for the file, the store can come up empty, or show the other directory's store of
   that name, until it is read again (a client with no handler: once a file is made or removed in its directory). A strict
-  store can raise "Header mismatch" or `FileNotFoundError` there instead, and one being made in that instant can start
-  without its header line. Beside a thread that changes directory without pause, 46 of 720 opens of a 60,000-row store
-  came up wrong (5.19: 247). A row the program then sets because it found none replaces the one in the file. If the
+  store can raise "Header mismatch" or `FileNotFoundError` there instead. Beside a thread that changes directory without
+  pause, 46 of 720 opens of a 60,000-row store came up wrong (5.19: 247). A row the program then sets because it found none
+  replaces the one in the file. If the
   directory is renamed and the program is no longer in it, writes fail and are reported, or go to the old name if a
   directory was made there again. On macOS a program in a directory below one it may not read cannot ask for its own
   path: a store opened there by a relative path does not stay with its file after an `os.chdir()`, and a `.tsvz` store's
@@ -1199,3 +1198,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   sees the other's lock otherwise; the full plan is in tsvz-rs's docs/limitations.md.
 - Revisit when: 5.21.
 - Noted: 2026-11-25, a deferral, not asked.
+
+### A look that fails at the first open, in a one-shot read or in a rewrite is taken for what it says
+- Kind: deferred
+- What the operator sees: a file cannot be looked at (no file descriptor free, an I/O error) just as a `.tsvz` store is
+  opened or read once. `readTabularFile()` returns what it could read, nothing for a store of one file, with a warning, where
+  a `.tsv` one raises. A `TSVZed` opens the same way and reads again after a second, but with
+  `monitor_external_changes=False` never. Opened while the directory cannot be listed, a store of several parts takes its
+  first rows into the first part, below the others, where a later part's row for the same key wins. A `.tsv` rewrite whose
+  look at the file fails writes memory over it (by reading). 5.20 the same, and it never read such a store again.
+- Why: a first open and a one-shot read take what they can read.
+- Plan (5.22): no descriptor or memory free raises there too, which changes the API.
+- Revisit when: 5.22.
+- Noted: 2026-12-23, a deferral, not asked.
+
+### A TSVZedLite does not keep its rows through a look that fails
+- Kind: deferred
+- What the operator sees: `reload()` of a `.tsvz` `TSVZedLite` with no file descriptor free, or over an I/O error, returns
+  with a warning and holds fewer rows than the file, or none. One opened while the directory cannot be listed appends to the
+  first part, below the others. The way out: `reload()` once descriptors are free again, or a new open. 5.20 the same.
+- Why: it empties its index before it reads, and reads without the parts it knew.
+- Plan (5.22): read into a new index that takes the old one's place once the read worked, with the parts known.
+- Revisit when: 5.22.
+- Noted: 2026-12-23, a deferral, not asked.
