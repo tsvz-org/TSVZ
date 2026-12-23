@@ -10726,8 +10726,8 @@ def _serveGiveBack(backend, line):
 	if status != 0:
 		return 'not put back ({}): {}'.format(message or 'status {}'.format(status), line)
 	if rows[:1] not in ([], [line]):  # (setdefault gives the row its key reads)
-		return 'put back, its key reads {} (written since, or stripped as the store now strips); the row taken was: {}'.format(
-			rows[0], line)
+		return ('not put back as it was: its key reads {} (written since, or changed as the store now reads it); '
+				'the row taken was: {}').format(rows[0], line)
 	return 'put back'
 
 

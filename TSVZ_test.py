@@ -6629,10 +6629,27 @@ def test_a_popped_row_is_not_put_over_one_set_since(tmp_path, served, monkeypatc
 	sock.close()
 	go.set()
 	assert _wait_for(said.getvalue, 10)
-	assert 'the row was put back, its key reads a\t9 (written since' in said.getvalue()
+	assert 'the row was not put back as it was: its key reads a\t9 (written since' in said.getvalue()
 	assert 'the row taken was: a\t1' in said.getvalue()  # with the row, which is nowhere else, also with -q
 	assert setter.request('get\ta')[0] == ['a\t9']
 	setter.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_popped_row_that_cannot_be_put_back_is_said_with_the_row(tmp_path, served, monkeypatch):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	said = io.StringIO()
+	handle = served(p, logger=TSVZ._CliLogger(said, quiet=True))
+
+	def full(self, cells, sync, log):
+		raise OSError('disk full')
+	monkeypatch.setattr(TSVZ._ServeStore, 'setdefault', full)
+	with handle.store.lock:  # (the pop waits for it)
+		sock = _socket_to(handle, b'pop\ta\n')
+		assert _wait_for(lambda: handle.taken, 10)
+		sock.close()
+	assert _wait_for(lambda: 'the row was not put back (disk full): a\t1' in said.getvalue(), 10)  # (with -q too)
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
@@ -6725,7 +6742,7 @@ def test_a_put_back_row_that_reads_otherwise_says_what_it_reads(tmp_path, served
 						   timeout=60)
 	finally:
 		os.close(fd)
-	assert r.returncode == 1 and b'the row was put back, its key reads a\tx\tr (written since' in r.stderr
+	assert r.returncode == 1 and b'the row was not put back as it was: its key reads a\tx\tr (written since' in r.stderr
 	assert r.stderr.endswith(b'the row taken was: a\tx\n') and _view(p) == [['a', 'x', 'r']]
 
 
