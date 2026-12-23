@@ -1224,14 +1224,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   lose its row to a kill".
 
 ### A delete made while a popped row is put back is undone
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: a `pop` or `popitem` whose answer cannot be sent, or whose row the command cannot print, puts the row
   back. A `delete` or `clear` of that key made between the two is not kept: the row comes back. In a one-column `.tsv`, where the
   row is its key alone, a value set for the key between the two is replaced too.
 - Why: the put-back is a `setdefault`, which keeps a row set since, but cannot tell a key deleted since from the one the pop itself
   deleted. `setdefault` takes two cells, so a row of one is put back with `set`.
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
-- Noted: 2026-12-23, a deferral, not asked.
+- Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
+  popped row is put back".
 
 ### Workers that go on after a server stopped take rows twice
 - Kind: deferred
@@ -1247,16 +1248,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Noted: 2026-12-23, a deferral, not asked.
 
 ### On an SMB mount of an older Linux client, a read of the files can fail while another process appends
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), a command or
   a program that reads the files while another process appends to them can fail with `Permission denied`, or read them
   incompletely. Run again, it reads them.
-- The way out: `tsvz serve` on the store; commands on its host then ask it and do not read the files. `verify`, `parts`,
-  `--x-direct` and command lines with `--x-header`, `--x-defaults`, `--x-strict` or another delimiter still read them.
+- The way out: run it again, or `tsvz serve` on the store: commands on its host then ask it and do not read the files.
+  `verify`, `parts`, `--x-direct` and command lines with `--x-header`, `--x-defaults`, `--x-strict` or another delimiter still
+  read them.
 - Why: such a client turns the append's lock (§18.6) into one that keeps others from reading the bytes it covers, and it covers
   one that every read reads.
 - Revisit when: the layout of the store's locks changes, in both tools, or someone meets it.
-- Noted: 2026-11-25, as part of the entry on the handler's pointer file, which 5.21 settled; a deferral, not asked.
+- Approved: chief's decision C1107, 2026-12-23, not the user's words. To undo, the user says: "move the lock so that a read on
+  a Windows share never fails".
 
 ### A .tsvz file removed beside an open store can come back without its header line
 - Kind: deferred
