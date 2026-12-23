@@ -26168,8 +26168,6 @@ _ON_THE_WRITER_THREAD = ('runs on the writer thread, which takes no signal (afte
 						 'forked child, can leave a lock held")')
 _ONLY_READS = ('leaves the file it reads open until the traceback goes, with no lock on it, as a Ctrl-C at a covered step of a '
 			   '.tsvz read can too')
-_ONLY_READS_LOCKED = ('keeps the file open and its shared read lock held until the traceback goes, as in 5.19: a rewrite of that '
-					  "file from the program's except clause would wait for ever")
 _ONLY_WARNS = 'its finally clause only prints the warnings of the read that was cut'
 _BACK_JUMPS_THAT_DO_NO_HARM = {
 	'TSVZed._applyAppended': _ON_THE_WRITER_THREAD,
@@ -26183,13 +26181,13 @@ _BACK_JUMPS_THAT_DO_NO_HARM = {
 						 "ends with the command)"),
 	'_gzipUnpad': 'its except clause is for zlib.error, which no signal raises',
 	'_iterPartLines': _ONLY_READS,
-	'_read_last_valid_line_forward': _ONLY_READS_LOCKED,
+	'_read_last_valid_line_forward': _ONLY_READS,
 	'_snapshotLines': _ONLY_READS,
 	'_specCheckHeader': _ONLY_READS,
 	'_specClear': _ONLY_WARNS,
 	'_specFirstLines': _ONLY_READS,
 	'_specScrub': _ONLY_WARNS,
-	'read_last_valid_line': _ONLY_READS_LOCKED,
+	'read_last_valid_line': _ONLY_READS,
 	'openFileAsCompressed': 'no file is open yet as it looks at the mode',
 }
 

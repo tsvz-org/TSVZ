@@ -523,9 +523,8 @@ What changes:
   a `TSVZedLite` that goes on appending below a `.tsvz` part another process began, and a commit of either class that waits
   for the file lock as the next part begins; a file removed just as a commit opens it; a handler that reads a compressed
   store whole after each of its own writes; a row appended after a cut member, which `mapToFile()` can write over; `len()` of
-  a `TSVZClient` whose file was removed; "Header mismatch" where two programs make the same new `.tsvz` store at once; a
-  Ctrl-C as a `.tsv` file's last line is read, which keeps its read lock while the traceback lives; and, together with
-  tsvz-rs, a `pop` whose answer is lost and a handler on an SMB mount.
+  a `TSVZClient` whose file was removed; "Header mismatch" where two programs make the same new `.tsvz` store at once; and,
+  together with tsvz-rs, a `pop` whose answer is lost and a handler on an SMB mount.
 
 ## Upgrading to 5.19 from 5.18
 
