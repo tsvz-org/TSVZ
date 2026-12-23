@@ -475,6 +475,8 @@ What changes:
 - **A message that no stream takes no longer ends a write.** In a program that had closed stdout and stderr, a `verbose=True`
   store's first message ended its write and then its writer thread, and no later row reached the file. Such a message is
   dropped now, and one that stdout cannot encode (a directory's name in a path) is printed escaped.
+- **A moment with no file descriptor free no longer ends a `.tsvz` store's writer thread.** After it no row reached the file before
+  `close()`.
 - **`release_file_obj()` of a file held as text raises whenever its write or its sync fails**, as the rows may not be on disk.
   5.19 raised for some failed writes and only reported the others, and a compressed file's hold was only reported.
 - **More ways now take the row `a<LF>` for a key that ends in a line break.** A file holds the key `'a\n'` as `a<LF>`. Asked
@@ -513,11 +515,11 @@ What changes:
     [a Ctrl-C while the writer thread reads another process's change](docs/limitations.md#a-ctrl-c-while-the-writer-thread-reads-another-processs-change-waits-for-that-read),
     and [one line that a compaction can keep](docs/limitations.md#a-compaction-can-keep-a-strict-readers-first-line-of-a-key-where-no-other-key-competes-for-its-place);
   - not new, and written down now:
-    [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change).
+    [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change),
+    and [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun).
 - **Planned for 5.21**, each as in 5.19 until then and with an entry in [docs/limitations.md](docs/limitations.md):
   [the remake a forked child keeps from its parent's failed rewrite](docs/limitations.md#a-forked-child-keeps-the-remake-its-parents-failed-rewrite-left-and-makes-the-file-again-over-a-live-parents);
   [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-close-the-program-calls-after-a-ctrl-c-waits-for-a-read-of-another-processs-change);
-  [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun);
   a file removed just as a commit opens it; a handler that reads a compressed store whole after each of its own writes; a row
   appended after a cut member, which `mapToFile()` can write over; `len()` of a `TSVZClient` whose file was removed; "Header
   mismatch" where two programs make the same new `.tsvz` store at once; and, together with tsvz-rs, a `pop` whose answer is

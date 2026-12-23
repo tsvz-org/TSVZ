@@ -743,8 +743,8 @@ entries go last, in the same commit as the change:
   waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
 
 ## 2026-12-21 TSVZ 5.20: an idle .tsvz store makes up for the look it put off before it writes
-- Changed: when a row or a job ends an idle wait, the writer thread of a `.tsvz` store first looks at the file and reads what
-  another process changed, and then writes; in its regular tick it writes first and reads after.
+- Changed: when a row or a job ends an idle wait, the writer thread of a `.tsvz` store first looks for a part that another
+  process has begun, and reads it, and then writes. Any other change it reads after it has written, as in its regular tick.
 - Why we had to change: another program can begin a higher part (spec §17) beside an open store, and a row that goes to the part
   below it loses to its row for the key. In 5.19 the next look, 10 ms later at most, had the part read before most rows came.
   5.20's idle store looks every 0.1 s: of 480 rows set within 0.1 s of such a part, 236 were lost with the longer waits alone

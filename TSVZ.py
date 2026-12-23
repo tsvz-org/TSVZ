@@ -31,6 +31,7 @@ import stat
 import threading
 import _thread
 import time
+import traceback  # (here, not where it is used: an error handler may have no descriptor free to import it)
 import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
@@ -1057,7 +1058,6 @@ def format_bytes(size, use_1024_bytes=None, to_int=False, to_str=False,str_forma
 		try:
 			return format_bytes(float(size), use_1024_bytes)
 		except Exception as e:
-			import traceback
 			print(f"Error: {e}")
 			print(traceback.format_exc())
 			print(f"Invalid size: {size}")
@@ -6984,7 +6984,6 @@ class TSVZed(OrderedDict):
 			if not self._writeFailing:
 				self._writeFailing = True
 				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {part}: {e}; will retry",'error')
-				import traceback
 				self.__teePrintOrNot(traceback.format_exc(),'error')
 			reporter.flush()
 			return False
@@ -7020,7 +7019,6 @@ class TSVZed(OrderedDict):
 		except Exception as e:
 			self.deSynced = True
 			self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: {e}",'error')
-			import traceback
 			self.__teePrintOrNot(traceback.format_exc(),'error')
 		return self
 
@@ -7455,7 +7453,6 @@ memoryOnly:{self.memoryOnly}
 		reported.add(message)
 		self.__teePrintOrNot(message if self._closing else f"{message}; not reported again until it works",'error')
 		if trace:
-			import traceback
 			self.__teePrintOrNot(traceback.format_exc(),'error')
 		return True
 
@@ -8399,8 +8396,9 @@ memoryOnly:{self.memoryOnly}
 		since ``busy`` waits one part in _IDLE_SHARE of that time where that is longer, up to _IDLE_DELAYS delays and
 		_IDLE_WAIT, so one that has just been used is looked at as often as ever. The first line queued ends that longer
 		wait (_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as
-		many in one commit, as if the thread had not slept. What the looks left out would have found in a .tsvz store is read first,
-		as they would have read it: a part that another program has begun is then the one the rows go to (spec §17.7)."""
+		many in one commit, as if the thread had not slept. A part of a .tsvz store that another program has begun, which the
+		looks left out would have found, is read first: the rows then go to it (spec §17.7). Any other change is read in the
+		tick, once they are written: a read that fails first would leave memory with them alone."""
 		delay, now = self.append_check_delay, _specClock()
 		quiet = min((now - busy) / _IDLE_SHARE, delay * _IDLE_DELAYS, _IDLE_WAIT)
 		if quiet <= delay:
@@ -8412,8 +8410,10 @@ memoryOnly:{self.memoryOnly}
 		if woken:
 			self._wake.clear()  # (before the looks: a job, or the stop, that comes after them sets it again)
 			if self._spec and not self.memoryOnly and (self.appendQueue or self._requests):  # (the stop alone needs no read)
-				self.checkExternalChanges()
-				self._specSync(commit=False)
+				held = [os.path.basename(part) for part in self._parts]  # (the names: an os.chdir() can change the rest)
+				if any(os.path.basename(part) not in held for part in _storeParts(self._fileName)[0]):
+					self.deSynced = True
+					self._specSync(commit=False)
 			if not (self._requests or self.shutdownEvent.is_set()):
 				self._wake.wait(delay - (_specClock() - now) % delay)
 
@@ -8632,7 +8632,6 @@ memoryOnly:{self.memoryOnly}
 					self.__teePrintOrNot(f"Append thread for {self._fileName} stopped")
 		except Exception as e:
 			self.__teePrintOrNot(f"Failed to stop append thread for {self._fileName}: {e}",'error')
-			import traceback
 			self.__teePrintOrNot(traceback.format_exc(),'error')
 
 	def _afterFork(self):
@@ -12231,7 +12230,6 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 		text = e.reason if isinstance(e, TSVZEncodeError) else str(e)
 		logger.teelog('tsvz: {}: {}'.format(args.store, text or type(e).__name__), 'error')
 		if args.verbose:
-			import traceback
 			logger.teelog(traceback.format_exc().rstrip(), 'error')
 	return 1
 

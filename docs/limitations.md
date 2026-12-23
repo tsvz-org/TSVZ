@@ -1165,21 +1165,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
 
 ### A .tsvz commit can still land below a part another process has just begun
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: another program, or a person, begins a higher `.tsvz` part beside an open store (neither TSVZ nor
   tsvz-rs ever begins one above the part appends go to). A row that the store then commits before it has found that part goes
   to the older one, where the new part's row for the same key, or its snapshot, wins: the row is lost. A `TSVZed` in use
-  finds the part at its next look, 10 ms later at most, and moves to it once no row is queued (an idle one looks before it
+  finds the part at its next look, 10 ms later at most, and moves to it once no row is queued (an idle one looks for it before it
   writes); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look, and a
   `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is
-  made (NFS caches it; a pooled file system can show one disk's), no look finds it. 5.19 the same.
+  made (NFS caches it; a pooled file system can show one disk's), only an idle store's look before it writes may find it. 5.19 the same.
 - Why: no program is known to begin such a part. 5.20 first had each commit ask for the highest part, and took it out again:
   the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
   (docs/lessons-full.md, 2026-12-21).
-- Plan (5.21): to be settled first whether this stays as it is. If not, one place in the append, for both classes, asks for
-  the highest part under the file lock.
-- Revisit when: 5.21, or a program that begins parts beside an open store turns up.
-- Noted: 2026-12-22, a deferral, not asked.
+- Revisit when: a program that begins parts beside an open store turns up.
+- Approved: chief's decision C1077, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must look for the highest part at
+  every write".
 
 ### A handler, or a client without one, reads a compressed store whole again after each of its own writes
 - Kind: deferred

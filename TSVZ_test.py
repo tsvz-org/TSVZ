@@ -1990,6 +1990,40 @@ def test_a_rewrite_that_fails_part_way_puts_the_old_bytes_back(tmp_path):
 
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_NOFILE')
+def test_a_write_that_fails_for_want_of_a_descriptor_does_not_end_the_writer_thread(tmp_path):
+	# Its error handler imported traceback, which needs a descriptor too: the thread ended, and no later row reached the file before
+	# close(), also once descriptors were free again.
+	p = str(tmp_path / 's.tsvz')
+	code = '\n'.join([
+		'import os, resource, sys, time',
+		'sys.path.insert(0, sys.argv[1])',
+		'import TSVZ',
+		'def until(done):',
+		'    end = time.monotonic() + 60',
+		'    while not done() and time.monotonic() < end:',
+		'        time.sleep(0.01)',
+		'    return done()',
+		't = TSVZ.TSVZed(sys.argv[2], verbose=False)',
+		'sys.modules.pop("traceback", None)  # (whatever else had loaded it)',
+		'soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)',
+		'free = os.open("/", os.O_RDONLY)',
+		'os.close(free)',
+		'resource.setrlimit(resource.RLIMIT_NOFILE, (free, hard))',
+		't["a"] = ["a", "1"]',
+		'failed = until(lambda: t._writeFailing)',
+		'time.sleep(0.1)  # (the handler has run)',
+		'resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))',
+		't["b"] = ["b", "2"]',
+		'written = until(lambda: not t.appendQueue or not t.appendThread.is_alive()) and not t.appendQueue',
+		'print("result", failed, written, t.appendThread.is_alive())',
+		'sys.stdout.flush()',
+		'os._exit(0)'])
+	done = subprocess.run([sys.executable, '-c', code, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+	assert 'result True True True' in done.stdout, (done.stdout, done.stderr)
+	assert _bytes(p) == b'a\t1\nb\t2\n'
+
+
 def test_cli_tombstones_of_keys_ending_in_space_delete_that_key(tmp_path):
 	# While stripping is on, a reader strips a tombstone's key (§9.1): a stored key `k ` (written while
 	# stripping was off) must be deleted without deleting `k`.
@@ -24580,7 +24614,7 @@ def _wait_until_idle(t):
 	assert t._idle and t._wake._waiters
 
 
-@pytest.mark.parametrize('how', ['commit', 'close', 'exit'])
+@pytest.mark.parametrize('how', ['commit', 'close', 'exit', 'the-directorys-time-stands-still'])
 def test_a_row_that_ends_an_idle_wait_goes_to_a_part_another_process_began_in_it(tmp_path, idle_at_once, how):
 	# 5.19 looked every 10 ms and read a new part at once; 5.20's idle store looks every 0.1 s. A row set and committed in between
 	# went to the part last read, below the new part's row for the key, and was lost.
@@ -24588,9 +24622,12 @@ def test_a_row_that_ends_an_idle_wait_goes_to_a_part_another_process_began_in_it
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 	try:
 		_wait_until_idle(t)
+		before = os.stat(str(tmp_path)).st_mtime_ns
 		_another_process_begins_a_part(p, b'k\tother\no\tother\n')
+		if how == 'the-directorys-time-stands-still':  # (as a pooled file system can show it)
+			os.utime(str(tmp_path), ns=(before, before))
 		t['k'] = ['k', 'mine']
-		if how == 'commit':
+		if how in ('commit', 'the-directorys-time-stands-still'):
 			t.commitAppendToFile()
 		elif how == 'close':
 			t.close()
@@ -24599,6 +24636,37 @@ def test_a_row_that_ends_an_idle_wait_goes_to_a_part_another_process_began_in_it
 			assert t._workerDone.wait(30)
 		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'k': ['k', 'mine'], 'o': ['o', 'other']}
 		assert dict(t) == {'k': ['k', 'mine'], 'o': ['o', 'other']}
+	finally:
+		t.close()
+
+
+def test_a_job_that_ends_an_idle_wait_comes_after_the_read_of_a_part_another_process_began_in_it(tmp_path, idle_at_once):
+	# (else a row set right after a clear() that ended the wait goes below the part)
+	p = str(tmp_path / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		_wait_until_idle(t)
+		_another_process_begins_a_part(p, b'k\tother\n')
+		assert t._call(lambda: t._activePath) == p + '.1'
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('name', ['absolute', 'relative'])
+def test_another_change_than_a_new_part_is_read_after_the_row_that_ends_an_idle_wait_is_written(tmp_path, monkeypatch, idle_at_once, name):
+	# Read before the row was written, a change that could not be read (no descriptor free) left memory with that row alone.
+	p = str(tmp_path / 's.tsvz')
+	monkeypatch.chdir(tmp_path)
+	t = TSVZ.TSVZed('s.tsvz' if name == 'relative' else p, header='id\tv', verbose=False, append_check_delay=60)
+	read, load = [], TSVZ._specLoad
+	try:
+		monkeypatch.chdir('/')
+		_wait_until_idle(t)
+		with open(p, 'ab') as f:
+			f.write(b'o\tother\n')
+		monkeypatch.setattr(TSVZ, '_specLoad', lambda *args, **kwargs: read.append(1) or load(*args, **kwargs))
+		t['k'] = ['k', 'mine']
+		assert t._call(lambda: len(read)) == 0
 	finally:
 		t.close()
 
