@@ -10107,7 +10107,8 @@ class _ServeStore(object):
 
 	def _create(self):
 		if self.spec:
-			_specEnsureStore(self.path, True, self.given, self.createDefaults, False, self.teeLogger, self.delimiter)
+			with contextlib.suppress(OSError):  # (a look that failed: the read or write that follows says so)
+				_specEnsureStore(self.path, True, self.given, self.createDefaults, False, self.teeLogger, self.delimiter)
 		else:
 			_verifyFileExistence(self.path, createIfNotExist=True, teeLogger=self.teeLogger, header=self.given,
 								 strict=False, delimiter=self.delimiter)

@@ -29183,3 +29183,15 @@ def test_tsvzedlite_a_switch_that_fails_writes_nothing_more_to_the_file_it_left(
 	t.reload()  # (the way out)
 	assert _rows_of(t) == {'z': ['z', 'Z']}
 	t.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_a_client_made_while_its_store_cannot_be_looked_at_reads_it_once_it_can(tmp_path, monkeypatch, suffix):
+	# (a client with no handler asks its files at each request, and says what it could not read: 5.22's raise is not for it)
+	p = _store_of(tmp_path, suffix)
+	failing = _looks_fail(monkeypatch, str(tmp_path), 'stat open write', PermissionError(errno.EACCES, 'Permission denied'))
+	c = TSVZ.TSVZClient(p)
+	assert c.get('a') is None
+	del failing[:]
+	assert c['a'] == ['a', 'A']
+	c.close()
