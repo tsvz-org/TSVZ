@@ -26460,3 +26460,36 @@ def test_engine_that_follows_a_compressed_store_shows_what_a_fresh_one_shows(tmp
 		if rng.random() < 0.75:
 			_as_read_afresh(store, given)
 	store.close()
+
+
+# --------------------------------------------------------------------------
+# 5.21: what was appended to a compressed file is read as what follows its start
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
+@pytest.mark.parametrize('how', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_keeps_a_row_appended_after_a_killed_writers_member(tmp_path, how, suffix):
+	# What was appended was read as a file of its own, whose first member cut short ends the read: the good row after it was
+	# written over (5.20), unless the store's thread had looked at the file before.
+	whole, good = _compressedAs(suffix, b'killed\tK\n'), _compressedAs(suffix, b'good\tG\n')
+	for cut in range(1, len(whole) - 1):  # (a bzip2 stream that lacks its last byte alone can end with the next one's first)
+		p = str(tmp_path / ('%d.%s' % (cut, suffix)))
+		t = _stopped(p)
+		t['a'] = ['a', 'A']
+		t.commitAppendToFile()
+		_append_external(p, whole[:cut] + good)
+		getattr(t, how)()
+		assert sorted(t) == ['a', 'good'] == sorted(_back(p)), cut
+		t.close()
+
+
+@pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
+def test_a_whole_write_takes_nothing_from_after_a_killed_rewrites_first_member(tmp_path, suffix):
+	# (a member cut short at the file's start is a killed whole rewrite's, and the file's old bytes follow it: read by no one)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p)
+	t = _stopped(p, header='')
+	_append_external(p, _compressedAs(suffix, b'new\tN\n')[:-3] + _compressedAs(suffix, b'old\tO\n'))
+	t['a'] = ['a', 'A']
+	t.mapToFile()
+	assert list(t) == ['a'] == list(TSVZ.readTabularFile(p, verbose=False))
+	t.close()

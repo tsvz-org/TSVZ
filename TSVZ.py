@@ -107,7 +107,7 @@ def _skipZeros(src):
 			return
 
 
-def _checkedMembers(f, codec, damage):
+def _checkedMembers(f, codec, damage, first=True):
 	"""Yield the text of each member (gzip member, bzip2 or xz stream, zstd frame) of ``codec`` in the open binary
 	file ``f`` (at offset 0; it is seeked) once that member has decoded to its end and passed its check, and append
 	to ``damage`` a note for each member left out.
@@ -126,7 +126,7 @@ def _checkedMembers(f, codec, damage):
 	- The first member of the file damaged stops the reading there, as a codec's reader does: nothing is read. A
 	  whole rewrite killed part way leaves its new first member cut short and then the old file's bytes, its old
 	  members among them, which hold rows as they were (deleted keys too); a killed append can leave it only to a
-	  file that held nothing.
+	  file that held nothing. (``first``: False where ``f`` holds only what follows other bytes of the file.)
 	- A later member whose bytes, decoded on their own, merely end before the member does, is a member cut short:
 	  what a killed append leaves, whose rows its writer was never told were saved. It is left out whole and
 	  reading goes on at the next member. A rewrite killed inside a later member's write leaves the same shape, and
@@ -143,7 +143,6 @@ def _checkedMembers(f, codec, damage):
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
-	first = True  # no member read yet
 	cut = None  # where the member cut short just left out begins, while no member has been read after it
 	extended = 0
 	while True:
@@ -710,13 +709,13 @@ def _readAfter(f, known):
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n'
 
 
-def _decodeMembers(codec, data):
+def _decodeMembers(codec, data, first=True):
 	"""``(text, damage)``: what ``data`` (members or frames of ``codec`` one after another, such as what other
 	processes appended to a legacy file after a damage) holds, read as a compressed legacy file is read
-	(_checkedMembers: the members that pass their check), and a note for each place it is damaged (an empty list
-	when it is not)."""
+	(_checkedMembers, ``first`` too: the members that pass their check), and a note for each place it is damaged (an
+	empty list when it is not)."""
 	damage = []
-	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage)), damage
+	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage, first)), damage
 
 # What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL and EROFS ("fd is
 # bound to a special file which does not support synchronization"), ENOTSUP / EOPNOTSUPP (some FUSE and network
@@ -7911,7 +7910,7 @@ memoryOnly:{self.memoryOnly}
 		damage = None
 		try:  # what it notes is reported however it ends
 			if codec:
-				rest, damage = _decodeMembers(codec, rest)
+				rest, damage = _decodeMembers(codec, rest, first=not size)
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
