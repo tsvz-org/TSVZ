@@ -85,7 +85,10 @@ class _DamagedStream(Exception):
 
 
 def _streamDamage(e):
-	"""The note a read makes for the error ``e`` reading a compressed legacy file."""
+	"""The note a read makes for the error ``e`` reading a compressed legacy file. One that says nothing of what the file
+	holds is raised instead (an I/O error, which has an errno where a codec's error has none; no memory)."""
+	if getattr(e, 'errno', None) or isinstance(e, MemoryError):
+		raise e
 	if isinstance(e, _DamagedStream):
 		return 'compressed stream is damaged: {}'.format(e)
 	return 'compressed stream is damaged ({}: {}); read up to the damage'.format(type(e).__name__, e)
@@ -784,7 +787,11 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 				reader = _MemberReader(_MemberStream(raw, codec, owned=True), 1 << 16)
 				return reader if 'b' in mode else io.TextIOWrapper(reader, encoding=encoding)
 			return _codecModule(codec).open(fileName, mode, **kwargs)
-		except Exception:
+		except Exception as e:
+			# The plain file stands in for a codec this Python lacks, and for a '+' mode, which bz2, xz and zstd refuse.
+			# Any other error says nothing of what the file holds: its compressed bytes are not handed out for rows.
+			if not (isinstance(e, ImportError) or isinstance(e, ValueError) and '+' in mode):
+				raise
 			__teePrintOrNot(f"Failed to open {fileName} with {codec}, trying bin",teeLogger=teeLogger)
 	if 't' in mode:
 		mode = mode.replace('t','')
@@ -4231,6 +4238,8 @@ def _readMember(src, codec):
 			start = src.offset() - len(piece)
 		try:
 			out.append(decompressor.decompress(piece))
+		except MemoryError:
+			raise  # (no damage: it says nothing of what the member holds)
 		except Exception as e:
 			return 'bad', b'', start, src.offset(), str(e)
 		if decompressor.eof:
@@ -4342,6 +4351,8 @@ def _decodeAlone(raw, codec):
 				break
 			try:
 				out.append(decompressor.decompress(piece))
+			except MemoryError:
+				raise  # (as in _readMember)
 			except Exception as e:
 				return out, pos, str(e)
 			pos += len(piece)

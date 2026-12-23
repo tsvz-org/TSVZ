@@ -26540,7 +26540,112 @@ def test_engine_that_follows_a_compressed_store_shows_what_a_fresh_one_shows(tmp
 			pass  # (a write whose header check met the damage in line 1: refused, as before)
 		if rng.random() < 0.75:
 			_as_read_afresh(store, given)
+	_as_read_afresh(store, given)
 	store.close()
+
+
+# --------------------------------------------------------------------------
+# 5.21: what says nothing of what a compressed file holds is raised: no memory, and a file that cannot be opened
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('where', ['a member', 'a cut member'])
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsvz.bz2'])
+def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, where):
+	# The decompressor's MemoryError counted as a corrupt member: memory got fewer rows, which a TSVZed then wrote over the file
+	# (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	rng = random.Random(1)  # (a file above the size one is decoded at to tell whether it holds anything: _EMPTY_STREAMS_MAX)
+	first = _member(suffix, b'a\tA\n' + b''.join(b's%d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(400)))
+	cut, last = _member(suffix, b'k\tK\n')[:-3], _member(suffix, b'b\tB\n')
+	_touch(p, first + cut + last)
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)  # (no tick reads)
+	store = TSVZ._ServeStore(p)
+	rows, held = dict(t), _bytes(p)
+	assert {'a', 'b'} <= set(rows) and len(held) > TSVZ._EMPTY_STREAMS_MAX
+	new = TSVZ._newDecompressor
+
+	class NoMemory(object):
+		def __init__(self, codec):
+			self.real = new(codec)
+
+		def decompress(self, data, *args):
+			# (the whole member as it is met; the cut one's own bytes, decoded alone)
+			if bytes(data).startswith(last) if where == 'a member' else bytes(data) == cut:
+				raise MemoryError
+			return self.real.decompress(data, *args)
+
+		def __getattr__(self, name):
+			return getattr(self.real, name)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_newDecompressor', NoMemory)
+		for read in (t.reload, lambda: store.reload(None), lambda: TSVZ.readTabularFile(p, verbose=False)):
+			with pytest.raises(MemoryError):
+				read()
+		assert dict(t) == rows and _bytes(p) == held
+	assert store.read(None) == list(rows.values())
+	t['c'] = ['c', 'C']
+	t.close()
+	store.close()
+	assert dict(TSVZ.readTabularFile(p, verbose=False)) == dict(rows, c=['c', 'C'])
+
+
+def _the_next_open_fails(monkeypatch, codec, mode):
+	"""The next open openFileAsCompressed() makes of a file in ``codec`` and ``mode`` fails: no descriptor is free."""
+	failed = []
+
+	def once(real, ours):
+		def call(*args, **kwargs):
+			if not failed and ours(sys._getframe(1).f_code):
+				failed.append(1)
+				raise OSError(errno.EMFILE, 'Too many open files')
+			return real(*args, **kwargs)
+		return call
+	module = TSVZ._codecModule(codec)
+	if 'r' in mode and '+' not in mode:  # (a read opens the plain file, and decompresses by member)
+		monkeypatch.setattr(TSVZ, 'open', once(open, lambda code: code is TSVZ.openFileAsCompressed.__code__), raising=False)
+	else:
+		monkeypatch.setattr(module, 'open', once(module.open, lambda code: code is TSVZ.openFileAsCompressed.__code__))
+	return failed
+
+
+@pytest.mark.parametrize('how', ['r', 'rb', 'w', 'wb', 'a', 'ab', 'readTabularFile', 'scrubTabularFile'])
+@pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
+def test_one_failed_open_of_a_compressed_file_raises(tmp_path, monkeypatch, suffix, how):
+	# openFileAsCompressed() went on with the plain file after any error: a read gave the compressed bytes for rows, which a
+	# scrub wrote over the file, and a write put plain bytes into it (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	data = _member(suffix, b'a\tA\nb\tB\n')
+	_touch(p, data)
+	failed = _the_next_open_fails(monkeypatch, suffix.rpartition('.')[2], 'rb' if how.endswith('File') else how)
+	with pytest.raises(OSError, match='Too many open files'):
+		if how == 'readTabularFile':
+			TSVZ.readTabularFile(p, verbose=False)
+		elif how == 'scrubTabularFile':
+			TSVZ.scrubTabularFile(p, verbose=False)
+		else:
+			TSVZ.openFileAsCompressed(p, how)
+	assert failed and _bytes(p) == data
+
+
+@pytest.mark.parametrize('suffix', ['tsv.bz2', 'tsv.xz'])
+@pytest.mark.parametrize('mode', ['r+b', 'a+b'])
+def test_a_plus_mode_a_codec_refuses_still_gives_the_plain_file(tmp_path, suffix, mode):
+	# (bz2, xz and zstd take no '+' mode: get_file_obj('r+b') of such a store is the file itself)
+	p = str(tmp_path / ('s.' + suffix))
+	data = _member(suffix, b'a\tA\n')
+	_touch(p, data)
+	with TSVZ.openFileAsCompressed(p, mode) as f:
+		f.seek(0)
+		assert f.read() == data
+
+
+def test_a_level_a_codec_refuses_leaves_the_file_as_it_is(tmp_path):
+	# bz2 takes levels 1 to 9: at 0 the plain file was opened for writing instead, which emptied it (5.20).
+	p = str(tmp_path / 's.tsv.bz2')
+	data = _member('tsv.bz2', b'a\tA\n')
+	_touch(p, data)
+	with pytest.raises(ValueError):
+		TSVZ.openFileAsCompressed(p, 'wb', compressLevel=0)
+	assert _bytes(p) == data
 
 
 # --------------------------------------------------------------------------
