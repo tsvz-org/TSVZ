@@ -11439,7 +11439,7 @@ class TSVZClient(MutableMapping):
 
 	def __len__(self):
 		lines = self._request(['len'])[0]
-		return int(lines[0]) if lines else 0  # (none: the file was removed; keys() is empty too)
+		return int(lines[0]) if lines else 0  # (none: the file was removed, or the request failed and was warned of; keys() is empty too)
 
 	def __iter__(self):
 		return iter(self.keys())
