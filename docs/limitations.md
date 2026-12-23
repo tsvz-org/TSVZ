@@ -1228,6 +1228,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 5.21.
 - Noted: 2026-11-25, a deferral, not asked.
 
+### A .tsvz file removed beside an open store can come back without its header line
+- Kind: deferred
+- What the operator sees: another program, or a person, removes or renames the file of a `.tsvz` store that a `TSVZed` was opened on
+  with a header, and the program sets a row before the store's next look. The file is made again with that row alone, with no
+  header (nor `#_defaults_#`) line; a later open with that header and `strict=True` raises "Header mismatch". No row is lost that
+  was not removed with the file. The next look comes within 10 ms in a store in use, as in 5.19, and within 0.1 s in one that
+  nobody has used for ten minutes: with a row set 0 to 100 ms after the removal, 31 of 60 files came back so (5.19: 2).
+- The way out: `reload()` before the set makes the file with its header. For a file that is without it: close the store and put the
+  line first, for the header `id\tv` with `sed -i '1i #id\tv' s.tsvz` (and the `#_defaults_#` line, if there was one); or open it as
+  it is with `verifyHeader=False`. Every row reads either way.
+- Why: an append to a file that holds nothing writes no header in a `.tsvz` store, as it does in a `.tsv` one.
+- Plan (5.21): the append writes the header and the defaults first where the file holds nothing, in every kind of store, once it is
+  settled what an empty part that another program made then means.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked; 5.20 ships with it by chief's decision C1080, not the user's words.
+
 ### Two programs that make the same new .tsvz store at the same moment can raise "Header mismatch"
 - Kind: deferred
 - What the operator sees: two programs open a `.tsvz` store that is not there yet, at the same moment, each with a header and
