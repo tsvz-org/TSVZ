@@ -24636,6 +24636,51 @@ def test_a_commit_with_nothing_new_in_the_directory_does_not_list_it(tmp_path, m
 		t.close()
 
 
+def test_a_store_that_does_not_monitor_lists_a_changed_directory_once(tmp_path, monkeypatch):
+	# It never looks, so nothing noted the directory's new time and every commit listed it: the commit that finds the very
+	# parts the store read notes it.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=False)
+	listed, real = [], os.listdir
+	try:
+		_the_writer_thread_waits(t)
+		_touch(str(d / 'another-file'))
+		old = time.time() - 100  # (another time than the store noted, also where the clock is too coarse to show the file)
+		os.utime(str(d), (old, old))
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', lambda path: (listed.append(path), real(path))[1])
+			for key in 'ab':
+				t[key] = [key, '1']
+				t.commitAppendToFile()
+		assert len(listed) == 1 and sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b']
+	finally:
+		t.close()
+
+
+def test_a_look_whose_listing_fails_leaves_the_directorys_time_unnoted(tmp_path, monkeypatch):
+	# A listing that fails lists a store of one file whatever is there. Noted, it kept the commits after it from a listing.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+
+	def listdir(path):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+	try:
+		_the_writer_thread_waits(t)
+		_another_process_begins_a_part(p, b'k\tother\n')
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', listdir)
+			t.checkExternalChanges()
+		t['k'] = ['k', 'mine']
+		t.commitAppendToFile()
+		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
+	finally:
+		t.close()
+
+
 @pytest.mark.parametrize('look', ['the-threads', 'the-programs'])
 def test_a_look_that_finds_a_new_part_leaves_the_commit_to_find_it(tmp_path, look):
 	# The look comes before the read that moves the store to the new part, and a commit comes between them (the thread's own
@@ -24662,15 +24707,22 @@ def test_a_look_that_finds_a_new_part_leaves_the_commit_to_find_it(tmp_path, loo
 		t.close()
 
 
-def test_a_commit_after_a_read_of_a_new_part_that_failed_goes_to_it(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('listing', ['listed', 'the-listing-fails-too'])
+def test_a_commit_after_a_read_of_a_new_part_that_failed_goes_to_it(tmp_path, monkeypatch, capsys, listing):
 	# A read that fails is reported once and the change taken as seen, the directory's time with it: the commits after it
-	# still go to the highest part.
+	# still go to the highest part. Where what failed the read fails the listing too (no descriptor free), the time is not
+	# noted: the next commit lists.
 	d = tmp_path / 'd'
 	d.mkdir()
 	p = str(d / 's.tsvz')
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
 
+	def listdir(path):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+
 	def load(*args, **kwargs):
+		if listing != 'listed':
+			m.setattr(os, 'listdir', listdir)
 		raise OSError(errno.EMFILE, 'no descriptor free')
 	try:
 		t['a'] = ['a', '1']

@@ -4645,14 +4645,15 @@ def _specSnapshotStart(parts, delimiter):
 	return 0
 
 
-def _storeParts(path, reporter=None):
+def _storeParts(path, reporter=None, unlisted=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
 	``parts`` lists existing parts in replay order: the unnumbered file (part
 	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
 	parts are excluded. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
-	read alone (with a warning).
+	read alone (with a warning). ``unlisted``: a list that gets the error when
+	the directory could not be listed (no numbered part is then in ``parts``).
 	"""
 	name = _parsePartName(path)
 	if name.ordinal is not None or name.rotated:
@@ -4664,8 +4665,10 @@ def _storeParts(path, reporter=None):
 	own = os.path.basename(path)
 	try:
 		entries = os.listdir(directory or '.')
-	except OSError:
+	except OSError as e:
 		entries = []
+		if unlisted is not None:
+			unlisted.append(e)
 	numbered = []
 	for entry in entries:
 		if entry == own or not (entry == base or entry.startswith(base + '.')):
@@ -6589,10 +6592,12 @@ class TSVZed(OrderedDict):
 				if self._specTorn:
 					self._specTornWait = min(max(1.0, self._specTornWait * 2), 60.0)
 					self._specTornAt = _specClock() + self._specTornWait
-				self._dirMtimeNs = _dirMtimeNs(self._fileName)
-				self._parts, active = _storeParts(self._fileName)
+				dirMtime, unlisted = _dirMtimeNs(self._fileName), []
+				self._parts, active = _storeParts(self._fileName, unlisted=unlisted)
 				if active != self._fileName:  # (the highest part: with the time noted, a commit appends to _activePath)
 					self._activePath = active
+				if not unlisted:  # (the read may have failed for what failed the listing, as with no descriptor free)
+					self._dirMtimeNs = dirMtime
 				self._specNoteSeen(_specFileStamp(self._activePath))
 				self.deSynced = False
 				return False
@@ -6607,9 +6612,11 @@ class TSVZed(OrderedDict):
 			return True
 		dirMtime = _dirMtimeNs(self._fileName)
 		if dirMtime != self._dirMtimeNs:
-			if _storeParts(self._fileName)[0] != self._parts:
+			unlisted = []
+			if _storeParts(self._fileName, unlisted=unlisted)[0] != self._parts:
 				return True  # (not noted here: a commit made before the read that follows must list, and find the new part)
-			self._dirMtimeNs = dirMtime
+			if not unlisted:  # (a listing that failed lists a store of one file whatever is there: nothing is known)
+				self._dirMtimeNs = dirMtime
 		return False
 
 	def _checkWritable(self, cells, what='row'):
@@ -6948,13 +6955,19 @@ class TSVZed(OrderedDict):
 	def _appendPart(self):
 		"""(.tsvz) The part a commit appends to: the highest there is (spec §17.7). Another process may have begun a higher
 		one since this store last read, and a row appended below it loses to that part's. The directory is listed only when
-		its time is another than the one this store noted at its last read or look. Else it is the part last read, as
-		where no numbered part is listed, which a listing that failed says too. So where the directory's time stands still
-		as a file is made in it (a pooled file system can show one branch's), a row goes to the part last read."""
+		its time is another than the noted one. It is noted by the store's read, and by a look or a commit whose listing
+		found the very parts the store read. Else the part is the one last read, as where no numbered part is listed, which a
+		listing that failed says too. So where the directory's time stands still as a file is made in it (a pooled file
+		system can show one branch's), a row goes to the part last read. A store that does not monitor and has a newer part
+		than it read lists at each commit."""
 		path = self._fileName  # (one look for the time, the listing and the compare: another thread's os.chdir() can change it)
-		if _dirMtimeNs(path) == self._dirMtimeNs:
+		dirMtime = _dirMtimeNs(path)
+		if dirMtime == self._dirMtimeNs:
 			return self._activePath
-		part = _storeParts(path)[1]
+		unlisted = []
+		parts, part = _storeParts(path, unlisted=unlisted)
+		if parts == self._parts and not unlisted:  # (nothing new there, as a look notes: a store that does not monitor has none)
+			self._dirMtimeNs = dirMtime
 		if part == path:
 			return self._activePath
 		return os.path.join(os.path.dirname(self._fileName), os.path.basename(part))  # (where the directory is now)

@@ -745,8 +745,8 @@ entries go last, in the same commit as the change:
 ## 2026-12-21 TSVZ 5.20: a .tsvz commit appends to the highest part there is when it writes
 - Changed: a `TSVZed`'s commit appends to the highest-numbered part its `.tsvz` store has (spec §17.7), where it appended
   to the part the store had last read. It asks for the directory's time, and lists the directory only when that is another
-  than the one the store noted at its last read or look; the look notes it only when the listing shows the parts the store
-  already has.
+  than the noted one. The read notes it, and a look or a commit notes it only when its listing was made and shows the
+  parts the store already has.
 - Why we had to change: another process can begin a higher part between two reads. A row appended below it loses to that
   part's row for the key, so a set or a delete was lost without a word: before 5.20 one made before the writer thread's
   next look, 10 ms, and with 5.20's longer idle waits up to 0.1 s.
@@ -756,10 +756,13 @@ entries go last, in the same commit as the change:
   half of a core on it (5.19: 4%).
 - Left: where the directory's time stands still as a file is made in it (a pooled file system can show one branch's), the
   row goes to the part last read, as in 5.19. The part is chosen before the wait for the file lock, so a commit that waits
-  while another process begins the next part still appends below it (docs/limitations.md, deferred to 5.21).
+  while another process begins the next part still appends below it (docs/limitations.md, deferred to 5.21). A store
+  with `monitor_external_changes=False` never looks, so its commit notes the time itself; one that has a newer part than
+  it read still lists at each commit.
 - Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
-  memory. Ask at every write only what costs about a stat, and note its answer as seen only where what it stands for is
-  held already: the look that noted the time before the read had taken in the new part sent the next commit below it.
+  memory. Ask at every write only what costs about a stat, and note its answer as seen only where the look could be made
+  and what it stands for is held already: the look that noted the time before the read had taken in the new part sent the
+  next commit below it.
 
 ## 2026-12-22 TSVZ 5.20: mapToFile() and hardMapToFile() take in what another process appended before they write
 - Changed: both look at the file under the lock they write under, and take in the rows another process appended since the
