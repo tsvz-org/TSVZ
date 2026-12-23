@@ -116,7 +116,8 @@ tsvz -V
   `reload()` first. A read that fails (no file descriptor or memory free, an I/O
   error, a file it may no longer read) leaves memory as it is, says so once and
   is made again, soon at first, then up to a minute apart; a `reload()` the
-  program calls raises. In a `.tsvz` store of several parts, a part before the
+  program calls raises, and so does opening a store, or reading one once
+  (`readTabularFile()`). In a `.tsvz` store of several parts, a part before the
   last that cannot be read for an I/O or permission error is left out, with a
   warning, until the next change or `reload()`. A `.tsvz` store that always has a
   row waiting, because rows come faster than its disk syncs, gives its reads of
@@ -287,8 +288,10 @@ compressed member or a zero-filled line (a member cut short by a crash keeps
 the whole lines it decoded; a corrupt member or a zero-filled line is
 recovered, skipped or stops the read, as the store's `#_on_corruption_#` says,
 `recover` by default, spec §4.9, §4.10, §16.6; a scrub that rewrites such a
-part keeps the original as `<part>.damaged-<time>`), an unreadable part, and a
-delimiter or encoding argument that conflicts with the extension.
+part keeps the original as `<part>.damaged-<time>`), an unreadable part before
+the last, and a delimiter or encoding argument that conflicts with the
+extension. A store that cannot be read (no permission, an I/O error, no file
+descriptor free) is not one of them: opening or reading it raises the `OSError`.
 
 Writing is stricter than reading: a key, value, header or marker that cannot be
 encoded as UTF-8, such as the lone surrogate `os.fsdecode` gives for a
@@ -462,6 +465,40 @@ empty; the keys it sets or deletes then take its values, and the keys it left ou
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
 
+## Upgrading to 5.22 from 5.21
+
+The file formats are unchanged. A program may need a change where it
+
+- opens or reads a `.tsvz` store that it may not be able to read at that moment: `TSVZed`, `TSVZedLite`,
+  `readTabularFile()`, `scrubTabularFile()` and `clearTabularFile()` raise now, as they do for a `.tsv` file. To use the rows
+  that can be read, pass a dict as `taskDic` to `readTabularFile()` and catch the error: the rows read before it are in the
+  dict. `tsvz read` still prints them and exits 1;
+- opens, reads or appends to any store with `strict=False` in a directory it may not enter: that raises `PermissionError`;
+- calls `TSVZedLite.load()` to add the file's rows to those it holds: it is the same as `reload()` now, and a key the file no
+  longer has goes.
+
+What changes:
+
+- **A `.tsvz` store that cannot be read raises.** The error is the system's own `OSError` and names the file (no permission,
+  an I/O error, no file descriptor free), or `ImportError` for a part in a codec this Python lacks (`.zst` before 3.14). Such
+  a store opened and read as empty, or with part of its rows, and a warning; a program that sets what it finds missing then
+  wrote its first values over the store's. Of several parts, one before the last that cannot be read for an I/O or permission
+  error is left out with a warning, as before. Where a writer's lock keeps readers out (Windows, an SMB mount of a Linux
+  client before 7.0), the error can also be the moment another program writes: open or read the store again.
+- **A store in a directory that may not be entered is no longer taken for a missing one**, `.tsv` files included. With
+  `strict=False` it read as empty and `appendTabularFile()` dropped its row, both without a word; a `TSVZed` opened empty. A
+  link loop at a store's path raises too.
+- **`TSVZedLite.reload()` and `clear()` change nothing when they fail.** They could leave fewer rows, or none. `reload()`
+  raises where an open of the file would: with `createIfNotExist` off and the file gone it returned, and later rows went into
+  the removed file. It follows a compressed part begun after a plain one, or a plain one after a compressed one (rows set
+  then were lost, or a get raised `AttributeError`), and takes the column count a `.tsvz` file has now. While it runs it
+  takes up to twice the index's memory. `clear_file()` of a `.tsv` one empties memory too, whose offsets no longer named the
+  rows.
+- **`get_file_obj('rb')` and `('r')` work on Linux.** They returned None since 5.0. Other programs read, and on Linux append,
+  while the file is held; a rewrite waits.
+- **A `TSVZed`'s rewrite of a `.tsv` file no longer takes a file it cannot look at for a removed one**, which could bring back
+  a row another program had taken out.
+
 ## Upgrading to 5.21 from 5.20
 
 The file formats are unchanged. **Restart a running `tsvz serve` after upgrading:** until then it stops as 5.20 did, which
@@ -568,9 +605,8 @@ What changes:
   when another program rewrites the file and appends a row between two requests (`touch` the file, or start the handler
   again); `pop` is atomic only through a server, so workers that go on calling it once the server has stopped
   [can take the same row](docs/limitations.md#workers-that-go-on-after-a-server-stopped-take-rows-twice) (open a new
-  `TSVZClient` when a server runs again); a look that fails
-  [at the first open, in a one-shot read or in a rewrite](docs/limitations.md#a-look-that-fails-at-the-first-open-in-a-one-shot-read-or-in-a-rewrite-is-taken-for-what-it-says),
-  and [a `TSVZedLite`'s rows then](docs/limitations.md#a-tsvzedlite-does-not-keep-its-rows-through-a-look-that-fails).
+  `TSVZClient` when a server runs again); a look that fails at the first open, in a one-shot read or in a rewrite, and a
+  `TSVZedLite`'s rows then (mended in 5.22, above).
 
 ## Upgrading to 5.20 from 5.19
 
@@ -2319,7 +2355,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S9 | `clear` keeps the active markers; scrub keeps the header comment and drops other comments, custom markers and checksums. |
 | S10 | Files named `x.tsvz.<hex>` beside `x.tsvz` are read as parts of the store. |
 | S11 | `lastLineOnly` reads forward (slower on large files). |
-| S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first. |
+| S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first; where that cannot be read, it stays as it was. |
 | S13 | Compressed parts are written in members of at most 1 MiB of records (`#_member_size_#`), Zstandard frames with a checksum; an append never reads or repairs the part. |
 | S14 | A zero byte in a value is written `<NUL>`, and a raw zero byte in a record is read as zero-fill damage (spec §4.9): under the default `recover` only the bytes after it are read. **A value that 4.2 or 4.3 wrote with a raw zero byte therefore reads differently in 4.4.** Such values are rare; before upgrading, `grep -c -P '\x00' store.tsvz` (any `.tsvz`, `.csvz` or `.psvz` part) finds them. Stop 4.2 and 4.3 handlers before upgrading: they read `<NUL>` as text, as they read `<CR>`. |
 | S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key right-strips it, unless the live key it names is one no reader strips (`a<LF>`, or `a ` while stripping is off; 5.20); a `TSVZClient`'s set always right-strips it. |

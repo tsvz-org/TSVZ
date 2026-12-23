@@ -1366,8 +1366,8 @@ def _warn(message, teeLogger=None, level='warning'):
 	eprint(message)
 
 
-#: The errors that say a file is not there (a directory of its name is none). Any other says that a look at it failed, and
-#: nothing of the file.
+#: The errors that say no file is there (nothing, or a directory). Any other says that a look at it failed, and nothing of the
+#: file.
 _MISSING = (FileNotFoundError, NotADirectoryError, IsADirectoryError)
 #: And those that are this process's own (no descriptor, no memory free): they say nothing of any file.
 _OWN_ERRORS = (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
@@ -2439,6 +2439,7 @@ def readTabularFile(fileName,teeLogger = None,header = '',createIfNotExist = Fal
 
 	Raises:
 	- Exception: If the file is not found or there is a data format error.
+	- OSError: If the file cannot be read, whatever ``strict`` is (ImportError: a codec this Python lacks). The rows read before that are in the taskDic given.
 
 	"""
 	errors = _checkErrors(errors)
@@ -2962,6 +2963,7 @@ def scrubTabularFile(fileName,teeLogger = None,header = '',createIfNotExist = Fa
 
 	Raises:
 	- Exception: If the file is not found or there is a data format error.
+	- OSError: If the file cannot be read, whatever ``strict`` is (ImportError: a codec this Python lacks).
 
 	"""
 	errors = _checkErrors(errors)

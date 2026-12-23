@@ -982,3 +982,46 @@ entries go last, in the same commit as the change:
   lost, and a get raised `KeyError`; after a rewrite in place a get could use the bytes read before it.
 - Original design was wrong because: `reload()` read the index anew by the path and kept the file object it had opened before.
 - Lesson: what is read again by name must be held again by name: offsets into a new file mean nothing in the old one.
+
+## 2026-12-23 TSVZ 5.22: a store that cannot be read is not an empty one
+- Changed: where a `.tsvz` store (of several parts, the last one) cannot be read, or no file descriptor or memory is free,
+  opening it with `TSVZed` or `TSVZedLite`, and `readTabularFile()`, `scrubTabularFile()` and `clearTabularFile()`, raise that
+  `OSError`, whatever `strict` is, as they do for a `.tsv` file. For a part in a codec this Python lacks they raise
+  `ImportError` (spec §16.5). In a directory that may not be entered, every one of them, and `appendTabularFile()`, raises
+  `PermissionError`, for a `.tsv` file too, and at a link loop its `OSError`. The rows read before the error are in the
+  `taskDic` the caller gave. `tsvz` and a handler print or send what they could read, with status 1, as before.
+- Why we had to change: `readTabularFile()` gave `{}`, with a line on stderr, for a file the user may not read; with
+  `strict=False`, in a directory the user may not enter, it gave `{}` and `appendTabularFile()` dropped its row, both without a
+  word. A program that sets what it finds missing then writes its first values over the store's. A `TSVZed` read again a
+  second later, but never with `monitor_external_changes=False`.
+- Original design was wrong because: 5.21's rule, that a look which fails keeps what is known, was given to running stores
+  alone. A first look has nothing to keep, so its answer was made up: no rows.
+- Left as it was: an older part of several that cannot be read for an I/O or permission error is left out with a warning, and
+  where the directory cannot be listed the named file is the store (most stores are one file).
+- Lesson: where a look that fails has no older view to keep, it raises. "Empty" and "not there" are answers a program acts on.
+
+## 2026-12-23 TSVZ 5.22: a Lite takes over a read once all of it worked
+- Changed: `TSVZedLite.reload()` (and `load()`, now the same) reads into a new index and opens the file it is of; only then do
+  the two take the old ones' place, with what says how the rows read. Where any of it fails it raises, and the Lite goes on
+  as it was: so too where the file is gone and may not be made, as at an open, and where the parts of a store of several
+  cannot be listed (5.21 warned and returned). `clear()` empties the index only once the file is cleared, and `clear_file()` of
+  a `.tsv` file, which left it with the old offsets, is the same now. `load()` added the
+  file's rows to the index. As an open does, `reload()` now takes the column count the file has, writes the defaults given to
+  a file without them, and opens a closed Lite's file again.
+- Why we had to change: the index was emptied before the read, so a read that failed left fewer rows, or none; a file put in
+  its place that was refused left the new index over the old file, where a get raised `KeyError`; a part of the other kind
+  (plain or compressed) left the file object of the one before, where a set was lost.
+- Original design was wrong because: the index, the file and the marker state are one view of one file, and were changed one
+  by one, each with its own rule for when.
+- Lesson: state that has a meaning only together is read together and taken over together, after the last step that can fail.
+
+## 2026-12-23 TSVZ 5.22: a hold for reading takes the reader's lock
+- Changed: `get_file_obj('rb')` and `('r')` take the READ lock, as a reader does (on Windows its one lock, as before). Other
+  processes' reads go on meanwhile, on Linux their appends too; a rewrite waits. `release_file_obj()` of such a hold notes
+  nothing of the file, so what was appended meanwhile is read.
+- Why we had to change: on Linux they returned None ("Failed to open file ...: Bad file descriptor") for every store since 5.0:
+  an exclusive lock needs a descriptor open for writing. 3.39 to 4.9 printed the same and handed the file out, not locked.
+- Original design was wrong because: one lock was asked for whatever the mode, and a release took the file's time for the
+  hold's own whatever the hold could have written.
+- Lesson: ask for no stronger lock than the handle can write, and let the end of a hold that could not write leave what it did
+  not do for the next look.
