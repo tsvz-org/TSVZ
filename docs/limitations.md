@@ -436,7 +436,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   apart: a new row in the file and not in memory, say, or a deleted one still in memory. One inside a `reload()` can also make
   that call raise `RuntimeError` or `KeyError`. A `reload()` after it makes memory the file again. A running store never does
   this: its writes run on its writer thread. (5.19 the same. A handler's set or delete at each step of a closed store's
-  `reload()` on 3.14: apart at 170 to 258 of about 3,500 steps, an error at 34 to 77, and none after one more `reload()`.)
+  `reload()` on 3.14: apart at 170 to 258 of about 3,500 steps, an error at 34 to 77, and none after one more `reload()`. A set at each step
+  of a closed `.tsv` store's `clear()`: apart at 80 of 2,690, in 5.19 at 44 of 2,606.)
   From 5.20 a handler's set inside `mapToFile()` or `hardMapToFile()`, as they take in another process's newer row of its
   key, can also lose the handler's row to that one, in memory and in the file alike (5.19 wrote memory over the file there).
   - A commit, `reload()`, `clear()` or rewrite that the handler calls there is made once the write has ended (5.17), so
@@ -1153,3 +1154,69 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: pip writes a plain `#!<python>` line into a script file and a `/bin/sh` wrapper only for an entry point. A launcher that delegates to the lowercase twin overwrites it on a case-insensitive disk under uv. One that execs `mcmd` or `mssh` works, but prints that name for `-V`, breaks `python3 $(which multiCMD)`, and TSVZ has no such sibling.
 - Revisit when: someone hits it.
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
+
+### A TSVZedLite of a .tsvz store goes on appending to the part it read when it opened
+- Kind: deferred
+- What the operator sees: another process begins a higher `.tsvz` part (by hand, or a program that is not TSVZ). An open
+  `TSVZedLite` still appends to the older part, so the higher part's row for the same key, or its snapshot, wins and the
+  Lite's row is lost. With it, a commit of either class chooses its part before it waits for the file lock. 5.19 the same.
+- Why: found while 5.20 mended the same in `TSVZed`.
+- Plan (5.21): its append asks for the highest part, as a `TSVZed`'s commit does, and both ask again under the lock.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.
+
+### A file removed between a commit's look and its open is made again with the queued rows alone
+- Kind: deferred
+- What the operator sees: another process removes a `.tsv` file in the instant a `TSVZed` is about to append to it. The commit
+  makes the file with its own rows only, and memory then drops the earlier rows too. 5.19 the same (forced by a test).
+- Why: the commit cannot tell a file it makes from one it finds.
+- Plan (5.21): the commit's open tells them apart, and then writes memory whole.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.
+
+### A handler, or a client without one, reads a compressed store whole again after each of its own writes
+- Kind: deferred
+- What the operator sees: through `tsvz serve`, or a `TSVZClient` alone, a set and then a get of a compressed store of 100,000
+  rows takes 230 ms: the get reads the whole file. 5.19 the same.
+- Why: its follow does not read what it appended itself to a compressed file; a `TSVZed`'s does.
+- Plan (5.21): follow its own appended member as `TSVZed` does.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.
+
+### A row appended after a cut member of a .tsv.gz file can be written over by mapToFile() or hardMapToFile()
+- Kind: deferred
+- What the operator sees: a writer was killed in the middle of an append to a compressed file, and another process then appended a
+  good row. A `mapToFile()` or `hardMapToFile()` that comes before the store has looked at the file writes over that row, with
+  the warning `Overwriting external changes`. Once the store's thread has looked, the row is kept. 5.19 the same.
+- Why: what was appended is decoded as a file of its own, where a cut first member stops the read.
+- Plan (5.21): decode it as what follows a file's start.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.
+
+### len() of a TSVZClient whose file was removed raises IndexError
+- Kind: deferred
+- What the operator sees: `len(client)` raises `IndexError: list index out of range` where 0 is expected, once another process
+  has removed the file (`.tsv` and `.tsvz`). 5.19 the same.
+- Why: it takes the first line of an answer that has none.
+- Plan (5.21): 0, and the client's other calls looked at for the same.
+- Revisit when: 5.21.
+- Noted: 2026-12-22, a deferral, not asked.
+
+### A pop or popitem through a handler can lose its row when its answer does not arrive
+- Kind: deferred
+- What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. When the handler is
+  killed between the deletion and the answer, or the client before it reads the answer, the row is deleted and nobody has it.
+- Why: the handler deletes and answers; nothing tells it that the answer came.
+- Plan (5.21, with tsvz-rs): the client acknowledges a `pop` and a `popitem` (spec §21.7).
+- Revisit when: 5.21.
+- Noted: 2026-11-25, a deferral, not asked.
+
+### A handler on a cifs (SMB) mount is unreachable for the command line, on older client kernels
+- Kind: deferred
+- What the operator sees: while `tsvz serve` runs on a store on an SMB mount of a Linux client older than 7.0 (measured with 5.18
+  on 6.1 and 4.18; not with `nobrl`), every other `tsvz` command on that store fails with `[Errno 13] Permission denied`.
+- Why: the handler holds its pointer file with `flock`, which such a client turns into a lock that keeps others from reading it.
+- Plan (5.21, with tsvz-rs): the handler locks one byte far past the pointer file's content, in both tools at once, as neither
+  sees the other's lock otherwise; the full plan is in tsvz-rs's docs/limitations.md.
+- Revisit when: 5.21.
+- Noted: 2026-11-25, a deferral, not asked.
