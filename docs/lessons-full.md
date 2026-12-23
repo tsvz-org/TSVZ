@@ -860,7 +860,8 @@ entries go last, in the same commit as the change:
 ## 2026-12-23 TSVZ 5.21: a fallback names the failure it is for
 - Changed: `openFileAsCompressed()` raises the error of an open that fails, where it went on with the plain file after any
   error. The plain file still stands in for a codec this Python lacks, and for a `+` mode, which bz2, xz and zstd refuse. A
-  decompressor's `MemoryError` is raised by every read of a compressed file, where it counted as a corrupt member.
+  decompressor's lack of memory is raised as `MemoryError` by every read of a compressed file, where it counted as a corrupt
+  member (zlib and zstd report a failed allocation of their own as their codec's error).
 - Why we had to change: after one open that failed (no descriptor free) and a good one, a read gave the compressed bytes as
   rows, `scrubTabularFile` wrote them over the file, and a write put plain bytes into it. A `TSVZed` short of memory read
   fewer rows of a `.tsv.gz` file, and wrote that over it.

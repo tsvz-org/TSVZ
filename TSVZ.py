@@ -4212,6 +4212,14 @@ def _gzipPadding(piece, codec):
 	return len(piece) - len(bytes(piece).lstrip(b'\0'))
 
 
+def _raiseNoMemory(e):
+	"""Raise MemoryError when the decompressor's error ``e`` says there is no memory: that says nothing of what a member
+	holds, and is no damage. zlib and zstd each report a failed allocation of their own as their codec's error."""
+	text = str(e)
+	if isinstance(e, MemoryError) or text.startswith('Error -4 ') or text.endswith(': Allocation error : not enough memory'):
+		raise MemoryError(text)
+
+
 def _readMember(src, codec):
 	"""Decode the member at the current offset of ``src`` (a ``_PartBytes``): ``(status, output, start, end, error)``.
 
@@ -4238,9 +4246,8 @@ def _readMember(src, codec):
 			start = src.offset() - len(piece)
 		try:
 			out.append(decompressor.decompress(piece))
-		except MemoryError:
-			raise  # (no damage: it says nothing of what the member holds)
 		except Exception as e:
+			_raiseNoMemory(e)
 			return 'bad', b'', start, src.offset(), str(e)
 		if decompressor.eof:
 			src.giveBack(len(decompressor.unused_data))
@@ -4351,9 +4358,8 @@ def _decodeAlone(raw, codec):
 				break
 			try:
 				out.append(decompressor.decompress(piece))
-			except MemoryError:
-				raise  # (as in _readMember)
 			except Exception as e:
+				_raiseNoMemory(e)
 				return out, pos, str(e)
 			pos += len(piece)
 			if decompressor.eof:

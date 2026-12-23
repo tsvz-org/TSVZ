@@ -26547,11 +26547,17 @@ def test_engine_that_follows_a_compressed_store_shows_what_a_fresh_one_shows(tmp
 # --------------------------------------------------------------------------
 # 5.21: what says nothing of what a compressed file holds is raised: no memory, and a file that cannot be opened
 # --------------------------------------------------------------------------
+#: What a failed allocation inside a decompressor raises: Python's own, zlib's, zstd's (each as measured).
+NO_MEMORY = [MemoryError(), zlib.error('Error -4 while decompressing data'),
+			 Exception('Unable to decompress Zstandard data: Allocation error : not enough memory')]
+
+
+@pytest.mark.parametrize('error', NO_MEMORY, ids=['python', 'zlib', 'zstd'])
 @pytest.mark.parametrize('where', ['a member', 'a cut member'])
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsvz.bz2'])
-def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, where):
-	# The decompressor's MemoryError counted as a corrupt member: memory got fewer rows, which a TSVZed then wrote over the file
-	# (5.20).
+def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, where, error):
+	# The decompressor's lack of memory counted as a corrupt member: memory got fewer rows, which a TSVZed then wrote over the
+	# file (5.20).
 	p = str(tmp_path / ('s.' + suffix))
 	rng = random.Random(1)  # (a file above the size one is decoded at to tell whether it holds anything: _EMPTY_STREAMS_MAX)
 	first = _member(suffix, b'a\tA\n' + b''.join(b's%d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(400)))
@@ -26570,7 +26576,7 @@ def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, whe
 		def decompress(self, data, *args):
 			# (the whole member as it is met; the cut one's own bytes, decoded alone)
 			if bytes(data).startswith(last) if where == 'a member' else bytes(data) == cut:
-				raise MemoryError
+				raise error
 			return self.real.decompress(data, *args)
 
 		def __getattr__(self, name):
