@@ -11350,7 +11350,7 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells, and after a write to a compressed file that look reads all of it."""
+		itself is live only a look at the store tells."""
 		return _setCells(key, value, self.delimiter, str.rstrip)[1]
 
 	@staticmethod
@@ -11423,7 +11423,8 @@ class TSVZClient(MutableMapping):
 		return self._request(['has', _serveEncode(name)])[1] == 0
 
 	def __len__(self):
-		return int(self._request(['len'])[0][0])
+		lines = self._request(['len'])[0]
+		return int(lines[0]) if lines else 0  # (none: the file was removed; keys() is empty too)
 
 	def __iter__(self):
 		return iter(self.keys())

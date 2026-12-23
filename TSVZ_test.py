@@ -26493,3 +26493,28 @@ def test_a_whole_write_takes_nothing_from_after_a_killed_rewrites_first_member(t
 	t.mapToFile()
 	assert list(t) == ['a'] == list(TSVZ.readTabularFile(p, verbose=False))
 	t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.21: a TSVZClient whose file was removed
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsv.gz', 'tsvz.gz'])
+def test_client_of_a_removed_file_answers_as_of_an_empty_store(tmp_path, suffix):
+	# len() raised IndexError, and so did bool() and list(), which ask for it (5.20).
+	p = str(tmp_path / ('s.' + suffix))
+	c = TSVZ.TSVZClient(p)
+
+	def removed(ask):
+		c['a'] = ['a', 'A']
+		os.remove(p)
+		return ask(c)
+	for ask, answer in ((len, 0), (bool, False), (list, []), (dict, {}), (lambda c: c.keys(), []), (lambda c: c.values(), []),
+						(lambda c: c.items(), []), (lambda c: 'a' in c, False), (lambda c: c.get('a', 'none'), 'none'),
+						(lambda c: c.setdefault('a'), None), (lambda c: c.setdefault('b', 'B'), ['b', 'B'])):
+		assert removed(ask) == answer
+	for ask, error in ((lambda c: c['a'], KeyError), (lambda c: c.pop('a', None), OSError), (lambda c: c.popitem(), OSError)):
+		with pytest.raises(error, match='a' if error is KeyError else 'no such store'):  # (pop and popitem say that nothing was popped)
+			removed(ask)
+	c['b'] = ['b', 'B']
+	assert len(c) == 1 and c
+	c.close()
