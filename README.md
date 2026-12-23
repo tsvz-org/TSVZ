@@ -235,9 +235,9 @@ status stay the same.
   `delete` it.
   Workers that take rows with `tsvz` or a `TSVZClient` from 5.22 on, or with tsvz-rs
   from 0.2.7 on, are never given the same row, through a server, on the files, or
-  both at once; nor do two `setdefault`s both set a key. A `TSVZed`'s or
-  `TSVZedLite`'s own `pop` takes no part in that, nor does a file system that does
-  not pass locks on to other hosts.
+  both at once; nor do two `setdefault`s both set a key. Not covered: a `TSVZed`'s
+  or `TSVZedLite`'s own `pop`, and a file system that does not pass locks on to
+  other hosts.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`
@@ -270,7 +270,8 @@ the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-wr
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
-program exits (also when a server starts later: open a new client to use it). A client used in a child that `fork()` made connects anew (or opens its
+program exits. It goes on so when a server starts later: open a new client to use
+that. A client used in a child that `fork()` made connects anew (or opens its
 own engine) at its first request there (5.18). A server of a `.tsv`-family file names its delimiter in
 `STORE.serve`, and `TSVZClient` splits string values on it.
 
@@ -493,8 +494,8 @@ What changes:
 - **`pop`, `popitem` and `setdefault` are one step on the files too.** `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on, and
   tsvz-rs from 0.2.7 on, never give two programs the same row, with a server, without one, or both at once. Four workers on
   the files took 3,931 of 4,500 rows twice. A `TSVZed`'s or `TSVZedLite`'s own `pop`, older versions, and a file system that
-  does not pass locks on to other hosts are not covered, and a program killed at the wrong moment still loses the row it was
-  taking. Through a server, another client's `set` waits while a pop is written.
+  does not pass locks on to other hosts are not covered, and a program killed or cut by a Ctrl-C at the wrong moment still
+  loses the row it was taking. Through a server, another client's request waits while a pop is written.
 - **A `.tsvz` store that cannot be read raises.** The error is the system's own `OSError` and names the file (no permission,
   an I/O error, no file descriptor free), or `ImportError` for a part in a codec this Python lacks (`.zst` before 3.14). Such
   a store opened and read as empty, or with part of its rows, and a warning; a program that sets what it finds missing then

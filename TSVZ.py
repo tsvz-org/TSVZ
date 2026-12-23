@@ -1845,12 +1845,38 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	return start if codec else start + len(prefix)
 
 
-def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None):
-	"""``_specAppendTo`` the loose file ``path``, whose uncommitted last line ``tailPolicy`` is for (_appendOpen). A missing
-	file is created."""
-	_requireCodec(_fileCodec(path))
-	with open(path, 'a+b') as f:
-		return _specAppendTo(f, path, payload, reporter, fsync, header=header, tailPolicy=tailPolicy)
+def _appendStamped(f, payload, *args):
+	"""_appendOpen(``f``, ``payload``, *``args``), ``f`` locked by the caller. Returns ``(offset, before, after)``: where the
+	payload begins, and the file's ``_specStamp`` just before and after it is written, so no other locked writer's append falls
+	between. Where one that takes no lock did (``echo >> s.tsvz``), ``before`` is (), which is no stamp: ``after`` is not then what
+	the caller knows and wrote. ``payload`` may be a function of ``f``: where it gives nothing, nothing is written and None
+	returned."""
+	if callable(payload):
+		payload = payload(f)
+		if not payload:
+			return None
+	before, written = _specStamp(os.fstat(f.fileno())), []
+	offset = _appendOpen(f, payload, *args, written=written)
+	after = _specStamp(os.fstat(f.fileno()))
+	return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
+
+
+def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None, codec=None, memberSize=None):
+	"""Append ``payload`` (whole records ending in b'\\n') to the file ``path`` (_appendStamped), compressed in
+	``codec`` when given, under its locks: ``_pathLock`` and the file lock (``_lockFile``), so that no other writer
+	that takes them writes between the look at what the file holds and the write. A missing file is created."""
+	lock = _pathLock(path)
+	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
+		with lock:
+			with open(path, 'a+b') as f:
+				_lockFile(f, mode=_APPEND)
+				try:
+					return _appendStamped(f, payload, codec, header, tailPolicy, reporter, fsync, memberSize)
+				finally:
+					_unlockFile(f)
+	except BaseException:
+		lock.letGo()
+		raise
 
 
 _CODEC_SUPPORT = {}
@@ -2666,11 +2692,13 @@ def _legacyWritePayload(fileName, payload, count, teeLogger, verbose, encoding, 
 		if verbose:
 			__teePrintOrNot(f"No lines to append to {fileName}",teeLogger=teeLogger)
 		return
+	codec = _fileCodec(fileName)
+	_requireCodec(codec)
 	# L1: a last line without '\n' is a record to the 3.39 reader; terminate it
 	# instead of gluing the new record onto it. Compressed or not, under the file's locks.
 	reporter = _Reporter(fileName, teeLogger)
 	try:
-		_lockedAppend(fileName, payload, 'newline', reporter, header=header)
+		_lockedAppend(fileName, payload, 'newline', reporter, header=header, codec=codec)
 	finally:
 		reporter.flush()
 	if verbose:
@@ -5282,21 +5310,15 @@ def _specBackupPart(path, reporter):
 	return backup
 
 
-def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None, tailPolicy='truncate'):
-	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4).
+def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None):
+	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4), and return what _appendStamped does,
+	which also takes a function for ``payload``.
 
 	Uncompressed: an uncommitted tail is truncated first. Compressed: the
 	payload becomes new members of at most ``memberSize`` bytes (spec §16.7);
 	the part is not read or checked for damage, since readers handle a damaged
-	member (spec §16.6). Returns ``(offset, before, after)``: where the payload
-	begins, and the part's ``_specStamp`` just before and after it is written,
-	both taken under the lock, so no other locked writer's append falls between.
-	Where one that takes no lock did (``echo >> s.tsvz``), ``before`` is (), which
-	is no stamp: ``after`` is not then what the caller knows and wrote.
-	``payload`` may be a function of ``f``, called once the lock is taken: where it gives nothing, nothing is written and None
-	returned.
+	member (spec §16.6).
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
-	``tailPolicy``: a loose file's (_lockedAppend).
 	"""
 	lock = _pathLock(path)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
@@ -5304,14 +5326,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 			_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
 			_lockFile(f, mode=_APPEND)
 			try:
-				if callable(payload):
-					payload = payload(f)
-					if not payload:
-						return None
-				before, written = _specStamp(os.fstat(f.fileno())), []
-				offset = _appendOpen(f, payload, _fileCodec(path), header, tailPolicy, reporter, fsync, memberSize, written)
-				after = _specStamp(os.fstat(f.fileno()))
-				return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
+				return _appendStamped(f, payload, _parsePartName(path).codec, header, 'truncate', reporter, fsync, memberSize)
 			finally:
 				try:
 					_seekRawStart(f)
@@ -10377,6 +10392,14 @@ class _ServeStore(object):
 		found = _readAfter(f, self.known)
 		return found and found[0]
 
+	def _farBehind(self):
+		"""True when so much was appended since the last look that to read it takes longer than to compare what is known (it does
+		from a thirtieth of that on: 100 MB were read in 1 to 3 s, and compared in 45 ms): not work for a lock's time."""
+		try:
+			return self.known is None or 30 * (os.stat(self.parts[-1]).st_size - self.known[1]) > self.known[1]
+		except (OSError, IndexError):  # (gone, or never there)
+			return True
+
 	def _apply(self, raw, reporter):
 		"""Replay one line appended to a loose file into the view, as a 3.39 read does."""
 		self.lineNo += 1
@@ -10610,17 +10633,18 @@ class _ServeStore(object):
 		One step for this store's other requests (its lock) and for every program that takes the store's append lock (spec
 		§20.2.5): under that lock what was appended since the last look is followed, through the locked file itself (closing
 		another descriptor of it would drop a lockf lock, and Windows lets none read it), and ``act`` is asked again. A store that
-		changed in another way is read whole without the lock first, and only if it does so again meanwhile under it."""
+		changed in another way is read whole without the lock first, and if it does so again meanwhile under it; with a lockf
+		lock, and on Windows, without it again until it held still."""
 		def look():
 			return ([], _SERVE_PARTIAL) if self.unreadable else act()
 
 		def asNow(f):
 			nonlocal rows, answer
 			if self.parts is None or not self._current(log, f):
-				if not fresh:
+				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
 					rows = None
 					return None
-				self.reload(log)
+				self.reload(log)  # (it opens and closes the file by name, which only those two locks allow)
 			rows, answer = look()
 			return rows
 
@@ -10629,25 +10653,25 @@ class _ServeStore(object):
 			return asNow(f) and (text if rows == before else self._payload(rows, log, None if self.spec else first))
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on: this thread writes)
-			for fresh in (False, True):  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
-				if fresh or self.parts is None:
+			fresh, rows = False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
+			while rows is None:
+				if fresh or self.parts is None or self._farBehind():
 					self.sync(log)
 				rows, answer = look()
 				if not rows and not fresh:
+					fresh, rows = True, None
 					continue
 				first = _UNREAD
 				if rows and drops:
 					rows, first = self._dropKeys(rows, log, asNow)
 				if rows:
-					text = self._payload(rows, log, first)
-					self._append(payload, False)
-				if rows is not None:
-					break
-			durable = rows and self._durable(sync)
-			if rows:
-				self.writer.failing, self.writer.unsynced = None, True  # (as after a batch of the writer's own)
-		if durable:
-			self._fsync()
+					text, durable = self._payload(rows, log, first), self._durable(sync)
+					self._append(payload, durable)
+					if rows:  # (as after a batch of the writer's own)
+						self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
+						if self._durable(sync) and not durable:  # (what was just followed asks for it)
+							self._fsync()
+				fresh = True
 		return answer
 
 	def pop(self, key, sync, log):
@@ -10735,11 +10759,13 @@ class _ServeStore(object):
 					active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None),
 					header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter))
 			else:
+				codec = _fileCodec(self.path)
+				_requireCodec(codec)
 				header = None  # a file that holds nothing gets the header given first (_appendOpen)
 				if any(self.given):
 					header = functools.partial(_encodeRow, _sanitize(self.given, delimiter=self.delimiter),
 											   self.delimiter, 'utf8', 'strict', what='header')
-				done = _lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header)
+				done = _lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header, codec=codec)
 			if done:
 				self.mine = done[2] if done[1] == self.mine else None
 		finally:
