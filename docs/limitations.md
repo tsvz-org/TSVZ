@@ -1253,13 +1253,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   running `tsvz serve` every command warns `ignoring the pointer file: ... cannot be read (Permission denied); using the files
   directly` and does its work on the files (5.20: it failed), and `tsvz stop` fails with the same reason. And a command or a
   program that reads the files while another process appends to them can fail with `Permission denied`, or read them incompletely.
+  After a `scrub` there, commands can exit 1 (`the last part kept changing`) until a tsvz-rs server that has the store open ends.
 - The way out: stop the server with SIGTERM; run a read that failed again. Where one host alone uses the share, through one
   mount, mount it with `nobrl`: the locks then stay in that mount, and the server is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler holds on its
   pointer file, and the append's (§18.6), which covers one that every read reads. A handler that locks a byte nobody reads was
   built for 5.21 and taken out: commands reached it, and its own reads then failed beside every append.
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
-- Approved: not yet; the question is QT29 in docs/progress.md (C1107 covers the read beside an append only).
+- Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a server), 2026-12-23, not the user's
+  words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
+  on a Windows share mounted by an older Linux".
 
 ### A .tsvz file removed beside an open store can come back without its header line
 - Kind: deferred
