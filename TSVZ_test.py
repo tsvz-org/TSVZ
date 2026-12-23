@@ -291,6 +291,7 @@ import signal
 import stat
 import subprocess
 import threading
+import traceback
 import types
 from collections import OrderedDict
 
@@ -23914,7 +23915,7 @@ def test_a_ctrl_c_as_get_file_obj_makes_a_codec_writer_writes_nothing_after_the_
 #: lets go of it (release_file_obj) with a KeyboardInterrupt raised once (a settrace event), which it catches. CUT try: at
 #: the first line inside release_file_obj()'s try (where a signal lands on Python 3.6 to 3.10, between two steps before the
 #: write); closeentry: at the entry of the codec writer's close it calls (nothing of the close done); markclose: at the entry
-#: of the step that marks a gzip writer closed, its writes done (Python 3.12 and later); closein: at the line of that close
+#: of the step that marks a gzip writer closed, its writes done (Python 3.12.10, 3.13.3 and later); closein: at the line of that close
 #: that flushes its compressor (the close cut part way). _unlockFile is wrapped to note the file's size and a hash of its
 #: bytes. Printed, as JSON: whether the cut was made, how the release ended, [size, hash] at the unlock and after the held
 #: file was dropped and collected, how many of the 30 rows a fresh read finds, whether it warned, whether writeLock stayed
@@ -24022,10 +24023,10 @@ def test_a_ctrl_c_before_release_file_objs_write_ended_writes_the_rows_under_the
 	# through the file, under the lock, and nothing is written after the unlock. 5.18 closed the locked file unflushed: a
 	# binary hold lost its rows ('wb' left the file empty), and a plain file in text mode still wrote them through its close,
 	# after the unlock ('r+' then over a row another process appended meanwhile). A compressed hold keeps its rows where the
-	# codec writer's close had not begun, or had ended all but its last step (gzip on Python 3.12 and later); one cut part way
-	# cannot run again, and its member, cut short, is dropped with the buffer (closein: nothing after the unlock either).
-	if cut == 'markclose' and sys.version_info < (3, 12):
-		pytest.skip('gzip marks itself closed in a step of its own from Python 3.12')
+	# codec writer's close had not begun, or had ended all but its last step (gzip on Python 3.12.10, 3.13.3 and later); one cut part
+	# way cannot run again, and its member, cut short, is dropped with the buffer (closein: nothing after the unlock either).
+	if cut == 'markclose' and not hasattr(gzip.GzipFile, '_close'):
+		pytest.skip('this gzip has no step of its own that marks it closed (before Python 3.12.10 and 3.13.3)')
 	p = str(tmp_path / ('s' + suffix))
 	script = tmp_path / 'release.py'
 	script.write_text(_A_CTRL_C_BEFORE_RELEASE_FILE_OBJS_WRITE_ENDED)
@@ -24800,20 +24801,28 @@ _THEIR_CHANGES = [
 
 
 def _in_a_forked_child(call):
-	"""What ``call()`` returns (JSON) in a child that fork() made; the child has 30 s."""
+	"""What ``call()`` returns (JSON) in a child that fork() made; the child has 30 s. A failure there fails here, with its
+	traceback."""
 	got, put = os.pipe()
 	pid = os.fork()
 	if pid == 0:
 		try:
 			signal.alarm(30)
-			os.write(put, json.dumps(call()).encode())
+			try:
+				answer = [None, call()]
+			except BaseException:
+				answer = [traceback.format_exc(), None]
+			os.write(put, json.dumps(answer).encode())
 		finally:
 			os._exit(0)
 	os.close(put)
 	with os.fdopen(got, 'rb') as f:
 		answer = f.read()
 	os.waitpid(pid, 0)
-	return json.loads(answer.decode())
+	assert answer, 'the child wrote nothing (killed, at 30 s by its alarm)'
+	failed, value = json.loads(answer.decode())
+	assert failed is None, failed
+	return value
 
 
 @pytest.mark.filterwarnings('ignore::DeprecationWarning')  # fork() in a process with threads: here on purpose
@@ -25999,6 +26008,8 @@ _ON_THE_WRITER_THREAD = ('runs on the writer thread, which takes no signal (afte
 						 'forked child, can leave a lock held")')
 _ONLY_READS = ('leaves the file it reads open until the traceback goes, with no lock on it, as a Ctrl-C at a covered step of a '
 			   '.tsvz read can too')
+_ONLY_READS_LOCKED = ('keeps the file open and its shared read lock held until the traceback goes, as in 5.19: a rewrite of that '
+					  "file from the program's except clause would wait for ever")
 _ONLY_WARNS = 'its finally clause only prints the warnings of the read that was cut'
 _BACK_JUMPS_THAT_DO_NO_HARM = {
 	'TSVZed._applyAppended': _ON_THE_WRITER_THREAD,
@@ -26012,13 +26023,13 @@ _BACK_JUMPS_THAT_DO_NO_HARM = {
 						 "ends with the command)"),
 	'_gzipUnpad': 'its except clause is for zlib.error, which no signal raises',
 	'_iterPartLines': _ONLY_READS,
-	'_read_last_valid_line_forward': _ONLY_READS,
+	'_read_last_valid_line_forward': _ONLY_READS_LOCKED,
 	'_snapshotLines': _ONLY_READS,
 	'_specCheckHeader': _ONLY_READS,
 	'_specClear': _ONLY_WARNS,
 	'_specFirstLines': _ONLY_READS,
 	'_specScrub': _ONLY_WARNS,
-	'read_last_valid_line': _ONLY_READS,
+	'read_last_valid_line': _ONLY_READS_LOCKED,
 	'openFileAsCompressed': 'no file is open yet as it looks at the mode',
 }
 
