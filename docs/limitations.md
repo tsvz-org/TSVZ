@@ -1238,8 +1238,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), a command or
   a program that reads the files while another process appends to them can fail with `Permission denied`, or read them
   incompletely. Run again, it reads them.
-- The way out: `tsvz serve` on the store; commands on its host then ask it and do not read the files. `verify`, `parts` and
-  `--x-direct` still read them.
+- The way out: `tsvz serve` on the store; commands on its host then ask it and do not read the files. `verify`, `parts`,
+  `--x-direct` and command lines with `--x-header`, `--x-defaults`, `--x-strict` or another delimiter still read them.
 - Why: such a client turns the append's lock (§18.6) into one that keeps others from reading the bytes it covers, and it covers
   one that every read reads.
 - Revisit when: the layout of the store's locks changes, in both tools, or someone meets it.

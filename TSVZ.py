@@ -10497,6 +10497,12 @@ _SERVE_FINISH = 5
 _SERVE_TELL = 1
 #: A pointer file larger than this is not one (spec §21.2).
 _SERVE_POINTER_LIMIT = 64 << 10
+#: Seconds a request whose handler went away waits for it to be gone, and ``tsvz stop`` once its handler has answered (tsvz-rs's
+#: STOP_WAIT): room for a stop's writes and syncs on a slow disk, and for _SERVE_FINISH, which a client that does not read its
+#: answer costs. A request whose handler is still at a scrub or clear after that gives up.
+_SERVE_STOP_WAIT = 2 * _SERVE_FINISH + 20
+#: tsvz-rs's answer, with status 1, to a request it no longer takes as it stops (its STOPPING): not applied.
+_SERVE_STOPPING = 'the handler is stopping'
 
 
 class _ServeUsage(Exception):
@@ -10641,7 +10647,8 @@ def _serveDispatch(store, line, bulk, log):
 		return (1 if not readable else 4 if rows else 0), rows, '' if readable else _SERVE_UNREADABLE
 	if operation == 'parts':
 		return 0, store.partRows(log), ''
-	return 1, [], 'not served by a handler'  # stop, sent to an in-process store
+	store.flush()  # stop, the one operation left (spec §21.9.3): where a write cannot be made durable, the error answers it
+	return 0, [], ''
 
 
 def _serveRespond(store, line, bulk=None, logger=None):
@@ -10683,7 +10690,12 @@ def _serveParseResponse(lines):
 
 
 class _ServeLost(Exception):
-	"""The connection to a handler broke during a request; whether it was applied is unknown."""
+	"""The connection to a handler broke during a request; whether it was applied is unknown. ``late``: no answer came in the
+	client's ``timeout``."""
+
+	def __init__(self, message, late=False):
+		Exception.__init__(self, message)
+		self.late = late
 
 
 class _ServeLocal(object):
@@ -10828,9 +10840,34 @@ def _serveLookup(store):
 	return fields, None
 
 
-def _serveFind(store):
-	"""The trusted pointer file of ``store`` as a dict (spec §21.2), or None."""
-	return _serveLookup(store)[0]
+def _serveHeld(path):
+	"""Whether a handler holds the pointer file ``path``: its lock, which the system lets go of as the handler's process ends,
+	so a handler that was killed holds none. True where that cannot be told. The look takes a shared lock for a moment when
+	none is held: a ``serve`` that starts in that moment finds the file taken."""
+	try:
+		fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+		with os.fdopen(fd, 'rb') as f:  # (closing it lets go of what is taken here)
+			fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+			if _OFD_COMMANDS:  # (the byte a handler holds in place of the flock, _tryLockFile)
+				_ofdLock(f, fcntl.F_RDLCK, 1 << 62, 1, wait=False)
+	except OSError:
+		return True
+	return False
+
+
+def _serveWaitGone(store, info, deadline):
+	"""Wait until the handler ``info`` of ``store`` is gone, as tsvz-rs tells it: the pointer file no longer names it (its pid
+	and address), which a handler that stops removes once what it took is written, or no process holds that file (it was
+	killed). False when ``deadline`` (time.monotonic) comes first. A pointer file that cannot be read or is not trusted says
+	nothing of the handler."""
+	while True:
+		found, problem = _serveLookup(store)
+		if not problem and (found is None or (found.get('pid'), found['address']) != (info.get('pid'), info['address'])
+							or not _serveHeld(_servePointerPath(store))):
+			return True
+		if time.monotonic() >= deadline:
+			return False
+		time.sleep(0.05)
 
 
 class _ServeConnection(object):
@@ -10850,6 +10887,7 @@ class _ServeConnection(object):
 		except OSError as e:
 			raise _ServeUnreachable(str(e), quiet=e.errno in (errno.EACCES, errno.EPERM))
 		sock.settimeout(timeout)
+		self.info = info
 		self.sock = sock
 		self.rfile = sock.makefile('rb')
 		self.lock = threading.Lock()
@@ -10904,7 +10942,7 @@ class _ServeConnection(object):
 					if line.startswith('#') and not line.startswith('#!'):
 						return _serveParseResponse(lines)
 			except OSError as e:
-				raise _ServeLost(str(e))
+				raise _ServeLost(str(e), late=not isinstance(e, ConnectionError))
 
 	def close(self):
 		for thing in (self.rfile, self.sock):
@@ -10961,7 +10999,7 @@ def _serveIsStop(line):
 		options, operation, args, _ = _serveParseRequest(line)
 	except _ServeUsage:
 		return False
-	return operation == 'stop' and not args and all(option == '--sync' for option in options)
+	return operation == 'stop' and not args and set(options) <= {'--sync', '--x-written'}
 
 
 class _ServeHandle(object):
@@ -11212,8 +11250,8 @@ class _ServeHandle(object):
 				try:
 					stop = _serveIsStop(line)
 					if stop:
-						self.store.flush()
-					response = ['#0'] if stop else _serveRespond(self.store, line, bulk, self.logger)
+						self.stop()  # (first: close() says what it waits for, and a flush that fails stops all the same)
+					response = _serveRespond(self.store, line, bulk, self.logger)
 					self.taken[sock] = True
 					try:
 						self._send(wfile, response)
@@ -11221,11 +11259,11 @@ class _ServeHandle(object):
 						self.taken[sock] = False
 						self._putBack(line, response)
 						raise
+					# (Inside the try: a loop that ends in an ``if`` jumps back outside the exception table, Python 3.14.)
+					if stop:
+						return
 				finally:
 					del self.taken[sock]
-				if stop:
-					self.stop()
-					return
 		except OSError:
 			return  # the client went away
 		finally:
@@ -11306,7 +11344,12 @@ class TSVZClient(MutableMapping):
 	can come between.
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
-	does not share the loaded store.
+	does not share the loaded store, and a ``pop`` there is not atomic. A read,
+	a set or a delete whose handler went away before it answered is made again
+	once that one is gone; a ``pop``, ``popitem``, ``setdefault`` or ``clear``
+	(in a ``.tsvz`` store, also the delete of a key that ends in whitespace)
+	raises ``ConnectionError``, as does any request whose handler is still
+	there 30 s later: it may or may not have been applied.
 
 	- ``c[key]`` returns the row; for a missing key of a ``.tsvz`` store the
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec
@@ -11389,19 +11432,25 @@ class TSVZClient(MutableMapping):
 					self._connect()
 					self._cut = False  # (after the connect: one that fails leaves the next request to try again)
 				try:
-					try:
-						lines, diagnostics, status, message = self._backend.request(line, bulk)
-					except _ServeLost as e:
-						self._backend.close()
-						self._connect()
-						if not retry:
-							raise ConnectionError('the tsvz handler of {} went away ({}); {} may or may not have been '
-												  'applied'.format(self._fileName, e, fields[0]))
-						lines, diagnostics, status, message = self._backend.request(line, bulk)
-				except Exception:
-					raise  # (a lost connection or a refused text: no reply is left unread)
+					for tries in (1, 2):
+						try:
+							lines, diagnostics, status, message = self._backend.request(line, bulk)
+							if retry and status == 1 and message == _SERVE_STOPPING:
+								raise _ServeLost(message)  # (tsvz-rs's handler, which closes the connection just after)
+							break
+						except _ServeLost as e:
+							self._backend.close()
+							# A request that did not come back is made again (but for a pop and the like), through a new handler or on the
+							# files once this one is gone: what it took and has not written would land over what is done there.
+							if not (retry and tries == 1 and (e.late or _serveWaitGone(
+									self._fileName, self._backend.info, time.monotonic() + _SERVE_STOP_WAIT))):
+								raise ConnectionError('the tsvz handler of {} {} ({}); {} {}'.format(
+									self._fileName, 'did not answer' if e.late else 'went away', e, fields[0],
+									'got no answer' if fields[0] in _CLI_READ_ONLY else 'may or may not have been applied'))
+							self._connect()
 				except BaseException:
-					# Cut part way (a Ctrl-C): the reply, or the rest of a bulk request, is left on the connection.
+					# Cut part way (a Ctrl-C, or an error that a signal handler of the program's raised): the reply, or the rest of a
+					# bulk request, is left on the connection.
 					self._cut = isinstance(self._backend, _ServeConnection)  # (a local engine has no reply to lose)
 					if self._cut:
 						self._backend.close()  # (now, not at the next request: a row popped for nobody goes back into the store)
@@ -11594,7 +11643,8 @@ class TSVZClient(MutableMapping):
 			self._request(['set', '-'], write=True, bulk=bulk)
 
 	def clear(self):
-		self._request(['clear'], write=True)
+		# Not made again where the handler went away: made twice, it takes the rows another client set between the two.
+		self._request(['clear'], write=True, retry=False)
 
 	def setDefaults(self, defaults):
 		"""Write ``defaults`` as the store's ``#_defaults_#`` marker (as ``TSVZed.setDefaults``)."""
@@ -12124,8 +12174,9 @@ def _cliBulk(args, delimiter, logger, stdin):
 	return [_serveRecordLine(cells, marker) for cells, marker in rows]
 
 
-def _cliEngineOp(args, delimiter, logger, stdin, stdout):
-	"""Every operation but ``serve`` and ``stop``, on the files (spec §20.2).
+def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
+	"""Every operation but ``serve`` and ``stop``, on the files (spec §20.2). ``bulk``: _cliBulk's records, where standard
+	input is read already.
 
 	It is one request to an in-process write-handler engine, so it behaves as it does through a handler
 	(§20.8), except that ``pop``, ``popitem``, ``setdefault`` and a ``delete`` that reads the store are not
@@ -12144,7 +12195,8 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout):
 			_checkRow(args.defaults, delimiter, 'utf8', 'strict', what='defaults')
 		if args.writeArgs is not None:
 			_checkRow(_sanitize(args.writeArgs, delimiter=delimiter), delimiter, 'utf8', 'strict', None)  # raises
-	bulk = _cliBulk(args, delimiter, logger, stdin)
+	if bulk is None:
+		bulk = _cliBulk(args, delimiter, logger, stdin)
 	store = _ServeStore(args.store, delimiter=delimiter, header=args.header, defaults=args.defaults,
 						strict=args.strict, teeLogger=logger, verbose=args.verbose,
 						create=not exists and operation != 'clear',  # clear creates the store itself
@@ -12222,21 +12274,23 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: {}'.format(args.store, problem or 'no handler is running'), 'error')
 		return 1
 	try:
-		connection = _ServeConnection(info)
+		connection = _ServeConnection(info)  # (no limit: the answer waits for the flush, and so for a scrub or clear under way)
 	except _ServeUnreachable as e:
 		logger.teelog('tsvz: {}: the handler does not answer ({})'.format(args.store, e), 'error')
 		return 1
 	try:
-		status = connection.request('stop')[2]
+		status, why = connection.request('stop')[2:]
 	except _ServeLost as e:
-		logger.teelog('tsvz: {}: {}'.format(args.store, e), 'error')
-		return 1
+		status, why = 0, str(e)  # (one that was stopping already answers no more)
 	finally:
 		connection.close()
-	deadline = time.monotonic() + 10
-	while time.monotonic() < deadline and (_serveFind(args.store) or {}).get('pid') == info.get('pid'):
-		time.sleep(0.05)
-	return 0 if status == 0 else 1
+	if not _serveWaitGone(args.store, info, time.monotonic() + _SERVE_STOP_WAIT):
+		logger.teelog('tsvz: {}: the handler (pid {}) has not stopped within {} s{}'.format(
+			args.store, info.get('pid'), _SERVE_STOP_WAIT, ' ({})'.format(why) if why else ''), 'error')
+		return 1
+	if status:
+		logger.teelog('tsvz: {}: the handler stopped, but {}'.format(args.store, why), 'error')
+	return 1 if status else 0
 
 
 _CLI_WRITES_HEADER = ('set', 'append', 'setdefault', 'clear', 'delete', 'scrub', 'serve')
@@ -12276,8 +12330,21 @@ def _cliHandler(args, delimiter, logger):
 		return None
 
 
+def _cliRepeatable(args, delimiter, bulk):
+	"""Whether this command line, made twice, leaves the store as made once, so that it can be made again where its handler
+	went away before it answered: ``set``, ``append`` and ``delete``, but for the ``delete`` of a key that ends in whitespace
+	in a .tsvz store, which the second time may name the stripped key (spec §20.2.7; as TSVZClient.__delitem__)."""
+	if args.operation != 'delete' or not _isSpecPath(args.store):
+		return args.operation in ('set', 'append', 'delete')
+	keys = args.args if bulk is None else [_serveDecodeLine(line)[0] for line in bulk]
+	return not any(_specStrippable(key, delimiter) for key in keys)
+
+
 def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
-	"""Run a command line through STORE's handler; print the response as the files would give it (§20.8)."""
+	"""Run a command line through STORE's handler; print the response as the files would give it (§20.8).
+
+	Where the handler goes away before it answers, a read is done on the files, and so is a command that may be made
+	twice (_cliRepeatable), once that handler is gone. Any other may or may not have been applied."""
 	def request(line, bulk=None):
 		lines, diagnostics, status, message = connection.request(line, bulk)
 		return [_serveDecodeLine(line) for line in lines], diagnostics, status, message
@@ -12293,13 +12360,13 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
 		written = ['--x-written'] if args.operation in ('set', 'append', 'delete') else []
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
 	except _ServeLost as e:
-		if args.operation in _CLI_READ_ONLY:
-			logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e),
-						  'warning')
-			return _cliEngineOp(args, delimiter, logger, stdin, stdout)
-		logger.teelog('tsvz: {}: lost the handler ({}); the {} may or may not have been applied'.format(
-			args.store, e, args.operation), 'error')
-		return 1
+		if args.operation not in _CLI_READ_ONLY and not (_cliRepeatable(args, delimiter, bulk) and _serveWaitGone(
+				args.store, connection.info, time.monotonic() + _SERVE_STOP_WAIT)):
+			logger.teelog('tsvz: {}: lost the handler ({}); the {} may or may not have been applied'.format(
+				args.store, e, args.operation), 'error')
+			return 1
+		logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e), 'warning')
+		return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
 	return _cliEmitTaken(args, delimiter, logger, stdout, response, connection)
 
 

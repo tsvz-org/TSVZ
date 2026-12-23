@@ -192,9 +192,21 @@ status stay the same.
   SIGTERM, or `--x-idle-timeout S` seconds without connections. It then finishes
   the requests it has taken, writes and `fsync`s everything and removes
   `STORE.serve`. A `scrub` or `clear` under way is waited for, since a cut one
-  leaves the store half rewritten: give it time before a SIGKILL (systemd's
+  can leave the store half rewritten: give it time before a SIGKILL (systemd's
   `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
-  another Ctrl-C ends it without waiting.
+  another Ctrl-C ends the wait for the requests; a write that another process's
+  lock or the file system holds up still takes a SIGKILL. `tsvz stop` waits for
+  the requests under way; where the server is still there 30 s after it
+  answered, it says so and exits 1.
+- **While it stops, or when it is killed.** A command that only reads uses the
+  files. A `set`, `append` or `delete` that got no answer waits up to 30 s for
+  the server to be gone and is then made: a command's on the files, a
+  `TSVZClient`'s (its reads too) through a new server or on the files (one whose
+  `timeout` ran out is sent again once, at once). A `pop`, `popitem`,
+  `setdefault`, `clear` or `scrub` (in a `.tsvz` store, also a `delete` of a key
+  that ends in whitespace) is not made again, nor is any request whose server is
+  still there after 30 s: the command exits 1, a `TSVZClient` raises
+  `ConnectionError`, and it may or may not have been applied.
 - **`pop` and `popitem`.** The answer is the only copy of the row. When it cannot
   be handed over (its client went away, the command cannot print it) the row is
   put back into the store, at the end, unless its key was set since; where that
@@ -213,8 +225,9 @@ status stay the same.
   table of a routed `read --format table` shows no H line: its first row is set
   as the table's header, as with no `--x-header`.
 - **SMB mounts.** On an SMB mount of a Linux client before 7.0, a read of the
-  files during another process's append can fail with `Permission denied`: run it
-  again, or serve the store, whose commands on the server's host then ask it
+  files during another process's append can fail with `Permission denied` or come
+  out incomplete: run it again, or serve the store, whose commands on the server's
+  host then ask it
   ([known](docs/limitations.md#on-an-smb-mount-of-an-older-linux-client-a-read-of-the-files-can-fail-while-another-process-appends)).
 
 ```python

@@ -1515,11 +1515,18 @@ delay.
 handler acknowledges a write only after its batch is written and `fsync`'d.
 
 21.9.3 `stop` and a clean shutdown make every acknowledged write durable first.
+A handler that cannot answers `stop` with status 1 and stops all the same.
 A handler SHOULD make every write it has taken before it removes its pointer file
 or closes its socket, and SHOULD NOT end a connection while such a write received
-on it is still to be made: a client takes the end of its connection as the end of
-the handler's work. A request that arrives once the handler is stopping MAY be
-left unmade and unanswered.
+on it is still to be made: a client may take the end of its connection as the end
+of the handler's work. A request that arrives once the handler is stopping MAY be
+left unmade and unanswered. A client that gets no answer MAY make the request
+again only where it may be made twice: not a `pop`, `popitem`, `setdefault`,
+`clear` or `scrub`, nor a `delete` of a key that ends in whitespace (§20.2.7).
+The put-back of a popped row (§21.9.4) is the exception: a client MAY make its
+`setdefault` on the files once the handler is gone. A write that it makes again
+on the files, or through another handler, it SHOULD make only once this one is
+gone: its pointer file no longer names it, or no process holds that file's lock.
 
 21.9.4 The answer to a `pop` or `popitem` is the only copy of the row it deleted.
 A handler that cannot send it (its client went away) SHOULD put the row back as
@@ -1556,8 +1563,11 @@ Operations beginning with `x-`, options beginning with `--x-`, and exit statuses
 missing store as `set` does, exits with status 1 when another handler holds the
 pointer lock, and exits with status 0 after a clean stop.
 
-21.13.2 `stop STORE` sends `stop` to the handler of STORE and exits with status 0
-once it has replied. It exits with status 1 when no handler answers.
+21.13.2 `stop STORE` sends `stop` to the handler of STORE and waits until it is
+gone (§21.9.3). It then exits with status 0, whether the handler replied `#0` or,
+stopping already, did not reply. It exits with status 1 when there is no handler
+to ask, when the handler replied otherwise, and when the handler is not gone
+after the wait the tool gives it.
 
 ---
 

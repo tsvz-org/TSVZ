@@ -5454,10 +5454,12 @@ def test_serve_responses(tmp_path, engines):
 def test_serve_usage_errors_keep_the_connection_usable(tmp_path, engines):
 	store = engines(str(tmp_path / 'u.tsvz'), create=True)
 	for line in ('', 'frob', 'x-export', '--bogus\tread', 'read\textra', 'get', 'has\ta\tb', 'set\t\tv',
-				 'setdefault\tk', 'setdefault\t#_defaults_#\tx', 'popitem\tmiddle', 'stop'):
+				 'setdefault\tk', 'setdefault\t#_defaults_#\tx', 'popitem\tmiddle', 'stop\tnow'):
 		response = TSVZ._serveRespond(store, line)
-		assert response[-1].startswith('#2\t') or (line == 'stop' and response[-1].startswith('#1\t')), line
+		assert response[-1].startswith('#2\t'), line
 	assert TSVZ._serveRespond(store, 'read') == ['#0']
+	assert TSVZ._serveRespond(store, 'stop') == ['#0']  # (its flush; a handler has begun to stop by then)
+	assert TSVZ._serveIsStop('--x-written\tstop') and TSVZ._serveIsStop('--sync\tstop') and not TSVZ._serveIsStop('stop\tnow')
 
 
 def test_serve_responses_carry_diagnostics_and_failures(tmp_path, engines, monkeypatch):
@@ -5569,7 +5571,7 @@ def _raw(address, data):
 def test_serve_over_a_unix_socket(tmp_path, served):
 	p = str(tmp_path / 's.tsvz')
 	handle = served(p)
-	info = TSVZ._serveFind(p)
+	info = TSVZ._serveLookup(p)[0]
 	assert info['address'] == handle.address and info['address'].startswith('unix:')
 	assert info['pid'] == str(os.getpid()) and info['host'] == __import__('socket').gethostname()
 	connection = TSVZ._ServeConnection(info)
@@ -5616,7 +5618,7 @@ def _serve_process(store, *options):
 	proc = subprocess.Popen([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'serve', store] + list(options),
 							stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	deadline = time.monotonic() + 10
-	while TSVZ._serveFind(store) is None:
+	while TSVZ._serveLookup(store)[0] is None:
 		if proc.poll() is not None or time.monotonic() > deadline:
 			proc.kill()
 			raise AssertionError(proc.communicate()[1])
@@ -5628,10 +5630,10 @@ def test_tsvz_serve_and_stop(tmp_path):
 	p = str(tmp_path / 'p.tsvz')
 	proc = _serve_process(p, '--x-header', 'id\\tval')
 	try:
-		address = TSVZ._serveFind(p)['address']
+		address = TSVZ._serveLookup(p)[0]['address']
 		r = _cli('serve', p)
 		assert r.returncode == 1 and 'already served by pid {}'.format(proc.pid) in r.stderr
-		connection = TSVZ._ServeConnection(TSVZ._serveFind(p))
+		connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
 		assert connection.request('set\tk\tv')[2] == 0
 		connection.close()
 		r = _cli('stop', p)
@@ -5688,7 +5690,7 @@ def test_tsvz_serve_usage_errors(tmp_path):
 def test_serve_close_ends_open_connections(tmp_path, served):
 	p = str(tmp_path / 'e.tsvz')
 	handle = served(p)
-	connection = TSVZ._ServeConnection(TSVZ._serveFind(p))
+	connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
 	try:
 		assert connection.request('len')[2] == 0
 		handle.stop()
@@ -5698,7 +5700,7 @@ def test_serve_close_ends_open_connections(tmp_path, served):
 			connection.request('len')
 	finally:
 		connection.close()
-	assert TSVZ._serveFind(p) is None
+	assert TSVZ._serveLookup(p)[0] is None
 
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
 def test_serve_many_concurrent_clients(tmp_path, served):
@@ -5708,7 +5710,7 @@ def test_serve_many_concurrent_clients(tmp_path, served):
 	errors = []
 
 	def client(n):
-		connection = TSVZ._ServeConnection(TSVZ._serveFind(p))
+		connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
 		try:
 			for i in range(50):
 				key = 'c{}k{}'.format(n, i)
@@ -5742,7 +5744,7 @@ def test_serve_takes_over_a_stale_pointer(tmp_path, served):
 	_pointer_file(p + '.serve', 'tsvz-handler\t1\naddress\tunix:/gone\nhost\t{}\npid\t1\n'.format(socket.gethostname()).encode())
 	assert _run('get', p, 'k')[0] == 1  # no store yet; the stale pointer is reported and skipped
 	handle = served(p)
-	assert TSVZ._serveFind(p)['address'] == handle.address
+	assert TSVZ._serveLookup(p)[0]['address'] == handle.address
 
 
 # ==========================================================================
@@ -5843,9 +5845,11 @@ def short_dir():
 
 
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
-def test_cli_when_the_handler_drops_the_connection(tmp_path, short_dir):
-	"""A read falls back to the files; a write reports that its outcome is unknown."""
+def test_cli_when_the_handler_drops_the_connection(tmp_path, short_dir, monkeypatch):
+	"""A read falls back to the files; a write reports that its outcome is unknown: the handler is still there."""
+	import fcntl
 	import socket
+	monkeypatch.setattr(TSVZ, '_SERVE_STOP_WAIT', 0.3)
 	path = os.path.join(short_dir, 'drop.sock')
 	listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 	listener.bind(path)
@@ -5866,12 +5870,15 @@ def test_cli_when_the_handler_drops_the_connection(tmp_path, short_dir):
 	_touch(p, b'a\t1\n')
 	_pointer_file(p + '.serve', 'tsvz-handler\t1\naddress\tunix:{}\nhost\t{}\npid\t1\n'.format(
 		path, socket.gethostname()).encode())
+	held = open(p + '.serve', 'rb')
+	fcntl.flock(held.fileno(), fcntl.LOCK_EX)
 	try:
 		status, out, err = _run('read', p)
 		assert (status, out) == (0, 'a\t1\n') and 'lost the handler' in err
 		status, out, err = _run('set', p, 'b', '2')
 		assert (status, out) == (1, '') and 'may or may not have been applied' in err
 	finally:
+		held.close()
 		listener.close()
 
 
@@ -5992,7 +5999,7 @@ def test_tsvz_client_reconnects_or_falls_back(tmp_path, served):
 		second.close()
 		with pytest.raises(ConnectionError):
 			client.pop('k')  # not retried: it may have been applied
-		assert repr(client).endswith('local)') and client['k'] == ['k', 'v']
+		assert client['k'] == ['k', 'v'] and repr(client).endswith('local)')  # (the next request connects anew)
 	finally:
 		client.close()
 
@@ -6204,7 +6211,7 @@ def test_serve_accepts_a_burst_of_connections(tmp_path, served):
 	"""I7: many clients connecting at the same moment are all served, none falls back."""
 	p = str(tmp_path / 'burst.tsvz')
 	served(p)
-	info = TSVZ._serveFind(p)
+	info = TSVZ._serveLookup(p)[0]
 	failures = []
 	start = threading.Event()
 
@@ -6452,7 +6459,7 @@ def _serve_after(tmp_path, store, lines, *options):
 	script.write_text(_SERVE_AFTER.format(lines))
 	proc = subprocess.Popen([sys.executable, str(script), HERE, store] + list(options), stdout=subprocess.DEVNULL,
 							stderr=subprocess.PIPE)
-	if not _wait_for(lambda: TSVZ._serveFind(store) or proc.poll() is not None, 20) or proc.poll() is not None:
+	if not _wait_for(lambda: TSVZ._serveLookup(store)[0] or proc.poll() is not None, 20) or proc.poll() is not None:
 		proc.kill()
 		raise AssertionError(proc.communicate()[1])
 	return proc
@@ -6475,7 +6482,7 @@ def scrub(*args, **kwargs):
 TSVZ._specScrub = scrub
 """.format(name))
 	try:
-		connection = TSVZ._ServeConnection(TSVZ._serveFind(p))
+		connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
 		assert connection.request('scrub')[2] == 0
 		connection.close()
 		err = proc.communicate(timeout=20)[1]
@@ -6496,8 +6503,10 @@ def scrub(*args, **kwargs):
 	time.sleep(600)
 TSVZ._specScrub = scrub
 """, *options)
+	silent = threading.Timer(30, proc.kill)  # (a server that never says that it waits: the read below ends)
+	silent.start()
 	try:
-		connection = TSVZ._ServeConnection(TSVZ._serveFind(p))
+		connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
 		assert connection.request('set\tk\tv')[2] == 0
 		connection.sock.sendall(b'scrub\n')
 		for line in iter(proc.stderr.readline, b''):
@@ -6515,6 +6524,7 @@ TSVZ._specScrub = scrub
 		err = proc.communicate(timeout=10)[1]
 		connection.close()
 	finally:
+		silent.cancel()
 		if proc.poll() is None:
 			proc.kill()
 	assert proc.returncode == 1 and b'stopped before the requests under way were done' in err and b'Traceback' not in err
@@ -6595,7 +6605,7 @@ def test_a_popped_row_is_not_put_over_one_set_since(tmp_path, served, monkeypatc
 	go, came = _held_writes(monkeypatch, handle)
 	sock = _socket_to(handle, b'pop\ta\n')
 	assert _wait_for(lambda: came, 10)
-	setter = TSVZ._ServeConnection(TSVZ._serveFind(p))
+	setter = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
 	assert setter.request('set\ta\t9')[2] == 0  # (answered once queued, behind the pop's deletion)
 	sock.close()
 	go.set()
@@ -6701,6 +6711,460 @@ def test_a_put_back_row_that_reads_otherwise_says_what_it_reads(tmp_path, served
 
 
 # ==========================================================================
+# Write handler: a request whose handler goes away (spec §21.9.3)
+# ==========================================================================
+def _stand_in(path, store, conversation):
+	"""A stand-in for a handler of ``store``: a socket at ``path``, and a pointer file that names it, which it holds locked.
+	``conversation(listener, held)`` runs in the thread returned; ``held.close()`` there lets go of the lock, as a kill does."""
+	import fcntl
+	import socket
+	listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	listener.settimeout(20)
+	listener.bind(path)
+	listener.listen(8)
+	_write_pointer(store + '.serve', ['tsvz-handler\t1', 'address\tunix:' + path, 'host\t' + socket.gethostname(), 'pid\t4242'])
+	held = open(store + '.serve', 'rb')
+	fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+
+	def run():
+		try:
+			conversation(listener, held)
+		finally:
+			listener.close()
+			held.close()
+	thread = threading.Thread(target=run)
+	thread.start()
+	return thread
+
+
+def _request_of(connection):
+	"""The request a client sent on ``connection``: all of its lines."""
+	data = b''
+	while not data.endswith(b'\n') or (data.split(b'\n')[0].endswith(b'\t-') and not data.endswith(b'\n#\n')):
+		piece = connection.recv(65536)
+		if not piece:
+			break
+		data += piece
+	return data
+
+
+def _stopping_as_tsvz_rs(store):
+	"""A conversation: hang up on every connection for a while, then write the queue (b 1) and remove the pointer."""
+	import socket
+
+	def conversation(listener, held):
+		listener.accept()[0].close()  # (whoever comes first; then those who do not wait)
+		deadline = time.monotonic() + 0.3
+		listener.settimeout(0.05)
+		while time.monotonic() < deadline:
+			try:
+				listener.accept()[0].close()
+			except socket.timeout:
+				pass
+		with open(store, 'ab') as f:
+			f.write(b'b\t1\n')
+		os.unlink(store + '.serve')
+	return conversation
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('argv, stdin, last', [
+	(['set', 'b', '2'], '', b'b\t2\n'), (['append', 'b', '2'], '', b'b\t2\n'), (['delete', 'b'], '', b'b\n'),
+	(['set', '-'], 'b\t2\n', b'b\t2\n'), (['delete', '-'], 'b\n', b'b\n')])
+def test_a_command_waits_for_a_handler_that_hangs_up_and_is_then_made_again(tmp_path, short_dir, argv, stdin, last):
+	# (tsvz-rs's hangs up on every connection until its queue is written: made at once, the queued row would land on top)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	handler = _stand_in(os.path.join(short_dir, 's'), p, _stopping_as_tsvz_rs(p))
+	status, out, err = _run(argv[0], p, *argv[1:], stdin=stdin)
+	handler.join(10)
+	assert (status, out) == (0, '') and 'using the files directly' in err
+	assert open(p, 'rb').read() == b'a\t1\nb\t1\n' + last
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_client_waits_for_a_handler_that_hangs_up_and_then_goes_on(tmp_path, short_dir):
+	# 5.20's client raised _ServeLost, a private class, in 60 of 60 stops of tsvz-rs's handler.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	handler = _stand_in(os.path.join(short_dir, 's'), p, _stopping_as_tsvz_rs(p))
+	with TSVZ.TSVZClient(p) as client:
+		client['b'] = ['2']
+		assert repr(client).endswith('local)')
+	handler.join(10)
+	assert open(p, 'rb').read() == b'a\t1\nb\t1\nb\t2\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('routed', [True, False])
+def test_a_request_whose_handler_was_killed_is_made_again_at_once(tmp_path, short_dir, routed):
+	# (the pointer file stays and nobody holds it: nothing to wait for)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def killed(listener, held):
+		connection = listener.accept()[0]
+		_request_of(connection)
+		held.close()
+		listener.close()
+		connection.close()
+	handler = _stand_in(os.path.join(short_dir, 's'), p, killed)
+	began = time.monotonic()
+	if routed:
+		assert _run('set', p, 'b', '2')[0] == 0
+	else:
+		with TSVZ.TSVZClient(p) as client:
+			client['b'] = ['2']
+	assert time.monotonic() - began < 5  # (not _SERVE_STOP_WAIT)
+	handler.join(10)
+	assert open(p, 'rb').read() == b'a\t1\nb\t2\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('routed', [True, False])
+def test_a_request_goes_on_where_another_handler_serves_by_then(tmp_path, short_dir, served, routed):
+	# (a command writes on the files, which that handler reads; a client goes through it)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def replaced(listener, held):
+		connection = listener.accept()[0]
+		_request_of(connection)
+		held.close()
+		served(p)  # (takes the pointer file over)
+		connection.close()
+	handler = _stand_in(os.path.join(short_dir, 's'), p, replaced)
+	if routed:
+		status, out, err = _run('set', p, 'b', '2')
+		assert status == 0 and 'using the files directly' in err
+		assert _run('get', p, 'b') == (0, 'b\t2\n', '')  # (the new handler's answer)
+	else:
+		with TSVZ.TSVZClient(p) as client:
+			client['b'] = ['2']
+			assert repr(client).endswith('served)')
+	handler.join(10)
+	assert open(p, 'rb').read() == b'a\t1\nb\t2\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('routed, operation', [
+	(True, 'pop'), (True, 'popitem'), (True, 'setdefault'), (True, 'clear'), (True, 'scrub'),
+	(False, 'pop'), (False, 'popitem'), (False, 'setdefault'), (False, 'clear')])
+def test_a_request_that_may_not_be_made_twice_is_not_made_again(tmp_path, short_dir, routed, operation):
+	# (clear: made twice, it takes the rows another client set in between)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def read_then_gone(listener, held):
+		connection = listener.accept()[0]
+		assert operation.encode() in _request_of(connection)
+		os.unlink(p + '.serve')
+		connection.close()
+	handler = _stand_in(os.path.join(short_dir, 's'), p, read_then_gone)
+	args = {'pop': ['a'], 'popitem': [], 'setdefault': ['c', '3'], 'clear': [], 'scrub': []}[operation]
+	if routed:
+		status, out, err = _run(operation, p, *args)
+		assert (status, out) == (1, '') and 'the {} may or may not have been applied'.format(operation) in err
+	else:
+		with TSVZ.TSVZClient(p) as client:
+			with pytest.raises(ConnectionError) as raised:
+				getattr(client, operation)(*(['c', ['3']] if operation == 'setdefault' else args))
+			assert '{} may or may not have been applied'.format(operation) in str(raised.value)
+			assert client['a'] == ['a', '1']  # (the next request goes on, on the files)
+	handler.join(10)
+	assert open(p, 'rb').read() == b'a\t1\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('argv, stdin', [(['delete', 'a '], ''), (['delete', '-'], 'b\na \n')])
+def test_the_delete_of_a_key_that_ends_in_whitespace_is_not_made_again(tmp_path, short_dir, argv, stdin):
+	# (the second time it may name the stripped key, spec §20.2.7)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def read_then_gone(listener, held):
+		connection = listener.accept()[0]
+		_request_of(connection)
+		os.unlink(p + '.serve')
+		connection.close()
+	handler = _stand_in(os.path.join(short_dir, 's'), p, read_then_gone)
+	status, out, err = _run(argv[0], p, *argv[1:], stdin=stdin)
+	handler.join(10)
+	assert (status, out) == (1, '') and 'the delete may or may not have been applied' in err
+	assert open(p, 'rb').read() == b'a\t1\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_client_goes_on_where_a_stopping_handler_answers_that_it_takes_no_more(tmp_path, short_dir):
+	# (tsvz-rs's answers so on a connection it kept for the answer to a pop: 5.20's get said the key is missing)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def refuses(listener, held):
+		connection = listener.accept()[0]
+		_request_of(connection)
+		os.unlink(p + '.serve')
+		connection.sendall(b'#1\tthe handler is stopping\n')
+		connection.close()
+	for operation in ('get', 'set', 'pop'):
+		path = os.path.join(short_dir, operation)
+		handler = _stand_in(path, p, refuses)
+		with TSVZ.TSVZClient(p) as client:
+			if operation == 'get':
+				assert client.get('a') == ['a', '1']
+			elif operation == 'set':
+				client['b'] = ['2']
+			else:
+				with pytest.raises(OSError, match='the handler is stopping'):
+					client.pop('a')
+		handler.join(10)
+	assert open(p, 'rb').read() == b'a\t1\nb\t2\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_handler_that_stays_and_keeps_hanging_up_is_waited_for_so_long_and_no_longer(tmp_path, short_dir, monkeypatch):
+	import socket
+	monkeypatch.setattr(TSVZ, '_SERVE_STOP_WAIT', 0.5)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	done = threading.Event()
+
+	def hangs_up(listener, held):
+		listener.settimeout(0.05)
+		end = time.monotonic() + 20  # (a wait with no end then finds the handler gone, and fails below)
+		while not done.is_set() and time.monotonic() < end:
+			try:
+				listener.accept()[0].close()
+			except socket.timeout:
+				pass
+	handler = _stand_in(os.path.join(short_dir, 's'), p, hangs_up)
+	try:
+		began = time.monotonic()
+		status, out, err = _run('set', p, 'b', '2')
+		assert (status, out) == (1, '') and 'the set may or may not have been applied' in err
+		with TSVZ.TSVZClient(p) as client:
+			with pytest.raises(ConnectionError):
+				client['b'] = ['2']
+		assert 1 <= time.monotonic() - began < 10
+	finally:
+		done.set()
+		handler.join(10)
+	assert open(p, 'rb').read() == b'a\t1\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('routed', [True, False])
+def test_a_request_is_not_made_on_the_files_while_its_handler_is_still_there(tmp_path, short_dir, monkeypatch, routed):
+	# (as 5.20's stop does it: the listener is closed first, the queue written after; a write made meanwhile lands under it)
+	monkeypatch.setattr(TSVZ, '_SERVE_STOP_WAIT', 0.3)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	done = threading.Event()
+
+	def stops(listener, held):
+		connection = listener.accept()[0]
+		_request_of(connection)
+		listener.close()
+		connection.close()
+		done.wait(20)  # (the pointer file stays locked)
+	handler = _stand_in(os.path.join(short_dir, 's'), p, stops)
+	try:
+		if routed:
+			status, out, err = _run('set', p, 'b', '2')
+			assert (status, out) == (1, '') and 'the set may or may not have been applied' in err
+		else:
+			with TSVZ.TSVZClient(p) as client:
+				with pytest.raises(ConnectionError):
+					client['b'] = ['2']
+		assert open(p, 'rb').read() == b'a\t1\n'
+	finally:
+		done.set()
+		handler.join(10)
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_client_whose_handler_answers_too_late_raises_a_connection_error(tmp_path, short_dir):
+	# (5.20: _ServeLost, a private class. A handler that is slow is not one that stops: nothing waits for it to be gone.)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	done = threading.Event()
+	handler = _stand_in(os.path.join(short_dir, 's'), p, lambda listener, held: done.wait(20))
+	client = TSVZ.TSVZClient(p, timeout=0.2)
+	try:
+		began = time.monotonic()
+		with pytest.raises(ConnectionError):
+			client.get('a')
+		assert time.monotonic() - began < 5
+	finally:
+		done.set()
+		handler.join(10)
+		client.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_handler_is_gone_only_where_the_pointer_file_says_so(tmp_path, served):
+	p = str(tmp_path / 's.tsvz')
+	served(p)
+	info = TSVZ._serveLookup(p)[0]
+	assert TSVZ._serveWaitGone(p, dict(info, pid='1'), time.monotonic() + 10)  # (it names another handler)
+	os.chmod(p + '.serve', 0o666)  # (writable by others: not trusted, so it says nothing of the handler)
+	assert not TSVZ._serveWaitGone(p, info, time.monotonic() + 0.2)
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_client_closes_the_connection_that_an_error_of_the_program_s_cut(tmp_path, served, monkeypatch):
+	# (a signal handler of the program's raises while a pop waits: the next request read the pop's answer for its own)
+	class Alarm(Exception):
+		pass
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\nb\t2\n')
+	handle = served(p)
+	go, came = _held_writes(monkeypatch, handle)
+	client = TSVZ.TSVZClient(p)
+	rfile = client._backend.rfile
+
+	class Cut(object):
+		def readline(self):
+			client._backend.rfile = rfile  # (once: what comes after reads the connection itself)
+			assert _wait_for(lambda: came, 10)
+			raise Alarm
+	client._backend.rfile = Cut()
+	with pytest.raises(Alarm):
+		client.pop('a')
+	go.set()
+	try:
+		assert client.get('b') == ['b', '2']
+		assert _wait_for(lambda: client.get('a') == ['a', '1'], 10)  # (and the row nobody got is put back)
+	finally:
+		client.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_tsvz_stop_waits_for_a_scrub_under_way_and_the_handler_says_that_it_waits(tmp_path, monkeypatch):
+	# (the answer waits for the scrub, which holds the store's lock; _SERVE_STOP_WAIT runs from the answer on. 5.20 waited too.)
+	monkeypatch.setattr(TSVZ, '_SERVE_STOP_WAIT', 0.5)
+	p, began = str(tmp_path / 's.tsvz'), str(tmp_path / 'began')
+	_touch(p, b'a\t1\na\t2\n')
+	proc = _serve_after(tmp_path, p, """
+real = TSVZ._specScrub
+def scrub(*args, **kwargs):
+	open(%r, 'w').close()
+	time.sleep(2)
+	return real(*args, **kwargs)
+TSVZ._specScrub = scrub
+TSVZ._SERVE_TELL = 0.1
+""" % began)
+	scrubber = subprocess.Popen([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'scrub', p], stderr=subprocess.DEVNULL)
+	try:
+		assert _wait_for(lambda: os.path.exists(began), 10)
+		assert _run('stop', p) == (0, '', '')
+		assert b'stopping once the requests under way are done' in proc.communicate(timeout=10)[1]
+		assert scrubber.wait(10) == 0 and proc.returncode == 0
+	finally:
+		for process in (proc, scrubber):
+			if process.poll() is None:
+				process.kill()
+	assert open(p, 'rb').read() == b'#_version_#\t1\na\t2\n'  # (scrubbed, not cut)
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_tsvz_stop_says_that_a_handler_still_works_and_the_handler_stops_all_the_same(tmp_path, monkeypatch):
+	# (a request under way that has not taken the store's lock: the stop is answered at once, and the handler waits for it)
+	monkeypatch.setattr(TSVZ, '_SERVE_STOP_WAIT', 0.5)
+	p, began = str(tmp_path / 's.tsvz'), str(tmp_path / 'began')
+	_touch(p, b'a\t1\n')
+	proc = _serve_after(tmp_path, p, """
+real = TSVZ._serveRespond
+def respond(store, line, *args):
+	if line == 'len':
+		open(%r, 'w').close()
+		time.sleep(3)
+	return real(store, line, *args)
+TSVZ._serveRespond = respond
+""" % began)
+	connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
+	answers = []
+	asking = threading.Thread(target=lambda: answers.append(connection.request('len')[2]))
+	asking.start()
+	try:
+		assert _wait_for(lambda: os.path.exists(began), 10)
+		status, out, err = _run('stop', p)
+		assert (status, out) == (1, '') and 'has not stopped within 0.5 s' in err
+		assert proc.wait(10) == 0
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+		asking.join(10)
+		connection.close()
+	assert answers == [0]
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_tsvz_stop_stops_a_handler_that_cannot_make_its_writes_durable_and_says_so(tmp_path):
+	# (a store made read-only, a disk remounted so: 5.20 and 5.21's build served on, and only a signal stopped them)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	proc = _serve_after(tmp_path, p, """
+def fsync(self):
+	raise PermissionError(13, 'Permission denied')
+TSVZ._ServeStore._fsync = fsync
+""")
+	try:
+		status, out, err = _run('stop', p)
+		assert (status, out) == (1, '') and 'the handler stopped, but [Errno 13] Permission denied' in err
+		assert proc.wait(10) == 0 and not os.path.exists(p + '.serve')
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+
+
+def _unix_sockets(path):
+	"""How many sockets of this machine have the name ``path``: a listener, and each connection to it, accepted or not."""
+	with open('/proc/net/unix') as f:
+		return sum(line.rstrip('\n').endswith(' ' + path) for line in f)
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='/proc/net/unix')
+def test_commands_that_come_as_the_handler_stops_are_done_once_the_queue_is_in_the_files(tmp_path, served, monkeypatch):
+	# The deletion of a pop in flight waits in the handler's queue: on the files its row still reads as live. A command that went
+	# there at once would put its set below an older one. A pop that comes meanwhile is not made: several would take one row.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	handle = served(p)
+	go, came = _held_writes(monkeypatch, handle)
+	sock = _socket_to(handle, b'pop\ta\n')
+	assert _wait_for(lambda: came, 10)
+	closer = _closing(handle)
+	argvs = (['popitem', p], ['popitem', p], ['set', p, 'n', 'new'], ['set', p, '-'], ['stop', p])
+	commands = [subprocess.Popen([sys.executable, os.path.join(HERE, 'TSVZ.py')] + argv, stdin=subprocess.PIPE,
+								 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for argv in argvs]
+	try:
+		for command, data in zip(commands, (b'', b'', b'', b'x\t1\ny\t2\n', b'')):
+			command.stdin.write(data)
+			command.stdin.close()
+			command.stdin = None
+		# (the listener, the pop's connection and one for each command: they wait)
+		assert _wait_for(lambda: _unix_sockets(handle.address[len('unix:'):]) == 2 + len(commands), 15)
+		assert [command.poll() for command in commands] == [None] * 5 and open(p, 'rb').read() == b'a\t1\n'
+	finally:
+		go.set()
+	results = []
+	try:
+		for command in commands:
+			out, err = command.communicate(timeout=30)
+			results.append((command.returncode, out, b'may or may not have been applied' in err))
+	finally:
+		for command in commands:
+			if command.poll() is None:
+				command.kill()
+	closer.join(10)
+	assert sock.recv(100) == b'a\t1\n#0\n'
+	sock.close()
+	assert results == [(1, b'', True), (1, b'', True), (0, b'', False), (0, b'', False), (0, b'', False)]
+	assert open(p, 'rb').read().startswith(b'a\t1\na\n') and sorted(_view(p)) == [['n', 'new'], ['x', '1'], ['y', '2']]
+
+
+# ==========================================================================
 # Write handler: the pointer file's lock where a mount enforces it (spec §21.2.3)
 # ==========================================================================
 _LINUX = sys.platform.startswith('linux')
@@ -6742,7 +7206,12 @@ def test_a_handler_locks_a_byte_past_the_pointer_file_s_content_where_its_flock_
 		handle = served(p)
 	assert refused == [len(b'tsvz-handler\t1\n')]  # (not empty: a read of an empty file need not meet the lock)
 	assert _byte_locked(p + '.serve', 1 << 62, 1) and not _byte_locked(p + '.serve', 0, 1 << 62) and not _flock_held(p + '.serve')
-	assert _run('get', p, 'a') == (0, 'a\t1\n', '') and TSVZ._serveFind(p)['address'] == handle.address
+	assert _run('get', p, 'a') == (0, 'a\t1\n', '') and TSVZ._serveLookup(p)[0]['address'] == handle.address
+	info = TSVZ._serveLookup(p)[0]  # (a client whose request went unanswered looks whether the handler is gone: the byte tells)
+	assert not TSVZ._serveWaitGone(p, info, time.monotonic() + 0.2)
+	handle.pointerFile.close()  # (as a kill lets go of it)
+	handle.pointerFile = None
+	assert TSVZ._serveWaitGone(p, info, time.monotonic() + 10)
 
 
 @pytest.mark.skipif(not _LINUX, reason='open file description locks')
@@ -20681,12 +21150,12 @@ def test_tsvz_serve_stops_on_a_sigterm_that_lands_as_a_connection_starts(tmp_pat
 	proc = subprocess.Popen([sys.executable, str(script), HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
 		deadline = time.monotonic() + 10
-		while TSVZ._serveFind(p) is None:
+		while TSVZ._serveLookup(p)[0] is None:
 			if proc.poll() is not None or time.monotonic() > deadline:
 				proc.kill()  # (a handler still running would make a communicate() here wait for ever, as the assert's message did)
 				raise AssertionError(proc.stderr.read())
 			time.sleep(0.02)
-		TSVZ._ServeConnection(TSVZ._serveFind(p)).close()  # (the handler starts its thread: the SIGTERM lands there)
+		TSVZ._ServeConnection(TSVZ._serveLookup(p)[0]).close()  # (the handler starts its thread: the SIGTERM lands there)
 		assert proc.wait(10) == 0  # (a handler stops in milliseconds; 5.14 served on for ever)
 	finally:
 		if proc.poll() is None:
@@ -24255,7 +24724,7 @@ try:
 		# (20 s: the handler starts in 0.06 to 0.08 s on Python 3.6 and 3.14, and in 1.6 s at most beside 128 CPU burners on 32
 		# cores, 2026-11-14)
 		deadline = time.monotonic() + 20
-		while TSVZ._serveFind(p) is None:
+		while TSVZ._serveLookup(p)[0] is None:
 			assert server.poll() is None and time.monotonic() < deadline, \
 				'the handler did not start (status %s): %s' % (server.poll(), open(errors).read())
 			time.sleep(0.02)
