@@ -609,6 +609,26 @@ entries go last, in the same commit as the change:
   it is used, and the object's own handle takes over where the check fails. A path can come to name another file, and
   writes through one and reads through the other then disagree.
 
+## 2026-11-14 TSVZ 5.18: a clean-up finds the file that holds the lock by an attribute read, not by a call or a record on the store
+- Changed: `get_file_obj()` marks the file it locked (`_tsvzRaw = None` on it; a codec's writer or a text wrapper over it
+  carries that file as its `_tsvzRaw`), and `release_file_obj()` reads the attribute before its clean-up, with no call.
+  5.18's first rounds looked it up with `getattr()` inside the clean-up's `try`, the handed-out file standing in when
+  the look was cut.
+- Why we had to change: `getattr()` is a call, and from Python 3.11 a signal lands at a call. A Ctrl-C there left the
+  clean-up the codec's writer as "the locked file": it unlocked, then closed the writer, which wrote its member after
+  the unlock, at the hold's own offset, over the row a waiting one-shot append had just written and been told was saved
+  (the 5.18 re-review's second round, with real processes). 5.17 made the same call before its `try`, and kept the lock
+  there for ever.
+- Original design was wrong because: the clean-up asked which object holds the lock with a step that can itself be cut,
+  and then had to survive its own cut: a fallback, a second close, a set close order, each fix finding a new fault in
+  the next round. The design check's other candidate, a record of the locked file on the store, ended the overwrite
+  but made something else worse than 5.17: the store outlives the program's own variable, so a program ended by an
+  uncaught Ctrl-C while it held the file no longer had the open file's buffer written as the interpreter ended (a
+  `'wb'` hold left the store empty after 21 to 23 of 960 real Ctrl-Cs, where 5.17 lost none on Python 3.11 and 3.14).
+- Lesson: a clean-up learns what it must release from something it can read with no call (an attribute set when the
+  resource was taken), so no signal can cut the question; and a record of an open file on a longer-lived object keeps
+  the interpreter from writing that file at exit, so the rows a dying program held are lost.
+
 ## 2026-12-04 TSVZ 5.19: an exception raised in a store's with block reaches the caller
 - Changed: `TSVZed.__exit__` and `TSVZedLite.__exit__` close the store and return nothing, where they returned
   `self.close()`, the store. An exception raised inside `with TSVZed(...) as s:` or `with TSVZedLite(...) as s:`, a
@@ -622,3 +642,217 @@ entries go last, in the same commit as the change:
   truth decided, by accident, whether a failure inside the block was kept.
 - Lesson: `__exit__` returns a value only to drop an exception on purpose; a context manager that does not mean to
   returns nothing, never another method's result, whose truth would then decide.
+
+## 2026-12-21 TSVZ 5.20: one rule names a key
+- Changed: a requested key is named through `_keyNames`: the live key a reader
+  makes of the key once it is written (`_keyAsRead`: the encoded cell, without the whitespace a reader takes off its end,
+  decoded), else the key right-stripped, which is what a class's set stores. It covers `TSVZed` and `TSVZedLite` in any
+  store, a `TSVZClient`'s `del` (in a `.tsvz` store its lookups and `pop` too), and the command line and a handler in a
+  legacy file. A `TSVZClient`'s set, and in a legacy file its lookups and `pop`, always right-strip the key, as before. A
+  `delete` by the command or a handler takes the first of the two only, and `tsvz set` writes its key as given. In a
+  `.tsvz` store the command line's name is the spec's alone (§20.2.7). So, in a `.tsv` file of `a` and `a<LF>` (the third
+  point holds in a `.tsvz` file too):
+  - `tsvz get`, `has`, `pop` and `setdefault` name `a<LF>` for `'a\n'`; before, they named `a`.
+  - a delete in a one-column file takes the named key's lines out; before, it took out both keys' lines.
+  - a set through `TSVZedLite` or a `.tsvz` `TSVZed` updates `a<LF>`; before, it set `a`.
+
+  Where only `a` is live, `tsvz delete` of `'a\n'` deletes nothing, as before at two columns (in a one-column file it
+  deleted `a`). A `TSVZClient` of a `.tsvz` store given `'a\n'` where only `a` is live now reads, pops and deletes `a`, as
+  the classes do; before, it found nothing, even right after its own set of `'a\n'`. A `TSVZClient` of a `.tsv` file
+  deletes `a` there too, asking first which key it means; before, it did so in a one-column file only, so at two columns
+  the row that its own set of `'a\n'` wrote stayed. `tsvz setdefault` of a missing `'a\n'` prints the row it wrote.
+- Why we had to change: each command had its own short form of the rule, so a key that `keys` listed could be missed by
+  `get`, popped as another key, or deleted together with it, and `for k in t: t[k] = v` added a row beside the one it meant.
+- Original design was wrong because: `key.rstrip()` describes the reader's rule but is not it. A reader trims the encoded
+  cell, where a line break is `<LF>`, so the two differ on keys such as those that end in a line break or the delimiter.
+  Each caller then patched its own copy (the live key first, the line's key stripped too, no strip at all).
+- What stays, since changing it would rename keys in programs that work today: a class's set still right-strips a key that
+  is not live, and a `TSVZed` still reads `a<LF>` in a legacy file as `a`.
+- Why a `TSVZClient`'s set stays outside the rule: only a look at the store tells whether `a<LF>` is live, and after a
+  write to a compressed file that look reads all of it (0.2 to 0.4 s at 100,000 rows). A client that looked before each set
+  would have taken minutes over a loop of a file's unstripped lines, the likely source of such keys, which means `a` anyway. Its `del`
+  looks, or it would miss the row that its own set wrote.
+- Lesson: every way in that takes a name asks one function, and that function asks the reader's own code (encode, read
+  back) what the name is. A fallback kept for compatibility goes in that function too: in one caller, it is a second rule.
+  A delete's fallback is for those whose set strips the key, the classes. `tsvz set` writes its key as given, so
+  `tsvz delete` has none: run again, it would take a row nobody named. Where the rule costs a look at the store, only the
+  call that would otherwise miss its own row looks, never every write; measure that look in a loop, on the slowest store.
+
+## 2026-12-21 TSVZ 5.20: bulk input is read by the rule of the file it goes into
+- Changed: `tsvz set FILE -` and `delete FILE -` on a legacy file read their lines as its reader reads the file's own: a
+  line that begins with `#` is a comment, unless it begins with `#_defaults_#`. Before, any line whose first field was
+  shaped like a marker (`#_checksum_sha256_#`) was a record, and `#_defaults_#x`, a row to a reader, was skipped.
+- Why we had to change: the marker line went into the file as a comment, and one with more cells than the rows padded every
+  row of the batch to its count, so a file read back wider than it was given.
+- Original design was wrong because: the bulk parser was written for `.tsvz`, where markers exist, and the legacy branch
+  shared its first test.
+- Lesson: judge a line by the rule of the format it goes into, never by a sibling format's that shares the code.
+
+## 2026-12-21 TSVZ 5.20: a set, delete, pop or move is one step
+- Changed: a `TSVZed`'s set, `del`, `pop`, `popitem`, `move_to_end`, `setDefaults()` or marker changes memory and queues its
+  line in one call of a C function. A Ctrl-C leaves it made or not made. A signal handler that uses a running store finds
+  memory and the queue agreeing wherever it lands, and its own change is never undone, doubled or put out of order (a
+  closed store's and a forked child's own writes: docs/limitations.md). `del` of a key
+  that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there
+  (but for a move to the beginning that a handler keeps changing the store under: `RecursionError`).
+  The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
+  more (README, "Upgrading to 5.20").
+- Why we had to change: memory and the queue changed one after the other under a lock. A caught Ctrl-C between the two left
+  the key apart from the file. A signal handler that used the store there had to be let through the lock its own thread
+  held, so the change made itself again afterwards (5.15): it wrote lines twice, lost a new key's place, and could itself be
+  cut, by a second handler or a Ctrl-C.
+- Original design was wrong because: a lock keeps other threads out, and nothing keeps out a signal handler or a
+  KeyboardInterrupt, which run in the thread that holds it. Each release repaired one more place where one could land
+  (5.13 the hold left behind, 5.15 the change undone), and the repair was more code to land in.
+- What had to come with it: the change is computed before it is made, so it must not be made from something that is no longer
+  so. The same call first looks whether anything it was computed from can have changed (the gate), and the change is computed
+  again if so. Without that look, three seconds of sets beside `reload()` left 361 keys wrong. The second time it is computed
+  with the lock held, where no other thread comes in between: computed again with the way open, as often as it took, a change
+  that took longer than the writer thread's tick was never made (a logger of 30 ms a message, a row of 300,000 cells).
+- Lesson: a repair after an interruption can itself be interrupted: make the change indivisible, check in the same step that
+  what it was computed from still holds, and compute it again if not, where nothing can change it meanwhile: a retry with the
+  way still open need never end.
+
+## 2026-12-21 TSVZ 5.20: a read the program did not ask for keeps its '#' keys
+- Changed: a `TSVZed` of a `.tsv`-family file keeps the `#` keys memory holds whenever it follows another process's change.
+  `reload()` still drops them.
+- Why we had to change: with nothing queued the store read only what was appended, and kept them; with a row queued it read
+  the file whole, and lost them. The same program lost its key or not by the timing of another process's line.
+- Original design was wrong because: the two ways to follow a change were taken for the same thing, and one of them was built
+  from `reload()`, which means "make memory the file".
+- Lesson: when one job has a fast way and a slow way, what a caller sees must not tell them apart; and what a program keeps
+  only in memory leaves it only when the program asks.
+
+## 2026-12-21 TSVZ 5.20: an idle store looks for another process's change less often
+- Changed: a `TSVZed` with nothing to do waits one part in 6,000 of the time since it last had something to do (a row
+  set, a call that runs on its writer thread, another process's change) between two looks at its file, never less than
+  `append_check_delay` (10 ms), and never stretched past 10 of them or 0.1 s, where every look came one delay after the
+  last. So a store that had something to do in the last minute looks as often as before (reading rows is not something to
+  do), and one idle for ten minutes or more looks ten times a second. A queued row wakes the writer thread and is written
+  when the tick was due at `append_check_delay`, as before.
+- Why we had to change: an open store nobody used cost 3 to 4 ms of CPU a second, for ever; a server with nine of them
+  spent 3.3% of a core on it.
+- Original design was wrong because: one number, the writer thread's fixed tick, answered three questions: how late a row
+  is written, how many rows go in one commit, and how often to look for another process's change. A set could not wake
+  the thread, so the first answer set the cost of a store with no rows to write. Most of that cost was the wake itself,
+  not the work done in it: a cheaper tick would have saved under half.
+- Lesson: work a program hands over itself wakes the thread that does it; only what nothing can announce (another
+  process's change) is polled for, and the poll slows down while it finds nothing. It slows down slowly, at a small share
+  of the idle time, so a change is seen late by at most that share of the time the store had sat idle (or one delay, where
+  that is longer). Measure the empty wake before making the work in it cheaper. A waker tests one plain attribute, and the
+  waiter's longer wait still ends by itself, so a wake lost to a Ctrl-C costs a delay, never a hang.
+
+## 2026-12-21 TSVZ 5.20: an idle .tsvz store makes up for the look it put off before it writes
+- Changed: when a row or a job ends an idle wait, the writer thread of a `.tsvz` store first looks for a part that another
+  process has begun, and reads it, and then writes. Any other change it reads after it has written, as in its regular tick.
+- Why we had to change: another program can begin a higher part (spec §17) beside an open store, and a row that goes to the part
+  below it loses to its row for the key. In 5.19 the next look, 10 ms later at most, had the part read before most rows came.
+  5.20's idle store looks every 0.1 s: of 480 rows set within 0.1 s of such a part, 236 were lost with the longer waits alone
+  and 32 in 5.19; none now. A store in use is as in 5.19.
+- Original design was wrong because: the longer wait counted only the looks it saved, not what the next write takes from them:
+  the part to write to.
+- What was built first and taken out: each commit asked for the highest part itself. A listing at every commit cost a third to
+  half of a core beside 10,000 to 30,000 other files (5.19: 4%). Asking only when the directory's time had moved cost nothing,
+  but whoever listed then had to note that time, and it was noted too soon (a row below the new part) or not at all (18 to 50%
+  of a core again): three reviews in a row found something in this part. A shorter form, a look that moves the commits to the
+  new part at once, stopped a store in use where that part cannot be written; 5.19 goes on in the older one. Who begins such a
+  part was weighed last: neither TSVZ nor tsvz-rs does, and no program that does is known.
+- Lesson: before mending a case, ask who brings it about: that sets what the mend may cost. Where a poll is made slower, make up
+  for the looks it left out once, as the longer wait ends and before what ended it runs, not with a question at every
+  write: the question needs a remembered answer, and each rule for remembering it is a new way to be wrong.
+
+## 2026-12-22 TSVZ 5.20: mapToFile() and hardMapToFile() take in what another process appended before they write
+- Changed: both look at the file under the lock they write under, and take in the rows another process appended since the
+  store last read it; a key the program has changed since then, queued or not, keeps the program's row. They wrote memory
+  over those rows, with the warning "Overwriting external changes" and a deletion line for each row memory had not read.
+  Any other change of the file (replaced, compacted, emptied, cut short, damaged, another header), and any change at all
+  with `monitor_external_changes=False`, is still written over with that warning. Where a row another process appended for
+  a key the program has changed differs from the program's, a warning of the same form says for how many keys: the first
+  builds said nothing there, where 5.19 had warned.
+- Why we had to change: the calls README names for compacting a file deleted other writers' rows. Beside an appender, 20
+  calls a second lost 733 of 4,068 rows; after `close()`, or in an exit handler, any row added since the store stopped was
+  lost; and a store that looks less often while idle would have lost more.
+- Original design was wrong because: 3.39's `mapToFile()` meant "memory to the file", for a store that was its file's only
+  writer. The writer thread's look every 10 ms then hid most of the loss, so the write was only as right as the last look
+  was fresh.
+- Lesson: a write that replaces everything looks at what it replaces, when it writes and under the lock it writes under. A
+  regular look is for showing changes, never what keeps a write from deleting them: then a longer interval costs
+  freshness, not rows this write deletes. It takes in only what can be added to memory, compared with what the file said
+  before: reading the file whole in its place (this change's first form) dropped what memory alone held, a row changed in
+  place or set while `memoryOnly` was on, which is what a program calls these two to save. Where the look itself fails, a
+  call that asks for the write keeps doing it, with a warning, or the program has no way left to save its rows.
+
+## 2026-12-22 TSVZ 5.20: a lock's take is recorded in the C call that makes it
+- Changed: every write and read of the file by a `TSVZed`, and `get_file_obj()`, takes `writeLock` inside the `try` that lets
+  go of it, by `took.extend(map(lock.acquire, (True,)))`: `took` holds an item exactly when the lock was taken. One method
+  (`_underWriteLock`) does it for all but `get_file_obj()`, which returns with the lock held; up to Python 3.9 that method
+  keeps the `with` statement. No API changes.
+- Why we had to change: at `with lock:` (Python 3.14), and at `lock.acquire()` followed by a note of it (every version), a
+  signal's exception could land after the take and before the block or the note. The lock was then held for ever: 28 to 46 of
+  8,000 real signals in the commit loop of a store that writes in the main thread, and 2 to 15 of 960 caught Ctrl-Cs around
+  `get_file_obj()` in a running one. Two entries of docs/limitations.md planned a lock that knows its holder for it.
+- Original design was wrong because: it took "no `try` can tell a lock it took from one it never got" for the end of the
+  matter. That is true of an `except` clause, which only sees the exception, and not of a record made in the same C call.
+- Lesson: where a signal handler or a Ctrl-C can land between a take and the note of it, make both in one C call
+  (`list.extend(map(take, ...))`) inside the `try` whose `finally` reads the note. Look for that before building a lock with
+  an owner, or moving the work to another thread. Where a signal can land differs between interpreter versions, so the
+  same code is measured on each: up to Python 3.9 one lands between any two steps, and this `finally` hung 23 of 8,000 where
+  the `with` hung 6.
+
+## 2026-12-22 TSVZ 5.20: a closed store says what it does not write, and no message ends a write
+- Changed: a second `close()`, the program's exit and the end of a closed `TSVZed` say once, as a warning, how many changes
+  made after `close()` are not in the file and which call writes them; they were dropped without a word. A message that neither
+  stderr nor stdout takes is dropped; its error came out of the call that said it.
+- Why we had to change: a row set after `close()` was lost in silence. In a program that had closed its streams (a daemon), the
+  first message of a `verbose=True` store ended its write, then its writer thread, and no later row reached the file.
+- Original design was wrong because: "a closed store does nothing" was right for the file and wrong for the reader of the
+  program; and a message was code like any other, so its failure was the failure of the work around it.
+- Lesson: a call that will not write what it holds says so once, with what would. Writing it there was no better: a loop that
+  empties a closed store in memory would have emptied its file. Telling about a piece of work is never part of the work: when
+  no one can be told, the work goes on.
+
+## 2026-12-22 TSVZ 5.20: a store of a relative path stays with its file after an os.chdir()
+- Changed: a `TSVZed`, a `TSVZedLite` (its `switchFile()` too) and a `TSVZClient` that are given a relative path keep,
+  beside the name, the path of the directory it was given in and that directory's identity (its device and inode).
+  While the program is in that directory they use the name as given, as 5.19 did; from anywhere else, the name behind the
+  directory's path. Messages, `repr()`, `str()` and a `TSVZedLite`'s pickle say the same: the name as given, and the
+  absolute path once the program has left. On Windows every path goes through `os.path.abspath()`, once.
+- Why we had to change: each open used the path as given, so after an `os.chdir()` the store went on in another
+  directory. A `.tsv` `TSVZed` wrote a whole new file there and the first file kept only the rows written before; a
+  `.tsvz` `TSVZed` and a client put the later rows in a new file there, and the client no longer found the earlier ones.
+  A `TSVZedLite`'s `reload()` and `clear_file()` went there too (a compressed one's sets as well; a plain one's stayed
+  in the file it held open). A client whose connection ended after the `chdir()` no longer found its handler either.
+  Nothing said so.
+- Original design was wrong because: a relative path means something only together with a working directory, which is
+  the process's and changes under the object. The store kept half of its file's name.
+- Not an absolute path from the open on, as the first builds of this had it. While the program is in the directory the
+  system resolves the given name in one step, so a rename of the directory, or a `setuid()` or `chroot()` after which its
+  path cannot be followed, changes nothing. A path put in the name's place goes stale there: rows were lost, or written
+  into another directory made at the old name, and a `.tsvz` clear could empty another store that had taken it. Taking
+  the path again at each use left the moments inside a read, a clear and a write, one fix each.
+- Not `os.path.abspath()`: it takes a `..` out with the symbolic link before it, by the text, where the system goes to
+  the parent of the link's target, so `link/../f` would name another file than the one the store was opened on. The name
+  stays whole behind the directory. Where the directory has no path at the open (removed), the name is kept alone, as
+  in 5.19.
+- Once the file stays put, a read that went elsewhere is worse than before: the view is another file's and the writes
+  are this one's. So a `.tsvz` read asks for the path anew each time it is made, and is made again when that changed, in
+  the loop that already reads a changing store again. That loop saw a cut only when a part it had listed was gone, and
+  then read again by the same name; a compare put around it, in three places, missed the reads that raised and those cut
+  away and back.
+- Left: another thread's `os.chdir()` between the look at the working directory and the open, and a directory renamed
+  once the program has left it (docs/limitations.md).
+- Lesson: change only the case that was wrong. Where the name as given was right, go on using it, and keep what the
+  other case needs (the directory's path, and its identity to tell the two apart) beside it, not in its place. A new
+  reason to do something again belongs in the loop that already does it again, not in one around it.
+
+## 2026-12-22 TSVZ 5.20: release_file_obj() raises for a text hold whose write or sync fails
+- Changed: `release_file_obj()` of a file held as text, a compressed store's too, raises the `OSError` of a write or a sync
+  that fails, after it has let go of the file and `writeLock`. 5.19 raised for some failed writes and only reported the
+  others, a compressed file's hold among them. A hold of bytes, and a file the program closed itself, are still only
+  reported.
+- Why we had to change: the call returned normally after "Failed to release file", so a program that relies on the
+  exception took rows for written that were not on disk.
+- Original design was wrong because: the call reported whatever failed and returned; and the first 5.20 builds asked the
+  locked file whether the hold was text, which under a codec's writer is the binary file.
+- Lesson: decide what a failed call owes its caller by what the caller holds, not by the object underneath: under a
+  wrapper the two are of different kinds.

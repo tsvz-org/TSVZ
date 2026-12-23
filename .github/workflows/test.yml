@@ -9,7 +9,9 @@ jobs:
   # ubuntu-latest is moving to 26.04, which has no setup-python 3.9 build
   pytest:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # 60: the slowest job (3.14) took 27 minutes before 5.20 (of the 40 it had), and 5.20 has about a fifth more tests: about
+    # 33 (2026-12-22)
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -24,7 +26,7 @@ jobs:
   # setup-python no longer ships 3.6, the oldest Python TSVZ supports: it runs in a container
   pytest-py36:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60  # (as above, for the same suites)
     container:
       # python:3.6 manifest list, pinned by digest
       image: python:3.6@sha256:f8652afaf88c25f0d22354d547d892591067aa4026a7fa9a6819df9f300af6fc
