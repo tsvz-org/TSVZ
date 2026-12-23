@@ -24556,7 +24556,7 @@ def _another_process_begins_a_part(p, content, n=1):
 		f.write(content)
 	os.rename(p + '-new', '%s.%d' % (p, n))
 	if os.stat(directory).st_mtime_ns == before:
-		os.utime(directory, ns=(before + 1000, before + 1000))
+		os.utime(directory, ns=(before + 2 * 10 ** 9, before + 2 * 10 ** 9))  # (some file systems keep a time in steps of 2 s)
 
 
 @pytest.mark.parametrize('when', ['running', 'exit'])
@@ -24622,6 +24622,8 @@ def test_a_commit_with_nothing_new_in_the_directory_does_not_list_it(tmp_path, m
 	p = str(d / 's.tsvz')
 	if made == 'before':
 		_touch(p, b'')
+	old = time.time() - 100  # (the store's own file moves the directory's time, also where the clock is coarse)
+	os.utime(str(d), (old, old))
 	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=monitoring)
 	listed, real = [], os.listdir
 	try:
@@ -24638,7 +24640,7 @@ def test_a_commit_with_nothing_new_in_the_directory_does_not_list_it(tmp_path, m
 
 def test_a_store_that_does_not_monitor_lists_a_changed_directory_once(tmp_path, monkeypatch):
 	# It never looks, so nothing noted the directory's new time and every commit listed it: the commit that finds the very
-	# parts the store read notes it.
+	# parts the store read notes it. One that finds another part does not, or the commit after it would go below that part.
 	d = tmp_path / 'd'
 	d.mkdir()
 	p = str(d / 's.tsvz')
@@ -24655,6 +24657,11 @@ def test_a_store_that_does_not_monitor_lists_a_changed_directory_once(tmp_path, 
 				t[key] = [key, '1']
 				t.commitAppendToFile()
 		assert len(listed) == 1 and sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b']
+		_another_process_begins_a_part(p, b'a\tother\n')
+		for value in '23':
+			t['a'] = ['a', value]
+			t.commitAppendToFile()
+			assert b'a\t' + value.encode() in _bytes(p + '.1') and b'a\t' + value.encode() not in _bytes(p)
 	finally:
 		t.close()
 
@@ -25017,7 +25024,7 @@ def test_a_whole_write_a_program_asks_for_keeps_its_own_changes_and_the_rows_ano
 			# (the keys both changed that the program holds otherwise than the other process's rows, and so writes over)
 			over = sum(key in kept and value != kept[key] for key, value in mine.items()) if kept else 0
 			if own == 'committed-then-in-place' and their in ('touched', 'appended'):
-				over = 1  # (one a key too many: the commit met a change not read yet, so the store's own row of a is in what is read)
+				over = 1  # (one key too many: the commit met a change not read yet, so the store's own row of a is in what is read)
 			assert out.count('Overwriting external changes') == (kept is None or over > 0), (own, method, out)
 			assert ('differs for %d key(s)' % over in out) == (over > 0), (own, method, out)
 			assert 'Failed' not in out and 'Traceback' not in out, (own, method, out)

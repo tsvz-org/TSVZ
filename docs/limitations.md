@@ -157,7 +157,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   plain `rewrite()` when one is due) writes them. A second `close()`, the program's exit and the end of the store do not
   (nor those of a process forked since), and say so once: "this store is closed, and N queued change(s) are not written to
   the file (set or deleted after close(), or left by a write that failed); commitAppendToFile() writes them". (Until 5.20
-  they were dropped without a word. A program that ends by `os._exit()` says nothing.)
+  they were dropped without a word. A program that ends by `os._exit()` says nothing, and a daemon thread's very last rows
+  can go without that message.)
 - Why: the queue holds deletes as well as rows. Written there, it would save a row set too late, but a loop that empties a
   closed store in memory (`popitem()` until it is empty) would then empty its file too, which no version has done.
 - Revisit when: someone loses a row this way although the store said so.
@@ -511,7 +512,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   instant a write opens the file, that row can land in a new file in the other directory, with no message (a client
   writing without pause beside 6,000 changes: 443 of 76,274 rows; 5.19: 53,010 of 88,053). The store's own writer thread
   is such a thread: a one-thread program that sets a row and then changes directory can meet it too (6 of 2,297 rows of a
-  `.tsv.gz` store; 5.19: about half). If the thread leaves in the
+  `.tsv.gz` store; 5.19: about half). If a change of directory lands in the
   instant an open or a reload looks for the file, the store can come up empty, or show the other directory's store of
   that name, until it is read again (a client with no handler: once a file is made or removed in its directory). A strict
   store can raise "Header mismatch" or `FileNotFoundError` there instead, and one being made in that instant can start
@@ -1168,9 +1169,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: another process begins a higher `.tsvz` part (by hand, or a program that is not TSVZ). An open
   `TSVZedLite` still appends to the older part, so the higher part's row for the same key, or its snapshot, wins and the
   Lite's row is lost. With it, a commit of either class chooses its part before it waits for the file lock, so a row
-  committed while such a program begins the next part is lost too. 5.19 the same.
+  committed while such a program begins the next part is lost too. And a `TSVZed`'s commit looks for a newer part only when
+  the directory's time has moved: where it has not for this machine (NFS caches it; a pooled file system can show one
+  disk's), its row is lost the same way. 5.19 the same.
 - Why: found while 5.20 mended the same in `TSVZed`.
-- Plan (5.21): its append asks for the highest part, as a `TSVZed`'s commit does, and both ask again under the lock.
+- Plan (5.21): its append asks for the highest part, as a `TSVZed`'s commit does, and both ask again under the lock, by a
+  listing where that costs little.
 - Revisit when: 5.21.
 - Noted: 2026-12-22, a deferral, not asked.
 

@@ -3858,8 +3858,9 @@ def _plainKey(key):
 def _keyNames(key, delimiter, strip=None):
 	"""The keys that a requested ``key`` may name; the first that is live is the one it names (_namedKey): what a reader makes
 	of it once it is written (_keyAsRead), then ``key`` right-stripped, which is the key a class sets for it. One key when the
-	two are the same. The one rule for every lookup and delete, by the classes in any store and by the command line in a
-	legacy file, whose ``delete`` takes the first alone; in a .tsvz store the command line's is the spec's (_specNameKey).
+	two are the same. The one rule for every lookup and delete, by the classes in any store (a loose TSVZed right-strips instead:
+	TSVZed._keyToSet) and by the command line in a legacy file, whose ``delete`` takes the first alone; in a .tsvz store the
+	command line's is the spec's (_specNameKey).
 	A TSVZClient's lookups in a legacy file take the second alone (TSVZClient._named)."""
 	if _plainKey(key):
 		return (key,)
@@ -6955,11 +6956,11 @@ class TSVZed(OrderedDict):
 	def _appendPart(self):
 		"""(.tsvz) The part a commit appends to: the highest there is (spec §17.7). Another process may have begun a higher
 		one since this store last read, and a row appended below it loses to that part's. The directory is listed only when
-		its time is another than the noted one. It is noted by the store's read, and by a look or a commit whose listing
-		found the very parts the store read. Else the part is the one last read, as where no numbered part is listed, which a
-		listing that failed says too. So where the directory's time stands still as a file is made in it (a pooled file
-		system can show one branch's), a row goes to the part last read. A store that does not monitor and has a newer part
-		than it read lists at each commit."""
+		its time is another than the noted one. It is noted by the store's read, by a read that failed (which takes the highest
+		part then listed), and by a look or a commit whose listing found the parts noted with it. Else the part is _activePath,
+		as where no numbered part is listed, which a listing that failed says too. So where the directory's time has not moved
+		for this machine as a part is made (NFS caches it; a pooled file system can show one branch's), a row goes to the part
+		last read. A store that does not monitor and has a newer part than it read lists at each commit."""
 		path = self._fileName  # (one look for the time, the listing and the compare: another thread's os.chdir() can change it)
 		dirMtime = _dirMtimeNs(path)
 		if dirMtime == self._dirMtimeNs:
@@ -9068,7 +9069,7 @@ class TSVZedLite(MutableMapping):
 		return key if key in self.indexes else self._keyToSet(key)
 
 	def _keyToSet(self, key):
-		"""As TSVZed's."""
+		"""As TSVZed's in a .tsvz store. A loose Lite can hold a key that ends in a line break, so it looks there too."""
 		return _namedKey(_keyNames(key, self.delimiter, self._specState.strip if self._spec else None), self.indexes)
 
 	def __contains__(self, key):

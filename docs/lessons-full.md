@@ -761,8 +761,8 @@ entries go last, in the same commit as the change:
   it read still lists at each commit.
 - Lesson: where a write goes is decided when it is made, from the storage as it is then, not from the state last read into
   memory. Ask at every write only what costs about a stat, and note its answer as seen only where the look could be made
-  and what it stands for is held already: the look that noted the time before the read had taken in the new part sent the
-  next commit below it.
+  and what it stands for is held already: a look that noted the time before the new part was read sent the next commit
+  below that part.
 
 ## 2026-12-22 TSVZ 5.20: mapToFile() and hardMapToFile() take in what another process appended before they write
 - Changed: both look at the file under the lock they write under, and take in the rows another process appended since the

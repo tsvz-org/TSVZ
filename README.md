@@ -212,7 +212,7 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 
 `TSVZClient` has `TSVZed`'s semantics for reading and setting keys, `del`, `in`,
 `len`, iteration, `pop`, `popitem`, `setdefault`, `update`, `clear` and
-`setDefaults`, but for a key that ends in a line break (in a `.tsv` file, also a tab): its set
+`setDefaults`, but for a key that ends in a line break (in a `.tsv` or `.tsvz` file, also a tab): its set
 always right-strips it, and in a `.tsv`-family file its lookups and `pop` do too, also where
 the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
 Its writes return once they are written (raising `OSError` if they
@@ -499,7 +499,8 @@ What changes:
   every 10 ms. A row set reaches the file as soon as before.
 - **A `.tsvz` row that a `TSVZed` sets or deletes just after another process began a new part is no longer lost.** It went to
   the part the store had last read, below the new part's row for the key; it now goes to the highest part there is, which a
-  commit looks for when the directory's time has moved.
+  commit looks for when the directory's time has moved (where it has not for this machine, as NFS caches it, the row goes
+  where 5.19 put it).
 - **A strict `.tsvz` store given a header no longer raises "Header mismatch" over a first line that another program was
   rewriting at that moment**: it reads the file again first.
 - **A `.tsv`-family store keeps its `#` keys when it follows another process's change**; `reload()` still drops them. A
