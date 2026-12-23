@@ -767,8 +767,8 @@ entries go last, in the same commit as the change:
   over those rows, with the warning "Overwriting external changes" and a deletion line for each row memory had not read.
   Any other change of the file (replaced, compacted, emptied, cut short, damaged, another header), and any change at all
   with `monitor_external_changes=False`, is still written over with that warning. Where a row another process appended for
-  a key the program has changed differs from the program's, a warning of the same form says how many are written over: the
-  first builds said nothing there, where 5.19 had warned.
+  a key the program has changed differs from the program's, a warning of the same form says for how many keys: the first
+  builds said nothing there, where 5.19 had warned.
 - Why we had to change: the calls README names for compacting a file deleted other writers' rows. Beside an appender, 20
   calls a second lost 733 of 4,068 rows; after `close()`, or in an exit handler, any row added since the store stopped was
   lost; and a store that looks less often while idle would have lost more.

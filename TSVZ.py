@@ -7896,7 +7896,7 @@ memoryOnly:{self.memoryOnly}
 		by member), to memory as a read of the file applies it: the last change of a key wins, a key deleted and set
 		again moves to the end, a key still queued keeps memory's row, and with ``read``, what those first bytes say
 		(_readLines; _takeAppended), so does one memory holds otherwise, and a last line with no newline is left out (``torn``);
-		a warning then says how many such keys the write goes over.
+		a warning then says for how many such keys what was appended differs.
 		Returns ``(header, torn)``: ``header`` None when
 		applied; else, after bytes that hold nothing, their first line, which is not this store's header (an append to
 		an empty file writes it first), or True when a row was queued meanwhile (not while the file is damaged): what
@@ -7953,8 +7953,8 @@ memoryOnly:{self.memoryOnly}
 			if self.correctColumnNum == -1 and width > 0:  # (the count what follows took; a '#' key's row gives none)
 				self.correctColumnNum = width
 		if over:
-			self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}: another process appended {over} "
-								 f"row(s) for keys this program has changed; the program's are written", 'warning')
+			self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}: what was appended since it was last "
+								 f"read differs for {over} key(s) this program has changed; the program's rows are written", 'warning')
 		if self.verbose:
 			self.__teePrintOrNot(f"Read what another process appended to {self._fileName}: {len(self)} records")
 		return None, bool(damage)
