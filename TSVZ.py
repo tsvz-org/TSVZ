@@ -637,7 +637,7 @@ class _Stopped(object):
 	def read(self, *args):
 		raise _LoadStopped
 
-	readline = seek = tell = read  # (what _HashingReader asks of its file)
+	readline = seek = read  # (what _HashingReader asks of its file)
 
 
 _STOPPED = _Stopped()
@@ -3639,8 +3639,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 
 	Read through the file's REWRITE lock and written under it, as ``TSVZed`` writes, so another process's write
 	(an append beside it) cannot fall between the read and the write: no retry, and none is lost. ``keys`` may be a function
-	of the open file, called under that lock: where it gives None, nothing is done and None returned. OSError when the
-	write fails."""
+	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
+	returned. OSError when the write fails."""
 	consumed = bool(any(header) and verifyHeader)
 	done = []
 
@@ -3668,12 +3668,15 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			done.append(False)
 			return None
 		done.append(width <= 1)
-		if not raw:
-			return None
-		fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
-		kept = _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow,
-								fromLines, delimiter, encoding, lineOneIsRow, True)
-		return None if kept == raw else b''.join(line + b'\n' for line in kept)
+		if raw:
+			fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
+			kept = _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow,
+									fromLines, delimiter, encoding, lineOneIsRow, True)
+			if kept != raw:
+				return b''.join(line + b'\n' for line in kept)
+		if done[0] and callable(keys):  # (named from a view that is not of this file: a coarse clock gives two rewrites one stamp)
+			done[0] = None
+		return None
 	if _noFile(fileName):
 		return False
 	_specRewriteInPlace(fileName, None, build=build)
@@ -10012,7 +10015,7 @@ class _ServeWriter(object):
 
 	def __init__(self, store):
 		self.store = store
-		self.queue = deque()  # the jobs: [payload, durable, done (a _Flag), error]; a barrier's has no payload
+		self.queue = deque()  # the jobs: [payload, durable, done (a _Flag), error]; a barrier's has no payload, run's a function
 		self.wake = _Flag()  # set when a job is queued and when the store closes
 		self.busy = False  # True from before the thread takes a batch until its jobs are done (barrier)
 		self.stopped = False  # True once the thread takes its last batch (_queue)
@@ -10049,6 +10052,14 @@ class _ServeWriter(object):
 		if job[3] is not None:
 			raise job[3]
 
+	def run(self, act):
+		"""What ``act()`` gives, called by the thread: a write that decides under the file's lock (a pop's). Not in the caller's thread:
+		a signal handler of the program that writes to the store would wait there, for ever, for the lock that the call it
+		interrupted holds."""
+		gave = []
+		self.wait(self.submit(lambda: gave.append(act()), False))
+		return gave[0]
+
 	def barrier(self):
 		"""Block until everything submitted so far is written (spec §21.8 read-your-writes)."""
 		# The queue looked at before busy: a job queued before this that is not in it any more was taken while busy was
@@ -10082,6 +10093,13 @@ class _ServeWriter(object):
 					batch.append(self.queue.popleft())
 				except IndexError:
 					break
+			for job in batch:
+				if callable(job[0]):  # (run's: first, as nothing but what a signal handler set meanwhile can be in its batch)
+					try:
+						job[0]()
+					except Exception as e:
+						job[3] = e
+					job[0] = None
 			writes = [job for job in batch if job[0]]
 			error = None
 			if writes:
@@ -10099,7 +10117,8 @@ class _ServeWriter(object):
 					if not durable:
 						self.unsynced = True
 			for job in batch:
-				job[3] = error if job[0] else None
+				if job[0]:
+					job[3] = error
 				job[2].set()
 			self.busy = False
 		if self.unsynced:
@@ -10169,25 +10188,24 @@ class _ServeStore(object):
 
 	# -- reading the files ---------------------------------------------------
 	def reload(self, log):
-		"""Replay the whole store."""
-		with self.lock:
-			reporter = _Reporter(self.path, log)
-			try:
-				self._noteDirMtime(_dirMtimeNs(self.path))
-				if self.spec:
-					self._loadSpec(reporter, log)
-				else:
-					self._loadLegacy(reporter, log)
-				self.unreadable = reporter.incomplete()
-				self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
-			except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
-				self.parts = None
-				raise
-			finally:
-				reporter.flush()
-			# (a look failed that the next may not, or another thread changed directory meanwhile: what was read may be another file)
-			if reporter.failed or reporter.path != self.path:
-				self.parts = None  # read again at the next request
+		"""Replay the whole store. (Whoever calls it has the lock; the writer thread, in _atomic, by the thread that waits for it.)"""
+		reporter = _Reporter(self.path, log)
+		try:
+			self._noteDirMtime(_dirMtimeNs(self.path))
+			if self.spec:
+				self._loadSpec(reporter, log)
+			else:
+				self._loadLegacy(reporter, log)
+			self.unreadable = reporter.incomplete()
+			self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
+		except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
+			self.parts = None
+			raise
+		finally:
+			reporter.flush()
+		# (a look failed that the next may not, or another thread changed directory meanwhile: what was read may be another file)
+		if reporter.failed or reporter.path != self.path:
+			self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
 		"""The header in effect for a loose file whose first line is ``line``: the one rule of ``--x-header``.
@@ -10329,8 +10347,9 @@ class _ServeStore(object):
 		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
 		not whole (cut short, damaged or still being written)."""
 		codec = _parsePartName(path).codec
-		if self.known is None or self.stopped or (not self.spec and self.lineNo <= 1 and any(self.given)):
-			# (a loose file's line 1 is read by a reload, which tells whether it is the header, also once it is whole)
+		if self.known is None or self.stamps.get(path) is None or self.stopped or (not self.spec and self.lineNo <= 1 and any(self.given)):
+			# (no stamp: a read that may be torn, _loadSpec, is made again. A loose file's line 1 is read by a reload, which tells
+			# whether it is the header, also once it is whole)
 			return False
 		try:
 			if f is not None:
@@ -10549,7 +10568,8 @@ class _ServeStore(object):
 		Returns ``(rows, first)``: ``first`` is the line 1 read here for the header check, which the payload's check takes
 		too (_payload); _UNREAD for a .tsvz store, and where a line was taken out and a reset is left to append (read again).
 
-		``asNow`` (_atomic's) gives the rows again once the file is locked for that, and where it gives None so is ``rows``."""
+		``asNow`` (_atomic's) gives the rows again once the file is locked for that; where it gives None, or keys that no line holds,
+		so is ``rows``."""
 		if self.spec:
 			return rows, _UNREAD
 
@@ -10562,10 +10582,13 @@ class _ServeStore(object):
 		if not keys or width is None or width > 1:
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
-		dropped = _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8', self.delimiter, True)
-		if not dropped:
-			return None if dropped is None else rows, self._lineOneNow()
+		dropped = self.writer.run(lambda: _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8',
+														  self.delimiter, True))
+		if dropped is False:
+			return rows, self._lineOneNow()
 		self.parts = None  # read again at the next request
+		if dropped is None:
+			return None, _UNREAD
 		rows = [row for row in rows if row[0][0] == DEFAULTS_INDICATOR_KEY]
 		return rows, (_UNREAD if rows else first)  # (a reset still to append is checked against line 1 as written)
 
@@ -10631,47 +10654,58 @@ class _ServeStore(object):
 		none. ``drops``: they delete (_dropKeys).
 
 		One step for this store's other requests (its lock) and for every program that takes the store's append lock (spec
-		§20.2.5): under that lock what was appended since the last look is followed, through the locked file itself (closing
-		another descriptor of it would drop a lockf lock, and Windows lets none read it), and ``act`` is asked again. A store that
-		changed in another way is read whole without the lock first, and if it does so again meanwhile under it; with a lockf
-		lock, and on Windows, without it again until it held still."""
+		§20.2.5): under that lock, on the writer thread (_ServeWriter.run), what was appended since the last look is followed, through
+		the locked file itself (closing another descriptor of it would drop a lockf lock, and Windows lets none read it), and ``act``
+		is asked again. A store that changed in another way is read whole without the lock first, and if it does so again meanwhile
+		under it; with a lockf lock, and on Windows, without it again until it held still."""
 		def look():
 			return ([], _SERVE_PARTIAL) if self.unreadable else act()
 
 		def asNow(f):
 			nonlocal rows, answer
+			rows = None
+			if cut:
+				return None  # (nobody waits for the answer any more: the row stays)
 			if self.parts is None or not self._current(log, f):
 				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
-					rows = None
 					return None
 				self.reload(log)  # (it opens and closes the file by name, which only those two locks allow)
+				if self.parts is not None and os.fstat(f.fileno()).st_ino not in [(_specFileStamp(p) or (0,))[0] for p in self.parts[-1:]]:
+					return None  # (another file was put in its place, or a newer part begun: that one is to be locked)
 			rows, answer = look()
 			return rows
 
 		def payload(f):
 			before = rows
 			return asNow(f) and (text if rows == before else self._payload(rows, log, None if self.spec else first))
+
+		def append():
+			self._append(payload, durable)
+			if rows:  # (as after a batch of the writer's own)
+				self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
+				if self._durable(sync) and not durable:  # (what was just followed asks for it)
+					self._fsync()
 		with self.lock:
-			self.writer.barrier()  # (nothing is queued from here on: this thread writes)
-			fresh, rows = False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
-			while rows is None:
-				if fresh or self.parts is None or self._farBehind():
-					self.sync(log)
-				rows, answer = look()
-				if not rows and not fresh:
-					fresh, rows = True, None
-					continue
-				first = _UNREAD
-				if rows and drops:
-					rows, first = self._dropKeys(rows, log, asNow)
-				if rows:
-					text, durable = self._payload(rows, log, first), self._durable(sync)
-					self._append(payload, durable)
-					if rows:  # (as after a batch of the writer's own)
-						self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
-						if self._durable(sync) and not durable:  # (what was just followed asks for it)
-							self._fsync()
-				fresh = True
+			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
+			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
+			try:
+				while rows is None:
+					if fresh or self.parts is None or self._farBehind():
+						self.sync(log)
+					rows, answer = look()
+					if not rows and not fresh:
+						fresh, rows = True, None
+						continue
+					first = _UNREAD
+					if rows and drops:
+						rows, first = self._dropKeys(rows, log, asNow)
+					if rows:
+						text, durable = self._payload(rows, log, first), self._durable(sync)
+						self.writer.run(append)
+					fresh = True
+			except BaseException:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
+				cut = True
+				raise
 		return answer
 
 	def pop(self, key, sync, log):
@@ -10701,8 +10735,11 @@ class _ServeStore(object):
 		with self.lock:
 			row = self._atomic(act, sync, log)
 			if row is None:  # written
+				ours = self.mine
 				self.sync(log)
 				row = self.data.get(self.resolve(cells[0]))  # (named again: what was written may be the key it names now)
+				if row is None and self.mine != ours:
+					row = cells  # (another program has taken it since)
 				row = list(row) if row is not None else None
 		return row
 
@@ -10747,7 +10784,7 @@ class _ServeStore(object):
 		"""Write and fsync everything queued and stop the writer."""
 		self.writer.close()
 
-	# -- called by the writer thread, and by _atomic while that has nothing to write -------------------
+	# -- called by the writer thread -----------------------------------------------
 	def _append(self, payload, fsync):
 		"""Append ``payload`` (_specAppendTo) to the active part. ``mine`` goes on naming it where nobody came between the last
 		look, or the last of these, and this one."""
@@ -11644,8 +11681,8 @@ class TSVZClient(MutableMapping):
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
 	does not share the loaded store. ``pop``, ``popitem`` and ``setdefault`` are
-	one step either way: no two clients, handlers or ``tsvz`` commands are given
-	the same row (5.22). A read, a set or a delete whose handler went away
+	one step either way (5.22): no two clients, handlers or ``tsvz`` commands take
+	the same row, or both set a key. A read, a set or a delete whose handler went away
 	before it answered is made again once that one is gone; a ``pop``,
 	``popitem``, ``setdefault``, ``clear`` or an ``update()`` with a marker in it (in
 	a ``.tsvz`` store, also the delete of a key that ends in whitespace) raises

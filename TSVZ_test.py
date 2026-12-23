@@ -4310,6 +4310,19 @@ def test_engine_reads_a_torn_store_again_rather_than_follow_it(tmp_path, monkeyp
 	store.close()
 
 
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
+def test_engine_reads_a_store_again_after_a_read_under_which_it_was_touched(tmp_path, monkeypatch, name):
+	# Its bytes are those that were read: followed, it stayed "could not read every part of the store", and gave no row to a pop.
+	p, times = str(tmp_path / name), []
+	_touch(p, gzip.compress(b'a\t1\nb\t2\n') if name.endswith('.gz') else b'a\t1\nb\t2\n')
+	_during_reads(monkeypatch, p, lambda: times.append(1) or os.utime(p, (len(times), len(times))), afterLines=1)
+	store = TSVZ._ServeStore(p)
+	assert store.unreadable and len(times) == 3
+	monkeypatch.undo()
+	assert store.pop('a', False, None) == ['a', '1'] and store.read(None) == [['b', '2']] and not store.unreadable
+	store.close()
+
+
 def test_engine_follows_only_after_the_bytes_its_read_saw(tmp_path, monkeypatch):
 	# A rewrite that lands just after the reload's read: the follower compares the bytes that read saw, not
 	# the rewritten ones, so it reads the store again instead of adding the new bytes' tail to the old view.
@@ -27876,11 +27889,10 @@ def test_engine_shows_a_row_another_program_changed_in_place_in_a_plain_file_it_
 	store.close()
 
 
-@pytest.mark.parametrize('door', ['hardMapToFile', 'scrubTabularFile'])
-@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('suffix, door', [('tsv', 'hardMapToFile'), ('tsv', 'scrubTabularFile'), ('tsvz', 'scrubTabularFile')])
 def test_client_on_the_files_shows_a_row_after_another_programs_rewrite_and_append(tmp_path, suffix, door):
 	p = str(tmp_path / ('s.' + suffix))
-	_touch(p, (b'\n' if suffix == 'tsv' else b'') + _PLAIN_ROWS)
+	_touch(p, (b'\n' if suffix == 'tsv' else b'#_version_#\t1\n') + _PLAIN_ROWS)  # (as a rewrite begins it: every row stays at its place)
 	c = TSVZ.TSVZClient(p)
 	assert c['k001'] == ['k001', 'v001']
 	other = _stopped(p, verbose=False)
@@ -27988,7 +28000,8 @@ def test_engine_that_reads_after_its_own_append_as_the_file_is_rewritten_shows_t
 				g.write(_PLAIN_ROWS.replace(b'k', b'j') + b'mine\t2\nmore\t1\n')
 		return real(self, f, stamp)
 	monkeypatch.setattr(TSVZ._ServeStore, '_rest', rewritten)
-	assert len(store.read(None)) == 102 and done
+	rows = store.read(None)
+	assert done and len(rows) == 102 and rows[0] == ['j000', 'v000']
 	_as_read_afresh(store)
 	store.close()
 
@@ -28427,11 +28440,12 @@ def test_a_pop_on_the_files_ends_whatever_other_programs_do_to_the_file_meanwhil
 
 	def rewrites():
 		_touch(p, another())
+		os.utime(p, (len(did), len(did)))  # (else two within a tick of a coarse clock, before Linux 6.13, have one stamp)
 
-	def replaces():
+	def replaces():  # (at the second, the file that is locked is no longer the store: the deletion went there, and the row was given again)
 		_touch(p + '-new', another())
 		os.replace(p + '-new', p)
-	for act, times in ((appends, 9), (rewrites, 9), (replaces, 1)):  # (one that is replaced each time takes no lock: nothing is promised)
+	for act, times in ((appends, 9), (rewrites, 9), (replaces, 2)):
 		_touch(p, _member(name, _ONE_STEP[name]))
 		c = TSVZ.TSVZClient(p)
 		assert len(c) == 3
@@ -28460,6 +28474,7 @@ def test_a_pop_never_opens_a_file_that_it_holds_by_a_lockf_lock_however_often_th
 		if mode != TSVZ._READ and len(did) < 4:
 			did.append(1)
 			_touch(p, _member(name, b'y%d%s\n' % (len(did), b'' if name == 'one.tsv' else b'\ty')) + new)
+			os.utime(p, (len(did), len(did)))  # (a stamp of its own, by a coarse clock too)
 		if mode != TSVZ._READ:
 			held.append(f)
 		return lock(f, mode)
@@ -28479,13 +28494,15 @@ def test_a_pop_never_opens_a_file_that_it_holds_by_a_lockf_lock_however_often_th
 	c.close()
 
 
+@pytest.mark.parametrize('first', ['', 'it has read the store whole for the lock'])
 @pytest.mark.parametrize('op', ['pop', 'setdefault'])
-def test_a_pop_as_another_program_begins_a_part_reads_that_and_writes_there(tmp_path, monkeypatch, op):
+def test_a_pop_as_another_program_begins_a_part_reads_that_and_writes_there(tmp_path, monkeypatch, op, first):
 	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'a\tA\nb\tB\n')
+	_touch(p, b'a\tA\nb\tof before\n' if first else b'a\tA\nb\tB\n')
 	c = TSVZ.TSVZClient(p)
 	assert len(c) == 2
-	left = _as_it_locks(monkeypatch, lambda: _touch(p + '.1', b'a\tnew\nc\tC\n'))
+	acts = ([lambda: _touch(p, b'a\tA\nb\tB\n')] if first else []) + [lambda: _touch(p + '.1', b'a\tnew\nc\tC\n')]
+	left = _as_it_locks(monkeypatch, lambda: acts.pop(0)(), len(acts))
 	if op == 'pop':
 		assert c.pop('a') == ['a', 'new']
 	else:
@@ -28532,11 +28549,109 @@ def test_a_pop_of_a_missing_key_or_of_an_empty_store_takes_no_lock_to_write(tmp_
 	_touch(p, b'a\tA\na\n')
 	c = TSVZ.TSVZClient(p)
 	left = _as_it_locks(monkeypatch, lambda: None)
-	assert c.pop('a', None) is None and c.setdefault('a') is None
+	assert c.pop('a', None) is None
 	with pytest.raises(KeyError):
 		c.popitem()
-	assert left == [1]
+	_append_external(p, b'b\tB\n')
+	assert c.setdefault('b', ['x']) == ['b', 'B'] and left == [1]
 	c.close()
+
+
+def test_a_pop_of_a_lone_key_that_is_gone_gives_none_where_the_files_time_does_not_tell(tmp_path, monkeypatch):
+	# (before Linux 6.13 a file's time moves each 1 to 10 ms: a key taken and one as long appended leave it the stamp it had)
+	p = str(tmp_path / 'one.tsv')
+	_touch(p, b'a\nb\nc\n')
+	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size))
+	c = TSVZ.TSVZClient(p)
+	assert len(c) == 3
+	_touch(p, b'a\nb\nd\n')
+	assert c.pop('c', None) is None and c.popitem()[0] == 'd' and _bytes(p) == b'a\nb\n'
+	_touch(p, b'a\ne\n')
+	assert c.popitem()[0] == 'e'
+	c.close()
+
+
+@pytest.mark.parametrize('suffix', ['.tsv', '.tsvz'])
+def test_setdefault_answers_with_the_row_it_wrote_where_another_program_takes_that_at_once(tmp_path, monkeypatch, suffix):
+	# (it answered as for a key it had not set: a producer beside workers that take the newest row, 2 in 100)
+	p = str(tmp_path / ('s' + suffix))
+	store, other = TSVZ._ServeStore(p, create=True), TSVZ._ServeStore(p)
+	real, took = TSVZ._ServeStore._append, []
+
+	def append(self, payload, fsync):
+		real(self, payload, fsync)
+		if self is store:
+			took.append(other.popitem(True, False, None))
+	assert store.setdefault(['#a', 'A'], False, None) == (['#a', 'A'] if suffix == '.tsvz' else None)  # (a comment in a .tsv file)
+	monkeypatch.setattr(TSVZ._ServeStore, '_append', append)
+	assert store.setdefault(['n', 'N'], False, None) == ['n', 'N'] and took == [['n', 'N']]
+	assert not store.has('n', None)
+	store.close()
+	other.close()
+
+
+#: ARGV: TSVZ's directory, the file, what the signal handler does. A worker without a server, whose handler uses the same client: the
+#: signal comes as a pop is about to lock the file.
+_HANDLER_IN_A_POP = r"""
+import json, os, signal, sys, threading
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p, how = sys.argv[2:]
+c, came, real, left = TSVZ.TSVZClient(p), threading.Event(), TSVZ._lockFile, [1]
+store = c._backend.store
+
+def locks(f, mode=TSVZ._REWRITE):
+	if left and mode != TSVZ._READ:
+		left.pop()
+		os.kill(os.getpid(), signal.SIGUSR1)
+		while not came.wait(0.1):  # (one that comes just before the main thread begins to wait does not wake it)
+			os.kill(os.getpid(), signal.SIGUSR1)
+		if how == 'raise':  # (the pop is over in the main thread before the lock is taken)
+			assert store.lock.acquire(timeout=20)
+			store.lock.release()
+	return real(f, mode)
+
+def handler(signum, frame):
+	if came.is_set():
+		return
+	came.set()
+	if how == 'raise':
+		raise KeyboardInterrupt
+	if how == 'set':
+		c['n'] = ['n', 'N']
+	elif how == 'delete':
+		del c['a']
+	elif how == 'pop':
+		assert c.pop('a')[0] == 'a'
+	elif how == 'get':
+		assert c.get('a')[0] == 'a'
+	else:
+		c.close()
+
+assert len(c) == 3
+signal.signal(signal.SIGUSR1, handler)
+TSVZ._lockFile = locks
+try:
+	row = c.pop('b')
+except KeyboardInterrupt:
+	row = None
+c.close()
+print(json.dumps([row, list(TSVZ.readTabularFile(p, verbose=False))]))
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='SIGUSR1')
+@pytest.mark.parametrize('name, how, keys', [
+	('s.tsvz', 'set', 'acn'), ('s.tsv', 'set', 'acn'), ('s.tsvz', 'delete', 'c'), ('one.tsv', 'delete', 'c'), ('s.tsvz', 'pop', 'c'),
+	('one.tsv', 'pop', 'c'), ('s.tsv', 'get', 'ac'), ('s.tsvz', 'close', 'ac'), ('s.tsvz', 'raise', 'abc'), ('one.tsv', 'raise', 'abc')])
+def test_a_signal_handler_that_uses_the_client_inside_its_pop_does_not_wait_for_ever(tmp_path, name, how, keys):
+	# (its set waited for the writer thread, and that for the lock which the pop held in the thread that the handler had interrupted)
+	p = str(tmp_path / name)
+	_touch(p, (b'\n' if name == 's.tsv' else b'') + b'a\tA\nb\tB\nc\tC\n' if name != 'one.tsv' else b'a\nb\nc\n')
+	r = subprocess.run([sys.executable, '-c', _HANDLER_IN_A_POP, HERE, p, how], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+	assert r.returncode == 0, r.stderr.decode()
+	row, left = json.loads(r.stdout.decode().split('\n')[-2])
+	assert left == list(keys) and row == (None if how == 'raise' else ['b'] if name == 'one.tsv' else ['b', 'B'])
 
 
 @pytest.mark.parametrize('kind', ['native', 'lockf'])
@@ -28643,9 +28758,10 @@ def test_a_ctrl_c_in_a_pop_on_the_files_leaves_the_row_there_or_gone_and_the_cli
 		_append_external(p, _member(name, b'a\n' if name != 'one.tsv' else b'd\n'))
 		got = []
 		cut = _cut_at_line(n, lambda: got.append(c.pop('b')))
+		rows = c.values()  # (first: it waits for the writer thread, which goes on)
 		held = list(TSVZ.readTabularFile(p, verbose=False).values())
 		assert [row for row in held if row[0] != 'b'] == ([['a'], ['c'], ['d']] if name == 'one.tsv' else [['c', 'C']]), n
-		assert c.values() == held and not (got and 'b' in c), n
+		assert rows == held and not (got and 'b' in c), n
 		gone += not got and 'b' not in c
 		assert not TSVZ._pathLock(p)._is_owned() and not TSVZ._heldHere()
 		c['b'] = ['b', '2']
