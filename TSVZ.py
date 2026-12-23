@@ -11413,7 +11413,8 @@ class TSVZClient(MutableMapping):
 				reason = 'its handler cannot be used ({})'.format(e)
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
-		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True, kept=self._keptName))
+		self._backend = _ServeLocal(_ServeStore(self._fileName, delimiter=self.delimiter, teeLogger=self.teeLogger,
+												create=True, kept=self._keptName))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""

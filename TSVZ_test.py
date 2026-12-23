@@ -6019,6 +6019,25 @@ def test_tsvz_client_splits_values_on_the_delimiter_of_its_handler(tmp_path):
 	assert open(p, 'rb').read().endswith(b'\nk,a,b\n')
 
 
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+def test_a_client_that_goes_on_with_the_files_keeps_the_handler_s_delimiter(tmp_path):
+	# (5.20: read the comma file with tabs after a stop, and appended tab rows to it)
+	p = str(tmp_path / 'c.txt')
+	_touch(p, b'a,1\n')
+	proc = _serve_process(p, '-d', 'comma')
+	try:
+		with TSVZ.TSVZClient(p) as client:
+			assert client['a'] == ['a', '1']
+			assert _cli('stop', p).returncode == 0 and proc.wait(10) == 0
+			assert client['a'] == ['a', '1']
+			client['b'] = '2,3'
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+		proc.communicate()
+	assert open(p, 'rb').read() == b'a,1\nb,2,3\n'
+
+
 # ==========================================================================
 # Write handler: final-review fixes
 # ==========================================================================
