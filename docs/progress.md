@@ -2,7 +2,7 @@
 
 Open work lives here and nowhere else (RULES, "Long work: the progress file"). Edit rows in place, in the commit that changes the work.
 
-State as of 2026-12-22, main = f9fa775 (5.20, tag v5.20, on PyPI).
+State as of 2026-12-22: 5.20 is released (tag v5.20 on f9fa775).
 
 ## Goal
 - 2026-11-05, for every cas tool: "we improve the cas scripts iteratively. feel free to add scope / tasks if when doing some work, you noticed some other thing that can be improved with cas scripts." (the user; no goal for TSVZ alone is written in the repo)
@@ -10,8 +10,8 @@ State as of 2026-12-22, main = f9fa775 (5.20, tag v5.20, on PyPI).
 
 ## Open work
 
-### TSVZ 5.20, released 2026-12-22: what is left
-- **5.20's push, GitHub release, CI and full gate.** State: on PyPI (2026-12-22); the push of main and the tag waits for chief's OK, then the GitHub release, main's CI (its 3.14 job's time is watched: the limit is 60 minutes) and the full gate (CI's matrix, the Mac on 3.9.6 and 3.11, the EL7 VM on 3.11, the real CLI beside 5.19) before a roll-up pins it. Its rows are closed: docs/progress-closed.md; as they stood: docs/progress/tsvz-520-log.md.
+### Full gate passed, waiting for a cas-toolbox roll-up to pin it
+- **5.20's full gate.** State: passed 2026-12-22 at first runs, no RERUN or FAILED line, but for one part GitHub owes: main's CI for its push (run 51260807377) is green on 3.14, 3.12, 3.11, 3.9 and 3.6, and its two macOS lock jobs never got a machine ("The job was not acquired by Runner", capacity); they are asked for again. EL7 VM on 3.11: 4,075 passed; the Mac on 3.11 4,024 and on 3.9.6 4,023 (the lock tests are in both). The real programs from PyPI beside 5.19 in six environments (Docker 3.14, 3.11, 3.6, EL7 3.11, the Mac 3.11 and 3.9.6): a store of a relative path keeps both rows in its file after a `chdir`, where 5.19 wrote the second to a new one; a row another process appended just before `mapToFile()` is kept 20 of 20 times (5.19 0 to 4); one warning for a row set after `close()`; nine idle stores 0.22 to 0.45 s of CPU in 30 s (5.19 1.5 to 2.2); memory and file agree after a Ctrl-C 20 of 20 times (5.19 18 to 20). Pushed 2026-12-22 on chief's OK (C1081), GitHub release v5.20. A roll-up may pin 5.20 once the two macOS jobs have run. Its rows are closed: docs/progress-closed.md; as they stood: docs/progress/tsvz-520-log.md.
 
 ### TSVZ 5.21 (right after 5.20, with tsvz-rs 0.2.6: both tools change together; written 2026-12-21, when these two were found only in tsvz-rs's file)
 - **A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's.** State: not in 5.20 (built, and left out: it brought deleted rows back; see Questions, "The look from the top"); a row of 5.21, its plan now: the child takes the repair over only where the file is untouched since the failed rewrite (the same file, size and time), looked at under the write's lock (a diff is in the main session's notes). Decided earlier (C984): the child leaves the repair to the store's first owner while that process lives, and takes it over when it has ended (not only `os.getppid()`: a daemon's double fork); built with the stores with no writer thread. Where: a child whose parent is gone (`os.getppid()` changed since the fork) is the only heir and takes the remake back; a child whose parent lives leaves it to the parent; tests for the live and the dead parent. Entry: "A forked child keeps the remake its parent's failed rewrite left..." From: a deferral, not asked; moved 2026-11-13.
