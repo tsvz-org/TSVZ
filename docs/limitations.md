@@ -131,23 +131,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   during that read ends the program only once it is done, if a row or a rewrite is still to be written, or the store is in
   a `with` block or being closed (a `.tsvz` store may then read twice). 1.5M rows on a busy machine: 11 to 19 s; with
   nothing to write, 1 to 1.5 s. No row is lost. At the exit, a further Ctrl-C says what is being finished, and one more
-  abandons it with the queued rows.
+  abandons it with the queued rows. A program that calls `close()` itself after the Ctrl-C waits too, with nothing to write:
+  5.5 s at 500,000 rows, where the exit alone takes 0.5 s. A second Ctrl-C ends that wait at once, and nothing is lost.
 - Why: a stopped read leaves memory without the other process's change, and whatever still uses the store then works on
-  it: a waiting call, an exit handler, code after the `with` block. Finishing the read loses nothing.
+  it: a waiting call, an exit handler, code after the `with` block. Finishing the read loses nothing. `close()` needs the
+  read: the store can be read, changed and written after it.
 - Revisit when: someone waits on it in real use. First route: stop it for `.tsvz` stores only, whose file is never written
   from memory.
-- Approved: chief's decision C1026, 2026-12-22, not the user's words: a known limitation, the exit as in 5.19. To undo,
-  the user says: "a Ctrl-C must end a big TSVZ read at once".
-
-### A close() the program calls after a Ctrl-C waits for a read of another process's change
-- Kind: deferred
-- What the operator sees: a program that ends by `finally: t.close()` gets a Ctrl-C while its store reads another process's
-  change, the read of the entry above. The `close()` waits for that read, also with nothing to write: 7 to 8 s for a replaced
-  `.tsv` file of 1.5M rows on Python 3.14, where the exit alone took about 1 s. 5.19 the same.
-- Why: `close()` leaves memory as the file is, and cannot tell that the program is ending.
-- Plan (5.21): decide whether `close()` needs that read at all.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, found by the 5.20 reviews; a deferral, not asked.
+- Approved: chief's decisions C1026, 2026-12-22, and C1094, 2026-12-23 (the `close()` a program calls itself), not the
+  user's words: a known limitation, the exit as in 5.19. To undo, the user says: "a Ctrl-C must end a big TSVZ read at once".
 
 ### What is set or deleted after close() is not written by a second close() or the exit
 - Kind: known limitation
@@ -377,8 +369,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
   (Recommended)"): the parent writes the file too, and a child that took the failed rewrite to try again made the parent
   overwrite the child's rows. The child cannot tell a parent that will mend the file from one that will not.
-- Revisit when: someone needs it. The next entry, a deferral for 5.21, is the same design question for the remake a failed
-  rewrite leaves, and the two are designed together.
+- Revisit when: someone needs it. The next entry is the same design question for the remake a failed rewrite leaves, and
+  the two are designed together.
 - Approved: 2026-11-11, the user chose "Known limitation (Recommended)" on the 5.17 final review's question: after a
   parent's failed rewrite, a forked child no longer mends the file; the README and its upgrade note say so, with the
   workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". (What the widening added: the
@@ -386,28 +378,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   bullet after it.)
 
 ### A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's
-- Kind: deferred
-- What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store's commit
-  reads it under the lock and takes the file to be made again (`_remake`), and that remake fails part way (a full disk):
-  `_damaged` and `_remake` are both set. The program then forks. The child's store drops `_damaged` and the failed-write
-  retry (it takes none of its parent's duties, 5.17) but keeps `_remake`, so its commit or close makes the whole file
-  again from its memory. The live parent's close, still `_damaged`, takes that for a change it cannot merge ("Overwriting
-  external changes") and writes over it: the child's row is lost. 5.16 and 5.17 the same, close and exit alike (the 5.17
-  re-review's `g1.py`, Python 3.14: the file reads `a` to `h`, `p2` and `x`, without the child's `c2`); it is the lost
-  child row of the 5.15 re-review, which 5.17's H2 fixed for the failed-write state and not for `_remake`.
-  - With the parent gone (`os._exit` after the child), the child's remake mends the file, in 5.16 and in 5.17: all rows and
-    `c2` read right.
-- Why: not worse than 5.16. Dropping `_remake` in `_afterFork` where the parent was `_damaged`, one line, keeps a live
-  parent's rows and `c2` (a prototype, close and exit alike), but then a child whose parent has ended, which mends the file
-  today, would leave it damaged, as in the entry above.
-- Plan (5.21): with the entry above. A child takes the repair over, the remake too, only while the file is as it was at the
-  fork (the store's own test: the same file, size and time), looked at under the lock its write takes; a parent that
-  mended the file or appended to it keeps it. A prototype was right in every case 5.19 is right in, but one: the child's own
-  row is lost where the parent also appended after another writer's damage. (Until 5.20 the plan was a child whose parent is
-  gone, by `os.getppid()`. A build that asked whether the parent had ended brought deleted rows back.) Tests from `g1.py`:
-  the live parent (the child's row kept) and the dead one (the file mended).
-- Revisit when: 5.21.
-- Noted: 2026-11-12, found by the 5.17 re-review's second opinion; a deferral, not asked.
+- Kind: known limitation
+- What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store makes the
+  file again from memory, and that fails part way (a full disk), and the program then forks. The child sets a row, and its
+  commit or close makes the whole file again from its own memory.
+  - A parent that still lives takes that for a change it cannot merge ("Overwriting external changes") and writes its own
+    memory over it: the child's row is lost.
+  - With a parent that has ended, the file stays as the child made it: every row reads right, the child's too.
+- Why: each process holds a good copy and cannot tell which of them will write it. A build that asked whether the parent
+  had ended brought deleted rows back. The best route known is 55 lines more: it is right in 31 more of 200 cases and still
+  wrong in 28, and in four of those it loses the child's own row, which is kept today. Nobody is known to have lost a row
+  this way.
+- The way out: with a parent that lives, let the parent write the row. Where the parent has ended, the child's commit or
+  close makes the file again by itself.
+- Revisit when: someone loses rows this way.
+- Approved: chief's decision C1093, 2026-12-23, not the user's words; as in 5.16 to 5.20. To undo, the user says: "TSVZ: a
+  forked child leaves the repair to a living parent".
 
 ### A call a signal handler puts off inside a store's own write is lost when the handler ends the process by os._exit
 - Kind: known limitation
@@ -515,9 +501,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `.tsv.gz` store; 5.19: about half). If a change of directory lands in the
   instant an open or a reload looks for the file, the store can come up empty, or show the other directory's store of
   that name, until it is read again (a client with no handler: once a file is made or removed in its directory). A strict
-  store can raise "Header mismatch" or `FileNotFoundError` there instead, and one being made in that instant can start
-  without its header line. Beside a thread that changes directory without pause, 46 of 720 opens of a 60,000-row store
-  came up wrong (5.19: 247). A row the program then sets because it found none replaces the one in the file. If the
+  store can raise "Header mismatch" or `FileNotFoundError` there instead. Beside a thread that changes directory without
+  pause, 46 of 720 opens of a 60,000-row store came up wrong (5.19: 247). A row the program then sets because it found none
+  replaces the one in the file. If the
   directory is renamed and the program is no longer in it, writes fail and are reported, or go to the old name if a
   directory was made there again. On macOS a program in a directory below one it may not read cannot ask for its own
   path: a store opened there by a relative path does not stay with its file after an `os.chdir()`, and a `.tsvz` store's
@@ -593,20 +579,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (Recommended)" for a writer that takes no lock and dies between a `TSVZed`'s locked read and its append. Narrowed in
   5.16: a forked child's store follows the file whatever `monitor_external_changes` says (the user chose "Hotfix 5.16
   with M", 2026-11-11).
-
-### A file removed just as a write starts is followed as if rotated
-- Kind: known limitation
-- What the operator sees: when another process removes a `TSVZed`'s `.tsv`-family file, the store's next write
-  makes it again from memory, keeping every row. If the removal lands in the microseconds between a rewrite's or
-  an append's check that the file exists and its open, the store instead makes a new empty file there and reads
-  it over memory, as it follows a rotation that leaves an empty file in place: the rows already in the file go,
-  and the store holds only the rows still waiting to be written when it happened and those set after it.
-- Why: closing the window needs a second way of opening the file, and the failure-injection tests all use that
-  open as their seam (a prototype broke 33 of them); the window is microseconds wide and needs a removal by
-  another process.
-- Plan (5.21, the append's half): the commit's open tells a file it makes from one it finds, and then writes memory whole.
-- Revisit when: someone removes or rotates store files while they are written and loses rows this way.
-- Approved: 2026-10-29, the user chose "Record both (Recommended)".
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
@@ -1249,28 +1221,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
   on a Windows share mounted by an older Linux".
 
-### A .tsvz file removed beside an open store can come back without its header line
+### A look that fails at the first open, in a one-shot read or in a rewrite is taken for what it says
 - Kind: deferred
-- What the operator sees: another program, or a person, removes or renames the file of a `.tsvz` store that a `TSVZed` was opened on
-  with a header, and the program sets a row before the store's next look. The file is made again with that row alone, with no
-  header (nor `#_defaults_#`) line; a later open with that header and `strict=True` raises "Header mismatch". No row is lost that
-  was not removed with the file. The next look comes within 10 ms in a store in use, as in 5.19, and within 0.1 s in one that
-  nobody has used for ten minutes: with a row set 0 to 100 ms after the removal, 31 of 60 files came back so (5.19: 2).
-- The way out: `reload()` before the set makes the file with its header. For a file that is without it: close the store and put the
-  line first, for the header `id\tv` with `sed -i '1i #id\tv' s.tsvz` (and the `#_defaults_#` line, if there was one); or open it as
-  it is with `verifyHeader=False`. Every row reads either way.
-- Why: an append to a file that holds nothing writes no header in a `.tsvz` store, as it does in a `.tsv` one.
-- Plan (5.21): the append writes the header and the defaults first where the file holds nothing, in every kind of store, once it is
-  settled what an empty part that another program made then means.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, a deferral, not asked; 5.20 ships with it by chief's decision C1080, not the user's words.
+- What the operator sees: a file cannot be looked at (no file descriptor free, an I/O error) just as a `.tsvz` store is
+  opened or read once. `readTabularFile()` returns what it could read, with a warning, where a `.tsv` one raises. A `TSVZed`
+  opens the same way and reads again soon after, but with `monitor_external_changes=False` never (5.20: only once the file
+  changed). Where the directory cannot be listed, a store of several parts is the named file alone, and its rows go there,
+  below the others, where a later part's row for the same key wins. A `.tsv` rewrite whose look at the file fails takes the
+  file for removed and merges it whole: a row that another program had taken out comes back. 5.20 the same.
+- Why: a first open and a one-shot read take what they can read.
+- Plan (5.22): no descriptor or memory free raises there too, which changes the API.
+- Revisit when: 5.22.
+- Noted: 2026-12-23, a deferral, not asked.
 
-### Two programs that make the same new .tsvz store at the same moment can raise "Header mismatch"
+### A TSVZedLite does not keep its rows through a look that fails
 - Kind: deferred
-- What the operator sees: two programs open a `.tsvz` store that is not there yet, at the same moment, each with a header and
-  `strict=True`: one of them can raise "Header mismatch" (48 of 6,000 paired opens; 5.19: 55). The store is made, and the
-  next open works. 5.19 the same.
-- Why: the file is there before its header is in it.
-- Plan (5.21): the file takes its name with its header already in it.
-- Revisit when: 5.21.
-- Noted: 2026-12-22, a deferral, not asked.
+- What the operator sees: `reload()` of a `.tsvz` `TSVZedLite` with no file descriptor free, or over an I/O error, returns
+  with a warning and holds fewer rows than the file, or none. The way out: `reload()` again once the error is gone. 5.20 the
+  same.
+- Why: it empties its index before it reads.
+- Plan (5.22): read into a new index that takes the old one's place once the read worked.
+- Revisit when: 5.22.
+- Noted: 2026-12-23, a deferral, not asked.

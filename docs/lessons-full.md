@@ -927,3 +927,49 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: `except Exception` gave one failure's answer (no codec here) to every failure, and
   whatever a decompressor raised was read as a statement about the file's bytes.
 - Lesson: a fallback names the failure it is for. A catch-all around it turns every other failure into that one's answer.
+
+## 2026-12-23 TSVZ 5.21: a look that fails changes nothing
+- Changed: where an open `.tsvz` `TSVZed` has no file descriptor or memory free, or cannot read its file (of several parts,
+  the last one, which appends go to), memory stays as it was. The store says so once and reads again after a second, then up
+  to a minute apart, though nothing has changed since; a `reload()` raises, as a `.tsv` store's does. A handler, or a client
+  without one, answers with what it could read (status 1) and reads again at the next request. A store that always has a row
+  queued reads other processes' changes too, for about a tenth of its time. In a compressed `.tsv` file an I/O error, or no
+  memory, is no longer taken for damage: the read raises, as in a plain one.
+- Why we had to change: with no descriptor free as another process's change was read, the part was skipped and the change
+  noted as read, so a running store showed no row at all until its file changed again. A store whose rows came
+  faster than its disk syncs always had one queued, which it took for writes that fail, so it never read again. And a row
+  that a writer without the lock (`echo >> s.tsvz`) appended during a commit was noted as the store's own, and not read.
+- Original design was wrong because: "I could not look" was given one of the answers a look can have: `os.path.isfile()` says
+  False, a listing that failed was an empty one, a part that did not open held nothing, a queue that is not empty meant
+  that writes fail. And the change was marked as seen before anyone knew whether it had been.
+- Which errors count: only "not there" (`ENOENT`, `ENOTDIR`) says something of the file, and only the process's own
+  (`EMFILE`, `ENFILE`, `ENOMEM`) say nothing of any file. Every other is that part's, whether it passes (`ESTALE`, `EACCES`
+  for a ticket that ran out) or not (a permission, a bad sector): a list of those that pass would never be complete. What
+  is done depends on where it lands, not on which error it is. Without the last part there is nothing to follow, so memory
+  stays; an older one, or a directory that cannot be listed, is left to what 5.20 did (the others are followed; the named
+  file is taken alone). Two builds did more for those: one kept memory for any part, and then followed none of them when one
+  stayed unreadable; the next read an older part again and kept the parts it knew, and each door that did not ask for them
+  gave another answer. No program is known to begin a second part, so nobody had the case that all of it was for. Both also
+  took parts for missing wherever the directory could not be listed: of a store of one file in such a directory every
+  `tsvz read` exited 1, and `pop`, `scrub` and `clear` refused.
+- Lesson: "could not look" is an answer of its own. It never stands for "nothing there", nor a full queue for "writes fail":
+  keep what is known, look again later, and note a look as made only once it was.
+
+## 2026-12-23 TSVZ 5.21: an empty .tsvz file is a store nobody has begun
+- Changed: whoever first writes to a `.tsvz` file that holds nothing writes the header and the defaults it was given before its
+  rows, under the append lock: a `TSVZed` (a closed one's and a forked child's too), a `TSVZedLite`, a handler given
+  `--x-header`, `tsvz set` (the header only), `appendTabularFile`. Making a missing file is that same append with no rows. A reader takes such a
+  file for an empty store with the header it was given; a strict one raised "Header mismatch". No open, read or look writes
+  to such a file.
+- Why we had to change: a file that was removed or emptied beside an open store came back with the next row alone, and a
+  strict open of it then raised over the store's own file. `touch s.tsvz` did the same, and so did two programs that made
+  the store at the same moment: one found the file the other had made and not yet written its header to.
+- Original design was wrong because: the header was the maker's to write, in a step of its own without the lock, so "the file
+  is there" was taken for "the store has been begun". A file can be there without that in three ways: another program made
+  it, emptied it, or is just making it.
+- A prototype also had an open begin a file that it found empty. That put a header into a file another program had
+  truncated and was about to fill, which its text then half overwrote, needed a rule for which opens may write, and one
+  look more at each open. Reading the empty file as what it is needs none of it, and is what a `.tsv` file's readers
+  already did (README, L9).
+- Lesson: that a file exists says nothing of whether it was begun. Who finds it empty under the write lock begins it, and
+  making it is that same write; until then every reader reads an empty store, and says nothing is wrong.
