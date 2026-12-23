@@ -5747,6 +5747,42 @@ def test_serve_takes_over_a_stale_pointer(tmp_path, served):
 	assert TSVZ._serveLookup(p)[0]['address'] == handle.address
 
 
+@pytest.mark.parametrize('mount', ['nfs', 'smb'])
+def test_serve_takes_over_a_stale_pointer_on_a_network_mount(tmp_path, served, monkeypatch, mount):
+	# (5.20: "Bad file descriptor" on NFSv4 until somebody removed the file, and "already served" at the first try on SMB)
+	import fcntl
+	p = str(tmp_path / 's.tsvz')
+	_pointer_file(p + '.serve', b'tsvz-handler\t1\naddress\tunix:/gone\nhost\tnowhere\npid\t1\n')
+	flock, unlink, opened, gone = fcntl.flock, os.unlink, os.open, []
+
+	def nfs(fd, operation):  # (an exclusive lock needs a descriptor that is open for writing)
+		if operation & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+			raise OSError(errno.EBADF, 'Bad file descriptor')
+		return flock(fd, operation)
+
+	def removes(path, *args, **kwargs):
+		if path == p + '.serve':
+			gone.append(os.stat(path).st_ino)
+		return unlink(path, *args, **kwargs)
+
+	def smb(path, flags, *args, **kwargs):  # (a removed file keeps its name until nobody has it open)
+		if path == p + '.serve' and flags & os.O_EXCL:
+			held = []
+			for fd in range(3, 256):
+				with contextlib.suppress(OSError):
+					held.append(os.fstat(fd))
+			if any(st.st_ino in gone and not st.st_nlink for st in held):
+				raise FileExistsError(errno.EEXIST, 'File exists', path)
+		return opened(path, flags, *args, **kwargs)
+	if mount == 'nfs':
+		monkeypatch.setattr(fcntl, 'flock', nfs)
+	else:
+		monkeypatch.setattr(os, 'unlink', removes)
+		monkeypatch.setattr(os, 'open', smb)
+	handle = served(p)
+	assert TSVZ._serveLookup(p)[0]['address'] == handle.address and (gone or mount == 'nfs')
+
+
 # ==========================================================================
 # CLI through a handler (spec §20.8)
 # ==========================================================================

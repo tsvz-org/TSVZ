@@ -1253,8 +1253,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   running `tsvz serve` every command warns `ignoring the pointer file: ... cannot be read (Permission denied); using the files
   directly` and does its work on the files (5.20: it failed), and `tsvz stop` fails with the same reason. And a command or a
   program that reads the files while another process appends to them can fail with `Permission denied`, or read them incompletely.
-- The way out: stop the server with SIGTERM; run a read that failed again. Where one host alone uses the share, mount it with
-  `nobrl`: its locks then stay on that host, and the server is reached.
+- The way out: stop the server with SIGTERM; run a read that failed again. Where one host alone uses the share, through one
+  mount, mount it with `nobrl`: the locks then stay in that mount, and the server is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler holds on its
   pointer file, and the append's (§18.6), which covers one that every read reads. A handler that locks a byte nobody reads was
   built for 5.21 and taken out: commands reached it, and its own reads then failed beside every append.

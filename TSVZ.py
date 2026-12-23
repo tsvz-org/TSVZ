@@ -11032,32 +11032,28 @@ class _ServeHandle(object):
 		then creates its own with O_EXCL, without following symbolic links.
 		Errors other than "busy" (a file system without locks) raise OSError.
 		"""
+		flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 		try:
-			fd = os.open(self.pointer, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+			try:
+				fd = os.open(self.pointer, os.O_RDWR | flags)  # (for writing where that is allowed: NFSv4 locks no other file, flock(2))
+			except OSError:
+				fd = os.open(self.pointer, os.O_RDONLY | flags)
 		except FileNotFoundError:
 			fd = None
 		except OSError as e:
 			raise OSError('{} is not a regular file ({}); remove it'.format(self.pointer, e.strerror or e))
-		old = None
 		if fd is not None:
-			old = os.fdopen(fd, 'rb')
-			try:
+			with os.fdopen(fd, 'rb') as old:  # (closed before the new one is made: an SMB mount keeps the name of an open file)
 				if not stat.S_ISREG(os.fstat(old.fileno()).st_mode):
 					raise OSError('{} is not a regular file; remove it'.format(self.pointer))
 				if not _tryLockFile(old):
 					raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 				if self._isPointer(old):
 					os.unlink(self.pointer)  # stale: replace it rather than write into it
-			except BaseException:
-				old.close()
-				raise
 		try:
 			fd = os.open(self.pointer, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
 		except FileExistsError:
 			raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
-		finally:
-			if old is not None:
-				old.close()
 		f = os.fdopen(fd, 'r+b')
 		try:
 			locked = _tryLockFile(f)
