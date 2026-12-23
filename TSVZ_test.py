@@ -11524,8 +11524,7 @@ def test_a_file_another_writer_made_after_the_look_is_not_emptied(tmp_path, monk
 	# and committed a row lost the row (two programs starting on a new file; 4.9 did the same).
 	p = str(tmp_path / ('new.' + suffix))
 	_touch(p, _compressedAs(suffix, b'key\tval\na1\tA\n'))
-	real = os.path.isfile
-	monkeypatch.setattr(os.path, 'isfile', lambda path: False if path == p else real(path))  # looked before it was made
+	monkeypatch.setattr(TSVZ, '_noFile', lambda path: True)  # looked before it was made
 	assert TSVZ._verifyFileExistence(p, header=['key', 'val'])
 	monkeypatch.undo()
 	assert _back(p) == {'a1': ['a1', 'A']}
@@ -11626,13 +11625,13 @@ def test_tsvzed_legacy_commit_after_damage_while_a_rewrite_waits_out_its_back_of
 
 
 @pytest.mark.skipif(not hasattr(os, 'symlink') or os.name != 'posix', reason='needs symlinks')
-def test_a_link_loop_at_the_store_path_is_reported_as_not_made(tmp_path):
-	# Making the file with 'xb' took a link loop (it exists, as a link) for a file another writer had made: the read
-	# that followed raised OSError (ELOOP) even with strict=False, where 4.9 reported that the file could not be made.
+def test_a_link_loop_at_the_store_path_is_said(tmp_path):
+	# Not a missing file: no file can be made there. (Until 5.22 a loose read said "Failed to create" and gave {}.)
 	a, b = str(tmp_path / 'a.tsv'), str(tmp_path / 'b.tsv')
 	os.symlink(b, a)
 	os.symlink(a, b)
-	assert TSVZ.readTabularFile(a, header='key\tval', createIfNotExist=True, strict=False, verbose=False) == {}
+	with pytest.raises(OSError, match='symbolic links'):
+		TSVZ.readTabularFile(a, header='key\tval', createIfNotExist=True, strict=False, verbose=False)
 
 
 def test_two_threads_making_one_file_under_lockf_write_one_header(tmp_path, monkeypatch):
@@ -28901,3 +28900,78 @@ def test_tsvzed_legacy_a_file_removed_as_a_write_opens_it_is_made_again_whole(tm
 	t.rewrite()
 	assert len(t) == 21
 	t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.22: a first look that fails raises; it is taken neither for an empty store nor for a missing one
+# --------------------------------------------------------------------------
+_DOORS = {
+	'read': lambda p: TSVZ.readTabularFile(p, verbose=False),
+	'loose read': lambda p: TSVZ.readTabularFile(p, strict=False, verbose=False),
+	'last line': lambda p: TSVZ.readTabularFile(p, lastLineOnly=True, verbose=False),
+	'scrub': lambda p: TSVZ.scrubTabularFile(p, verbose=False),
+	'clear': lambda p: TSVZ.clearTabularFile(p, verbose=False),
+	'TSVZed': lambda p: TSVZ.TSVZed(p),
+	'TSVZed alone': lambda p: TSVZ.TSVZed(p, monitor_external_changes=False),
+	'Lite': lambda p: TSVZ.TSVZedLite(p),
+	'loose Lite': lambda p: TSVZ.TSVZedLite(p, strict=False),
+}
+
+
+def _store_of(tmp_path, suffix, rows=b'a\tA\nb\tB\nc\tC\n'):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, rows) if suffix.endswith('.gz') else rows)
+	return p
+
+
+@pytest.mark.parametrize('door', sorted(_DOORS))
+@pytest.mark.parametrize('looks, error', [
+	('open list write', OSError(errno.EMFILE, 'Too many open files')), ('open write', PermissionError(errno.EACCES, 'Permission denied')),
+	('stat open write', PermissionError(errno.EACCES, 'Permission denied')), ('read', OSError(errno.EIO, 'Input/output error'))],
+	ids=['no-descriptor', 'file-denied', 'directory-denied', 'io'])
+@pytest.mark.parametrize('suffix', ['tsv'])
+def test_a_store_that_cannot_be_looked_at_is_not_taken_for_an_empty_or_a_missing_one(tmp_path, monkeypatch, capsys, suffix, looks, error, door):
+	# In a directory that may not be entered a loose read gave {} and said nothing, and a TSVZed was empty.
+	if suffix == 'tsv' and looks == 'read' and door == 'clear':
+		pytest.skip('a loose file is emptied without a read')
+	p = _store_of(tmp_path, suffix)
+	before, stores = _bytes(p), set(TSVZ._LIVE_STORES)
+	failing = _looks_fail(monkeypatch, str(tmp_path), looks, error)
+	with pytest.raises(type(error), match=error.strerror):
+		_DOORS[door](p)
+	del failing[:]
+	assert _bytes(p) == before and os.listdir(str(tmp_path)) == [os.path.basename(p)]
+	assert set(TSVZ._LIVE_STORES) <= stores
+	assert 'File not found' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('suffix', ['tsv'])
+def test_a_row_for_a_store_that_cannot_be_looked_at_is_not_dropped_in_silence(tmp_path, monkeypatch, suffix):
+	# strict=False: appendTabularFile() returned as if the store were missing, the row in no file.
+	p = _store_of(tmp_path, suffix)
+	_looks_fail(monkeypatch, str(tmp_path), 'stat open write', PermissionError(errno.EACCES, 'Permission denied'))
+	with pytest.raises(PermissionError):
+		TSVZ.appendTabularFile(p, ['n', 'N'], strict=False, verbose=False)
+
+
+@pytest.mark.parametrize('case', ['row taken out', 'row left out'])
+def test_a_rewrite_whose_look_at_the_file_fails_does_not_take_it_for_removed(tmp_path, monkeypatch, case):
+	# It merged the file whole, or made it from memory: a row another program had taken out came back, and one that a strict
+	# store leaves out for its width went.
+	p = str(tmp_path / 's.tsv')
+	strict = case == 'row left out'
+	_touch(p, b'k\tv\tw\na\tA\t1\nb\tB\t1\n' + (b'n\tN\n' if strict else b''))
+	t = _stopped(p, header='k\tv\tw', strict=strict)
+	if not strict:
+		_touch(p, b'k\tv\tw\na\tA\t1\n')
+	real = os.stat
+
+	def looked(name, *args, **kwargs):
+		if name == p:
+			raise OSError(errno.EIO, 'Input/output error')
+		return real(name, *args, **kwargs)
+	with monkeypatch.context() as m:
+		m.setattr(os, 'stat', looked)
+		assert t.rewrite(force=True) is True
+	t.close()
+	assert _bytes(p) == b'k\tv\tw\na\tA\t1\n' + (b'b\tB\t1\nn\tN\n' if strict else b'')

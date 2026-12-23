@@ -2331,7 +2331,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .nsv','warning',teeLogger=teeLogger)
 	elif delimiter and delimiter == '|' and not extenstionName == 'psv':
 		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .psv','warning',teeLogger=teeLogger)
-	if not os.path.isfile(fileName):
+	if _noFile(fileName):
 		if createIfNotExist:
 			# Encode first: a header that cannot be written must not leave an empty file behind.
 			headerBytes = _encodeRow(_sanitize(_formatHeader(header,
@@ -4746,6 +4746,12 @@ def _fileThere(path, reporter, last=True):
 		return False
 
 
+def _noFile(path):
+	"""True when ``path`` names no file. A look that failed does not say so: False, and the open that follows raises why."""
+	look = _Reporter(path)  # (never flushed)
+	return not (_fileThere(path, look) or look.failed)
+
+
 def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
@@ -6601,8 +6607,7 @@ class TSVZed(OrderedDict):
 									 f"file again from memory",'warning')
 			if self.verbose:
 				self.__teePrintOrNot(f"Loading {self._fileName}")
-			look = _Reporter(self._fileName)  # (once open, a file that cannot be looked at is not missing: the open below raises)
-			if not (_fileThere(self._fileName, look) or self._constructed and look.failed) and not _verifyFileExistence(
+			if _noFile(self._fileName) and not _verifyFileExistence(
 					self._fileName, createIfNotExist=self.createIfNotExist, teeLogger=self.teeLogger, header=self.header,
 					encoding=self.encoding, strict=self.strict, delimiter=self.delimiter, errors=self.errors):
 				self._readFrom(None, True)  # missing and not made: empty, until a commit makes it
@@ -7467,7 +7472,7 @@ memoryOnly:{self.memoryOnly}
 					return False  # the last one failed: tried again later; another process's change was still taken in above
 				if self.verbose:
 					self.__teePrintOrNot(f"Rewriting {self._fileName}")
-				if clean and not self.createIfNotExist and not os.path.isfile(self._fileName):
+				if clean and not self.createIfNotExist and _noFile(self._fileName):
 					made = True  # (a store that holds nothing new has nothing to make the file from: the next commit makes it)
 				else:
 					# A clean store follows another process's change even with monitoring off (that choice is for
@@ -7657,7 +7662,7 @@ memoryOnly:{self.memoryOnly}
 		if self._damaged or self._remake:
 			return None
 		try:
-			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or not os.path.isfile(self._fileName):
+			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or _noFile(self._fileName):
 				return None
 			return _legacyLinesIn(f, self._fileName) or None
 		except MemoryError:
@@ -7884,7 +7889,7 @@ memoryOnly:{self.memoryOnly}
 				# refusal wait (_refusalWait) is over, without waiting for the file to keep still for rewrite_interval.
 				self.dirty = self.deSynced = self._damaged = True
 				self._known, self._unseen = _KNOWN_NOTHING, False  # merged whatever is there, whichever file it is
-			if not os.path.isfile(self._fileName):
+			if _noFile(self._fileName):
 				removed()
 			started = False
 			end = None
