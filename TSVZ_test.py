@@ -1421,8 +1421,8 @@ def test_spec_backup_leaves_no_partial_copy_when_the_copy_fails(tmp_path, monkey
 	with open(p, 'rb') as f:
 		assert f.read() == raw
 
-def test_spec_read_stopped_by_an_io_error_counts_as_unreadable(tmp_path, monkeypatch, capsys):
-	# A part that opens but cannot be read (EIO) hides its header too: report it, not a header mismatch.
+def test_spec_a_read_stopped_by_an_io_error_raises_it_and_no_header_mismatch(tmp_path, monkeypatch, capsys):
+	# A part that opens but cannot be read (EIO) hides its header too.
 	p = str(tmp_path / 'm.tsvz')
 	_touch(p, b'a\t1\n')
 
@@ -1439,8 +1439,10 @@ def test_spec_read_stopped_by_an_io_error_counts_as_unreadable(tmp_path, monkeyp
 			self.close()
 
 	monkeypatch.setattr(TSVZ, 'open', Failing, raising=False)
-	assert TSVZ.readTabularFile(p, header='key\tvalue', strict=True) == {}
-	assert 'stopped reading' in capsys.readouterr().err
+	with pytest.raises(OSError, match='Input/output error') as raised:
+		TSVZ.readTabularFile(p, header='key\tvalue', strict=True)
+	assert raised.value.filename == p  # (a read's error names no file of itself)
+	assert capsys.readouterr().err == ''  # (the error says it)
 
 
 def test_spec_lite_refused_clear_still_writes_pending_defaults(tmp_path, monkeypatch):
@@ -28195,18 +28197,6 @@ def test_a_reload_that_cannot_read_the_file_raises_and_keeps_memory(tmp_path, mo
 	t.close()
 
 
-def test_spec_a_store_opened_while_a_part_cannot_be_read_reads_it_again(tmp_path, monkeypatch):
-	# It opened empty, with a warning, and stayed so until the file changed (5.20).
-	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'a\tA\n')
-	failing = _looks_fail(monkeypatch, str(tmp_path), 'open list')
-	t = TSVZ.TSVZed(p, append_check_delay=0.001)
-	assert not len(t)
-	del failing[:]
-	assert _wait_for(lambda: 'a' in t, 10)
-	t.close()
-
-
 def _open_fails_for(monkeypatch, path, error):
 	"""The opens of ``path`` to read raise ``error`` until the switch returned, a list, is emptied."""
 	failing = [True]
@@ -28929,9 +28919,10 @@ def _store_of(tmp_path, suffix, rows=b'a\tA\nb\tB\nc\tC\n'):
 	('open list write', OSError(errno.EMFILE, 'Too many open files')), ('open write', PermissionError(errno.EACCES, 'Permission denied')),
 	('stat open write', PermissionError(errno.EACCES, 'Permission denied')), ('read', OSError(errno.EIO, 'Input/output error'))],
 	ids=['no-descriptor', 'file-denied', 'directory-denied', 'io'])
-@pytest.mark.parametrize('suffix', ['tsv'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
 def test_a_store_that_cannot_be_looked_at_is_not_taken_for_an_empty_or_a_missing_one(tmp_path, monkeypatch, capsys, suffix, looks, error, door):
-	# In a directory that may not be entered a loose read gave {} and said nothing, and a TSVZed was empty.
+	# In a directory that may not be entered a loose read gave {} and said nothing, and a TSVZed was empty. A .tsvz store gave
+	# no row for any of these, with a warning.
 	if suffix == 'tsv' and looks == 'read' and door == 'clear':
 		pytest.skip('a loose file is emptied without a read')
 	p = _store_of(tmp_path, suffix)
@@ -28945,7 +28936,7 @@ def test_a_store_that_cannot_be_looked_at_is_not_taken_for_an_empty_or_a_missing
 	assert 'File not found' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('suffix', ['tsv'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
 def test_a_row_for_a_store_that_cannot_be_looked_at_is_not_dropped_in_silence(tmp_path, monkeypatch, suffix):
 	# strict=False: appendTabularFile() returned as if the store were missing, the row in no file.
 	p = _store_of(tmp_path, suffix)
@@ -28975,3 +28966,51 @@ def test_a_rewrite_whose_look_at_the_file_fails_does_not_take_it_for_removed(tmp
 		assert t.rewrite(force=True) is True
 	t.close()
 	assert _bytes(p) == b'k\tv\tw\na\tA\t1\n' + (b'b\tB\t1\nn\tN\n' if strict else b'')
+
+
+@pytest.mark.parametrize('suffix', ['tsvz', 'tsv'])
+def test_what_was_read_before_an_io_error_is_in_the_callers_dict(tmp_path, monkeypatch, suffix):
+	p = _store_of(tmp_path, suffix, b''.join(b'k%d\tv\n' % i for i in range(300000)))
+	real, reads = open, [0]
+
+	class Cut(TSVZ.io.FileIO):
+		def _count(self):
+			reads[0] += 1
+			if reads[0] > 2:
+				raise OSError(errno.EIO, 'Input/output error')
+
+		def readinto(self, b):
+			self._count()
+			return super().readinto(b)
+
+		def readall(self):
+			self._count()
+			return super().readall()
+	monkeypatch.setattr(TSVZ, 'open', lambda name, mode='r', *a, **k: (
+		TSVZ.io.BufferedReader(Cut(name)) if mode == 'rb' else real(name, mode, *a, **k)), raising=False)
+	rows = {}
+	with pytest.raises(OSError, match='Input/output error'):
+		TSVZ.readTabularFile(p, taskDic=rows, verbose=False)
+	assert 0 < len(rows) < 300000 and rows['k0'] == ['k0', 'v']
+
+
+@pytest.mark.parametrize('case', ['older part', 'directory', 'listing'])
+def test_spec_a_store_whose_last_part_can_be_read_is_read(tmp_path, monkeypatch, capsys, case):
+	# As before 5.22: an older part that cannot be read is left out, a directory named like a part is none, and where the
+	# directory may not be listed the named file is the store (most stores are one file).
+	p = _store_of(tmp_path, 'tsvz')
+	want = {'a': ['a', 'A'], 'b': ['b', 'B'], 'c': ['c', 'C']}
+	denied = PermissionError(errno.EACCES, 'Permission denied')
+	if case == 'older part':
+		_touch(p + '.1', b'n\tN\n')
+		_open_fails_for(monkeypatch, p, denied)
+		want = {'n': ['n', 'N']}
+	elif case == 'directory':
+		os.mkdir(p + '.d')
+	else:
+		_looks_fail(monkeypatch, str(tmp_path), 'list', denied)
+	assert TSVZ.readTabularFile(p, verbose=False) == want
+	assert ('skipped unreadable part' in capsys.readouterr().err) == (case != 'listing')
+	t = TSVZ.TSVZed(p, append_check_delay=60)
+	assert dict(t) == want
+	t.close()

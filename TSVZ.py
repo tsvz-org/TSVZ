@@ -1366,8 +1366,9 @@ def _warn(message, teeLogger=None, level='warning'):
 	eprint(message)
 
 
-#: The errors that say a file is not there. Any other says that a look at it failed, and nothing of the file.
-_MISSING = (FileNotFoundError, NotADirectoryError)
+#: The errors that say a file is not there (a directory of its name is none). Any other says that a look at it failed, and
+#: nothing of the file.
+_MISSING = (FileNotFoundError, NotADirectoryError, IsADirectoryError)
 #: And those that are this process's own (no descriptor, no memory free): they say nothing of any file.
 _OWN_ERRORS = (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
 
@@ -4545,6 +4546,7 @@ def _iterPartLines(info, reporter, label=''):
 		except OSError as e:
 			info.unreadable = True
 			reporter.failure(e, 'stopped reading part {} ({})'.format(info.path, e), info.last)
+			e.filename = info.path  # (a read's error names no file, and _specLoad may raise it)
 			info.committed = offset
 			return
 	info.committed = offset
@@ -4916,8 +4918,11 @@ class _SpecLoad(object):
 
 def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, defaults=None,
 			  correctColumnNum=-1, storeOffset=False, taskDic=None, reporter=None, teeLogger=None,
-			  verbose=False, now=lambda: None):
+			  verbose=False, now=lambda: None, partial=False):
 	"""Replay the store ``fileName`` names into ``taskDic`` (design §4).
+
+	A read that failed (_Reporter.failure) raises its error, as a legacy file's does; the rows read before it are in
+	``taskDic``. With ``partial`` it returns what it read, and ``reporter`` tells.
 
 	``defaults`` is the normalised ``['#_defaults_#', ...]`` preamble. Rows are
 	padded to ``max(W, len(row-bound defaults))`` with the row-bound defaults;
@@ -4939,6 +4944,10 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 							 storeOffset, taskDic, reporter, teeLogger, verbose)
 		return load, load.parts, load.infos
 	load = _specSteadyRead(read, reporter, now)
+	if reporter.failed and not partial:
+		load = given = taskDic = None  # (a traceback kept with the error must not keep the rows read)
+		reporter.discard('unreadable')  # (the error says it)
+		raise reporter.failed
 	if load.headerChecked is not None:  # judged silently in each read; said, or raised on, once
 		_lineContainHeader(header, load.headerChecked, verbose=verbose, teeLogger=teeLogger, strict=strict,
 						   delimiter=delimiter)
@@ -5118,17 +5127,19 @@ def _specBeginning(part, store, header, defaults, delimiter, errors='strict'):
 	return _encodeText('\n'.join(lines), 'utf-8', errors)
 
 
-def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict', opened=False):
+def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict'):
 	"""Make sure the store exists (3.39 ``_verifyFileExistence`` semantics).
 
 	A new file is made by an append of no rows, which begins it (_specBeginning) unless another program's append came
 	first: with neither header nor defaults it is 0 bytes. A file that is there is left as it is, one that holds
 	nothing too. Returns False when the store is missing and may not be created (non-strict).
-	``opened``: an open store's file, which a look that failed does not take for missing: the read that follows fails.
+	A look that failed does not say that it is missing: it raises.
 	"""
 	look = _Reporter(fileName)  # (never flushed)
-	if _storeParts(fileName, look)[0] or opened and look.failed:
+	if _storeParts(fileName, look)[0]:
 		return True
+	if look.failed:
+		raise look.failed
 	if not createIfNotExist:
 		if strict:
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
@@ -6629,8 +6640,7 @@ class TSVZed(OrderedDict):
 		What is still queued is replayed on what was read, as a read once it is committed sees it: under
 		writeLock no commit of this object's runs meanwhile, and under _memLock no set is half done.
 
-		Once the store is open, a read that failed (_Reporter.failure) raises and leaves memory as it is, as a legacy store's
-		does. The first one takes what it can read, and the next check reads again.
+		A read that failed (_specLoad) raises and leaves memory as it is, as a legacy store's does; the first one ends the open.
 		"""
 		if self.verbose:
 			self.__teePrintOrNot(f"Loading {self._fileName}")
@@ -6642,16 +6652,12 @@ class TSVZed(OrderedDict):
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, self.teeLogger, self.delimiter, self.errors, self._constructed):
+									self.strict, self.teeLogger, self.delimiter, self.errors):
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
-				if self._constructed and reporter.failed:
-					load = None  # (a traceback kept with the error must not keep the rows read)
-					reporter.discard('unreadable')  # (said by whoever takes what is raised)
-					raise reporter.failed
 				unreadable = reporter.incomplete()
-				torn = reporter.has('torn') or reporter.failed is not None
+				torn = reporter.has('torn')
 			finally:
 				reporter.flush()
 			with self._memLock:
@@ -6682,8 +6688,8 @@ class TSVZed(OrderedDict):
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 		self.lastUpdateTime = self.externalFileUpdateTime
-		# The store kept changing under every read, or the first read failed: no part watched need change again for the
-		# next check to read it again (spec §19.8).
+		# The store kept changing under every read: no part watched need change again for the next check to read it again
+		# (spec §19.8).
 		self._specTorn = torn
 		self._specTornAt = 0.0
 		self._specTornWait = 0.0  # a load that worked starts the waits over
@@ -10197,7 +10203,7 @@ class _ServeStore(object):
 		before = self._stamps(self.parts)
 		load = _specLoad(self.path, self.delimiter, defaults=_normalizeDefaults(self.defaults, self.delimiter),
 						 strict=self.strict, taskDic=self.mapping(), reporter=reporter, teeLogger=log,
-						 verbose=self.verbose, now=lambda: self.path)
+						 verbose=self.verbose, now=lambda: self.path, partial=True)
 		self.data, self.state, self.width = load.data, load.state, load.correctColumnNum
 		if load.parts != self.parts or reporter.has('torn'):
 			# The part list changed while it was read, or the read may be torn: the next sync reads it again.
