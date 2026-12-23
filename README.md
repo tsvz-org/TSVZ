@@ -383,10 +383,11 @@ which a `.tsv`-family file does not hold (5.20); `reload()` drops them.
 
 `mapToFile()` and `hardMapToFile()` write memory to the file, and first take in the rows
 another process has appended; a key the program has changed, a row changed in place
-included, keeps the program's row. They write over any other change of the file (replaced,
+included, keeps the program's row, and the warning `Overwriting external changes` says how
+many such rows there were. They write over any other change of the file (replaced,
 compacted, emptied, cut short, damaged, another header, a last line with no line break), and
-with `monitor_external_changes=False` over appended rows too, with the warning `Overwriting
-external changes`. `rewrite(force=True)` instead follows any change as the background read
+with `monitor_external_changes=False` over appended rows too, with that warning. With
+monitoring on, `rewrite(force=True)` instead follows any change as the background read
 does before it writes, so a row changed in place and not set (`t['a'][1] = 'X'`)
 [can be lost there](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change).
 
@@ -445,8 +446,8 @@ What changes:
   0.3 µs.
 - **`mapToFile()` and `hardMapToFile()` no longer delete rows another process appended.** They take them in before they
   write, for which they read the file once more; a key the program has changed, a row changed in place included, keeps the
-  program's row. Any other change of the file (replaced, compacted, emptied, damaged) is written over as before, with the
-  warning `Overwriting external changes`.
+  program's row, and the warning `Overwriting external changes` says how many such rows there were. Any other change of the
+  file (replaced, compacted, emptied, damaged) is written over as before, with that warning.
 - **A signal no longer leaves a store's write lock held** (Python 3.10 and later). A signal handler's `sys.exit()`, or a
   Ctrl-C that the program catches, could land just as a closed store's or a forked child's write, or `get_file_obj()`, took
   the lock; the next write of that store then waited for ever. A Ctrl-C at the first step of `release_file_obj()` still does

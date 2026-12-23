@@ -24769,7 +24769,7 @@ _THEIR_CHANGES = [
 	('nothing', lambda p: None, {}),
 	('touched', lambda p: os.utime(p, (time.time() + 5, time.time() + 5)), {}),
 	('appended', lambda p: _append_store(p, b'other\t1\n'), {'other': '1'}),
-	# (the key both changed keeps the program's row)
+	# (a key both changed keeps the program's row; where the two differ, one warning says how many)
 	('appended-the-same-keys', lambda p: _append_store(p, b'a\ttheirs\nb\t2\nc\t\nother\t1\n'), {'a': 'theirs', 'b': '2', 'c': None, 'other': '1'}),
 	('replaced', lambda p: _another_process_changes(p), None),
 	('compacted', _compacted, None),
@@ -24839,10 +24839,60 @@ def test_a_whole_write_a_program_asks_for_keeps_its_own_changes_and_the_rows_ano
 			expected = dict((key, [key, value]) for key, value in expected.items() if value is not None)
 			rows = TSVZ.readTabularFile(p, header='name\tsize' if their == 'another-header' else 'id\tv', verbose=False)
 			assert memory == expected and rows == expected, (own, method, memory, rows)
-			assert out.count('Overwriting external changes') == (kept is None), (own, method, out)
+			# (the keys both changed that the program holds otherwise than the other process's rows, and so writes over)
+			over = sum(key in kept and value != kept[key] for key, value in mine.items()) if kept else 0
+			if own == 'committed-then-in-place' and their == 'appended':
+				over = 1  # (one too many: the store's own row of a, committed over theirs unread, is in what is read)
+			assert out.count('Overwriting external changes') == (kept is None or over > 0), (own, method, out)
+			assert ('appended %d row(s) for keys' % over in out) == (over > 0), (own, method, out)
 			assert 'Failed' not in out and 'Traceback' not in out, (own, method, out)
 			with contextlib.redirect_stdout(said):
 				t.close()
+
+
+#: What a whole write says of the rows of another process that it writes over, after the count of them.
+_OVER_APPENDED = " row(s) for keys this program has changed; the program's are written"
+
+
+@pytest.mark.parametrize('theirs, over', [(b'a\ttheirs\n', 1), (b'a\t\n', 1), (b'a\tmine\n', 0)],
+						 ids=['another-value', 'deleted', 'the-same-value'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_whole_write_a_program_asks_for_says_it_writes_over_a_row_appended_after_its_own_commit(tmp_path, capsys, ext, method, theirs, over):
+	# (a closed store: no thread reads the file between its commit and the call. Another process appended a row it had not read
+	# before the commit, so the mark of the last read stayed there, and then a newer row of the key the commit wrote)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	t['a'] = ['a', '1']
+	t.close()
+	_append_store(p, b'other\t1\n')
+	t['a'] = ['a', 'mine']
+	t.commitAppendToFile()
+	_append_store(p, theirs)
+	capsys.readouterr()
+	getattr(t, method)()
+	expected = {'a': ['a', 'mine'], 'other': ['other', '1']}
+	assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', verbose=False) == expected
+	out = capsys.readouterr().out
+	assert out.count('Overwriting external changes') == out.count('another process appended 1' + _OVER_APPENDED) == over, out
+
+
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+def test_a_whole_write_a_program_asks_for_says_it_writes_over_a_row_appended_after_setDefaults(tmp_path, capsys, method):
+	# (after setDefaults() the bytes read again are filled with the new defaults, so a row memory holds with an old one counts as
+	# changed by the program: another process's update of it is written over)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'k\tv\tw\na\t\t5\nb\t\t6\n')
+	t = TSVZ.TSVZed(p, header='k\tv\tw', defaults=['#_defaults_#', 'OLD'], rewrite_on_load=False, verbose=False)
+	assert t['a'] == ['a', 'OLD', '5']
+	t.close()
+	t.setDefaults(['#_defaults_#', 'NEW'])
+	_append_store(p, b'a\t7\t8\nb\t7\t8\nb\t9\t9\n')  # (two keys, one of them twice)
+	capsys.readouterr()
+	getattr(t, method)()
+	assert dict(t) == TSVZ.readTabularFile(p, header='k\tv\tw', verbose=False) == {'a': ['a', 'OLD', '5'], 'b': ['b', 'OLD', '6']}
+	out = capsys.readouterr().out
+	assert out.count('Overwriting external changes') == out.count('another process appended 2' + _OVER_APPENDED) == 1, out
 
 
 @pytest.mark.parametrize('when', ['idle', 'waiting-at-exit', 'waiting-at-close', 'closed', 'exit-handler'])
