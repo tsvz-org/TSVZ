@@ -856,3 +856,129 @@ entries go last, in the same commit as the change:
   locked file whether the hold was text, which under a codec's writer is the binary file.
 - Lesson: decide what a failed call owes its caller by what the caller holds, not by the object underneath: under a
   wrapper the two are of different kinds.
+
+## 2026-12-23 TSVZ 5.21: a stopping handler ends its connections last
+- Changed: a `tsvz serve` that stops finishes the requests it has taken, writes its queue, removes its pointer file, closes its
+  listener, and ends the open connections, in that order. A request that comes after it began to stop is not taken. The stop
+  lasts as long as a `scrub` under way does; once it has said that it waits, a Ctrl-C ends it, with exit status 1. A
+  `stop` is noted before its flush: a handler that cannot make its writes durable (a store made read-only) stops all the same
+  and answers status 1, which `tsvz stop` says (5.20: the connection ended and the handler served on).
+- Why we had to change: 5.20 closed the listener and cut the connections first, and wrote its queue after that. A client that
+  found its connection ended went on with the files, and the handler's queue then put an older set of its on top of its newest
+  (21 of 40 stops of a handler paused for 0.3 s there). And the process ended over a `scrub` or `clear` that a connection's thread
+  still ran, with exit status 0 and no message: 255 to 1,987 of 4,000 rows lost in 3 of 5 stops.
+- Original design was wrong because: the stop's order was written for the handler (take nothing more, then tidy up), and the end
+  of a connection is an answer to the client: it says that the files are its own again. And daemon threads were let die with the
+  process, though one of them could be in the middle of rewriting the store.
+- Each request is counted at the one place where all are taken, and the stop waits for that count, not for the store's lock: the
+  lock would let a request in that waited for it, and an answer not yet sent, or a row put back, holds none.
+- A signal is noted and no longer raised while the handler serves: raised, it could be swallowed where it landed, and a second one
+  (`timeout` and shells send two) could land in the stop itself. The accept loop looks every 0.2 s, and the idle time is looked at
+  there too, so nothing is taken between the look and the stop.
+- Lesson: the end of a connection tells the client that the server is done with its work: make it the last step, after everything
+  that work leaves is where the client will look next. A stop waits for the work itself, however long, says so, and lets a person
+  who is told what it costs end the wait.
+
+## 2026-12-23 TSVZ 5.21: a popped row nobody got goes back
+- Changed: where the answer to a `pop` or `popitem` cannot be sent, the handler sets the row again unless its key was set since;
+  where `tsvz pop` or `popitem` cannot print the row, the command does so, through the handler or on the files. A `TSVZClient`
+  whose request a Ctrl-C cuts closes its connection at once, so that the handler sees it.
+- Why we had to change: the row was deleted before its answer went out, so a client that went away while it waited, a closed pipe
+  or a full disk lost it, and nothing said which row.
+- Original design was wrong because: an answer that cannot be sent was treated as an answer nobody needs. That of a pop is the
+  only copy of what it took.
+- Not an acknowledgement by the client: it was measured, and it needs a new exchange in every tool, turns some losses into rows
+  given twice, and a program killed just after its pop has lost the row all the same.
+- Lesson: an operation that hands over the only copy of something puts it back when the handing over fails, at every step where
+  that can be seen; say what a kill can still cost, and name the way that loses nothing.
+
+## 2026-12-23 TSVZ 5.21: a request whose handler goes away
+- Changed: a `set`, `append` or `delete` that got no answer (a `tsvz` command's or a `TSVZClient`'s) waits until that handler is
+  gone, its pointer file no longer naming it or no process holding the file's lock, 30 s at most, and is made again: a command's
+  on the files, a `TSVZClient`'s through a new handler or on the files. A command that only reads uses the files at once.
+  (A client's request whose `timeout` ran out is sent again once, at once.) `pop`, `popitem`, `setdefault`, `clear`, `scrub`
+  and, in a `.tsvz` store, the `delete` of a key that ends in whitespace are not made again, nor is a `set -` with a marker
+  line in it (made twice, the marker binds the rows before it too), nor a request whose handler is
+  still there after the 30 s: they may or may not have been applied (`TSVZClient.clear()` was made again in 5.20). A
+  `TSVZClient` also makes again what a stopping handler answers that it takes no more, and raises `ConnectionError` where 5.20
+  raised the private `_ServeLost`. `tsvz stop` waits for the requests under way; where the server is still there 30 s after it
+  answered (5.20: 10 s, then exit 0), or left its pointer file, as one does that was killed or whose wait a Ctrl-C ended, it
+  says so and exits 1.
+- Why we had to change: the stop's new order keeps the listener open until the queue is written, so a command that came meanwhile
+  would have exited 1 where 5.20 used the files; and tsvz-rs's handler hangs up on every connection while it stops: a
+  `TSVZClient` raised `_ServeLost` in 60 of 60 such stops. A first build made a write again where a connection reset said that
+  the request was never read: the reset is Linux's, and pops queued during a stop, released together, could take the same row
+  off the files.
+- Original design was wrong because: every lost connection was answered alike, and whether the handler was gone was taken from
+  the connection, not from what says it: the pointer file and its lock.
+- Lesson: after a lost connection, make again only what may be made twice, and only once the server that had it is gone, which
+  its name and its lock tell; say of everything else that it may or may not have been done.
+
+## 2026-12-23 TSVZ 5.21: a fallback names the failure it is for
+- Changed: `openFileAsCompressed()` raises the error of an open that fails, where it went on with the plain file after any
+  error. The plain file still stands in for `r+`, and in a read for a codec this Python lacks, unless the file begins as the
+  codec's do. An `a+` or `w+` mode, which bz2, xz and zstd refuse, raises too. A decompressor's lack of memory is raised as
+  `MemoryError` by every read of a compressed file, where it counted as a corrupt member (zlib and zstd report a failed
+  allocation of their own as their codec's error).
+- Why we had to change: after one open that failed (no descriptor free) and a good one, a read gave the compressed bytes as
+  rows, `scrubTabularFile` wrote them over the file, and a write put plain bytes into it. A row written in an `a+` mode on
+  `.bz2`, `.xz` or `.zst` was read by no one, nor was any appended after it. A `TSVZed` short of memory read fewer rows of a
+  `.tsv.gz` file, and wrote that over it.
+- Original design was wrong because: `except Exception` gave one failure's answer (no codec here) to every failure, and
+  whatever a decompressor raised was read as a statement about the file's bytes.
+- Lesson: a fallback names the failure it is for. A catch-all around it turns every other failure into that one's answer.
+
+## 2026-12-23 TSVZ 5.21: a look that fails changes nothing
+- Changed: where an open `.tsvz` `TSVZed` has no file descriptor or memory free, or cannot read its file (of several parts,
+  the last one, which appends go to), memory stays as it was. The store says so once and reads again after a second, then up
+  to a minute apart, though nothing has changed since; a `reload()` raises, as a `.tsv` store's does. A handler, or a client
+  without one, answers with what it could read (status 1) and reads again at the next request. A store that always has a row
+  queued reads other processes' changes too, for about a tenth of its time. In a compressed `.tsv` file an I/O error, or no
+  memory, is no longer taken for damage: the read raises, as in a plain one.
+- Why we had to change: with no descriptor free as another process's change was read, the part was skipped and the change
+  noted as read, so a running store showed no row at all until its file changed again. A store whose rows came
+  faster than its disk syncs always had one queued, which it took for writes that fail, so it never read again. And a row
+  that a writer without the lock (`echo >> s.tsvz`) appended during a commit was noted as the store's own, and not read.
+- Original design was wrong because: "I could not look" was given one of the answers a look can have: `os.path.isfile()` says
+  False, a listing that failed was an empty one, a part that did not open held nothing, a queue that is not empty meant
+  that writes fail. And the change was marked as seen before anyone knew whether it had been.
+- Which errors count: only "not there" (`ENOENT`, `ENOTDIR`) says something of the file, and only the process's own
+  (`EMFILE`, `ENFILE`, `ENOMEM`) say nothing of any file. Every other is that part's, whether it passes (`ESTALE`, `EACCES`
+  for a ticket that ran out) or not (a permission, a bad sector): a list of those that pass would never be complete. What
+  is done depends on where it lands, not on which error it is. Without the last part there is nothing to follow, so memory
+  stays; an older one, or a directory that cannot be listed, is left to what 5.20 did (the others are followed; the named
+  file is taken alone). Two builds did more for those: one kept memory for any part, and then followed none of them when one
+  stayed unreadable; the next read an older part again and kept the parts it knew, and each door that did not ask for them
+  gave another answer. No program is known to begin a second part, so nobody had the case that all of it was for. Both also
+  took parts for missing wherever the directory could not be listed: of a store of one file in such a directory every
+  `tsvz read` exited 1, and `pop`, `scrub` and `clear` refused.
+- Lesson: "could not look" is an answer of its own. It never stands for "nothing there", nor a full queue for "writes fail":
+  keep what is known, look again later, and note a look as made only once it was.
+
+## 2026-12-23 TSVZ 5.21: an empty .tsvz file is a store nobody has begun
+- Changed: whoever first writes to a `.tsvz` file that holds nothing writes the header and the defaults it was given before its
+  rows, under the append lock: a `TSVZed` (a closed one's and a forked child's too), a `TSVZedLite`, a handler given
+  `--x-header`, `tsvz set` (the header only), `appendTabularFile`. Making a missing file is that same append with no rows. A reader takes such a
+  file for an empty store with the header it was given; a strict one raised "Header mismatch". No open, read or look writes
+  to such a file.
+- Why we had to change: a file that was removed or emptied beside an open store came back with the next row alone, and a
+  strict open of it then raised over the store's own file. `touch s.tsvz` did the same, and so did two programs that made
+  the store at the same moment: one found the file the other had made and not yet written its header to.
+- Original design was wrong because: the header was the maker's to write, in a step of its own without the lock, so "the file
+  is there" was taken for "the store has been begun". A file can be there without that in three ways: another program made
+  it, emptied it, or is just making it.
+- A prototype also had an open begin a file that it found empty. That put a header into a file another program had
+  truncated and was about to fill, which its text then half overwrote, needed a rule for which opens may write, and one
+  look more at each open. Reading the empty file as what it is needs none of it, and is what a `.tsv` file's readers
+  already did (README, L9).
+- Lesson: that a file exists says nothing of whether it was begun. Who finds it empty under the write lock begins it, and
+  making it is that same write; until then every reader reads an empty store, and says nothing is wrong.
+
+## 2026-12-23 TSVZ 5.21: a Lite's reload() holds the file that is there
+- Changed: `TSVZedLite.reload()`, and `clear()` of a `.tsv` one, open the file the path names where it is another than the one
+  held, and close the old file object. They raise `OSError` where that file cannot be opened for writing. What was read ahead is
+  dropped. Where the later parts of a `.tsvz` store cannot be listed, `reload()` changes nothing and says so.
+- Why we had to change: after `mv` or an editor put another file in its place, the next set went into the removed file and was
+  lost, and a get raised `KeyError`; after a rewrite in place a get could use the bytes read before it.
+- Original design was wrong because: `reload()` read the index anew by the path and kept the file object it had opened before.
+- Lesson: what is read again by name must be held again by name: offsets into a new file mean nothing in the old one.

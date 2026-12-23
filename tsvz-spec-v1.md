@@ -1512,6 +1512,27 @@ delay.
 handler acknowledges a write only after its batch is written and `fsync`'d.
 
 21.9.3 `stop` and a clean shutdown make every acknowledged write durable first.
+A handler that cannot SHOULD answer `stop` with status 1, and MAY where it has
+lost an acknowledged write before (its write failed); it stops all the same.
+A handler SHOULD make every write it has taken before it removes its pointer file
+or closes its socket, and SHOULD NOT end a connection while such a write received
+on it is still to be made: a client may take the end of its connection as the end
+of the handler's work. A request that arrives once the handler is stopping MAY be
+left unmade and unanswered. A client that gets no answer MAY make the request
+again only where it may be made twice: not a `pop`, `popitem`, `setdefault`,
+`clear` or `scrub`, nor a `delete` of a key that ends in whitespace (§20.2.7), nor
+records with a marker among them, which binds only those after it (§12.4.4).
+The put-back of a popped row (§21.9.4) is the exception: a client MAY make its
+`setdefault` on the files once the handler is gone. A write that it makes again
+on the files, or through another handler, it SHOULD make only once this one is
+gone: its pointer file no longer names it, or no process holds that file's lock.
+
+21.9.4 The answer to a `pop` or `popitem` is the only copy of the row it deleted.
+A handler that cannot send it (its client went away) SHOULD put the row back as
+`setdefault` does (§20.2), which keeps a row written for the key since. A row
+whose answer was sent and never read, or whose handler was killed before it could
+answer, is lost: a program that must not lose one reads it with `get` and deletes
+it once it is done with it.
 
 ### 21.10 Errors
 
@@ -1541,8 +1562,11 @@ Operations beginning with `x-`, options beginning with `--x-`, and exit statuses
 missing store as `set` does, exits with status 1 when another handler holds the
 pointer lock, and exits with status 0 after a clean stop.
 
-21.13.2 `stop STORE` sends `stop` to the handler of STORE and exits with status 0
-once it has replied. It exits with status 1 when no handler answers.
+21.13.2 `stop STORE` sends `stop` to the handler of STORE and waits until it is
+gone (§21.9.3). It then exits with status 0, whether the handler replied `#0` or,
+stopping already, did not reply. It exits with status 1 when there is no handler
+to ask, when the handler replied otherwise, when it did not stop cleanly (its pointer
+file still names it), and when it is not gone after the wait the tool gives it.
 
 ---
 

@@ -46,10 +46,10 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.20'
+version = '5.21'
 __version__ = version
 author = 'pan@zopyr.us'
-COMMIT_DATE = '2026-12-22'
+COMMIT_DATE = '2026-12-23'
 
 DEFAULT_DELIMITER = '\t'
 DEFAULTS_INDICATOR_KEY = '#_defaults_#'
@@ -85,7 +85,10 @@ class _DamagedStream(Exception):
 
 
 def _streamDamage(e):
-	"""The note a read makes for the error ``e`` reading a compressed legacy file."""
+	"""The note a read makes for the error ``e`` reading a compressed legacy file. One that says nothing of what the file
+	holds is raised instead (an I/O error, which has an errno where a codec's error has none; no memory)."""
+	if getattr(e, 'errno', None) or isinstance(e, MemoryError):
+		raise e
 	if isinstance(e, _DamagedStream):
 		return 'compressed stream is damaged: {}'.format(e)
 	return 'compressed stream is damaged ({}: {}); read up to the damage'.format(type(e).__name__, e)
@@ -107,7 +110,7 @@ def _skipZeros(src):
 			return
 
 
-def _checkedMembers(f, codec, damage):
+def _checkedMembers(f, codec, damage, first=True):
 	"""Yield the text of each member (gzip member, bzip2 or xz stream, zstd frame) of ``codec`` in the open binary
 	file ``f`` (at offset 0; it is seeked) once that member has decoded to its end and passed its check, and append
 	to ``damage`` a note for each member left out.
@@ -126,7 +129,7 @@ def _checkedMembers(f, codec, damage):
 	- The first member of the file damaged stops the reading there, as a codec's reader does: nothing is read. A
 	  whole rewrite killed part way leaves its new first member cut short and then the old file's bytes, its old
 	  members among them, which hold rows as they were (deleted keys too); a killed append can leave it only to a
-	  file that held nothing.
+	  file that held nothing. (``first``: False where ``f`` holds only what follows other bytes of the file.)
 	- A later member whose bytes, decoded on their own, merely end before the member does, is a member cut short:
 	  what a killed append leaves, whose rows its writer was never told were saved. It is left out whole and
 	  reading goes on at the next member. A rewrite killed inside a later member's write leaves the same shape, and
@@ -143,7 +146,6 @@ def _checkedMembers(f, codec, damage):
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
-	first = True  # no member read yet
 	cut = None  # where the member cut short just left out begins, while no member has been read after it
 	extended = 0
 	while True:
@@ -238,6 +240,7 @@ class _MemberStream(io.RawIOBase):
 
 	def _restart(self):
 		self.damage = []
+		self.noted = 0  # the notes in ``damage`` as the last member was handed out: at the end all of them, when that one was whole
 		self._members = _checkedMembers(self.f, self.codec, self.damage)
 		self._out = memoryview(b'')
 		self._pos = 0
@@ -253,7 +256,7 @@ class _MemberStream(io.RawIOBase):
 			output = next(self._members, None)
 			if output is None:
 				return 0
-			self._out = memoryview(output)
+			self._out, self.noted = memoryview(output), len(self.damage)
 		n = min(len(b), len(self._out))
 		b[:n] = self._out[:n]
 		self._out = self._out[n:]
@@ -445,12 +448,28 @@ def _codecWriteOptions(codec, compressLevel):
 
 
 def _openUntruncated(fileName):
-	"""Open ``fileName`` for reading and writing at offset 0, creating it when missing, without emptying it.
+	"""Open ``fileName`` for reading and writing at offset 0, creating it when missing (the file's ``_tsvzMade`` is then
+	True), without emptying it.
 
 	A rewrite opens it so and empties it only once it holds the file lock: opening it with 'wb' empties it
 	before the lock is taken, under another writer that holds it, and for good when the lock then fails.
 	"""
-	return open(fileName, 'r+b', opener=lambda path, flags: os.open(path, flags | os.O_CREAT, 0o666))
+	made = []
+
+	def opener(path, flags):
+		try:
+			return os.open(path, flags)
+		except FileNotFoundError:
+			made.append(True)
+			return os.open(path, flags | os.O_CREAT, 0o666)
+	f = open(fileName, 'r+b', opener=opener)
+	f._tsvzMade = bool(made)
+	return f
+
+
+def _openToAppend(fileName):
+	"""``fileName`` opened as 'a+b' opens it, but never created: a missing file raises FileNotFoundError."""
+	return open(fileName, 'a+b', opener=lambda path, flags: os.open(path, flags & ~os.O_CREAT))
 
 
 def _compressedWriter(fileName, raw, compressLevel=1):
@@ -709,13 +728,13 @@ def _readAfter(f, known):
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n'
 
 
-def _decodeMembers(codec, data):
+def _decodeMembers(codec, data, first=True):
 	"""``(text, damage)``: what ``data`` (members or frames of ``codec`` one after another, such as what other
 	processes appended to a legacy file after a damage) holds, read as a compressed legacy file is read
-	(_checkedMembers: the members that pass their check), and a note for each place it is damaged (an empty list
-	when it is not)."""
+	(_checkedMembers, ``first`` too: the members that pass their check), and a note for each place it is damaged (an
+	empty list when it is not)."""
 	damage = []
-	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage)), damage
+	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage, first)), damage
 
 # What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL and EROFS ("fd is
 # bound to a special file which does not support synchronization"), ENOTSUP / EOPNOTSUPP (some FUSE and network
@@ -784,7 +803,16 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 				reader = _MemberReader(_MemberStream(raw, codec, owned=True), 1 << 16)
 				return reader if 'b' in mode else io.TextIOWrapper(reader, encoding=encoding)
 			return _codecModule(codec).open(fileName, mode, **kwargs)
-		except Exception:
+		except (ImportError, ValueError):
+			# The plain file stands in for 'r+', which bz2, xz and zstd refuse, and in a read for a codec this Python lacks, unless
+			# the file begins as the codec's do. Not for 'a+' or 'w+', which they refuse too: no read finds what is written there,
+			# nor what is appended after it. Any other error is raised: it says nothing of what the file holds.
+			if 'r' not in mode:
+				raise
+			if '+' not in mode:
+				with open(fileName, 'rb') as raw:
+					if raw.read(6).startswith(_CODECS[codec][3]):
+						_requireCodec(codec)  # (compressed bytes are no rows)
 			__teePrintOrNot(f"Failed to open {fileName} with {codec}, trying bin",teeLogger=teeLogger)
 	if 't' in mode:
 		mode = mode.replace('t','')
@@ -1326,15 +1354,22 @@ def _traceText():
 		return '(no traceback: {})'.format(e)
 
 
-def _warn(message, teeLogger=None):
-	"""Report a tolerance warning through ``teeLogger``, else stderr (never stdout)."""
+def _warn(message, teeLogger=None, level='warning'):
+	"""Report a tolerance warning through ``teeLogger``, else stderr (never stdout). ``level``: 'error' for one that ``-q``
+	must show."""
 	if teeLogger:
 		try:
-			_say(lambda: teeLogger.teelog(message, 'warning'), message)
+			_say(lambda: teeLogger.teelog(message, level), message)
 			return
 		except Exception:
 			pass
 	eprint(message)
+
+
+#: The errors that say a file is not there. Any other says that a look at it failed, and nothing of the file.
+_MISSING = (FileNotFoundError, NotADirectoryError)
+#: And those that are this process's own (no descriptor, no memory free): they say nothing of any file.
+_OWN_ERRORS = (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
 
 
 class _Reporter(object):
@@ -1350,6 +1385,15 @@ class _Reporter(object):
 		self.teeLogger = teeLogger
 		self._events = OrderedDict()
 		self.stop = None  # a load job (TSVZed._specReload): its reads stop once the job's waiter left (TSVZed._call)
+		self.failed = None  # the OSError that made the read say nothing of the store (failure)
+
+	def failure(self, error, detail, last=True):
+		"""A look at a part, or at the list of the parts, failed with the OSError ``error``: the read goes on without it,
+		noted 'unreadable'. ``failed`` keeps an error that leaves nothing to follow: this process's own (_OWN_ERRORS), or
+		one of the last part, which appends go to (``last``), unless it is gone."""
+		if error.errno in _OWN_ERRORS or last and not isinstance(error, _MISSING):
+			self.failed = error
+		self.note('unreadable', None, detail)
 
 	def note(self, kind, where, detail):
 		event = self._events.get(kind)
@@ -1371,8 +1415,9 @@ class _Reporter(object):
 		return [(kind, list(event)) for kind, event in self._events.items()]
 
 	def rewind(self, mark):
-		"""Forget the events noted since ``mark`` (for a read that is done again)."""
+		"""Forget the events noted since ``mark`` (for a read that is done again), and a look that failed in it."""
 		self._events = OrderedDict((kind, list(event)) for kind, event in mark)
+		self.failed = None
 
 	def incomplete(self):
 		"""True when the read did not see the whole store: a part was unreadable, a stop policy ended it, or
@@ -1730,14 +1775,17 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	held by the caller: locked (_lockedAppend, TSVZed.commitAppendToFile) or, for TSVZedLite, which never locks a
 	legacy file, owned alone. What is written depends on what the file holds:
 
+	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
+	  legacy reader it is a record) or cut off ('truncate': spec, those bytes were never committed, spec §4.3), noted on
+	  ``reporter``; a compressed file's last line is not looked at;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
-	  a legacy store's header line without its newline, or a function that makes it, called only then (a header
-	  that cannot be encoded refuses only an append that would write it). An append to an empty file writes the header first, as creating the file does: a file a
+	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for
+	  nothing, or a function that makes it, called only then (a header that cannot be encoded refuses only an append
+	  that would write it). An append to an empty file writes the header first, as creating the file does: a file a
 	  rewrite cut short (a full disk, a KeyboardInterrupt) or another process emptied is left empty, and rows
-	  there with no header would read with the first one taken for the header (a mismatch, the row lost);
-	- else, for a file that is not compressed, a last line with no b'\\n' is terminated first (``tailPolicy``
-	  'newline': to a legacy reader it is a record) or cut off ('truncate': spec, those bytes were never
-	  committed, spec §4.3), noted on ``reporter``; a compressed file's last line is not looked at.
+	  there with no header would read with the first one taken for the header (a mismatch, the row lost).
+
+	An empty ``payload`` only begins a file that holds nothing (_specEnsureStore), and leaves any other as it is.
 
 	For a ``codec`` the bytes are compressed as whole members (_compressBytes; ``memberSize``): no codec writer is
 	made, whose close would write a member of its own. They are written with os.write, past any buffer of ``f``
@@ -1749,9 +1797,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	f.flush()
 	size = f.seek(0, os.SEEK_END)
 	prefix = b''
-	if header is not None and _holdsNothing(f, codec, size):
-		prefix = (header() if callable(header) else header) + b'\n'
-	elif size and not codec:
+	if size and payload and not codec:
 		f.seek(size - 1)
 		if f.read(1) != b'\n':
 			if tailPolicy == 'newline':
@@ -1763,9 +1809,15 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 				f.seek(keep)
 				tail = f.read(size - keep)
 				f.truncate(keep)
+				size = keep
 				if reporter is not None:
 					reporter.note('truncated-tail', None, 'removed uncommitted tail {!r} before appending'.format(tail[:80]))
+	if header is not None and _holdsNothing(f, codec, size):
+		prefix = header() if callable(header) else header
+		prefix = prefix and prefix + b'\n'
 	data = prefix + payload
+	if not data:
+		return size
 	if codec:
 		data = _compressBytes(codec, data, memberSize=memberSize)
 	fd = f.fileno()
@@ -4132,6 +4184,7 @@ class _PartInfo(object):
 		self.lost = False  # damaged data was recovered, skipped or stopped at (spec §4.10): a rewrite keeps a copy
 		self.stopped = False  # a stop policy ended the read here (spec §4.10)
 		self.state = None  # the reader's marker state, for the corruption policy in force (spec §4.10)
+		self.last = True  # it is the last part of the store (_specReplay): the one appends go to
 		self.unreadable = False  # the part could not be opened, or this Python lacks its codec
 		self.committed = 0  # bytes of committed lines read (decompressed bytes for a compressed part)
 		self.lines = 0  # committed lines replayed (set by _specReplay)
@@ -4144,6 +4197,8 @@ class _PartInfo(object):
 		self.rawHead = b''
 		self.rawEnd = 0
 		self.rawCheck = b''
+		self.whole = False  # a compressed part was read to its end, its last member whole
+		self.known = None  # then, with its last line whole too: its bytes as read, for what is appended to follow (_readAfter)
 		self.skipped = False  # not read: a later snapshot part holds the store's state (spec §19.10.3)
 
 
@@ -4152,7 +4207,16 @@ def _newDecompressor(codec):
 	if name == 'gzip':
 		import zlib
 		return zlib.decompressobj(wbits=31)  # one gzip member; the caller starts the next
-	return getattr(_codecModule(name), _CODECS[name][1])()
+	module = _codecModule(name)
+	make = getattr(module, _CODECS[name][1])
+	if name == 'zstd':
+		# Any window: zstd's own limit, 2 ** 27, refuses a whole file made with `zstd --long=28` or more, which then counted as damage.
+		window = module.DecompressionParameter.window_log_max
+		make = functools.partial(make, options={window: window.bounds()[1]})
+	try:
+		return make()
+	except Exception as e:  # (it has read nothing of the file: there is no memory, which zstd says in an error of its own)
+		raise MemoryError(str(e))
 
 
 class _PartBytes(object):
@@ -4203,6 +4267,14 @@ def _gzipPadding(piece, codec):
 	return len(piece) - len(bytes(piece).lstrip(b'\0'))
 
 
+def _raiseNoMemory(e):
+	"""Raise MemoryError when the decompressor's error ``e`` says there is no memory: that says nothing of what a member
+	holds, and is no damage. zlib and zstd each report a failed allocation of their own as their codec's error."""
+	text = str(e)
+	if isinstance(e, MemoryError) or text.startswith('Error -4 ') or text.endswith(': Allocation error : not enough memory'):
+		raise MemoryError(text)
+
+
 def _readMember(src, codec):
 	"""Decode the member at the current offset of ``src`` (a ``_PartBytes``): ``(status, output, start, end, error)``.
 
@@ -4230,6 +4302,7 @@ def _readMember(src, codec):
 		try:
 			out.append(decompressor.decompress(piece))
 		except Exception as e:
+			_raiseNoMemory(e)
 			return 'bad', b'', start, src.offset(), str(e)
 		if decompressor.eof:
 			src.giveBack(len(decompressor.unused_data))
@@ -4341,6 +4414,7 @@ def _decodeAlone(raw, codec):
 			try:
 				out.append(decompressor.decompress(piece))
 			except Exception as e:
+				_raiseNoMemory(e)
 				return out, pos, str(e)
 			pos += len(piece)
 			if decompressor.eof:
@@ -4368,7 +4442,8 @@ def _decompressChunks(f, info):
 	try:
 		while True:
 			status, out, start, end, error = _readMember(src, info.codec)
-			if status == 'none':
+			if status == 'none':  # (never just after a damaged member: a member begins where it ends)
+				info.whole = True
 				break
 			if status == 'complete':
 				if out:
@@ -4377,7 +4452,7 @@ def _decompressChunks(f, info):
 			following = _nextMemberStart(f, info.codec, start + 1)
 			stop = f.seek(0, os.SEEK_END) if following is None else following
 			f.seek(start)
-			raw = f.read(stop - start)
+			raw = f.read(max(stop - start, 0))  # (the file may be cut back meanwhile: the part is then read again)
 			if _CODEC_NAMES[info.codec] == 'gzip':
 				raw = _gzipUnpad(raw)  # zero padding before the next member (spec §16.6)
 			cutShort, out, error = _decodeAlone(raw, info.codec)
@@ -4420,7 +4495,7 @@ def _iterPartLines(info, reporter, label=''):
 		f = open(info.path, 'rb')
 	except OSError as e:
 		info.unreadable = True
-		reporter.note('unreadable', None, 'skipped unreadable part {} ({})'.format(info.path, e))
+		reporter.failure(e, 'skipped unreadable part {} ({})'.format(info.path, e), info.last)
 		return
 	if info.codec and not _codecSupported(info.codec):
 		# Spec §16.5: a codec this Python lacks makes the part unreadable; it is not damage to repair.
@@ -4431,7 +4506,8 @@ def _iterPartLines(info, reporter, label=''):
 	rest = b''
 	atStart = True
 	with f:
-		chunks = _decompressChunks(f, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
+		raw = _HashingReader(f) if info.codec else None
+		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
 		offset = 0
 		try:
 			for chunk in chunks:
@@ -4468,13 +4544,15 @@ def _iterPartLines(info, reporter, label=''):
 					info.check = (info.check + data[max(0, start - _SERVE_CHECK_BYTES):start])[-_SERVE_CHECK_BYTES:]
 		except OSError as e:
 			info.unreadable = True
-			reporter.note('unreadable', None, 'stopped reading part {} ({})'.format(info.path, e))
+			reporter.failure(e, 'stopped reading part {} ({})'.format(info.path, e), info.last)
 			info.committed = offset
 			return
 	info.committed = offset
 	if rest:
 		info.tail = rest
 		reporter.note('tail', None, 'ignored uncommitted bytes after the last newline: {!r}'.format(rest[:80]))
+	elif info.whole:
+		info.known = (None, None), raw.size, raw.digest
 	_reportPartDamage(info, reporter)
 
 
@@ -4550,6 +4628,7 @@ def _specReplay(parts, delimiter, state, reporter, infos, start=0):
 	for partIndex, path in enumerate(parts):
 		info = _PartInfo(path)
 		info.state = state
+		info.last = partIndex == len(parts) - 1
 		infos.append(info)
 		if partIndex < start:
 			info.skipped = True
@@ -4655,6 +4734,18 @@ def _specSnapshotStart(parts, delimiter):
 	return 0
 
 
+def _fileThere(path, reporter, last=True):
+	"""os.path.isfile(``path``), but one that is False because the look failed is a failure for ``reporter``, if any."""
+	try:
+		return stat.S_ISREG(os.stat(path).st_mode)
+	except (ValueError,) + _MISSING:
+		return False
+	except OSError as e:
+		if reporter is not None:
+			reporter.failure(e, 'could not look at {} ({})'.format(path, e), last)
+		return False
+
+
 def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
@@ -4662,20 +4753,24 @@ def _storeParts(path, reporter=None):
 	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
 	parts are excluded. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
-	read alone (with a warning).
+	read alone (with a warning). Where the directory cannot be listed, the
+	named file is taken alone, as the whole store; only where this process had
+	no descriptor or memory free does ``reporter`` learn of it (``failure``).
 	"""
 	name = _parsePartName(path)
 	if name.ordinal is not None or name.rotated:
 		if reporter is not None:
 			reporter.note('fragment', None, 'names one part of a multi-part store; reading that part alone')
-		return ([path] if os.path.isfile(path) else []), path
+		return ([path] if _fileThere(path, reporter) else []), path
 	directory = os.path.dirname(name.store)
 	base = os.path.basename(name.store)
 	own = os.path.basename(path)
 	try:
 		entries = os.listdir(directory or '.')
-	except OSError:
+	except OSError as e:
 		entries = []
+		if reporter is not None and e.errno in _OWN_ERRORS:
+			reporter.failure(e, 'could not list the directory of {} ({}): parts may be missing'.format(path, e))
 	numbered = []
 	for entry in entries:
 		if entry == own or not (entry == base or entry.startswith(base + '.')):
@@ -4693,7 +4788,7 @@ def _storeParts(path, reporter=None):
 		for i in range(1, len(numbered)):
 			if numbered[i][0] == numbered[i - 1][0]:
 				reporter.note('ordinal-tie', None, 'parts {} and {} share an ordinal; ordered by name'.format(numbered[i - 1][1], numbered[i][1]))
-	parts = [path] if os.path.isfile(path) else []
+	parts = [path] if _fileThere(path, reporter, not numbered) else []
 	parts += [os.path.join(directory, entry) for _, entry in numbered]
 	return parts, (parts[-1] if numbered else path)
 
@@ -4901,7 +4996,13 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 			data[key] = offset
 		else:
 			data[key] = row
-	if headerPending and not (len(result.infos) > start and (result.infos[start].unreadable or result.infos[start].lost)):
+	if active == fileName and not any(info.lines or info.tail or info.damaged or info.unreadable for info in result.infos):
+		# The file holds nothing: an empty store with the header and the defaults given, which its first append writes
+		# (_specBeginning). There is no header to compare, and no defaults line for a store to add.
+		state.sawDefaults = True
+		if headerPending and width == -1:
+			width = len(header)
+	elif headerPending and not (len(result.infos) > start and (result.infos[start].unreadable or result.infos[start].lost)):
 		# No line to compare (part 0 could not be read, or was damaged before any line is no mismatch):
 		# said, or raised on, for the read kept only (_specLoad).
 		result.headerChecked = ''
@@ -4995,43 +5096,47 @@ def _specHeaderComment(header, delimiter):
 	return line if line.startswith('#') else '#' + line
 
 
-def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict'):
+def _specBeginning(part, store, header, defaults, delimiter, errors='strict'):
+	"""What the part ``part`` of the store ``store`` (their names alone count) begins with, written by the first append
+	that finds it holding nothing (_appendOpen's ``header``): the header comment and, when ``defaults`` carry a value, the
+	``#_defaults_#`` marker, as bytes without the last newline. b'' with neither, and for a part that others may precede
+	(spec §11: the header is the store's first line)."""
+	lines = []
+	if os.path.basename(part) == os.path.basename(store):
+		if header and any(header):
+			_checkRow(header, delimiter, 'utf-8', errors, what='header')
+			lines.append(_specHeaderComment(header, delimiter))
+		if defaults and any(defaults[1:]):
+			_checkRow(defaults, delimiter, 'utf-8', errors, what='defaults')
+			lines.append(_specFormatRecord(defaults, delimiter, marker=True))
+	return _encodeText('\n'.join(lines), 'utf-8', errors)
+
+
+def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLogger, delimiter, errors='strict', opened=False):
 	"""Make sure the store exists (3.39 ``_verifyFileExistence`` semantics).
 
-	A new file starts with the header comment and, when ``defaults`` carry a
-	value, the ``#_defaults_#`` marker; with neither it is 0 bytes. Returns
-	False when the store is missing and may not be created (non-strict).
+	A new file is made by an append of no rows, which begins it (_specBeginning) unless another program's append came
+	first: with neither header nor defaults it is 0 bytes. A file that is there is left as it is, one that holds
+	nothing too. Returns False when the store is missing and may not be created (non-strict).
+	``opened``: an open store's file, which a look that failed does not take for missing: the read that follows fails.
 	"""
-	parts, _ = _storeParts(fileName)
-	if parts:
+	look = _Reporter(fileName)  # (never flushed)
+	if _storeParts(fileName, look)[0] or opened and look.failed:
 		return True
 	if not createIfNotExist:
 		if strict:
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
 			raise FileNotFoundError("File not found")
 		return False
-	lines = []
-	if header and any(header):
-		_checkRow(header, delimiter, 'utf-8', errors, what='header')
-		lines.append(_specHeaderComment(header, delimiter))
-	if defaults and any(defaults[1:]):
-		_checkRow(defaults, delimiter, 'utf-8', errors, what='defaults')
-		lines.append(_specFormatRecord(defaults, delimiter, marker=True))
-	content = _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors)
-	codec = _parsePartName(fileName).codec
+	beginning = _specBeginning(fileName, fileName, header, defaults, delimiter, errors)  # (one that cannot be written makes no file)
 	try:
-		_requireCodec(codec)  # not even an empty file in a codec this Python lacks
-	except ImportError as e:
+		_specAppendPayload(fileName, b'', _Reporter(fileName), header=beginning)
+		__teePrintOrNot('Created '+fileName,teeLogger=teeLogger)
+	except ImportError as e:  # not even an empty file in a codec this Python lacks
 		__teePrintOrNot('Failed to create {}: {}'.format(fileName, e),'error',teeLogger=teeLogger)
 		if strict:
 			raise
 		return False
-	try:
-		with open(fileName, 'xb') as f:
-			f.write(_compressBytes(codec, content) if codec and content else content)
-		__teePrintOrNot('Created '+fileName,teeLogger=teeLogger)
-	except FileExistsError:
-		pass
 	except Exception:
 		__teePrintOrNot('Failed to create '+fileName,'error',teeLogger=teeLogger)
 		if strict:
@@ -5131,7 +5236,7 @@ def _specBackupPart(path, reporter):
 	return backup
 
 
-def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proceed=None):
+def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proceed=None, header=None):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4).
 
 	Uncompressed: an uncommitted tail is truncated first. Compressed: the
@@ -5140,7 +5245,10 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 	member (spec §16.6). Returns ``(offset, before, after)``: where the payload
 	begins, and the part's ``_specStamp`` just before and after it is written,
 	both taken under the lock, so no other locked writer's append falls between.
+	Where one that takes no lock did (``echo >> s.tsvz``), ``before`` is (), which
+	is no stamp: ``after`` is not then what the caller knows and wrote.
 	``proceed``: called once the lock is taken; False writes nothing and returns None.
+	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
 	lock = _pathLock(path)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
@@ -5150,9 +5258,10 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 			try:
 				if proceed is not None and not proceed():
 					return None
-				before = _specStamp(os.fstat(f.fileno()))
-				offset = _appendOpen(f, payload, _parsePartName(path).codec, None, 'truncate', reporter, fsync, memberSize)
-				return offset, before, _specStamp(os.fstat(f.fileno()))
+				before, written = _specStamp(os.fstat(f.fileno())), []
+				offset = _appendOpen(f, payload, _parsePartName(path).codec, header, 'truncate', reporter, fsync, memberSize, written)
+				after = _specStamp(os.fstat(f.fileno()))
+				return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
 			finally:
 				try:
 					_seekRawStart(f)
@@ -5164,11 +5273,11 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, proc
 		raise
 
 
-def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, proceed=None):
+def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, proceed=None, header=None):
 	"""``_specAppendTo`` the part ``path``; a missing part is created."""
 	_requireCodec(_parsePartName(path).codec)
 	with open(path, 'a+b') as f:
-		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, proceed)
+		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, proceed, header)
 
 
 #: Reads a scrub or clear makes before it gives up on a store that keeps changing.
@@ -5414,9 +5523,16 @@ def _specFirstLines(path):
 def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 	"""3.39 header verification against the first non-marker, non-blank line of part 0.
 
-	Skipped, as a read skips it, when the start of part 0 cannot be read.
+	Skipped, as a read skips it, when the start of part 0 cannot be read, and for
+	a file that holds nothing, which the next append begins (_specBeginning).
 	"""
-	parts, _ = _storeParts(fileName)
+	parts, active = _storeParts(fileName)
+	if active == fileName:
+		try:  # before a line is read: another program's header, written between, is then read
+			if not parts or _fileHoldsNothing(fileName):
+				return True
+		except OSError:
+			pass  # (the read below says what it can)
 	line = ''
 	if parts:
 		reporter = _Reporter(fileName)  # not flushed: the full read reports these
@@ -5483,7 +5599,8 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 	if any(header) and verifyHeader:
 		_specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger)
 	_, active = _storeParts(fileName, reporter)
-	_specAppendPayload(active, _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors), reporter)
+	_specAppendPayload(active, _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors), reporter,
+					   header=lambda: _specBeginning(active, fileName, header, None, delimiter, errors))
 	if verbose:
 		__teePrintOrNot(f"Appended {len(records)} lines to {fileName}",teeLogger=teeLogger)
 	return True
@@ -5506,9 +5623,10 @@ def _specClearTabularFile(fileName, **kwargs):
 
 
 def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=False,
-			   encoding='utf8', strict=False, delimiter=..., errors='strict'):
+			   encoding='utf8', strict=False, delimiter=..., errors='strict', defaults=None):
 	"""Clear a spec store (design §5.5, §5.8); return ``(cleared, seen)``: whether it was cleared, and the
 	``_specStamp`` of the part written, taken under its lock right after the write (None when none was).
+	``defaults``: as a read's, for a store that has no line for them yet.
 
 	A single file is read without a lock and rewritten in place only if no
 	other writer changed it since the read (else it is read again, up to
@@ -5534,7 +5652,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
 			parts, stamp = _specSnapshot(fileName)
-			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False,
+			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False, defaults=defaults,
 							 reporter=attempt, teeLogger=teeLogger, verbose=verbose)
 			if attempt.has('torn'):  # read again already: never clear the keys of a torn view
 				attempt.note('changing', None, changing)
@@ -6245,7 +6363,8 @@ class TSVZed(OrderedDict):
 	load()
 		Load or reload data from the TSV file.
 	reload()
-		Refresh data from the TSV file, discarding in-memory changes. Unsafe after a failed rewrite
+		Refresh data from the TSV file, discarding in-memory changes. Where the file (of a .tsvz store of several parts,
+		the last one) cannot be read it raises, and memory stays. Unsafe after a failed rewrite
 		(see Notes): it replaces memory, the only good copy then, with the damaged file, and warns.
 	rewrite(force=False, reloadInternalFromFile=None)
 		Follow another process's change; force=True then rewrites the entire file with current in-memory data, always
@@ -6402,6 +6521,8 @@ class TSVZed(OrderedDict):
 			self._activePath = self._fileName
 			self._dirMtimeNs = _dirMtimeNs(fileName)
 			self._writeFailing = False
+			self._specTornAt = self._specTornWait = 0.0  # when a failed or torn read is made again (_specSync)
+			self._specBusyUntil = 0.0  # while rows are always queued, no read of another process's change begins before (_specSync)
 			self._specLoaded = False
 		self._requests = deque()  # the jobs _call hands the writer thread
 		self._wake = _Flag()  # set when one is handed: the thread does not wait out its tick
@@ -6480,10 +6601,11 @@ class TSVZed(OrderedDict):
 									 f"file again from memory",'warning')
 			if self.verbose:
 				self.__teePrintOrNot(f"Loading {self._fileName}")
-			if not os.path.isfile(self._fileName) and not _verifyFileExistence(
+			look = _Reporter(self._fileName)  # (once open, a file that cannot be looked at is not missing: the open below raises)
+			if not (_fileThere(self._fileName, look) or self._constructed and look.failed) and not _verifyFileExistence(
 					self._fileName, createIfNotExist=self.createIfNotExist, teeLogger=self.teeLogger, header=self.header,
 					encoding=self.encoding, strict=self.strict, delimiter=self.delimiter, errors=self.errors):
-				self._readFrom(None, True)  # missing and not made: empty, until an append makes it
+				self._readFrom(None, True)  # missing and not made: empty, until a commit makes it
 			else:
 				with _readLock(self._fileName), open(self._fileName, 'rb') as f:  # never held while _readLocked waits
 					cut = self._readFrom(f, False)
@@ -6501,6 +6623,9 @@ class TSVZed(OrderedDict):
 
 		What is still queued is replayed on what was read, as a read once it is committed sees it: under
 		writeLock no commit of this object's runs meanwhile, and under _memLock no set is half done.
+
+		Once the store is open, a read that failed (_Reporter.failure) raises and leaves memory as it is, as a legacy store's
+		does. The first one takes what it can read, and the next check reads again.
 		"""
 		if self.verbose:
 			self.__teePrintOrNot(f"Loading {self._fileName}")
@@ -6512,12 +6637,16 @@ class TSVZed(OrderedDict):
 			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
 				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, self.teeLogger, self.delimiter, self.errors):
+									self.strict, self.teeLogger, self.delimiter, self.errors, self._constructed):
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
+				if self._constructed and reporter.failed:
+					load = None  # (a traceback kept with the error must not keep the rows read)
+					reporter.discard('unreadable')  # (said by whoever takes what is raised)
+					raise reporter.failed
 				unreadable = reporter.incomplete()
-				torn = reporter.has('torn')
+				torn = reporter.has('torn') or reporter.failed is not None
 			finally:
 				reporter.flush()
 			with self._memLock:
@@ -6548,11 +6677,12 @@ class TSVZed(OrderedDict):
 		if self.verbose:
 			self.__teePrintOrNot(f"Loaded {len(self)} records from {self._fileName}")
 		self.lastUpdateTime = self.externalFileUpdateTime
-		# The store kept changing under every read: no part watched need change again for the next
-		# check to read it again (spec §19.8).
+		# The store kept changing under every read, or the first read failed: no part watched need change again for the
+		# next check to read it again (spec §19.8).
 		self._specTorn = torn
 		self._specTornAt = 0.0
 		self._specTornWait = 0.0  # a load that worked starts the waits over
+		self._worked('sync')
 		self._dirMtimeNs = dirMtime
 		self._specLoaded = True
 		return self
@@ -6589,35 +6719,51 @@ class TSVZed(OrderedDict):
 			try:
 				if commit:
 					self.commitAppendToFile()
-					if self.appendQueue:
-						return False  # writes are failing: keep the queue in memory, retry next tick
-				self.reload()
+					if self.appendQueue and (self._writeFailing or _specClock() < self._specBusyUntil):
+						return False  # keep the queue in memory, retry next tick
+				start = _specClock()
+				try:
+					self.reload()
+				finally:
+					# Where rows come faster than the disk syncs, one is always queued: these reads then take a tenth of the time
+					# at most. One of 100,000 rows takes 0.2 s, and at every change they took a whole core and held up a third of
+					# the sets. A read that failed counts; one that waited for the lock holds the next off for a minute at most.
+					self._specBusyUntil = _specClock() + min(9 * (_specClock() - start), 60.0)
 			except Exception as e:
-				self.__teePrintOrNot(f"Failed to reload {self._fileName} after an external change: {e}; keeping the in-memory state",'error')
-				# Mark the change as seen so the failure is reported once, not every tick. A torn view is
-				# read again after a while (1 s, doubling to a minute), not at every tick.
-				if self._specTorn:
+				self._failed('sync', f"Failed to reload {self._fileName} after an external change: {e}; keeping the in-memory state",
+							 trace=False, retry=False)
+				# A torn view, and a read that failed, are read again after a while, though nothing need have changed: 1 s,
+				# doubling to a minute (not for each change read meanwhile).
+				self._specTorn = self._specTorn or isinstance(e, (OSError, MemoryError)) and not isinstance(e, _MISSING)
+				if self._specTorn and _specClock() >= self._specTornAt:
 					self._specTornWait = min(max(1.0, self._specTornWait * 2), 60.0)
 					self._specTornAt = _specClock() + self._specTornWait
+				# Rows go to a part begun meanwhile (spec §17.7), never back to the named file, which a look that failed gives
+				# alone. The change is marked as seen, so that it is not read again at every tick (the directory's time by
+				# the next look at the parts, _specExternalChanged).
+				path = self._fileName
+				parts, active = _storeParts(path)
+				if active != path:
+					self._parts, self._activePath = parts, active
 				self._specNoteSeen(_specFileStamp(self._activePath))
-				self._dirMtimeNs = _dirMtimeNs(self._fileName)
-				self._parts = _storeParts(self._fileName)[0]
 				self.deSynced = False
 				return False
 		self.deSynced = False
 		return True
 
 	def _specExternalChanged(self):
-		"""True when another writer changed the active part or the set of parts, or the last load was torn."""
+		"""True when another writer changed the active part or the set of parts, or the last load was torn or failed."""
 		if self._specTorn and _specClock() >= self._specTornAt:
 			return True
 		if _specFileStamp(self._activePath) != self._specSeen:
 			return True
 		dirMtime = _dirMtimeNs(self._fileName)
 		if dirMtime != self._dirMtimeNs:
-			self._dirMtimeNs = dirMtime
-			if _storeParts(self._fileName)[0] != self._parts:
-				return True
+			reporter = _Reporter(self._fileName)  # (never flushed)
+			parts = _storeParts(self._fileName, reporter)[0]
+			if not reporter.failed:  # (else it is listed again at the next check)
+				self._dirMtimeNs = dirMtime
+				return parts != self._parts
 		return False
 
 	def _checkWritable(self, cells, what='row'):
@@ -6977,7 +7123,9 @@ class TSVZed(OrderedDict):
 			payload = _encodeText(''.join(item + '\n' for item in items), 'utf-8', self.errors)  # checked when set
 			# The exit abandoned the store while this waited for the lock: nothing is written (_unattended).
 			written = _specAppendPayload(part, payload, reporter, fsync=True,
-										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended())
+										 memberSize=self._specState.memberSize, proceed=lambda: not self._unattended(),
+										 header=lambda: _specBeginning(part, self._keptName[0], self.header, self._constructorDefaults,
+																	   self.delimiter, self.errors))
 			if written is None:
 				reporter.flush()
 				return False
@@ -7016,8 +7164,8 @@ class TSVZed(OrderedDict):
 				self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: queued records could not be committed; not clearing",'error')
 				self.deSynced = True
 				return
-			cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header,
-									   verbose=self.verbose, delimiter=self.delimiter, errors=self.errors)
+			cleared, seen = _specClear(self._fileName, teeLogger=self.teeLogger, header=self.header, verbose=self.verbose,
+									   delimiter=self.delimiter, errors=self.errors, defaults=self._constructorDefaults)
 			if seen is not None:
 				self._specNoteSeen(seen)  # the part as the clear left it: an append after that is a change
 			self.dirty = False
@@ -7320,7 +7468,7 @@ memoryOnly:{self.memoryOnly}
 				if self.verbose:
 					self.__teePrintOrNot(f"Rewriting {self._fileName}")
 				if clean and not self.createIfNotExist and not os.path.isfile(self._fileName):
-					made = True  # (a store that holds nothing new has nothing to make the file from: an append makes it)
+					made = True  # (a store that holds nothing new has nothing to make the file from: the next commit makes it)
 				else:
 					# A clean store follows another process's change even with monitoring off (that choice is for
 					# overwriting what it changed itself: a rewrite of nothing new must not delete a row it never held).
@@ -7512,6 +7660,8 @@ memoryOnly:{self.memoryOnly}
 			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or not os.path.isfile(self._fileName):
 				return None
 			return _legacyLinesIn(f, self._fileName) or None
+		except MemoryError:
+			raise  # (it says nothing of the file: the rewrite fails, and is tried again)
 		except Exception:
 			return None  # (damage met: memory is the only good copy)
 
@@ -7728,12 +7878,14 @@ memoryOnly:{self.memoryOnly}
 		queued until they are on disk, so that a write cut anywhere drops none.
 		"""
 		def write(sync):
-			if not os.path.isfile(self._fileName):
+			def removed():
 				# Removed (rm, a log rotation): memory is the only copy. Made again whole; what another process writes
 				# there meanwhile is merged, whatever file it is. deSynced: tried again if this one is refused, once the
 				# refusal wait (_refusalWait) is over, without waiting for the file to keep still for rewrite_interval.
 				self.dirty = self.deSynced = self._damaged = True
 				self._known, self._unseen = _KNOWN_NOTHING, False  # merged whatever is there, whichever file it is
+			if not os.path.isfile(self._fileName):
+				removed()
 			started = False
 			end = None
 			try:
@@ -7745,6 +7897,8 @@ memoryOnly:{self.memoryOnly}
 			try:
 				if self._unattended():  # the exit let go of the store (abandoned) while this waited for the lock
 					return False
+				if getattr(f, '_tsvzMade', False):
+					removed()  # (since that look: this open made it)
 				for attempt in range(3):
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
@@ -7871,7 +8025,7 @@ memoryOnly:{self.memoryOnly}
 		since this store last read it. A key the program changed since then keeps memory's row, queued or not (a row changed in
 		place, one set while memoryOnly was on: a whole read would drop it). False when the file changed in any other way, its
 		change cannot be read or is not followed, or ends in a line with no newline or in a member cut short or damaged (what
-		is whole before it is taken in): memory is written over it."""
+		is whole before it is taken in): memory is written over it. MemoryError is raised: nothing is written then."""
 		try:
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
@@ -7885,6 +8039,8 @@ memoryOnly:{self.memoryOnly}
 				if self._applyAppended(f, found[0], known[1], read) == (None, False):
 					self._known, self._unseen, self.externalFileUpdateTime = found[1], False, seen
 					return True
+		except MemoryError:
+			raise
 		except Exception:
 			pass  # (written over with the one warning, as before 5.20)
 		return False
@@ -7904,7 +8060,7 @@ memoryOnly:{self.memoryOnly}
 		damage = None
 		try:  # what it notes is reported however it ends
 			if codec:
-				rest, damage = _decodeMembers(codec, rest)
+				rest, damage = _decodeMembers(codec, rest, first=not size)
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
@@ -8407,7 +8563,7 @@ memoryOnly:{self.memoryOnly}
 		wait (_rouse), and the tick then comes when it was due at append_check_delay: rows reach the file as soon, and as
 		many in one commit, as if the thread had not slept. A part of a .tsvz store that another program has begun, which the
 		looks left out would have found, is read first: the rows then go to it (spec §17.7). Any other change is read in the
-		tick, once they are written: a read that fails first would leave memory with them alone."""
+		tick, once they are written."""
 		delay, now = self.append_check_delay, _specClock()
 		quiet = min((now - busy) / _IDLE_SHARE, delay * _IDLE_DELAYS, _IDLE_WAIT)
 		if quiet <= delay:
@@ -8469,7 +8625,8 @@ memoryOnly:{self.memoryOnly}
 			self._endWrite()
 
 	def _commitOnceStarted(self):
-		"""_commit(), once: 'remake' when another writer's change it read under the lock is damage (_remakeDue)."""
+		"""_commit(), once: 'remake' when another writer's change it read under the lock is damage (_remakeDue), or when the
+		file was removed just before it was opened: either way the next one makes it again from memory."""
 		if not self.appendQueue:
 			return self
 		if self.memoryOnly:
@@ -8498,8 +8655,11 @@ memoryOnly:{self.memoryOnly}
 					self.__teePrintOrNot(f"Commiting {len(self.appendQueue)} records to {self._fileName}")
 				codec = _fileCodec(self._fileName)
 				_requireCodec(codec)
-				# The file itself, compressed or not (_appendOpen compresses), created when missing.
-				f = self._openLocked(lambda path: open(path, 'a+b'), mode=_APPEND)
+				# The file itself, compressed or not (_appendOpen compresses). Never made here: a file with these rows alone
+				# would read as another process's, which has none of memory's others.
+				f = self._openLocked(_openToAppend, mode=_APPEND)
+			except FileNotFoundError:
+				return 'remake'  # (removed since the look above)
 			except Exception as e:
 				self._failed('append', f"Failed to open file {self._fileName}: {e}", trace=False)
 				self.deSynced = True
@@ -9204,14 +9364,17 @@ class TSVZedLite(MutableMapping):
 		Lite closed, and its own clear_file() and other processes' appends waited). It does so only while the path still names
 		the file the Lite keeps open, since a row's offset is read through that file (_specAppendOwn): once the path names
 		another (a rename, a removal or a replace; not an os.chdir(), from 5.20) the append goes through the kept
-		file, as 5.17's did. The kept fileObj drops what it read ahead."""
+		file, as 5.17's did, until a reload() opens the other (_openThere). The kept fileObj drops what it read ahead."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
+
+		def header():
+			return _specBeginning(reporter.path, self._keptName[0], self.header, self._constructorDefaults, self.delimiter, self.errors)
 		try:
 			if self.fileObj is None:
-				_specAppendPayload(reporter.path, data, reporter, memberSize=self._specState.memberSize)
+				_specAppendPayload(reporter.path, data, reporter, memberSize=self._specState.memberSize, header=header)
 				return None
-			size = self._specAppendOwn(data, reporter)
+			size = self._specAppendOwn(data, reporter, header)
 		finally:
 			try:
 				if self.fileObj is not None:
@@ -9223,7 +9386,7 @@ class TSVZedLite(MutableMapping):
 			self._transStates.append(self._specState.rowState)
 		return size
 
-	def _specAppendOwn(self, data, reporter):
+	def _specAppendOwn(self, data, reporter, header):
 		"""``_specAppendTo`` the kept part: through a descriptor of its own while the path names that file (opened without
 		creating), else through the kept ``fileObj``. A part that cannot be opened (made read-only, or gone) takes the
 		second way too. The part's path is the one ``reporter`` was made with: each look at _activePath is one at the
@@ -9235,9 +9398,9 @@ class TSVZedLite(MutableMapping):
 		if own is not None:
 			with own:  # (its close drops the lock whatever step a Ctrl-C cuts)
 				if os.path.sameopenfile(own.fileno(), self.fileObj.fileno()):  # (device and inode; raises for a closed Lite)
-					return _specAppendTo(own, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
+					return _specAppendTo(own, reporter.path, data, reporter, memberSize=self._specState.memberSize, header=header)[0]
 		try:
-			return _specAppendTo(self.fileObj, reporter.path, data, reporter, memberSize=self._specState.memberSize)[0]
+			return _specAppendTo(self.fileObj, reporter.path, data, reporter, memberSize=self._specState.memberSize, header=header)[0]
 		except BaseException:  # (a Ctrl-C can cut the append's own unlock, and this file lives on: let go of its lock here)
 			_unlockFile(self.fileObj, _LOCK_KIND)
 			raise
@@ -9290,8 +9453,26 @@ class TSVZedLite(MutableMapping):
 		return self.indexes.values()
 
 	def reload(self):
+		name, part = self._fileName, self._activePath if self._spec else self._fileName
+		if os.path.basename(part) != os.path.basename(name) and _storeParts(name)[1] == name and _specFileStamp(part):
+			_warn('TSVZ warning: {}: not read again: its directory cannot be listed, and its last part, {}, is there'.format(name, part))
+			return self  # (a look that fails changes nothing: the named file alone is not the store)
 		self.indexes.clear()
-		return self.load()
+		self.load()
+		self._openThere()
+		return self
+
+	def _openThere(self):
+		"""After the file the path names was read or cleared: hold that one, where another program put it in the place of the
+		one held (mv, an editor), and drop what was read ahead, as the file may have been written anew in place."""
+		held, path = self.fileObj, self._activePath if self._spec else self._fileName
+		if held is None or held.closed or self._inMemoryRows:
+			return
+		held.seek(0, os.SEEK_END)
+		there = _specFileStamp(path)
+		if there is not None and there[0] != os.fstat(held.fileno()).st_ino:
+			self.fileObj = open(path, 'r+b')
+			held.close()
 
 	def getListView(self):
 		return getListView(self,header=self.header,delimiter=self.delimiter)
@@ -9316,8 +9497,7 @@ class TSVZedLite(MutableMapping):
 		# Written over the file and cut under its lock, as TSVZed's rewrites are (the file object stays the file's).
 		clearTabularFile(self._fileName, header=self.header, verbose=self.verbose,
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
-		if self.fileObj is not None:
-			self.fileObj.seek(0, os.SEEK_END)  # (and drops what it had read ahead)
+		self._openThere()
 		self._appendWidth = self._lineOneWidth()  # (the line 1 the clear kept)
 		return self
 
@@ -9413,8 +9593,6 @@ class TSVZedLite(MutableMapping):
 			held = [(k, v) for k, v in self.indexes.items() if k.startswith('#') and k != DEFAULTS_INDICATOR_KEY]  # (the rows memory alone holds)
 			self.reload()
 			self.indexes.update(held)
-			if self.fileObj is not None:
-				self.fileObj.seek(0, os.SEEK_END)  # (and drops what it had read ahead)
 			return
 		if self.verbose:
 			eprint(f"Writing tombstone line for {key}")
@@ -9891,9 +10069,10 @@ class _ServeStore(object):
 	takes ``self.lock``; ``log`` is the teeLogger its messages go to.
 
 	``header`` and ``createDefaults`` (default ``defaults``) are what a missing store is created with
-	(``create``). ``header`` is also the CLI's ``--x-header``: a spec store's writes and ``clear`` check it as
-	3.39 did, and a loose file takes it by one rule for every request (``_legacyHeader``). ``lazy``: the store is
-	read at the first request that needs it, not here.
+	(``create``), and what a write puts first in a spec store that holds nothing (``_specBeginning``). ``header`` is
+	also the CLI's ``--x-header``: a spec store's writes and ``clear`` check it as 3.39 did, and a loose file takes it
+	by one rule for every request (``_legacyHeader``). ``lazy``: the store is read at the first request that needs it,
+	not here.
 	"""
 
 	path = _keptPath
@@ -9921,19 +10100,18 @@ class _ServeStore(object):
 		self.given = _formatHeader(header, teeLogger=teeLogger, delimiter=self.delimiter) if header else ['']
 		self.header = self.given  # a loose file's: the header in effect, as _legacyHeader last found it
 		self.mismatch = None  # the line 1 last warned of (_legacyHeader)
+		self.createDefaults = _normalizeDefaults(self.defaults if createDefaults is None else createDefaults, self.delimiter)
 		if create:
-			self._create(header, self.defaults if createDefaults is None else createDefaults)
+			self._create()
 		if not lazy:
 			self.reload(teeLogger)
 		self.writer = _ServeWriter(self)
 
-	def _create(self, header, defaults):
-		header = _formatHeader(header, teeLogger=self.teeLogger, delimiter=self.delimiter)
+	def _create(self):
 		if self.spec:
-			_specEnsureStore(self.path, True, header, _normalizeDefaults(defaults, self.delimiter), False,
-							 self.teeLogger, self.delimiter)
+			_specEnsureStore(self.path, True, self.given, self.createDefaults, False, self.teeLogger, self.delimiter)
 		else:
-			_verifyFileExistence(self.path, createIfNotExist=True, teeLogger=self.teeLogger, header=header,
+			_verifyFileExistence(self.path, createIfNotExist=True, teeLogger=self.teeLogger, header=self.given,
 								 strict=False, delimiter=self.delimiter)
 
 	# -- reading the files ---------------------------------------------------
@@ -9949,12 +10127,13 @@ class _ServeStore(object):
 					self._loadLegacy(reporter, log)
 				self.unreadable = reporter.incomplete()
 				self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
-			except Exception:
-				self.parts = None  # (a strict header mismatch): the next request reads again, and fails again
+			except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
+				self.parts = None
 				raise
 			finally:
 				reporter.flush()
-			if reporter.path != self.path:  # (another thread changed directory meanwhile: what was read may be another file)
+			# (a look failed that the next may not, or another thread changed directory meanwhile: what was read may be another file)
+			if reporter.failed or reporter.path != self.path:
 				self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
@@ -10025,18 +10204,24 @@ class _ServeStore(object):
 		self.tailSeen = info.tail if info is not None else b''
 		self.label = os.path.basename(self.parts[-1]) + ' ' if len(self.parts) > 1 else ''
 		self.check = info.check if info is not None else b''  # as read: the part may be rewritten since
+		self.known = info.known if info is not None else None
 
 	def _loadLegacy(self, reporter, log):
-		self.parts = [self.path] if os.path.isfile(self.path) else []
+		self.parts = [self.path] if _fileThere(self.path, reporter) else []
 		self.stamps = self._stamps(self.parts)
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
 		self.width, self.offset, self.lineNo, self.tailSeen, self.check = -1, 0, 0, b'', b''
+		self.known = None  # a compressed part's bytes as parsed (for _readAfter), when whole members that follow them are followed
 		self.header = self.given  # (no line 1: a write puts the header first)
 		# A compressed file with no byte, or only empty streams, is an empty store, as readTabularFile reads it.
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
 			try:
-				with _readLock(self.path), openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger) as f:
+				codec = _fileCodec(self.path)
+				# A compressed file's bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
+				with _readLock(self.path), open(self.path, 'rb') as src, (
+						_openStreams(codec, _HashingReader(src)) if codec and _codecSupported(codec) else
+						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:
 							raw = f.readline()
@@ -10053,8 +10238,11 @@ class _ServeStore(object):
 						f, self.path, self.data, self.width, self.lineNo, self.strict, self.delimiter,
 						self.legacyDefaults, False, 'utf8', reporter)
 					self.check = self._readCheck()  # under the READ lock: of the bytes the view was read from
+					# (not where the last member is damaged or its line goes on in the next, nor with a codec this Python lacks)
+					if isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted and self.offset == f.tell():
+						self.known = _fileIdentity(os.fstat(src.fileno())), f.raw.f.size, f.raw.f.digest
 			except OSError as e:
-				reporter.note('unreadable', None, 'could not read {} ({})'.format(self.path, e))
+				reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
 		self.label = ''
 
 	def _readCheck(self):
@@ -10076,10 +10264,12 @@ class _ServeStore(object):
 				return self.reload(log)
 			dirMtime = _dirMtimeNs(self.path)
 			if dirMtime != self.dirMtime or self.dirRacy:
-				parts = _storeParts(self.path)[0] if self.spec else ([self.path] if os.path.isfile(self.path) else [])
-				if parts != self.parts:
-					return self.reload(log)
-				self._noteDirMtime(dirMtime)
+				look = _Reporter(self.path)  # (never flushed)
+				parts = _storeParts(self.path, look)[0] if self.spec else ([self.path] if _fileThere(self.path, look) else [])
+				if not look.failed:  # (else it is listed again at the next request)
+					if parts != self.parts:
+						return self.reload(log)
+					self._noteDirMtime(dirMtime)
 			for path in self.parts:
 				try:
 					stamp = _specStamp(os.stat(path))
@@ -10091,24 +10281,42 @@ class _ServeStore(object):
 					return self.reload(log)
 
 	def _follow(self, path, stamp, log):
-		"""Replay what was appended to the active part; False when it changed some other way."""
+		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
+		not whole (cut short, damaged or still being written)."""
 		old = self.stamps.get(path)
-		if (self.stopped or _parsePartName(path).codec or old is None or stamp[0] != old[0]
-				or stamp[1] < self.offset or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
+		codec = _parsePartName(path).codec
+		if (self.stopped or old is None or stamp[0] != old[0] or (stamp[1] < self.offset and not codec)
+				or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
 			# (a loose file's line 1 is read by a reload, which tells whether it is the header, also once it is whole)
 			return False  # an append always grows the part; anything else is a rewrite (and a stopped read is read again)
 		try:
 			# A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
 			with (contextlib.suppress() if self.spec else _readLock(path)), open(path, 'rb') as f:
-				f.seek(self.offset - len(self.check))
-				if f.read(len(self.check)) != self.check:
-					return False
-				data = f.read()
+				if codec:
+					# All the bytes read so far are compared: a rewrite can keep a compressed part's length and its last ones.
+					found = _readAfter(f, self.known)
+					if found is None:
+						return False
+					data, known, _ = found
+					size = known[1]
+				else:
+					f.seek(self.offset - len(self.check))
+					if f.read(len(self.check)) != self.check:
+						return False
+					data = f.read()
+					size = self.offset + len(data)
 		except OSError:
 			return False
+		if codec:
+			# (as a whole read decodes them: zero bytes between two xz streams are padding in a loose file only)
+			info, f = _PartInfo(path), io.BytesIO(data)
+			members = list(_decompressChunks(f, info) if self.spec else _checkedMembers(f, codec, info.damaged))
+			if info.damaged:
+				return False
+			data = b''.join(members)
 		end = data.rfind(b'\n') + 1
-		if not self.spec and end < len(data):
-			return False  # 3.39 reads an unterminated last line as a record; a reload does too
+		if (codec or not self.spec) and end < len(data):
+			return False  # 3.39 reads an unterminated last line as a record; a reload does too (a member's may go on in the next)
 		reporter = _Reporter(self.path, log)
 		try:
 			if end and self.spec:
@@ -10123,8 +10331,11 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
-		self.stamps[path] = stamp[:1] + (self.offset + len(data) - end,) + stamp[2:]
+		if codec:
+			self.known = known
+		else:
+			self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
+		self.stamps[path] = stamp[:1] + (size,) + stamp[2:]
 		return True
 
 	def _apply(self, raw, reporter):
@@ -10150,7 +10361,7 @@ class _ServeStore(object):
 		if self.offset == 0 and lines[0][0].startswith(b'\xef\xbb\xbf'):  # only at the start of a part (spec §4.7)
 			lines[0] = (lines[0][0][3:], 3)
 			reporter.note('bom', '{}line {}'.format(self.label, self.lineNo + 1), 'stripped a UTF-8 byte order mark')
-		info = _PartInfo(path, '')  # a follower follows plain parts only
+		info = _PartInfo(path, '')  # (a compressed part's lines are decoded already)
 		for _, _, _, record in _specReplayLines(lines, info, self.label, self.state, self.delimiter, reporter, self.lineNo):
 			if record is None:
 				continue
@@ -10445,8 +10656,9 @@ class _ServeStore(object):
 		reporter = _Reporter(self.path, self.teeLogger)
 		try:
 			if self.spec:
-				_specAppendPayload(_storeParts(self.path)[1], payload, reporter, fsync=fsync,
-								   memberSize=getattr(self.state, 'memberSize', None))
+				active = _storeParts(self.path)[1]
+				_specAppendPayload(active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None),
+								   header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter))
 			else:
 				codec = _fileCodec(self.path)
 				_requireCodec(codec)
@@ -10482,8 +10694,20 @@ _SERVE_UNREADABLE = 'could not read every part of the store'
 _SERVE_PARTIAL = object()
 #: Operations that fail on a missing store (spec §20.2.2).
 _SERVE_NEED_STORE = ('read', 'get', 'has', 'len', 'keys', 'pop', 'popitem', 'scrub', 'verify', 'parts')
+#: Seconds a stop gives the clients to read the answers being sent: one that reads takes the longest line there is
+#: (_SERVE_LINE_LIMIT) in a fraction of one, and one that does not is cut off.
+_SERVE_FINISH = 5
+#: Seconds a stop waits before it says so, and takes a second Ctrl-C: nearly every stop is over by then, and a program that
+#: passes a signal on (timeout, a shell) sends it twice within a moment.
+_SERVE_TELL = 1
 #: A pointer file larger than this is not one (spec §21.2).
 _SERVE_POINTER_LIMIT = 64 << 10
+#: Seconds a request whose handler went away waits for it to be gone, and ``tsvz stop`` once its handler has answered (tsvz-rs's
+#: STOP_WAIT): room for a stop's writes and syncs on a slow disk, and for _SERVE_FINISH, which a client that does not read its
+#: answer costs. A request whose handler is still at a scrub or clear after that gives up.
+_SERVE_STOP_WAIT = 2 * _SERVE_FINISH + 20
+#: tsvz-rs's answer, with status 1, to a request it no longer takes as it stops (its STOPPING): not applied.
+_SERVE_STOPPING = 'the handler is stopping'
 
 
 class _ServeUsage(Exception):
@@ -10628,7 +10852,8 @@ def _serveDispatch(store, line, bulk, log):
 		return (1 if not readable else 4 if rows else 0), rows, '' if readable else _SERVE_UNREADABLE
 	if operation == 'parts':
 		return 0, store.partRows(log), ''
-	return 1, [], 'not served by a handler'  # stop, sent to an in-process store
+	store.flush()  # stop, the one operation left (spec §21.9.3): a store that cannot be synced is answered with status 1
+	return 0, [], ''
 
 
 def _serveRespond(store, line, bulk=None, logger=None):
@@ -10670,7 +10895,12 @@ def _serveParseResponse(lines):
 
 
 class _ServeLost(Exception):
-	"""The connection to a handler broke during a request; whether it was applied is unknown."""
+	"""The connection to a handler broke during a request; whether it was applied is unknown. ``late``: no answer came in the
+	client's ``timeout``."""
+
+	def __init__(self, message, late=False):
+		Exception.__init__(self, message)
+		self.late = late
 
 
 class _ServeLocal(object):
@@ -10684,6 +10914,30 @@ class _ServeLocal(object):
 
 	def close(self):
 		self.store.close()
+
+
+def _serveGiveBack(backend, line):
+	"""Put a row that ``pop`` or ``popitem`` took, and that cannot be handed over, back into the store, unless its key was set
+	since (spec §21.9.4). ``line`` is the row as the response held it, and ``backend`` what the request went to (a _ServeLocal
+	or a _ServeConnection). Return what became of the row, to follow "the row was": 'put back', or what else and the row taken,
+	which is nowhere else then."""
+	try:
+		if '\t' in line:
+			rows, _, status, message = backend.request('--sync\tsetdefault\t' + line)
+		else:
+			# A key alone, in a one-column loose file: setdefault takes two cells, so it is looked for, and set where it is gone (as
+			# a bulk record: as an argument, the row '-' means a bulk request).
+			rows, _, status, message = backend.request('get\t' + line)
+			if not rows:
+				rows, _, status, message = backend.request('--sync\tset\t-', [line])
+	except Exception as e:
+		status, message = 1, str(e) or type(e).__name__
+	if status != 0:
+		return 'not put back ({}): {}'.format(message or 'status {}'.format(status), line)
+	if rows[:1] not in ([], [line]):  # (the row its key reads)
+		return ('not put back as it was: its key reads {} (written since, or changed as the store now reads it); '
+				'the row taken was: {}').format(rows[0], line)
+	return 'put back'
 
 
 # ===========================================================================
@@ -10702,9 +10956,8 @@ class _ServeUnreachable(Exception):
 
 
 class _ServeSignal(BaseException):
-	"""SIGTERM arrived while ``tsvz serve`` was serving. A BaseException, as KeyboardInterrupt is (5.15): socketserver takes
-	an Exception raised while it starts a connection's thread for that request's failure and goes on, so one that
-	landed there was swallowed and the handler served on."""
+	"""A signal ended ``tsvz serve`` while it read the store, before it served (_serveSignals). A BaseException, as
+	KeyboardInterrupt is: a read takes an Exception for damage."""
 
 
 def _servePointerPath(store):
@@ -10728,7 +10981,10 @@ def _serveReadPointer(path):
 		st = os.fstat(f.fileno())
 		if not stat.S_ISREG(st.st_mode):
 			return None, st, '{} is not a regular file'.format(path)
-		data = f.read(_SERVE_POINTER_LIMIT + 1)
+		try:
+			data = f.read(_SERVE_POINTER_LIMIT + 1)
+		except OSError as e:  # (the handler's lock keeps it from being read on an SMB mount of a Linux client before 7.0)
+			return None, st, '{} cannot be read ({})'.format(path, e.strerror or e)
 	if len(data) > _SERVE_POINTER_LIMIT:
 		return None, st, '{} is too large to be a pointer file'.format(path)
 	lines = data.decode('utf-8', 'replace').split('\n')
@@ -10793,9 +11049,32 @@ def _serveLookup(store):
 	return fields, None
 
 
-def _serveFind(store):
-	"""The trusted pointer file of ``store`` as a dict (spec §21.2), or None."""
-	return _serveLookup(store)[0]
+def _serveHeld(path):
+	"""Whether a handler holds the pointer file ``path``: its lock, which the system lets go of as the handler's process ends,
+	so a handler that was killed holds none. True where that cannot be told. The look takes a shared lock for a moment when
+	none is held: a ``serve`` that starts in that moment finds the file taken."""
+	try:
+		fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+		with os.fdopen(fd, 'rb') as f:  # (closing it lets go of what is taken here)
+			fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+	except OSError:
+		return True
+	return False
+
+
+def _serveWaitGone(store, info, deadline):
+	"""Wait until the handler ``info`` of ``store`` is gone, as tsvz-rs tells it: the pointer file no longer names it (its pid
+	and address), which a handler that stops removes once what it took is written, or no process holds that file (it was
+	killed). False when ``deadline`` (time.monotonic) comes first. A pointer file that cannot be read or is not trusted says
+	nothing of the handler."""
+	while True:
+		found, problem = _serveLookup(store)
+		if not problem and (found is None or (found.get('pid'), found['address']) != (info.get('pid'), info['address'])
+							or not _serveHeld(_servePointerPath(store))):
+			return True
+		if time.monotonic() >= deadline:
+			return False
+		time.sleep(0.05)
 
 
 class _ServeConnection(object):
@@ -10815,6 +11094,7 @@ class _ServeConnection(object):
 		except OSError as e:
 			raise _ServeUnreachable(str(e), quiet=e.errno in (errno.EACCES, errno.EPERM))
 		sock.settimeout(timeout)
+		self.info = info
 		self.sock = sock
 		self.rfile = sock.makefile('rb')
 		self.lock = threading.Lock()
@@ -10869,7 +11149,7 @@ class _ServeConnection(object):
 					if line.startswith('#') and not line.startswith('#!'):
 						return _serveParseResponse(lines)
 			except OSError as e:
-				raise _ServeLost(str(e))
+				raise _ServeLost(str(e), late=not isinstance(e, ConnectionError))
 
 	def close(self):
 		for thing in (self.rfile, self.sock):
@@ -10896,6 +11176,10 @@ def _serveClasses():
 			class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 				daemon_threads = True
 				request_queue_size = 128
+				timeout = 0.2  # seconds serve() waits for a connection before it looks whether to stop
+
+				def handle_timeout(self):
+					self.serving.quiet()
 
 			_SERVE_CLASSES['unix'] = UnixServer
 	return _SERVE_CLASSES
@@ -10922,16 +11206,16 @@ def _serveIsStop(line):
 		options, operation, args, _ = _serveParseRequest(line)
 	except _ServeUsage:
 		return False
-	return operation == 'stop' and not args and all(option == '--sync' for option in options)
+	return operation == 'stop' and not args and set(options) <= {'--sync', '--x-written'}
 
 
 class _ServeHandle(object):
 	"""A running write handler for one store (spec §21; design §3).
 
 	``lock()`` takes the pointer file, ``start(store)`` binds the socket and
-	writes the pointer, ``serve()`` answers requests until ``stop()`` (or an
-	exception in the serving thread), ``close()`` writes everything and
-	removes the socket and the pointer file.
+	writes the pointer, ``serve()`` answers requests until ``stopping`` is set
+	(``stop()``, a signal, the idle timeout), ``close()`` lets the requests taken
+	end, writes everything and removes the pointer file and the socket.
 	"""
 
 	def __init__(self, storePath, logger=None, group=None, mode=None, idleTimeout=0):
@@ -10950,7 +11234,10 @@ class _ServeHandle(object):
 		self.active = 0
 		self.sockets = set()
 		self.lastActivity = time.monotonic()
-		self.stopping = threading.Event()
+		self.stopping = False  # True once anything stops it: serve() returns
+		self.closing = False  # True once close() began: no request is taken any more
+		self.taken = {}  # the requests taken and not yet answered: the connection of each -> whether its answer is being sent
+		self.told = self.abandoned = False  # close() has said that it waits for them; a Ctrl-C after that ended the wait
 
 	def lock(self):
 		"""Take over the pointer file (spec §21.2.3); raise ``_ServeBusy`` when another handler has it.
@@ -10960,32 +11247,28 @@ class _ServeHandle(object):
 		then creates its own with O_EXCL, without following symbolic links.
 		Errors other than "busy" (a file system without locks) raise OSError.
 		"""
+		flags = getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 		try:
-			fd = os.open(self.pointer, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+			try:
+				fd = os.open(self.pointer, os.O_RDWR | flags)  # (for writing where that is allowed: NFSv4 locks no other file, flock(2))
+			except OSError:
+				fd = os.open(self.pointer, os.O_RDONLY | flags)
 		except FileNotFoundError:
 			fd = None
 		except OSError as e:
 			raise OSError('{} is not a regular file ({}); remove it'.format(self.pointer, e.strerror or e))
-		old = None
 		if fd is not None:
-			old = os.fdopen(fd, 'rb')
-			try:
+			with os.fdopen(fd, 'rb') as old:  # (closed before the new one is made: an SMB mount keeps the name of an open file)
 				if not stat.S_ISREG(os.fstat(old.fileno()).st_mode):
 					raise OSError('{} is not a regular file; remove it'.format(self.pointer))
 				if not _tryLockFile(old):
 					raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 				if self._isPointer(old):
 					os.unlink(self.pointer)  # stale: replace it rather than write into it
-			except BaseException:
-				old.close()
-				raise
 		try:
 			fd = os.open(self.pointer, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
 		except FileExistsError:
 			raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
-		finally:
-			if old is not None:
-				old.close()
 		f = os.fdopen(fd, 'r+b')
 		try:
 			locked = _tryLockFile(f)
@@ -11044,55 +11327,80 @@ class _ServeHandle(object):
 		os.fsync(f.fileno())
 
 	def serve(self):
-		"""Answer requests in this thread until ``stop()`` or the idle timeout."""
-		if self.idleTimeout:
-			watcher = threading.Thread(target=self._watchIdle, name='tsvz-idle')
-			watcher.daemon = True
-			watcher.start()
-		self.server.serve_forever(poll_interval=0.2)
+		"""Take connections in this thread, each answered in one of its own, until ``stopping`` is set."""
+		while not self.stopping:
+			self.server.handle_request()
 
 	def stop(self):
-		"""Make ``serve()`` return (from any other thread)."""
-		self.stopping.set()
-		if self.server is not None:
-			stopper = threading.Thread(target=self.server.shutdown, name='tsvz-stop')
-			stopper.daemon = True
-			stopper.start()
+		"""Make ``serve()`` return, within 0.2 s (from any thread)."""
+		self.stopping = True
+
+	def quiet(self):
+		"""No connection came for a moment: stop once none has been open for ``idleTimeout`` seconds."""
+		with self.guard:
+			idle = self.idleTimeout and not self.active and time.monotonic() - self.lastActivity >= self.idleTimeout
+		if idle:
+			if self.logger is not None:
+				self.logger.teelog('tsvz: {}: idle for {:g} s; stopping'.format(self.storePath, self.idleTimeout))
+			self.stop()
 
 	def close(self):
-		"""Stop listening, end open connections, write and fsync everything, remove the socket and the pointer."""
-		import socket
-		if self.server is not None:
-			self.server.server_close()
+		"""Let the requests taken end, write and fsync everything, remove the pointer; only then stop listening and end the
+		open connections.
+
+		A client that finds the handler gone goes on with the files. A set of its that was still queued here would land on top
+		of what it sets next, and a pop there would take a row whose deletion was still queued here."""
+		self.stopping = True  # (from here on a signal raises nothing in this thread, _serveSignals)
 		with self.guard:
-			sockets = list(self.sockets)
-		for sock in sockets:
-			try:
-				sock.shutdown(socket.SHUT_RDWR)
-			except OSError:
-				pass
+			self.closing = True
+		self._finishTaken()
 		if self.store is not None:
 			self.store.close()
-		if self.socketDir is not None:
-			shutil.rmtree(self.socketDir, ignore_errors=True)
 		if self.pointerFile is not None:
 			try:
-				if self._isPointer(self.pointerFile):
+				if self._isPointer(self.pointerFile) and not self.abandoned:  # (left where what was under way was cut, as a kill leaves it)
 					os.unlink(self.pointer)
 			except OSError:
 				pass
 			self.pointerFile.close()
 			self.pointerFile = None
+		if self.server is not None:
+			self.server.server_close()  # (a client that connected meanwhile finds its connection ended, its request unread)
+		if self.socketDir is not None:
+			shutil.rmtree(self.socketDir, ignore_errors=True)
+		with self.guard:
+			sockets = list(self.sockets)
+		self._cut(sockets)
 
-	def _watchIdle(self):
-		while not self.stopping.wait(min(1.0, self.idleTimeout / 4.0)):
-			with self.guard:
-				idle = not self.active and time.monotonic() - self.lastActivity >= self.idleTimeout
-			if idle:
-				if self.logger is not None:
-					self.logger.teelog('tsvz: {}: idle for {:g} s; stopping'.format(self.storePath, self.idleTimeout))
-				self.stop()
-				return
+	def _finishTaken(self):
+		"""Wait until every request taken is answered. One that is worked on is waited for however long it takes: the exit would
+		cut it, and a scrub or clear cut part way leaves the store half rewritten. A Ctrl-C ends that wait, once it is said. A
+		client that does not read its answer is cut off after _SERVE_FINISH."""
+		began = worked = time.monotonic()
+		while self.taken and not self.abandoned:
+			now = time.monotonic()
+			if not all(list(self.taken.values())):
+				worked = now
+			elif now - worked > _SERVE_FINISH:
+				self._cut(list(self.taken))
+			if not self.told and now - began > _SERVE_TELL:
+				self.told = True
+				# (_warn: a terminal that is gone takes no message, and that must not end the wait. An error: -q shows it too, as from
+				# here on a Ctrl-C cuts what is under way.)
+				_warn('tsvz: {}: stopping once the requests under way are done; a Ctrl-C (SIGINT) from now on does not wait for '
+					  'them, and can leave a scrub or clear half done'.format(self.storePath), self.logger, 'error')
+			time.sleep(0.005)
+		self.told, self.abandoned = False, bool(self.taken)  # (a Ctrl-C from here on, or as the last one ended, cuts nothing)
+
+	@staticmethod
+	def _cut(sockets):
+		"""End these connections, whatever is being read from them or sent."""
+		import socket
+		for sock in sockets:
+			try:
+				sock.shutdown(socket.SHUT_RDWR)
+			except OSError:
+				pass
 
 	def connection(self, rfile, wfile, sock=None):
 		"""Answer the requests of one connection (spec §21.3–§21.10)."""
@@ -11115,12 +11423,27 @@ class _ServeHandle(object):
 						if record == '#':
 							break
 						bulk.append(record)
-				if _serveIsStop(line):
-					self.store.flush()
-					self._send(wfile, ['#0'])
-					self.stop()
-					return
-				self._send(wfile, _serveRespond(self.store, line, bulk, self.logger))
+				with self.guard:
+					if self.closing:
+						continue  # not taken: close() ends the connection, once what was taken is written
+					self.taken[sock] = False
+				try:
+					stop = _serveIsStop(line)
+					if stop:
+						self.stop()  # (first: close() says what it waits for, and a flush that fails stops all the same)
+					response = _serveRespond(self.store, line, bulk, self.logger)
+					self.taken[sock] = True
+					try:
+						self._send(wfile, response)
+					except OSError:
+						self.taken[sock] = False
+						self._putBack(line, response)
+						raise
+					# (Inside the try: a loop that ends in an ``if`` jumps back outside the exception table, Python 3.14.)
+					if stop:
+						return
+				finally:
+					del self.taken[sock]
 		except OSError:
 			return  # the client went away
 		finally:
@@ -11128,6 +11451,17 @@ class _ServeHandle(object):
 				self.active -= 1
 				self.sockets.discard(sock)
 				self.lastActivity = time.monotonic()
+
+	def _putBack(self, line, response):
+		"""The ``response`` to ``line`` could not be sent, as its client went away. That of a ``pop`` or ``popitem`` is the row's
+		only copy: put the row back, and say what became of it."""
+		rows = _serveParseResponse(response)[0]
+		if not rows or _serveParseRequest(line)[1] not in ('pop', 'popitem'):
+			return
+		became = _serveGiveBack(_ServeLocal(self.store), rows[0])
+		if self.logger is not None:
+			self.logger.teelog('tsvz: {}: the answer to a pop could not be sent (its client went away); the row was {}'.format(
+				self.storePath, became), 'info' if became == 'put back' else 'error')
 
 	def _readLine(self, rfile):
 		"""One request line without its terminator; None at the end of the connection or past the limit."""
@@ -11142,35 +11476,30 @@ class _ServeHandle(object):
 		wfile.flush()
 
 
-def _serveSignals():
-	"""Make SIGTERM and SIGHUP stop ``serve`` as SIGINT does; return a function that restores them.
+def _serveSignals(handle):
+	"""Make SIGINT, SIGTERM and SIGHUP stop ``handle``; return a function that restores them.
 
-	A signal that is ignored (``nohup``) stays ignored.
+	The first one is noted, and serve() returns: raised where the main thread stood, it could be swallowed there, and a second
+	one could cut the stop. Only a read of the store before that is ended by an exception, once. A later one changes nothing,
+	but for a Ctrl-C while close() waits for the requests under way, and has said so. A signal that is ignored (``nohup``)
+	stays ignored.
 	"""
 	import signal
 	if threading.current_thread() is not threading.main_thread():
 		return lambda: None
 
 	def handler(signum, frame):
-		raise _ServeSignal()
-	saved = []
-	for name in ('SIGTERM', 'SIGHUP'):
-		number = getattr(signal, name, None)
-		if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
-			saved.append((number, signal.signal(number, handler)))
-	return lambda: [signal.signal(number, old) for number, old in saved]
-
-
-def _serveHoldSignals():
-	"""Ignore SIGINT, SIGTERM and SIGHUP while the handler closes; return a function that restores them."""
-	import signal
-	if threading.current_thread() is not threading.main_thread():
-		return lambda: None
+		if handle.stopping:
+			handle.abandoned = handle.abandoned or (handle.told and signum == signal.SIGINT)
+			return
+		handle.stopping = True
+		if handle.server is None:
+			raise _ServeSignal()
 	saved = []
 	for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
 		number = getattr(signal, name, None)
-		if number is not None:
-			saved.append((number, signal.signal(number, signal.SIG_IGN)))
+		if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+			saved.append((number, signal.signal(number, handler)))
 	return lambda: [signal.signal(number, old) for number, old in saved]
 
 
@@ -11195,7 +11524,13 @@ class TSVZClient(MutableMapping):
 	can come between.
 	Without a running handler (or when it goes away) the client warns once
 	and runs the same engine in this process: the code keeps working, it just
-	does not share the loaded store.
+	does not share the loaded store, and ``pop``, ``popitem`` and ``setdefault``
+	are not atomic there. A read, a set or a delete whose handler went away
+	before it answered is made again once that one is gone; a ``pop``,
+	``popitem``, ``setdefault``, ``clear`` or an ``update()`` with a marker in it (in
+	a ``.tsvz`` store, also the delete of a key that ends in whitespace) raises
+	``ConnectionError``, as does any request whose handler is still there 30 s
+	later: it may or may not have been applied.
 
 	- ``c[key]`` returns the row; for a missing key of a ``.tsvz`` store the
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec
@@ -11259,7 +11594,8 @@ class TSVZClient(MutableMapping):
 				reason = 'its handler cannot be used ({})'.format(e)
 		_warnOnce(self, 'local', self._fileName, '{}; working on the files in this process'.format(reason),
 				  self.teeLogger)
-		self._backend = _ServeLocal(_ServeStore(self._fileName, teeLogger=self.teeLogger, create=True, kept=self._keptName))
+		self._backend = _ServeLocal(_ServeStore(self._fileName, delimiter=self.delimiter, teeLogger=self.teeLogger,
+												create=True, kept=self._keptName))
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""
@@ -11278,20 +11614,28 @@ class TSVZClient(MutableMapping):
 					self._connect()
 					self._cut = False  # (after the connect: one that fails leaves the next request to try again)
 				try:
-					try:
-						lines, diagnostics, status, message = self._backend.request(line, bulk)
-					except _ServeLost as e:
-						self._backend.close()
-						self._connect()
-						if not retry:
-							raise ConnectionError('the tsvz handler of {} went away ({}); {} may or may not have been '
-												  'applied'.format(self._fileName, e, fields[0]))
-						lines, diagnostics, status, message = self._backend.request(line, bulk)
-				except Exception:
-					raise  # (a lost connection or a refused text: no reply is left unread)
+					for tries in (1, 2):
+						try:
+							lines, diagnostics, status, message = self._backend.request(line, bulk)
+							if retry and status == 1 and message == _SERVE_STOPPING:
+								raise _ServeLost(message)  # (tsvz-rs's handler, which closes the connection just after)
+							break
+						except _ServeLost as e:
+							self._backend.close()
+							# A request that did not come back is made again (but for a pop and the like), through a new handler or on the
+							# files once this one is gone: what it took and has not written would land over what is done there.
+							if not (retry and tries == 1 and (e.late or _serveWaitGone(
+									self._fileName, self._backend.info, time.monotonic() + _SERVE_STOP_WAIT))):
+								raise ConnectionError('the tsvz handler of {} {} ({}); {} {}'.format(
+									self._fileName, 'did not answer' if e.late else 'went away', e, fields[0],
+									'got no answer' if fields[0] in _CLI_READ_ONLY else 'may or may not have been applied'))
+							self._connect()
 				except BaseException:
-					# Cut part way (a Ctrl-C): the reply, or the rest of a bulk request, is left on the connection.
+					# Cut part way (a Ctrl-C, or an error that a signal handler of the program's raised): the reply, or the rest of a
+					# bulk request, is left on the connection.
 					self._cut = isinstance(self._backend, _ServeConnection)  # (a local engine has no reply to lose)
+					if self._cut:
+						self._backend.close()  # (now, not at the next request: a row popped for nobody goes back into the store)
 					raise
 		except BaseException:
 			self._lock.letGo()
@@ -11318,7 +11662,7 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells, and after a write to a compressed file that look reads all of it."""
+		itself is live only a look at the store tells."""
 		return _setCells(key, value, self.delimiter, str.rstrip)[1]
 
 	@staticmethod
@@ -11391,7 +11735,8 @@ class TSVZClient(MutableMapping):
 		return self._request(['has', _serveEncode(name)])[1] == 0
 
 	def __len__(self):
-		return int(self._request(['len'])[0][0])
+		lines = self._request(['len'])[0]
+		return int(lines[0]) if lines else 0  # (none: the file was removed, or the request failed and was warned of; keys() is empty too)
 
 	def __iter__(self):
 		return iter(self.keys())
@@ -11478,10 +11823,12 @@ class TSVZClient(MutableMapping):
 			if cells[0]:
 				bulk.append(_serveRecordLine(cells, bool(_MARKER_RE.match(cells[0]))))
 		if bulk:
-			self._request(['set', '-'], write=True, bulk=bulk)
+			# (with a marker among the records, not made again: _cliRepeatable)
+			self._request(['set', '-'], write=True, bulk=bulk, retry=not any(line.startswith('#') for line in bulk))
 
 	def clear(self):
-		self._request(['clear'], write=True)
+		# Not made again where the handler went away: made twice, it takes the rows another client set between the two.
+		self._request(['clear'], write=True, retry=False)
 
 	def setDefaults(self, defaults):
 		"""Write ``defaults`` as the store's ``#_defaults_#`` marker (as ``TSVZed.setDefaults``)."""
@@ -11744,7 +12091,12 @@ def _cliWrite(stream, text):
 			data = text.encode('utf-8', 'surrogateescape')  # a STORE path the locale could not decode
 		except UnicodeEncodeError:
 			data = text.encode('utf-8', 'replace')
-		buffer.write(data)
+		data = memoryview(data)
+		while data:  # (with PYTHONUNBUFFERED or python -u the stream is raw: one write may take a part of it only)
+			took = buffer.write(data)
+			if took is None:
+				raise BlockingIOError(errno.EAGAIN, 'the output takes no more for now')
+			data = data[took:]
 	stream.flush()
 
 
@@ -11954,6 +12306,29 @@ def _cliEmitServed(args, delimiter, logger, stdout, response, header=None):
 	return status
 
 
+def _cliEmitTaken(args, delimiter, logger, stdout, response, backend, header=None):
+	"""_cliEmitServed; a row that ``pop`` or ``popitem`` took and that cannot be printed (a closed pipe, a full disk) goes back
+	into the store, through the ``backend`` it came from."""
+	try:
+		return _cliEmitServed(args, delimiter, logger, stdout, response, header=header)
+	except Exception as e:
+		if args.operation not in ('pop', 'popitem') or not response[0]:
+			raise
+		became = _serveGiveBack(backend, _serveRecordLine(response[0][0], False))
+		_cliDropOutput(stdout)
+		logger.teelog('tsvz: {}: the row taken could not be printed ({}); the row was {}'.format(args.store, e, became), 'error')
+		return 1
+
+
+def _cliDropOutput(stdout):
+	"""What ``stdout`` could not take is dropped: the interpreter's last flush would fail on it again."""
+	try:
+		fd = stdout.fileno()
+		os.dup2(os.open(os.devnull, os.O_WRONLY), fd)
+	except Exception:
+		pass
+
+
 def _cliSetdefaultLookup(args, delimiter, logger, stdout, request):
 	"""``setdefault`` whose arguments hold a byte that is not UTF-8 (spec §20.2.5): it never writes.
 
@@ -11983,8 +12358,9 @@ def _cliBulk(args, delimiter, logger, stdin):
 	return [_serveRecordLine(cells, marker) for cells, marker in rows]
 
 
-def _cliEngineOp(args, delimiter, logger, stdin, stdout):
-	"""Every operation but ``serve`` and ``stop``, on the files (spec §20.2).
+def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
+	"""Every operation but ``serve`` and ``stop``, on the files (spec §20.2). ``bulk``: _cliBulk's records, where standard
+	input is read already.
 
 	It is one request to an in-process write-handler engine, so it behaves as it does through a handler
 	(§20.8), except that ``pop``, ``popitem``, ``setdefault`` and a ``delete`` that reads the store are not
@@ -12003,7 +12379,8 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout):
 			_checkRow(args.defaults, delimiter, 'utf8', 'strict', what='defaults')
 		if args.writeArgs is not None:
 			_checkRow(_sanitize(args.writeArgs, delimiter=delimiter), delimiter, 'utf8', 'strict', None)  # raises
-	bulk = _cliBulk(args, delimiter, logger, stdin)
+	if bulk is None:
+		bulk = _cliBulk(args, delimiter, logger, stdin)
 	store = _ServeStore(args.store, delimiter=delimiter, header=args.header, defaults=args.defaults,
 						strict=args.strict, teeLogger=logger, verbose=args.verbose,
 						create=not exists and operation != 'clear',  # clear creates the store itself
@@ -12021,9 +12398,10 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout):
 			return _cliSetdefaultLookup(args, delimiter, logger, stdout, request)
 		written = ['--x-written'] if operation in ('set', 'append', 'delete') else []  # a failed write fails
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
+		return _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
+							 header=store.header if any(store.header) else None)
 	finally:
 		store.close()
-	return _cliEmitServed(args, delimiter, logger, stdout, response, header=store.header if any(store.header) else None)
 
 
 def _cliServe(args, delimiter, logger, stdin, stdout):
@@ -12050,7 +12428,7 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: cannot lock the pointer file {}: {}'.format(
 			args.store, handle.pointer, e), 'error')
 		return 1
-	restore = _serveSignals()  # before the pointer file announces this handler
+	restore = _serveSignals(handle)  # before the pointer file announces this handler
 	try:
 		_warnNoGil(logger)
 		store = _ServeStore(args.store, delimiter=delimiter, header=args.header, createDefaults=args.defaults,
@@ -12058,15 +12436,17 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 		handle.start(store)
 		logger.teelog('tsvz: serving {} at {} (pid {})'.format(args.store, handle.address, os.getpid()))
 		handle.serve()
-	except (KeyboardInterrupt, _ServeSignal):
+	except _ServeSignal:
 		pass
 	finally:
-		held = _serveHoldSignals()  # a second signal must not cut the final writes short
 		try:
 			handle.close()
 		finally:
-			held()
 			restore()
+	if handle.abandoned:
+		logger.teelog('tsvz: {}: stopped before the requests under way were done; a scrub or clear among them can have left the '
+					  'store half rewritten'.format(args.store), 'error')
+		return 1
 	logger.teelog('tsvz: stopped serving {}'.format(args.store))
 	return 0
 
@@ -12078,21 +12458,27 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: {}'.format(args.store, problem or 'no handler is running'), 'error')
 		return 1
 	try:
-		connection = _ServeConnection(info)
+		connection = _ServeConnection(info)  # (no limit: the answer waits for the flush, and so for a scrub or clear under way)
 	except _ServeUnreachable as e:
 		logger.teelog('tsvz: {}: the handler does not answer ({})'.format(args.store, e), 'error')
 		return 1
 	try:
-		status = connection.request('stop')[2]
+		_, diagnostics, status, why = connection.request('stop')
+		for text in diagnostics:  # (such as that writes are failing)
+			logger.teelog(text, 'warning')
 	except _ServeLost as e:
-		logger.teelog('tsvz: {}: {}'.format(args.store, e), 'error')
-		return 1
+		status, why = 0, str(e)  # (one that was stopping already answers no more)
 	finally:
 		connection.close()
-	deadline = time.monotonic() + 10
-	while time.monotonic() < deadline and (_serveFind(args.store) or {}).get('pid') == info.get('pid'):
-		time.sleep(0.05)
-	return 0 if status == 0 else 1
+	if not _serveWaitGone(args.store, info, time.monotonic() + _SERVE_STOP_WAIT):
+		logger.teelog('tsvz: {}: the handler (pid {}) has not stopped within {} s{}'.format(
+			args.store, info.get('pid'), _SERVE_STOP_WAIT, ' ({})'.format(why) if why else ''), 'error')
+		return 1
+	if not status and (_serveLookup(args.store)[0] or {}).get('address') == info['address']:  # (one that stops removes it)
+		status, why = 1, 'left its pointer file, as one that is killed does: a scrub or clear under way can be half done'
+	if status:
+		logger.teelog('tsvz: {}: the handler stopped, but {}'.format(args.store, why), 'error')
+	return 1 if status else 0
 
 
 _CLI_WRITES_HEADER = ('set', 'append', 'setdefault', 'clear', 'delete', 'scrub', 'serve')
@@ -12132,8 +12518,24 @@ def _cliHandler(args, delimiter, logger):
 		return None
 
 
+def _cliRepeatable(args, delimiter, bulk):
+	"""Whether this command line, made twice, leaves the store as made once, so that it can be made again where its handler
+	went away before it answered: ``set``, ``append`` and ``delete``, but for the ``delete`` of a key that ends in whitespace
+	in a .tsvz store, which the second time may name the stripped key (spec §20.2.7; as
+	TSVZClient.__delitem__), and for records with a marker among them, which binds the rows after it only (spec §12.4.4)."""
+	if bulk is not None and any(line.startswith(('#', '<#>' + DEFAULTS_INDICATOR_KEY[1:])) for line in bulk):  # (a loose file's: _cliBulk)
+		return False
+	if args.operation != 'delete' or not _isSpecPath(args.store):
+		return args.operation in ('set', 'append', 'delete')
+	keys = args.args if bulk is None else [_serveDecodeLine(line)[0] for line in bulk]
+	return not any(_specStrippable(key, delimiter) for key in keys)
+
+
 def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
-	"""Run a command line through STORE's handler; print the response as the files would give it (§20.8)."""
+	"""Run a command line through STORE's handler; print the response as the files would give it (§20.8).
+
+	Where the handler goes away before it answers, a read is done on the files, and so is a command that may be made
+	twice (_cliRepeatable), once that handler is gone. Any other may or may not have been applied."""
 	def request(line, bulk=None):
 		lines, diagnostics, status, message = connection.request(line, bulk)
 		return [_serveDecodeLine(line) for line in lines], diagnostics, status, message
@@ -12149,14 +12551,14 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
 		written = ['--x-written'] if args.operation in ('set', 'append', 'delete') else []
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
 	except _ServeLost as e:
-		if args.operation in _CLI_READ_ONLY:
-			logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e),
-						  'warning')
-			return _cliEngineOp(args, delimiter, logger, stdin, stdout)
-		logger.teelog('tsvz: {}: lost the handler ({}); the {} may or may not have been applied'.format(
-			args.store, e, args.operation), 'error')
-		return 1
-	return _cliEmitServed(args, delimiter, logger, stdout, response)
+		if args.operation not in _CLI_READ_ONLY and not (_cliRepeatable(args, delimiter, bulk) and _serveWaitGone(
+				args.store, connection.info, time.monotonic() + _SERVE_STOP_WAIT)):
+			logger.teelog('tsvz: {}: lost the handler ({}); the {} may or may not have been applied'.format(
+				args.store, e, args.operation), 'error')
+			return 1
+		logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e), 'warning')
+		return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
+	return _cliEmitTaken(args, delimiter, logger, stdout, response, connection)
 
 
 def _cliMain(argv, stdin=None, stdout=None, stderr=None):
@@ -12226,12 +12628,7 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 	except _CliStoreMissing:
 		logger.teelog('tsvz: {}: no such store'.format(args.store), 'error')
 	except BrokenPipeError:
-		# The reader went away (``tsvz read big | head -1``). Point stdout at
-		# devnull so the interpreter's final flush cannot raise again.
-		try:
-			os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
-		except Exception:
-			pass
+		_cliDropOutput(stdout)  # the reader went away (``tsvz read big | head -1``)
 	except KeyboardInterrupt:
 		return 130
 	except Exception as e:
