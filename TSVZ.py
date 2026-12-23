@@ -11341,6 +11341,7 @@ class _ServeHandle(object):
 				if not _tryLockFile(old):
 					raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 				if self._isPointer(old):
+					self._removeLeft()
 					os.unlink(self.pointer)  # stale: replace it rather than write into it
 		try:
 			fd = os.open(self.pointer, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
@@ -11360,6 +11361,21 @@ class _ServeHandle(object):
 			f.close()
 			raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 		self.pointerFile = f
+
+	def _removeLeft(self):
+		"""Remove the socket that the handler of the stale pointer file left as it was killed, and then its folder, by the rule of
+		tsvz-rs: both named as start() names them and this user's, as the pointer file is, and only where the socket refuses a
+		connection (a copy of a served store's directory names the socket of a handler that lives)."""
+		info = _serveLookup(self.storePath)[0] or {}
+		folder, name = os.path.split(info.get('address', '')[len('unix:'):])
+		if name == 's' and os.path.basename(folder).startswith('tsvz-') and info['owner'] == os.geteuid():
+			try:
+				_ServeConnection(info).close()
+			except _ServeUnreachable as e:
+				if isinstance(e.__context__, ConnectionRefusedError):
+					with contextlib.suppress(OSError):  # (a folder that holds more stays)
+						os.unlink(os.path.join(folder, name))
+						os.rmdir(folder)
 
 	def _isPointer(self, f):
 		"""True while the pointer path still names the open file ``f``."""

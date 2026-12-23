@@ -6126,6 +6126,49 @@ def test_tsvz_client_writes_survive_exit_without_close(tmp_path):
 	assert r.returncode == 0 and len(_view(p)) == 300
 
 
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_serve_removes_the_socket_and_folder_that_a_killed_handler_left(tmp_path):
+	p = str(tmp_path / 'p.tsvz')
+	proc = _serve_process(p)
+	left = TSVZ._serveLookup(p)[0]['address'][len('unix:'):]
+	proc.kill()
+	proc.communicate(timeout=10)
+	assert os.path.exists(left)
+	proc = _serve_process(p)  # (returns at once: the stale pointer is there)
+	try:
+		assert _wait_for(lambda: (TSVZ._serveLookup(p)[0] or {}).get('pid') == str(proc.pid), 10)
+		assert not os.path.exists(os.path.dirname(left))  # (5.21 left it for good)
+	finally:
+		proc.terminate()
+		proc.communicate(timeout=10)
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('case', ['refuses', 'not alone', 'a handler lives', 'another name', 'another host', 'no socket', 'another file name'])
+def test_serve_removes_nothing_but_a_dead_handlers_socket(short_dir, tmp_path, served, case):
+	import socket
+	folder = os.path.join(short_dir, 'other-a1' if case == 'another name' else 'tsvz-a1')
+	path = os.path.join(folder, 'x' if case == 'another file name' else 's')
+	os.mkdir(folder)
+	listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	if case == 'no socket':
+		_touch(path, b'mine')
+	else:
+		listener.bind(path)
+	if case == 'a handler lives':  # (the store's directory was copied while it was served)
+		listener.listen(1)
+	else:
+		listener.close()
+	if case == 'not alone':
+		_touch(os.path.join(folder, 'mine'), b'')
+	p = str(tmp_path / 's.tsvz')
+	host = 'elsewhere' if case == 'another host' else socket.gethostname()
+	_write_pointer(p + '.serve', ['tsvz-handler\t1', 'address\tunix:' + path, 'host\t' + host, 'pid\t1'])
+	served(p)
+	listener.close()
+	assert (os.path.exists(path), os.path.exists(folder)) == {'refuses': (False, False), 'not alone': (False, True)}.get(case, (True, True))
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX file types')
 def test_clients_ignore_untrusted_pointer_files(tmp_path):
 	"""C3: a pointer file that cannot be trusted is reported and the files are used."""
