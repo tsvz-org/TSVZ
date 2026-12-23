@@ -6499,10 +6499,12 @@ class TSVZed(OrderedDict):
 
 		def read():
 			load = None
-			dirMtime = _dirMtimeNs(self._fileName)  # before the read: a part created during it is a change
 			try:
-				if _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, self.teeLogger, self.delimiter, self.errors):
+				exists = _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
+										  self.strict, self.teeLogger, self.delimiter, self.errors)
+				# Before the read: a part created during it is a change. After the store is made: its own creation is none.
+				dirMtime = _dirMtimeNs(self._fileName)
+				if exists:
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
@@ -6587,9 +6589,11 @@ class TSVZed(OrderedDict):
 				if self._specTorn:
 					self._specTornWait = min(max(1.0, self._specTornWait * 2), 60.0)
 					self._specTornAt = _specClock() + self._specTornWait
-				self._specNoteSeen(_specFileStamp(self._activePath))
 				self._dirMtimeNs = _dirMtimeNs(self._fileName)
-				self._parts = _storeParts(self._fileName)[0]
+				self._parts, active = _storeParts(self._fileName)
+				if active != self._fileName:  # (the highest part: with the time noted, a commit appends to _activePath)
+					self._activePath = active
+				self._specNoteSeen(_specFileStamp(self._activePath))
 				self.deSynced = False
 				return False
 		self.deSynced = False
@@ -6603,9 +6607,9 @@ class TSVZed(OrderedDict):
 			return True
 		dirMtime = _dirMtimeNs(self._fileName)
 		if dirMtime != self._dirMtimeNs:
-			self._dirMtimeNs = dirMtime
 			if _storeParts(self._fileName)[0] != self._parts:
-				return True
+				return True  # (not noted here: a commit made before the read that follows must list, and find the new part)
+			self._dirMtimeNs = dirMtime
 		return False
 
 	def _checkWritable(self, cells, what='row'):
@@ -6930,12 +6934,14 @@ class TSVZed(OrderedDict):
 			self._endWrite()
 
 	def _appendPart(self):
-		"""(.tsvz) The part a commit appends to: the highest there is now (spec §17.7). Another process may have begun a
-		higher one since this store last read the directory, and a row appended below it loses to that part's. The directory
-		is listed at every commit, as `tsvz serve` lists it at every batch: its time does not vouch for an earlier listing
-		(a pooled file system shows one branch's, which a file made on another does not move). Where no numbered part is
-		listed, which a listing that failed says too, it is the part last read."""
-		path = self._fileName  # (one look for the listing and the compare: another thread's os.chdir() can change it)
+		"""(.tsvz) The part a commit appends to: the highest there is (spec §17.7). Another process may have begun a higher
+		one since this store last read, and a row appended below it loses to that part's. The directory is listed only when
+		its time is another than the one this store noted at its last read or look. Else it is the part last read, as
+		where no numbered part is listed, which a listing that failed says too. So where the directory's time stands still
+		as a file is made in it (a pooled file system can show one branch's), a row goes to the part last read."""
+		path = self._fileName  # (one look for the time, the listing and the compare: another thread's os.chdir() can change it)
+		if _dirMtimeNs(path) == self._dirMtimeNs:
+			return self._activePath
 		part = _storeParts(path)[1]
 		if part == path:
 			return self._activePath

@@ -493,11 +493,10 @@ What changes:
   `.tsvz` marker (`#_name_#`) was written to the file, and one with more cells than the rows widened every row beside it.
 - **A `TSVZed` nobody uses costs about a seventh of the CPU it did.** One that has had nothing to do for more than a minute
   (reading rows does not count) looks for another process's change less often, by default every 0.1 s from ten minutes on, not
-  every 10 ms. A row set reaches the file as soon as before. A program that needs another process's change right away calls
-  `reload()` first.
+  every 10 ms. A row set reaches the file as soon as before.
 - **A `.tsvz` row that a `TSVZed` sets or deletes just after another process began a new part is no longer lost.** It went to
-  the part the store had last read, below the new part's row for the key; it now goes to the highest part there is. For that,
-  each `.tsvz` commit lists the store's directory: about 2 ms more a commit beside 10,000 other files.
+  the part the store had last read, below the new part's row for the key; it now goes to the highest part there is, which a
+  commit looks for when the directory's time has moved.
 - **A strict `.tsvz` store given a header no longer raises "Header mismatch" over a first line that another program was
   rewriting at that moment**: it reads the file again first.
 - **A `.tsv`-family store keeps its `#` keys when it follows another process's change**; `reload()` still drops them. A

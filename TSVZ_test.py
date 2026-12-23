@@ -24518,10 +24518,15 @@ def test_a_one_column_delete_queued_at_exit_is_made_and_keeps_another_processs_k
 
 
 def _another_process_begins_a_part(p, content, n=1):
-	"""A writer that starts a part of its own (spec §17.7): ``p``.<n>, complete as it appears."""
+	"""A writer that starts a part of its own (spec §17.7): ``p``.<n>, complete as it appears. The directory's time moves,
+	also on a file system whose clock is too coarse to show it."""
+	directory = os.path.dirname(p)
+	before = os.stat(directory).st_mtime_ns
 	with open(p + '-new', 'wb') as f:
 		f.write(content)
 	os.rename(p + '-new', '%s.%d' % (p, n))
+	if os.stat(directory).st_mtime_ns == before:
+		os.utime(directory, ns=(before + 1000, before + 1000))
 
 
 @pytest.mark.parametrize('when', ['running', 'exit'])
@@ -24559,35 +24564,95 @@ def test_a_commit_keeps_to_the_part_last_read_when_the_directory_cannot_be_liste
 	with open(p + '.1', 'wb') as f:
 		f.write(b'k\t1\n')
 	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=False)
+	asked = []
 
 	def listdir(path):
+		asked.append(path)
 		raise OSError(errno.EMFILE, 'no descriptor free')
 	try:
 		assert t['k'] == ['k', '1']
+		old = time.time() - 100  # (another time than the store noted, so that the commit asks for a listing)
+		os.utime(str(tmp_path), (old, old))
 		with monkeypatch.context() as m:
 			m.setattr(os, 'listdir', listdir)
 			t['k'] = ['k', 'mine']
 			t.commitAppendToFile()
-		assert b'k\tmine' in _bytes(p + '.1') and _bytes(p) == b'k\t0\n'
+		assert asked and b'k\tmine' in _bytes(p + '.1') and _bytes(p) == b'k\t0\n'
 	finally:
 		t.close()
 
 
-def test_a_commit_goes_to_the_highest_part_where_the_directorys_time_does_not_move(tmp_path):
-	# A pooled file system shows one branch's directory time, so a part made on another branch does not move it: the commit
-	# lists the directory whatever its time says.
+@pytest.mark.parametrize('made', ['before', 'by-the-open'])
+@pytest.mark.parametrize('monitoring', [True, False], ids=['following', 'not-following'])
+def test_a_commit_with_nothing_new_in_the_directory_does_not_list_it(tmp_path, monkeypatch, made, monitoring):
+	# A listing at every commit took up to half a core beside 30,000 other files: the commit asks for the directory's time,
+	# which the store noted at its read and look, and lists only when it is another.
 	d = tmp_path / 'd'
 	d.mkdir()
 	p = str(d / 's.tsvz')
-	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+	if made == 'before':
+		_touch(p, b'')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60, monitor_external_changes=monitoring)
+	listed, real = [], os.listdir
 	try:
-		old = time.time() - 100  # (old, so that no rule about a time too new to trust could list it again)
-		os.utime(str(d), (old, old))
+		_the_writer_thread_waits(t)
+		with monkeypatch.context() as m:
+			m.setattr(os, 'listdir', lambda path: (listed.append(path), real(path))[1])
+			for key in 'abc':
+				t[key] = [key, '1']
+				t.commitAppendToFile()
+		assert listed == [] and sorted(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c']
+	finally:
+		t.close()
+
+
+@pytest.mark.parametrize('look', ['the-threads', 'the-programs'])
+def test_a_look_that_finds_a_new_part_leaves_the_commit_to_find_it(tmp_path, look):
+	# The look comes before the read that moves the store to the new part, and a commit comes between them (the thread's own
+	# tick commits first): with the directory's time noted by the look, the commit took the part last read, and the row was lost.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	try:
+		t['k'] = ['k', '1']
+		t.commitAppendToFile()
+		_the_writer_thread_waits(t)
+		_another_process_begins_a_part(p, b'k\tother\n')
+		t['k'] = ['k', 'mine']
+		if look == 'the-threads':
+			t._wake.set()
+		else:
+			t.checkExternalChanges()
+			t.commitAppendToFile()
+		assert _wait_for(lambda: not t.appendQueue)
+		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
+		assert TSVZ.readTabularFile(p, header='id\tv', verbose=False)['k'] == ['k', 'mine']
+	finally:
+		t.close()
+
+
+def test_a_commit_after_a_read_of_a_new_part_that_failed_goes_to_it(tmp_path, monkeypatch, capsys):
+	# A read that fails is reported once and the change taken as seen, the directory's time with it: the commits after it
+	# still go to the highest part.
+	d = tmp_path / 'd'
+	d.mkdir()
+	p = str(d / 's.tsvz')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+
+	def load(*args, **kwargs):
+		raise OSError(errno.EMFILE, 'no descriptor free')
+	try:
 		t['a'] = ['a', '1']
 		t.commitAppendToFile()
-		still = os.stat(str(d)).st_mtime_ns
-		_another_process_begins_a_part(p, b'k\tother\n')
-		os.utime(str(d), ns=(still, still))
+		_the_writer_thread_waits(t)
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ, '_specLoad', load)
+			_another_process_begins_a_part(p, b'k\tother\n')
+			t._wake.set()
+			said = []
+			assert _wait_for(lambda: said.append(capsys.readouterr().out) or 'Failed to reload' in ''.join(said))
+			_the_writer_thread_waits(t)
 		t['k'] = ['k', 'mine']
 		t.commitAppendToFile()
 		assert b'k\tmine' in _bytes(p + '.1') and b'k\tmine' not in _bytes(p)
