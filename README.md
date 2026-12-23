@@ -189,8 +189,12 @@ status stay the same.
   files. `serve` never writes through a symbolic link or into a file it did not
   create.
 - **Lifetime.** It runs in the foreground until `tsvz stop STORE`, SIGINT or
-  SIGTERM, or `--x-idle-timeout S` seconds without connections. It then writes
-  and `fsync`s everything and removes `STORE.serve`.
+  SIGTERM, or `--x-idle-timeout S` seconds without connections. It then finishes
+  the requests it has taken, writes and `fsync`s everything and removes
+  `STORE.serve`. A `scrub` or `clear` under way is waited for, since a cut one
+  leaves the store half rewritten: give it time before a SIGKILL (systemd's
+  `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
+  another Ctrl-C ends it without waiting.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`

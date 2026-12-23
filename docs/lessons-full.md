@@ -856,3 +856,24 @@ entries go last, in the same commit as the change:
   locked file whether the hold was text, which under a codec's writer is the binary file.
 - Lesson: decide what a failed call owes its caller by what the caller holds, not by the object underneath: under a
   wrapper the two are of different kinds.
+
+## 2026-12-23 TSVZ 5.21: a stopping handler ends its connections last
+- Changed: a `tsvz serve` that stops finishes the requests it has taken, writes its queue, removes its pointer file, closes its
+  listener, and ends the open connections, in that order. A request that comes after it began to stop is not taken. The stop
+  lasts as long as a `scrub` under way does; once it has said that it waits, another Ctrl-C ends it, with exit status 1.
+- Why we had to change: 5.20 closed the listener and cut the connections first, and wrote its queue after that. A client that
+  found its connection ended went on with the files, and the handler's queue then put an older set of its on top of its newest
+  (21 of 40 stops of a handler paused for 0.3 s there). And the process ended over a `scrub` or `clear` that a connection's thread
+  still ran, with exit status 0 and no message: 255 to 1,987 of 4,000 rows lost in 3 of 5 stops.
+- Original design was wrong because: the stop's order was written for the handler (take nothing more, then tidy up), and the end
+  of a connection is an answer to the client: it says that the files are its own again. And daemon threads were let die with the
+  process, though one of them could be in the middle of rewriting the store.
+- Each request is counted at the one place where all are taken, and the stop waits for that count, not for the store's lock: the
+  lock would let a request in that waited for it, and an answer not yet sent, or a row put back, holds none.
+- A signal is noted and no longer raised while the handler serves: raised, it could be swallowed where it landed, and a second one
+  (`timeout` and shells send two) could land in the stop itself. The accept loop looks every 0.2 s, and the idle time is looked at
+  there too, so nothing is taken between the look and the stop.
+- Lesson: the end of a connection tells the client that the server is done with its work: make it the last step, after everything
+  that work leaves is where the client will look next. A stop waits for the work itself, however long, says so, and lets a person
+  who is told what it costs end the wait.
+

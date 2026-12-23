@@ -1326,11 +1326,12 @@ def _traceText():
 		return '(no traceback: {})'.format(e)
 
 
-def _warn(message, teeLogger=None):
-	"""Report a tolerance warning through ``teeLogger``, else stderr (never stdout)."""
+def _warn(message, teeLogger=None, level='warning'):
+	"""Report a tolerance warning through ``teeLogger``, else stderr (never stdout). ``level``: 'error' for one that ``-q``
+	must show."""
 	if teeLogger:
 		try:
-			_say(lambda: teeLogger.teelog(message, 'warning'), message)
+			_say(lambda: teeLogger.teelog(message, level), message)
 			return
 		except Exception:
 			pass
@@ -10482,6 +10483,12 @@ _SERVE_UNREADABLE = 'could not read every part of the store'
 _SERVE_PARTIAL = object()
 #: Operations that fail on a missing store (spec §20.2.2).
 _SERVE_NEED_STORE = ('read', 'get', 'has', 'len', 'keys', 'pop', 'popitem', 'scrub', 'verify', 'parts')
+#: Seconds a stop gives the clients to read the answers being sent: one that reads takes the longest line there is
+#: (_SERVE_LINE_LIMIT) in a fraction of one, and one that does not is cut off.
+_SERVE_FINISH = 5
+#: Seconds a stop waits before it says so, and takes a second Ctrl-C: nearly every stop is over by then, and a program that
+#: passes a signal on (timeout, a shell) sends it twice within a moment.
+_SERVE_TELL = 1
 #: A pointer file larger than this is not one (spec §21.2).
 _SERVE_POINTER_LIMIT = 64 << 10
 
@@ -10702,9 +10709,8 @@ class _ServeUnreachable(Exception):
 
 
 class _ServeSignal(BaseException):
-	"""SIGTERM arrived while ``tsvz serve`` was serving. A BaseException, as KeyboardInterrupt is (5.15): socketserver takes
-	an Exception raised while it starts a connection's thread for that request's failure and goes on, so one that
-	landed there was swallowed and the handler served on."""
+	"""A signal ended ``tsvz serve`` while it read the store, before it served (_serveSignals). A BaseException, as
+	KeyboardInterrupt is: a read takes an Exception for damage."""
 
 
 def _servePointerPath(store):
@@ -10896,6 +10902,10 @@ def _serveClasses():
 			class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 				daemon_threads = True
 				request_queue_size = 128
+				timeout = 0.2  # seconds serve() waits for a connection before it looks whether to stop
+
+				def handle_timeout(self):
+					self.serving.quiet()
 
 			_SERVE_CLASSES['unix'] = UnixServer
 	return _SERVE_CLASSES
@@ -10929,9 +10939,9 @@ class _ServeHandle(object):
 	"""A running write handler for one store (spec §21; design §3).
 
 	``lock()`` takes the pointer file, ``start(store)`` binds the socket and
-	writes the pointer, ``serve()`` answers requests until ``stop()`` (or an
-	exception in the serving thread), ``close()`` writes everything and
-	removes the socket and the pointer file.
+	writes the pointer, ``serve()`` answers requests until ``stopping`` is set
+	(``stop()``, a signal, the idle timeout), ``close()`` lets the requests taken
+	end, writes everything and removes the pointer file and the socket.
 	"""
 
 	def __init__(self, storePath, logger=None, group=None, mode=None, idleTimeout=0):
@@ -10950,7 +10960,10 @@ class _ServeHandle(object):
 		self.active = 0
 		self.sockets = set()
 		self.lastActivity = time.monotonic()
-		self.stopping = threading.Event()
+		self.stopping = False  # True once anything stops it: serve() returns
+		self.closing = False  # True once close() began: no request is taken any more
+		self.taken = {}  # the requests taken and not yet answered: the connection of each -> whether its answer is being sent
+		self.told = self.abandoned = False  # close() has said that it waits for them; a Ctrl-C after that ended the wait
 
 	def lock(self):
 		"""Take over the pointer file (spec §21.2.3); raise ``_ServeBusy`` when another handler has it.
@@ -11044,37 +11057,35 @@ class _ServeHandle(object):
 		os.fsync(f.fileno())
 
 	def serve(self):
-		"""Answer requests in this thread until ``stop()`` or the idle timeout."""
-		if self.idleTimeout:
-			watcher = threading.Thread(target=self._watchIdle, name='tsvz-idle')
-			watcher.daemon = True
-			watcher.start()
-		self.server.serve_forever(poll_interval=0.2)
+		"""Take connections in this thread, each answered in one of its own, until ``stopping`` is set."""
+		while not self.stopping:
+			self.server.handle_request()
 
 	def stop(self):
-		"""Make ``serve()`` return (from any other thread)."""
-		self.stopping.set()
-		if self.server is not None:
-			stopper = threading.Thread(target=self.server.shutdown, name='tsvz-stop')
-			stopper.daemon = True
-			stopper.start()
+		"""Make ``serve()`` return, within 0.2 s (from any thread)."""
+		self.stopping = True
+
+	def quiet(self):
+		"""No connection came for a moment: stop once none has been open for ``idleTimeout`` seconds."""
+		with self.guard:
+			idle = self.idleTimeout and not self.active and time.monotonic() - self.lastActivity >= self.idleTimeout
+		if idle:
+			if self.logger is not None:
+				self.logger.teelog('tsvz: {}: idle for {:g} s; stopping'.format(self.storePath, self.idleTimeout))
+			self.stop()
 
 	def close(self):
-		"""Stop listening, end open connections, write and fsync everything, remove the socket and the pointer."""
-		import socket
-		if self.server is not None:
-			self.server.server_close()
+		"""Let the requests taken end, write and fsync everything, remove the pointer; only then stop listening and end the
+		open connections.
+
+		A client that finds the handler gone goes on with the files. A set of its that was still queued here would land on top
+		of what it sets next, and a pop there would take a row whose deletion was still queued here."""
+		self.stopping = True  # (from here on a signal raises nothing in this thread, _serveSignals)
 		with self.guard:
-			sockets = list(self.sockets)
-		for sock in sockets:
-			try:
-				sock.shutdown(socket.SHUT_RDWR)
-			except OSError:
-				pass
+			self.closing = True
+		self._finishTaken()
 		if self.store is not None:
 			self.store.close()
-		if self.socketDir is not None:
-			shutil.rmtree(self.socketDir, ignore_errors=True)
 		if self.pointerFile is not None:
 			try:
 				if self._isPointer(self.pointerFile):
@@ -11083,16 +11094,43 @@ class _ServeHandle(object):
 				pass
 			self.pointerFile.close()
 			self.pointerFile = None
+		if self.server is not None:
+			self.server.server_close()  # (a client that connected meanwhile finds its connection ended, its request unread)
+		if self.socketDir is not None:
+			shutil.rmtree(self.socketDir, ignore_errors=True)
+		with self.guard:
+			sockets = list(self.sockets)
+		self._cut(sockets)
 
-	def _watchIdle(self):
-		while not self.stopping.wait(min(1.0, self.idleTimeout / 4.0)):
-			with self.guard:
-				idle = not self.active and time.monotonic() - self.lastActivity >= self.idleTimeout
-			if idle:
-				if self.logger is not None:
-					self.logger.teelog('tsvz: {}: idle for {:g} s; stopping'.format(self.storePath, self.idleTimeout))
-				self.stop()
-				return
+	def _finishTaken(self):
+		"""Wait until every request taken is answered. One that is worked on is waited for however long it takes: the exit would
+		cut it, and a scrub or clear cut part way leaves the store half rewritten. A Ctrl-C ends that wait, once it is said. A
+		client that does not read its answer is cut off after _SERVE_FINISH."""
+		began = worked = time.monotonic()
+		while self.taken and not self.abandoned:
+			now = time.monotonic()
+			if not all(list(self.taken.values())):
+				worked = now
+			elif now - worked > _SERVE_FINISH:
+				self._cut(list(self.taken))
+			if not self.told and now - began > _SERVE_TELL:
+				self.told = True
+				# (_warn: a terminal that is gone takes no message, and that must not end the wait. An error: -q shows it too, as from
+				# here on a Ctrl-C cuts what is under way.)
+				_warn('tsvz: {}: stopping once the requests under way are done; Ctrl-C (SIGINT) again does not wait for them, and '
+					  'can leave a scrub or clear half done'.format(self.storePath), self.logger, 'error')
+			time.sleep(0.005)
+		self.told, self.abandoned = False, bool(self.taken)  # (a Ctrl-C from here on, or as the last one ended, cuts nothing)
+
+	@staticmethod
+	def _cut(sockets):
+		"""End these connections, whatever is being read from them or sent."""
+		import socket
+		for sock in sockets:
+			try:
+				sock.shutdown(socket.SHUT_RDWR)
+			except OSError:
+				pass
 
 	def connection(self, rfile, wfile, sock=None):
 		"""Answer the requests of one connection (spec §21.3–§21.10)."""
@@ -11115,12 +11153,22 @@ class _ServeHandle(object):
 						if record == '#':
 							break
 						bulk.append(record)
-				if _serveIsStop(line):
-					self.store.flush()
-					self._send(wfile, ['#0'])
+				with self.guard:
+					if self.closing:
+						continue  # not taken: close() ends the connection, once what was taken is written
+					self.taken[sock] = False
+				try:
+					stop = _serveIsStop(line)
+					if stop:
+						self.store.flush()
+					response = ['#0'] if stop else _serveRespond(self.store, line, bulk, self.logger)
+					self.taken[sock] = True
+					self._send(wfile, response)
+				finally:
+					del self.taken[sock]
+				if stop:
 					self.stop()
 					return
-				self._send(wfile, _serveRespond(self.store, line, bulk, self.logger))
 		except OSError:
 			return  # the client went away
 		finally:
@@ -11142,35 +11190,30 @@ class _ServeHandle(object):
 		wfile.flush()
 
 
-def _serveSignals():
-	"""Make SIGTERM and SIGHUP stop ``serve`` as SIGINT does; return a function that restores them.
+def _serveSignals(handle):
+	"""Make SIGINT, SIGTERM and SIGHUP stop ``handle``; return a function that restores them.
 
-	A signal that is ignored (``nohup``) stays ignored.
+	The first one is noted, and serve() returns: raised where the main thread stood, it could be swallowed there, and a second
+	one could cut the stop. Only a read of the store before that is ended by an exception, once. A later one changes nothing,
+	but for a Ctrl-C while close() waits for the requests under way, and has said so. A signal that is ignored (``nohup``)
+	stays ignored.
 	"""
 	import signal
 	if threading.current_thread() is not threading.main_thread():
 		return lambda: None
 
 	def handler(signum, frame):
-		raise _ServeSignal()
-	saved = []
-	for name in ('SIGTERM', 'SIGHUP'):
-		number = getattr(signal, name, None)
-		if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
-			saved.append((number, signal.signal(number, handler)))
-	return lambda: [signal.signal(number, old) for number, old in saved]
-
-
-def _serveHoldSignals():
-	"""Ignore SIGINT, SIGTERM and SIGHUP while the handler closes; return a function that restores them."""
-	import signal
-	if threading.current_thread() is not threading.main_thread():
-		return lambda: None
+		if handle.stopping:
+			handle.abandoned = handle.abandoned or (handle.told and signum == signal.SIGINT)
+			return
+		handle.stopping = True
+		if handle.server is None:
+			raise _ServeSignal()
 	saved = []
 	for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
 		number = getattr(signal, name, None)
-		if number is not None:
-			saved.append((number, signal.signal(number, signal.SIG_IGN)))
+		if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+			saved.append((number, signal.signal(number, handler)))
 	return lambda: [signal.signal(number, old) for number, old in saved]
 
 
@@ -12050,7 +12093,7 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: cannot lock the pointer file {}: {}'.format(
 			args.store, handle.pointer, e), 'error')
 		return 1
-	restore = _serveSignals()  # before the pointer file announces this handler
+	restore = _serveSignals(handle)  # before the pointer file announces this handler
 	try:
 		_warnNoGil(logger)
 		store = _ServeStore(args.store, delimiter=delimiter, header=args.header, createDefaults=args.defaults,
@@ -12058,15 +12101,17 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 		handle.start(store)
 		logger.teelog('tsvz: serving {} at {} (pid {})'.format(args.store, handle.address, os.getpid()))
 		handle.serve()
-	except (KeyboardInterrupt, _ServeSignal):
+	except _ServeSignal:
 		pass
 	finally:
-		held = _serveHoldSignals()  # a second signal must not cut the final writes short
 		try:
 			handle.close()
 		finally:
-			held()
 			restore()
+	if handle.abandoned:
+		logger.teelog('tsvz: {}: stopped before the requests under way were done; a scrub or clear among them can have left the '
+					  'store half rewritten'.format(args.store), 'error')
+		return 1
 	logger.teelog('tsvz: stopped serving {}'.format(args.store))
 	return 0
 
