@@ -238,6 +238,7 @@ class _MemberStream(io.RawIOBase):
 
 	def _restart(self):
 		self.damage = []
+		self.noted = 0  # the notes in ``damage`` as the last member was handed out: at the end all of them, when that one was whole
 		self._members = _checkedMembers(self.f, self.codec, self.damage)
 		self._out = memoryview(b'')
 		self._pos = 0
@@ -253,7 +254,7 @@ class _MemberStream(io.RawIOBase):
 			output = next(self._members, None)
 			if output is None:
 				return 0
-			self._out = memoryview(output)
+			self._out, self.noted = memoryview(output), len(self.damage)
 		n = min(len(b), len(self._out))
 		b[:n] = self._out[:n]
 		self._out = self._out[n:]
@@ -4144,6 +4145,8 @@ class _PartInfo(object):
 		self.rawHead = b''
 		self.rawEnd = 0
 		self.rawCheck = b''
+		self.whole = False  # a compressed part was read to its end, its last member whole
+		self.known = None  # then, with its last line whole too: its bytes as read, for what is appended to follow (_readAfter)
 		self.skipped = False  # not read: a later snapshot part holds the store's state (spec §19.10.3)
 
 
@@ -4368,7 +4371,8 @@ def _decompressChunks(f, info):
 	try:
 		while True:
 			status, out, start, end, error = _readMember(src, info.codec)
-			if status == 'none':
+			if status == 'none':  # (never just after a damaged member: a member begins where it ends)
+				info.whole = True
 				break
 			if status == 'complete':
 				if out:
@@ -4431,7 +4435,8 @@ def _iterPartLines(info, reporter, label=''):
 	rest = b''
 	atStart = True
 	with f:
-		chunks = _decompressChunks(f, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
+		raw = _HashingReader(f) if info.codec else None
+		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
 		offset = 0
 		try:
 			for chunk in chunks:
@@ -4475,6 +4480,8 @@ def _iterPartLines(info, reporter, label=''):
 	if rest:
 		info.tail = rest
 		reporter.note('tail', None, 'ignored uncommitted bytes after the last newline: {!r}'.format(rest[:80]))
+	elif info.whole:
+		info.known = (None, None), raw.size, raw.digest
 	_reportPartDamage(info, reporter)
 
 
@@ -10025,6 +10032,7 @@ class _ServeStore(object):
 		self.tailSeen = info.tail if info is not None else b''
 		self.label = os.path.basename(self.parts[-1]) + ' ' if len(self.parts) > 1 else ''
 		self.check = info.check if info is not None else b''  # as read: the part may be rewritten since
+		self.known = info.known if info is not None else None
 
 	def _loadLegacy(self, reporter, log):
 		self.parts = [self.path] if os.path.isfile(self.path) else []
@@ -10032,6 +10040,7 @@ class _ServeStore(object):
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
 		self.width, self.offset, self.lineNo, self.tailSeen, self.check = -1, 0, 0, b'', b''
+		self.known = None  # a compressed part's bytes as read (_fileKnown), when whole members that follow them are followed
 		self.header = self.given  # (no line 1: a write puts the header first)
 		# A compressed file with no byte, or only empty streams, is an empty store, as readTabularFile reads it.
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
@@ -10053,6 +10062,9 @@ class _ServeStore(object):
 						f, self.path, self.data, self.width, self.lineNo, self.strict, self.delimiter,
 						self.legacyDefaults, False, 'utf8', reporter)
 					self.check = self._readCheck()  # under the READ lock: of the bytes the view was read from
+					# (not where the last member is damaged or its line goes on in the next, nor with a codec this Python lacks)
+					if isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted and self.offset == f.tell():
+						self.known = _fileKnown(f.fileno(), f.raw.f.tell())
 			except OSError as e:
 				reporter.note('unreadable', None, 'could not read {} ({})'.format(self.path, e))
 		self.label = ''
@@ -10091,24 +10103,42 @@ class _ServeStore(object):
 					return self.reload(log)
 
 	def _follow(self, path, stamp, log):
-		"""Replay what was appended to the active part; False when it changed some other way."""
+		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
+		not whole (cut short, damaged or still being written)."""
 		old = self.stamps.get(path)
-		if (self.stopped or _parsePartName(path).codec or old is None or stamp[0] != old[0]
-				or stamp[1] < self.offset or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
+		codec = _parsePartName(path).codec
+		if (self.stopped or old is None or stamp[0] != old[0] or (stamp[1] < self.offset and not codec)
+				or stamp[1] <= old[1] or (not self.spec and self.lineNo <= 1 and any(self.given))):
 			# (a loose file's line 1 is read by a reload, which tells whether it is the header, also once it is whole)
 			return False  # an append always grows the part; anything else is a rewrite (and a stopped read is read again)
 		try:
 			# A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
 			with (contextlib.suppress() if self.spec else _readLock(path)), open(path, 'rb') as f:
-				f.seek(self.offset - len(self.check))
-				if f.read(len(self.check)) != self.check:
-					return False
-				data = f.read()
+				if codec:
+					# All the bytes read so far are compared: a rewrite can keep a compressed part's length and its last ones.
+					found = _readAfter(f, self.known)
+					if found is None:
+						return False
+					data, known, _ = found
+					size = known[1]
+				else:
+					f.seek(self.offset - len(self.check))
+					if f.read(len(self.check)) != self.check:
+						return False
+					data = f.read()
+					size = self.offset + len(data)
 		except OSError:
 			return False
+		if codec:
+			# (as a whole read decodes them: zero bytes between two xz streams are padding in a loose file only)
+			info, f = _PartInfo(path), io.BytesIO(data)
+			members = list(_decompressChunks(f, info) if self.spec else _checkedMembers(f, codec, info.damaged))
+			if info.damaged:
+				return False
+			data = b''.join(members)
 		end = data.rfind(b'\n') + 1
-		if not self.spec and end < len(data):
-			return False  # 3.39 reads an unterminated last line as a record; a reload does too
+		if (codec or not self.spec) and end < len(data):
+			return False  # 3.39 reads an unterminated last line as a record; a reload does too (a member's may go on in the next)
 		reporter = _Reporter(self.path, log)
 		try:
 			if end and self.spec:
@@ -10123,8 +10153,11 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
-		self.stamps[path] = stamp[:1] + (self.offset + len(data) - end,) + stamp[2:]
+		if codec:
+			self.known = known
+		else:
+			self.check = (self.check + data[:end])[-_SERVE_CHECK_BYTES:]
+		self.stamps[path] = stamp[:1] + (size,) + stamp[2:]
 		return True
 
 	def _apply(self, raw, reporter):
@@ -10150,7 +10183,7 @@ class _ServeStore(object):
 		if self.offset == 0 and lines[0][0].startswith(b'\xef\xbb\xbf'):  # only at the start of a part (spec §4.7)
 			lines[0] = (lines[0][0][3:], 3)
 			reporter.note('bom', '{}line {}'.format(self.label, self.lineNo + 1), 'stripped a UTF-8 byte order mark')
-		info = _PartInfo(path, '')  # a follower follows plain parts only
+		info = _PartInfo(path, '')  # (a compressed part's lines are decoded already)
 		for _, _, _, record in _specReplayLines(lines, info, self.label, self.state, self.delimiter, reporter, self.lineNo):
 			if record is None:
 				continue

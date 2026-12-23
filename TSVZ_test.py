@@ -26271,3 +26271,192 @@ def test_a_second_ctrl_c_as_a_cut_rewrite_puts_the_old_bytes_back_leaves_no_lock
 	assert raised.tb is not None and TSVZ._fileIdentity(os.stat(p)) not in TSVZ._heldHere()
 	assert not TSVZ._pathLock(p)._is_owned()
 	assert wrote == [3, 3] and made
+
+
+# --------------------------------------------------------------------------
+# 5.21: a handler, or a client without one, follows what is appended to a compressed store
+# --------------------------------------------------------------------------
+FOLLOWED = [pytest.param(kind + codec, marks=pytest.mark.skipif(codec == '.zst' and not _has_zstd(), reason='zstd needs Python 3.14'))
+			for kind in ('.tsv', '.tsvz') for codec in ('.gz', '.bz2', '.xz', '.zst')]
+
+
+def _whole_reads(monkeypatch):
+	"""A list that gets each store of the handler's engine that is read whole, once a read."""
+	reads, reload = [], TSVZ._ServeStore.reload
+	monkeypatch.setattr(TSVZ._ServeStore, 'reload', lambda self, log: reads.append(self) or reload(self, log))
+	return reads
+
+
+def _as_read_afresh(store, header=''):
+	"""The rows ``store`` shows now, which must be what a new one that reads the file from its start shows."""
+	rows, fresh = store.read(None), TSVZ._ServeStore(store.path, header=header)
+	try:
+		assert rows == fresh.read(None)
+		assert (store.width, store.unreadable, store.header) == (fresh.width, fresh.unreadable, fresh.header)
+		return rows
+	finally:
+		fresh.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_follows_what_is_appended_to_a_compressed_store(tmp_path, monkeypatch, suffix):
+	# Each set of its own made the next get read the whole file again: 0.17 to 0.35 s at 100,000 rows (5.20).
+	p = str(tmp_path / ('s' + suffix))
+	_touch(p, _member(suffix, b'a\t1\nb\t2\n'))
+	reads = _whole_reads(monkeypatch)
+	store = TSVZ._ServeStore(p)
+	store.write([(['c', '3'], False)], False, None, True)
+	assert store.read(None) == [['a', '1'], ['b', '2'], ['c', '3']]
+	_append_external(p, _member(suffix, b'a\t9\nb\n') + _member(suffix, b'd\t4\n'))  # (another writer's, two members)
+	assert store.read(None) == [['a', '9'], ['c', '3'], ['d', '4']]
+	assert store.pop('c', False, None) == ['c', '3'] and _as_read_afresh(store) == [['a', '9'], ['d', '4']]
+	assert reads.count(store) == 1
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_goes_on_following_past_a_killed_writers_member(tmp_path, monkeypatch, suffix):
+	# A handler killed in a write leaves its member cut short for good: read whole as it is met, not after each set from then on.
+	p = str(tmp_path / ('s' + suffix))
+	cut = _member(suffix, b'k\tK\n')[:-3]
+	_touch(p, _member(suffix, b'a\t1\n') + cut + _member(suffix, b'b\t2\n'))
+	reads = _whole_reads(monkeypatch)
+	store = TSVZ._ServeStore(p)
+
+	def sets(key):
+		for i in range(4):
+			store.write([([key, str(i)], False)], False, None, True)
+			assert _as_read_afresh(store)[-1] == [key, str(i)]
+	sets('c')
+	assert reads.count(store) == 1
+	_append_external(p, cut)
+	_as_read_afresh(store)
+	sets('d')
+	assert reads.count(store) == 3  # (at the cut member, the last one, which may still grow; and once a member follows it)
+	store.close()
+
+
+def _what_others_do(suffix):
+	"""``(old, {what: the file at each look after it})``: a compressed store's bytes, and what other programs can make of them
+	beside appending whole members of whole lines."""
+	first = _member(suffix, b'a\t1\nb\t2\n')
+	start = first + _member(suffix, b''.join(b's%d\t%d\n' % (i, i * i) for i in range(30)))  # (longer than a plain file's check)
+	old, new, more = start + _member(suffix, b'c\t3\n'), _member(suffix, b'a\t9\nd\t4\n'), _member(suffix, b'e\t5\n')
+	half, same = new[:len(new) // 2], start + _member(suffix, b'c\t8\n')
+	early = _member(suffix, b'a\t7\nb\t2\n') + old[len(first):]
+	grown = _member(suffix, b''.join(b'z%d\t%d\n' % (i, i * i) for i in range(200)))
+	assert len(same) == len(early) == len(old) < len(grown)
+	zeros, begun = b'\0' * 8, old + _member(suffix, b'a\t9\nb')
+	ended = begun + _member(suffix, b'\t8\n')
+	return old, {
+		'rewritten to the same size': [same, same + more],
+		'rewritten to the same size and appended to': [same + more],  # (what follows the old size decodes)
+		'its first member rewritten to the same size': [early, early + more],
+		'its first member rewritten to the same size, and appended to': [early + more],  # (its size and its last bytes say nothing)
+		'rewritten and grown': [grown, grown + more],
+		'cut back': [start, start + new],
+		'cut back and grown': [start + new + more],
+		'half a member, then all of it': [old + half, old + new, old + new + more],
+		'half a member, taken back': [old + half, old, old + more],  # (as a writer does whose write fails)
+		'half a member for good': [old + half, old + half + more, old + half + more + new],
+		'two halves': [old + half + half, old + half + half + more],
+		'zero bytes': [old + zeros, old + zeros + more, old + zeros + more + new],
+		'garbage': [old + b'garbage\n', old + b'garbage\n' + more, old + b'garbage\n' + more + new],
+		'a line that goes on in the next member': [begun, ended, ended + more],
+		'a line that goes on after zero bytes': [begun + zeros + more],  # (in a .tsv.xz file; a .tsvz.xz part's ends there unread)
+		'an empty member': [old + _member(suffix, b''), old + _member(suffix, b'') + more],
+	}
+
+
+@pytest.mark.parametrize('how', ['in place', 'replaced'])
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_shows_what_a_compressed_store_holds_whatever_others_make_of_it(tmp_path, suffix, how):
+	p = str(tmp_path / ('s' + suffix))
+	old, made = _what_others_do(suffix)
+	for what, looks in made.items():
+		_touch(p, old)
+		store = TSVZ._ServeStore(p)
+		for data in looks:
+			with open(p if how == 'in place' else p + '.new', 'wb') as f:
+				f.write(data)
+				f.flush()
+				_touch_mtime(f)
+			if how == 'replaced':
+				os.replace(p + '.new', p)
+			_as_read_afresh(store)
+		store.write([(['n', what], False)], False, None, True)
+		assert ['n', what] in _as_read_afresh(store) or 'garbage' in what or 'zero bytes' in what, what  # (a .tsv file's read can end there)
+		store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+@pytest.mark.parametrize('policy', ['recover', 'skip', 'stop'])
+def test_engine_meets_damage_in_a_compressed_store_as_the_whole_read_does(tmp_path, suffix, policy):
+	# (zero bytes between two xz streams are padding in a .tsv.xz file, and in a .tsvz.xz one a member cut short that holds no line)
+	p = str(tmp_path / ('s' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n') + _member(suffix, b'#_on_corruption_#\t' + policy.encode() + b'\n'))
+	store = TSVZ._ServeStore(p)
+	failed = _member(suffix, b'd\t4\n')
+	for data in (b'\0' * 32 + _member(suffix, b'b\t2\n'), _member(suffix, b'c\t3\n'), failed[:-1] + b'\x55', _member(suffix, b'e\t5\n')):
+		_append_external(p, data)
+		_as_read_afresh(store)
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', FOLLOWED)
+def test_engine_reads_line_1_of_a_compressed_store_from_the_start(tmp_path, suffix):
+	# A store that held no line: a byte order mark is taken off the start of the text, whatever bytes come before it; a header given
+	# is line 1 or no header.
+	p = str(tmp_path / ('s' + suffix))
+	for start in (b'', _member(suffix, b'')):
+		_touch(p, start)
+		store, headed = TSVZ._ServeStore(p), TSVZ._ServeStore(p, header='k\tv')
+		for text in (b'\xef\xbb\xbfk\tv\n', b'a\t1\n', b'b\t2\n'):
+			_append_external(p, _member(suffix, text))
+			_as_read_afresh(store)
+			_as_read_afresh(headed, 'k\tv')
+		store.close()
+		headed.close()
+
+
+def test_engine_reads_a_store_whole_in_a_codec_this_python_lacks(tmp_path, monkeypatch):
+	_block_zstd(monkeypatch)
+	p = str(tmp_path / 's.tsv.zst')
+	_touch(p)
+	store = TSVZ._ServeStore(p)
+	for data in (ZST_JUNK, b'\n', b'a\t1\n'):
+		_append_external(p, data)
+		_as_read_afresh(store)
+	store.close()
+
+
+@pytest.mark.parametrize('seed', range(60))
+def test_engine_that_follows_a_compressed_store_shows_what_a_fresh_one_shows(tmp_path, seed):
+	rng = random.Random(seed)
+	suffix = rng.choice(['.tsv', '.tsvz']) + rng.choice(['.gz', '.bz2', '.xz'] + (['.zst'] if _has_zstd() else []))
+	p, given = str(tmp_path / ('s' + suffix)), rng.choice(['', 'k\tv'])
+	if rng.random() < 0.7:
+		_touch(p, _member(suffix, rng.choice([b'', b'k\tv\n', b'#k\tv\n', b'#_defaults_#\tq\n']) + b'k1\t1\nk2\t2\n'))
+	store = TSVZ._ServeStore(p, header=given, create=True)
+	for step in range(12):
+		key = 'k%d' % rng.randrange(6)
+		what = rng.choice(['set', 'set', 'set', 'delete', 'defaults', 'policy', 'scrub', 'clear', 'theirs', 'theirs', 'two', 'empty',
+						   'no newline', 'cut', 'cut', 'garbage', 'zeros'])
+		try:
+			if what in ('set', 'defaults', 'policy'):
+				cells = {'set': [key, 'mine%d' % step], 'defaults': ['#_defaults_#', 'd%d' % step],
+						 'policy': ['#_on_corruption_#', rng.choice(['recover', 'skip', 'stop'])]}[what]
+				store.write([(cells, what != 'set')], False, None, True)
+			elif what == 'delete':
+				store.delete([([key], False)], False, None, True)
+			elif what in ('scrub', 'clear'):
+				getattr(TSVZ, what + 'TabularFile')(p, header=given, verbose=False)
+			else:
+				text = {'two': key + '\tA\n' + key + '\n', 'empty': '', 'no newline': key + '\tno end'}.get(what, '%s\ttheirs%d\n' % (key, step))
+				data = _member(suffix, text.encode())
+				_append_external(p, {'cut': data[:rng.randrange(1, len(data))], 'garbage': b'garbage\n', 'zeros': b'\0' * 4}.get(what, data))
+		except TSVZ._DamagedStream:
+			pass  # (a write whose header check met the damage in line 1: refused, as before)
+		if rng.random() < 0.75:
+			_as_read_afresh(store, given)
+	store.close()
