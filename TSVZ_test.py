@@ -4721,6 +4721,33 @@ def test_cli_output_into_a_closed_pipe(tmp_path):
 	assert proc.returncode == 1 and b'Traceback' not in err and b'Exception ignored' not in err
 
 
+def test_cli_output_is_whole_or_an_error_where_a_write_takes_a_part_of_it(tmp_path):
+	# With PYTHONUNBUFFERED (or python -u) stdout is a raw stream, whose write may take a part: 5.20 dropped the rest and exited 0
+	# (1,048,576 of 2,977,780 bytes on a disk with 1 MB free).
+	p = str(tmp_path / 's.tsvz')
+	rows = b''.join(b'k%d\tv%d\n' % (i, i) for i in range(1000))
+	_touch(p, rows)
+
+	class Raw(io.RawIOBase):
+		def __init__(self, room):
+			self.room, self.data = room, b''
+
+		def writable(self):
+			return True
+
+		def write(self, data):
+			if not self.room:
+				raise OSError(errno.ENOSPC, 'No space left on device')
+			took = bytes(data[:min(self.room, 1000)])
+			self.data += took
+			self.room -= len(took)
+			return len(took)
+	for room, status in ((1 << 20, 0), (5500, 1)):
+		raw, err = Raw(room), io.StringIO()
+		assert TSVZ._cliMain(['read', p], stdin=io.StringIO(), stdout=io.TextIOWrapper(raw, write_through=True), stderr=err) == status
+		assert raw.data == rows[:room] and ('No space left' in err.getvalue()) == bool(status)
+
+
 def test_cli_table_prints_rows_not_a_header(tmp_path):
 	"""--format table never draws a store row as a header, and no row loses columns.
 

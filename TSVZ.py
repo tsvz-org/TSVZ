@@ -11857,7 +11857,12 @@ def _cliWrite(stream, text):
 			data = text.encode('utf-8', 'surrogateescape')  # a STORE path the locale could not decode
 		except UnicodeEncodeError:
 			data = text.encode('utf-8', 'replace')
-		buffer.write(data)
+		data = memoryview(data)
+		while data:  # (with PYTHONUNBUFFERED or python -u the stream is raw: one write may take a part of it only)
+			took = buffer.write(data)
+			if took is None:
+				raise BlockingIOError(errno.EAGAIN, 'the output takes no more for now')
+			data = data[took:]
 	stream.flush()
 
 
