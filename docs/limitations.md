@@ -369,7 +369,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
   (Recommended)"): the parent writes the file too, and a child that took the failed rewrite to try again made the parent
   overwrite the child's rows. The child cannot tell a parent that will mend the file from one that will not.
-- Revisit when: someone needs it. The next entry is the same design question for the remake a failed rewrite leaves.
+- Revisit when: someone needs it. The next entry is the same design question for the remake a failed rewrite leaves, and
+  the two are designed together.
 - Approved: 2026-11-11, the user chose "Known limitation (Recommended)" on the 5.17 final review's question: after a
   parent's failed rewrite, a forked child no longer mends the file; the README and its upgrade note say so, with the
   workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". (What the widening added: the
@@ -1202,11 +1203,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A look that fails at the first open, in a one-shot read or in a rewrite is taken for what it says
 - Kind: deferred
 - What the operator sees: a file cannot be looked at (no file descriptor free, an I/O error) just as a `.tsvz` store is
-  opened or read once. `readTabularFile()` returns what it could read, nothing for a store of one file, with a warning, where
-  a `.tsv` one raises. A `TSVZed` opens the same way and reads again after a second, but with
-  `monitor_external_changes=False` never. Opened while the directory cannot be listed, a store of several parts takes its
-  first rows into the first part, below the others, where a later part's row for the same key wins. A `.tsv` rewrite whose
-  look at the file fails writes memory over it (by reading). 5.20 the same, and it never read such a store again.
+  opened or read once. `readTabularFile()` returns what it could read, with a warning, where a `.tsv` one raises. A `TSVZed`
+  opens the same way and reads again soon after, but with `monitor_external_changes=False` never (5.20: only once the file
+  changed). Where the directory cannot be listed, a store of several parts is the named file alone, and its rows go there,
+  below the others, where a later part's row for the same key wins. A `.tsv` rewrite whose look at the file fails takes the
+  file for removed and merges it whole: a row that another program had taken out comes back. 5.20 the same.
 - Why: a first open and a one-shot read take what they can read.
 - Plan (5.22): no descriptor or memory free raises there too, which changes the API.
 - Revisit when: 5.22.
@@ -1215,9 +1216,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A TSVZedLite does not keep its rows through a look that fails
 - Kind: deferred
 - What the operator sees: `reload()` of a `.tsvz` `TSVZedLite` with no file descriptor free, or over an I/O error, returns
-  with a warning and holds fewer rows than the file, or none. One opened while the directory cannot be listed appends to the
-  first part, below the others. The way out: `reload()` once descriptors are free again, or a new open. 5.20 the same.
-- Why: it empties its index before it reads, and reads without the parts it knew.
-- Plan (5.22): read into a new index that takes the old one's place once the read worked, with the parts known.
+  with a warning and holds fewer rows than the file, or none. The way out: `reload()` again once the error is gone. 5.20 the
+  same.
+- Why: it empties its index before it reads.
+- Plan (5.22): read into a new index that takes the old one's place once the read worked.
 - Revisit when: 5.22.
 - Noted: 2026-12-23, a deferral, not asked.

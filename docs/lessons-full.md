@@ -858,18 +858,14 @@ entries go last, in the same commit as the change:
   wrapper the two are of different kinds.
 
 ## 2026-12-23 TSVZ 5.21: a look that fails changes nothing
-- Changed: where an open `.tsvz` `TSVZed` cannot look at its file, its directory or one of its parts, it keeps what it knows.
-  With no file descriptor or memory free, or where the last part (the one appends go to) cannot be read, memory stays as it
-  was, and a `reload()` raises, as a `.tsv` store's does. A part before the last that cannot be read (no permission, an I/O
-  error) is left out, and the others are followed. A listing that fails leaves the parts known. Each is said once and read
-  again after a second, then up to a minute apart, though nothing has changed since. A handler, or a client without one,
-  answers with what it could read (status 1) and reads again at the next request; where only the listing fails it keeps its
-  view, and its writes go to the last part it knows. A one-shot append that cannot list the parts fails. A store that always has a row queued reads other processes' changes
-  too, for a tenth of its time at most. In a compressed `.tsv` file an I/O error, or no memory, is no longer taken for
-  damage: the read raises, as in a plain one.
+- Changed: where an open `.tsvz` `TSVZed` has no file descriptor or memory free, or cannot read its file (of several parts,
+  the last one, which appends go to), memory stays as it was. The store says so once and reads again after a second, then up
+  to a minute apart, though nothing has changed since; a `reload()` raises, as a `.tsv` store's does. A handler, or a client
+  without one, answers with what it could read (status 1) and reads again at the next request. A store that always has a row
+  queued reads other processes' changes too, for about a tenth of its time. In a compressed `.tsv` file an I/O error, or no
+  memory, is no longer taken for damage: the read raises, as in a plain one.
 - Why we had to change: with no descriptor free as another process's change was read, the part was skipped and the change
-  noted as read, so a running store showed no row at all until its file changed again. With a listing that failed, a store
-  of several parts took the first for the only one, and its rows went there, below the others. A store whose rows came
+  noted as read, so a running store showed no row at all until its file changed again. A store whose rows came
   faster than its disk syncs always had one queued, which it took for writes that fail, so it never read again. And a row
   that a writer without the lock (`echo >> s.tsvz`) appended during a commit was noted as the store's own, and not read.
 - Original design was wrong because: "I could not look" was given one of the answers a look can have: `os.path.isfile()` says
@@ -878,12 +874,15 @@ entries go last, in the same commit as the change:
 - Which errors count: only "not there" (`ENOENT`, `ENOTDIR`) says something of the file, and only the process's own
   (`EMFILE`, `ENFILE`, `ENOMEM`) say nothing of any file. Every other is that part's, whether it passes (`ESTALE`, `EACCES`
   for a ticket that ran out) or not (a permission, a bad sector): a list of those that pass would never be complete. What
-  is done depends on where it lands, not on which error it is. The last part, without which there is nothing to follow,
-  keeps memory; an older one is left out until a later read gets it. A first build raised for any part but one that had been
-  as unreadable at the read before, with a list of those kept for the purpose: an older part that could no longer be read
-  stopped the store following every part.
+  is done depends on where it lands, not on which error it is. Without the last part there is nothing to follow, so memory
+  stays; an older one, or a directory that cannot be listed, is left to what 5.20 did (the others are followed; the named
+  file is taken alone). Two builds did more for those: one kept memory for any part, and then followed none of them when one
+  stayed unreadable; the next read an older part again and kept the parts it knew, and each door that did not ask for them
+  gave another answer. No program is known to begin a second part, so nobody had the case that all of it was for. Both also
+  took parts for missing wherever the directory could not be listed: of a store of one file in such a directory every
+  `tsvz read` exited 1, and `pop`, `scrub` and `clear` refused.
 - Lesson: "could not look" is an answer of its own. It never stands for "nothing there", nor a full queue for "writes fail":
-  keep what is known, go on with what is still there to follow, look again later, and note a look as made only once it was.
+  keep what is known, look again later, and note a look as made only once it was.
 
 ## 2026-12-23 TSVZ 5.21: an empty .tsvz file is a store nobody has begun
 - Changed: whoever first writes to a `.tsvz` file that holds nothing writes the header and the defaults it was given before its

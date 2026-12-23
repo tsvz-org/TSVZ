@@ -115,17 +115,17 @@ tsvz -V
   0.1 s to show: a program that reads or changes that row right away calls
   `reload()` first. A read that fails (no file descriptor or memory free, an I/O
   error, a file it may no longer read) leaves memory as it is, says so once and
-  is made again, after a second, then up to a minute apart; a `reload()` the
-  program calls raises. In a `.tsvz` store of several parts, an older part that
-  alone cannot be read is left out, rows and all, until a later read gets it,
-  and the others are followed. A `.tsvz` store whose rows come faster than its
-  disk syncs gives its reads of other processes' changes a tenth of its time at
-  most.
+  is made again, soon at first, then up to a minute apart; a `reload()` the
+  program calls raises. In a `.tsvz` store of several parts, a part before the
+  last that cannot be read is left out, with a warning, until the next change or
+  `reload()`. A `.tsvz` store that always has a row waiting, because rows come
+  faster than its disk syncs, gives its reads of other processes' changes about
+  a tenth of its time.
 - **An empty file** is an empty store with the header and the defaults a program
   gives, for a strict one too (L9). A read or an open leaves it as it is, and the
   first append writes the header before its rows, in a `.tsvz` file the defaults
   too. So a file begun again after another program removed or emptied it begins
-  with them.
+  with those the store was opened with.
 
 ## Command line
 
