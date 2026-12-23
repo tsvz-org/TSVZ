@@ -17772,15 +17772,16 @@ def test_tsvzedlite_reload_raises_where_it_may_not_write_the_file_put_there(tmp_
 	assert _bytes(p) == b'b\tB\nm\tmine\n'
 
 
-def test_tsvzedlite_reload_changes_nothing_where_the_parts_cannot_be_listed(tmp_path, monkeypatch, capsys):
-	# (5.20 took the named file for the whole store: a get of its rows then read the last part, another row or a KeyError)
+def test_tsvzedlite_reload_changes_nothing_where_the_parts_cannot_be_listed(tmp_path, monkeypatch):
+	# (5.20 took the named file for the whole store: a get of its rows then read the last part, another row or a KeyError. 5.21
+	# said so and returned.)
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\tA\n')
 	_touch(p + '.1', b'b\tB\n')
 	t = TSVZ.TSVZedLite(p, strict=False)
 	failing = _looks_fail(monkeypatch, str(tmp_path), 'list', OSError(errno.EIO, 'Input/output error'))
-	t.reload()
-	assert 'not read again' in capsys.readouterr().err
+	with pytest.raises(OSError, match='Input/output error'):
+		t.reload()
 	t['b'] = ['b', 'mine']
 	assert {key: t[key] for key in t} == {'a': ['a', 'A'], 'b': ['b', 'mine']}
 	del failing[:]
@@ -29028,3 +29029,157 @@ def test_spec_a_store_with_a_part_in_a_codec_this_python_lacks_raises(tmp_path, 
 		_DOORS[door](p if older else z)
 	assert 'cannot read part' not in capsys.readouterr().err  # (the error says it)
 	assert _bytes(z) == ZST_JUNK and (not older or _bytes(p + '.2') == b'b\tB\n')
+
+
+# --------------------------------------------------------------------------
+# 5.22: a TSVZedLite takes over a read of its file once all of it worked
+# --------------------------------------------------------------------------
+def _rows_of(t):
+	return {key: t[key] for key in t}
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('looks, error', [
+	('open list write', OSError(errno.EMFILE, 'Too many open files')), ('read', OSError(errno.EIO, 'Input/output error')),
+	('open write', PermissionError(errno.EACCES, 'Permission denied'))], ids=['no-descriptor', 'io', 'denied'])
+def test_tsvzedlite_a_reload_or_clear_that_fails_changes_nothing(tmp_path, monkeypatch, suffix, looks, error):
+	# The index was emptied before the read: a .tsvz one then returned with a warning and no row (5.21).
+	p = _store_of(tmp_path, suffix)
+	t = TSVZ.TSVZedLite(p)
+	shared, held = t.copy(), _rows_of(t)
+	failing = _looks_fail(monkeypatch, str(tmp_path), looks, error)
+	with pytest.raises(type(error)):
+		t.reload()
+	assert _rows_of(t) == held
+	if suffix.startswith('tsvz') or looks != 'read':  # (a loose file is emptied without a read)
+		with pytest.raises(type(error)):
+			t.clear()
+		assert _rows_of(t) == held
+	del failing[:]
+	t['m'] = ['m', 'mine']
+	assert shared['m'] == ['m', 'mine']  # (a copy() shares the index)
+	t.close()
+	assert TSVZ.readTabularFile(p, verbose=False) == dict(held, m=['m', 'mine'])
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz'])
+def test_tsvzedlite_clear_file_leaves_no_offset_of_the_rows_it_cleared(tmp_path, suffix):
+	# A .tsv one's offsets stayed: a get then raised KeyError, or gave a row set since (5.21).
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, suffix), strict=False)
+	t.clear_file()
+	assert not len(t)
+	t['m'] = ['m', 'mine']
+	assert _rows_of(t) == {'m': ['m', 'mine']}
+	t.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('how', ['read-only', 'other-header'])
+def test_tsvzedlite_goes_on_with_its_file_where_the_one_put_there_is_refused(tmp_path, monkeypatch, suffix, how):
+	# The index was the new file's and the file object the old one's: every get raised KeyError, or gave another row (5.21).
+	head = b'#id\tv\n' if suffix == 'tsvz' else b'id\tv\n'
+	p = _store_of(tmp_path, suffix, head + b'a\tA\nb\tB\nc\tC\n')
+	t = TSVZ.TSVZedLite(p, header='id\tv')
+	held = _rows_of(t)
+	_touch(p + '-new', head + b'c\tnew\nb\tnew\n' if how == 'read-only' else b'#other\tz\nz\tZ\n')
+	os.replace(p + '-new', p)
+	if how == 'read-only':
+		_looks_fail(monkeypatch, str(tmp_path), 'write', PermissionError(errno.EACCES, 'Permission denied'))
+	with pytest.raises((PermissionError, ValueError)):
+		t.reload()
+	assert _rows_of(t) == held
+	t.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_tsvzedlite_reload_raises_where_its_file_is_gone_and_may_not_be_made(tmp_path, suffix):
+	# (as an open does. With strict=False it returned, and each later set went into the removed file: 5.21.)
+	p = _store_of(tmp_path, suffix)
+	t = TSVZ.TSVZedLite(p, createIfNotExist=False, strict=False)
+	os.remove(p)
+	with pytest.raises(FileNotFoundError):
+		t.reload()
+	assert not os.path.exists(p) and len(t) == 3
+	_touch(p, b'n\tN\n')  # (made again by another program)
+	t.reload()
+	t['m'] = ['m', 'mine']
+	t.close()
+	assert _bytes(p) == b'n\tN\nm\tmine\n'
+
+
+@pytest.mark.parametrize('first, second', [('', '.1.gz'), ('.gz', '.1'), ('', '.1'), ('.gz', '.1.gz')])
+def test_tsvzedlite_reload_follows_a_part_of_the_other_kind(tmp_path, first, second):
+	# After a plain part a compressed one: the next set was lost. After a compressed part a plain one: a get raised
+	# AttributeError (5.21).
+	p = _store_of(tmp_path, 'tsvz' + first)
+	part, begun = str(tmp_path / ('s.tsvz' + second)), b'a\tnew\nn\tN\n'
+	t = TSVZ.TSVZedLite(p)
+	_touch(part, _member('tsvz.gz', begun) if second.endswith('.gz') else begun)
+	t.reload()
+	t['m'] = ['m', 'mine']
+	want = {'a': ['a', 'new'], 'b': ['b', 'B'], 'c': ['c', 'C'], 'n': ['n', 'N'], 'm': ['m', 'mine']}
+	assert _rows_of(t) == want
+	t.close()
+	assert TSVZ.readTabularFile(p, verbose=False) == want
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_tsvzedlite_reload_takes_the_column_count_an_open_does(tmp_path, suffix):
+	# A .tsvz one kept the count of the file it had read before: it gave ['a', '1', '', ''], and refused b (5.21).
+	p = _store_of(tmp_path, suffix, b'a\t1\t2\t3\n')
+	t = TSVZ.TSVZedLite(p)
+	_touch(p, b'a\t1\n')
+	t.reload()
+	t['b'] = ['b', '2']
+	assert _rows_of(t) == {'a': ['a', '1'], 'b': ['b', '2']}
+	t.close()
+
+
+def test_tsvzedlite_reload_writes_the_defaults_given_to_a_file_without_them(tmp_path):
+	# (as an open does: another reader gave the rows set from here on without them)
+	p = str(tmp_path / 's.tsvz')
+	t = TSVZ.TSVZedLite(p, defaults=['#_defaults_#', 'dflt', 'D'])
+	_touch(p, b'a\tx\tA\n')
+	t.reload()
+	t['b'] = ['b', '', 'B']
+	t.close()
+	assert _bytes(p) == b'a\tx\tA\n#_defaults_#\tdflt\tD\nb\tdflt\tB\n'
+
+
+def test_tsvzedlite_one_column_delete_whose_reload_fails_keeps_no_old_offset(tmp_path, monkeypatch):
+	# (the delete took the key's lines out: every offset after them moved)
+	p = _store_of(tmp_path, 'tsv', b'a\nbb\nccc\n')
+	t = TSVZ.TSVZedLite(p, strict=False)
+
+	def fails():
+		raise OSError(errno.EIO, 'Input/output error')
+	with monkeypatch.context() as m:
+		m.setattr(t, 'reload', fails)
+		with pytest.raises(OSError):
+			del t['a']
+	assert _rows_of(t) == {} and _bytes(p) == b'bb\nccc\n'
+	t.reload()
+	assert _rows_of(t) == {'bb': ['bb'], 'ccc': ['ccc']}
+	t.close()
+
+
+@pytest.mark.parametrize('first', ['a.tsvz.gz', 'a.tsvz', 'a.tsv.gz'])
+def test_tsvzedlite_a_switch_that_fails_writes_nothing_more_to_the_file_it_left(tmp_path, first):
+	a, b = str(tmp_path / first), str(tmp_path / 'b.tsvz')
+	_touch(a, _member(first, b'a\tA\n') if first.endswith('.gz') else b'a\tA\n')
+	_touch(b, b'#other\tz\nz\tZ\n')
+	before = _bytes(a)
+	t = TSVZ.TSVZedLite(a)
+	t.header = ['id', 'v']
+	with pytest.raises(ValueError, match='Header mismatch'):
+		t.switchFile(b)
+	assert not len(t)
+	try:
+		t['m'] = ['m', 'mine']
+	except ValueError:  # (its file is closed)
+		pass
+	assert _bytes(a) == before
+	_touch(b, b'#id\tv\nz\tZ\n')
+	t.reload()  # (the way out)
+	assert _rows_of(t) == {'z': ['z', 'Z']}
+	t.close()

@@ -9068,7 +9068,8 @@ class TSVZedLite(MutableMapping):
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
-	- Does not support external file change monitoring.
+	- Does not support external file change monitoring (reload() reads the file anew; where that fails it raises, and
+	  nothing changes).
 	- Does not support in-place updates; updates are append-only (a delete in a one-column file takes the key's lines
 	  out instead, a whole rewrite each, and reads the file again).
 	- Does not support logging via teeLogger.
@@ -9160,6 +9161,7 @@ class TSVZedLite(MutableMapping):
 	collections.abc.MutableMapping : The abstract base class that this class implements.
 	"""
 	_appendWidth = 0  # what a row it appends is padded to, from line 1 (_legacyAppendWidth)
+	_pendingDefaults = False  # the .tsvz store just read lacks the defaults given: they are still to be written to it
 	_fileName, _activePath = _keptPath, _keptPart
 
 	#['__new__', '__repr__', '__hash__', '__lt__', '__le__', '__eq__', '__ne__', '__gt__', '__ge__', '__iter__', '__init__',
@@ -9194,29 +9196,21 @@ class TSVZedLite(MutableMapping):
 		self.createIfNotExist = createIfNotExist
 		self.verifyHeader = verifyHeader
 		self.verbose = verbose
-		if self._spec:
-			self._specInit(indexes, fileObj)
-		else:
-			# L3: offsets cannot address a compressed file; keep its rows in memory.
-			self._inMemoryRows = _isCompressedFile(fileName)
-			if self._inMemoryRows:
-				_warnOnce(self, 'compressed', fileName, 'compressed file: TSVZedLite keeps rows in memory and appends new compressed members')
+		if not self._spec and _isCompressedFile(fileName):  # (L3)
+			_warnOnce(self, 'compressed', fileName, 'compressed file: TSVZedLite keeps rows in memory and appends new compressed members')
+		self.indexes = dict() if indexes is ... else indexes
+		self.fileObj = None if fileObj is ... else fileObj
+		if self._spec or indexes is ...:
+			index = self._read(hold=fileObj is ...)  # (a .tsvz store given an index too: its markers say how its rows read)
 			if indexes is ...:
-				self.indexes = dict()
-				self.load()
-			else:
-				self.indexes = indexes
-			if fileObj is ...:
-				# 'r+b' requires the file to exist. When indexes were supplied
-				# externally, load() (which would have created it) is skipped, so
-				# ensure the file exists first -- creating it when allowed, or
-				# raising a clear FileNotFoundError instead of a cryptic open error.
-				_verifyFileExistence(self._fileName, createIfNotExist = self.createIfNotExist,
-									  header = self.header, encoding = self.encoding,
-									  strict = self.strict, delimiter = self.delimiter, errors = self.errors)
-				self.fileObj = None if self._inMemoryRows else open(self._fileName,'r+b')
-			else:
-				self.fileObj = fileObj
+				self.indexes = index
+			self._specFlushPendingDefaults()
+		elif fileObj is ...:
+			# With an index given, the read that would have made the file is skipped.
+			_verifyFileExistence(self._fileName, createIfNotExist = self.createIfNotExist,
+								  header = self.header, encoding = self.encoding,
+								  strict = self.strict, delimiter = self.delimiter, errors = self.errors)
+			self._hold(self._fileName)
 		_LIVE_STORES[id(self)] = self  # closed at exit
 		self._constructed = True
 
@@ -9255,54 +9249,31 @@ class TSVZedLite(MutableMapping):
 			return self[key]
 		return MutableMapping.setdefault(self, key, default)
 
-	def _specInit(self, indexes, fileObj):
-		self._inMemoryRows = False
-		self._specState = _SpecState(self.defaults)
-		self._transOffsets = []
-		self._transStates = []
-		self._activePath = self._fileName
-		self._pendingDefaults = False
-		if indexes is ...:
-			self.indexes = dict()
-			self.load()
-		else:
-			self.indexes = indexes
-			# One scan for the marker state, the transitions and the active part.
-			self._specLiteLoad({})
-		if fileObj is ...:
-			self.fileObj = None if self._inMemoryRows else open(self._activePath, 'r+b')
-		else:
-			self.fileObj = fileObj
-		self._specFlushPendingDefaults()
-
-	def _specLiteLoad(self, target):
-		"""Load key -> offset (active, uncompressed part) or key -> row (elsewhere) into ``target``."""
+	def _specLiteLoad(self, target, hold):
+		"""_read() for .tsvz: load key -> offset (active, uncompressed part) or key -> row (elsewhere) into ``target``."""
 		reporter = _Reporter(self._fileName)
 		try:
-			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-									self.strict, None, self.delimiter, self.errors):
-				return self
+			_specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
+							 self.strict, None, self.delimiter, self.errors)
 			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 							 strict=self.strict, defaults=self._constructorDefaults,
-							 correctColumnNum=self.correctColumnNum, storeOffset=True, taskDic=target,
+							 correctColumnNum=self._givenColumns, storeOffset=True, taskDic=target,
 							 reporter=reporter, verbose=self.verbose, now=lambda: self._fileName)
 			unreadable = reporter.incomplete()
 		finally:
 			reporter.flush()
+		if hold:  # (the part's path from the directory of now, as _keptPart gives it)
+			self._hold(os.path.join(os.path.dirname(self._fileName), os.path.basename(load.active)))
+		self._activePath = load.active
 		self._specState = load.state
 		self.defaults = list(load.state.defaults)
-		self._activePath = load.active
-		self._inMemoryRows = bool(_parsePartName(load.active).codec)
 		self._transOffsets = [offset for offset, _ in load.transitions]
 		self._transStates = [rowState for _, rowState in load.transitions]
-		if self.correctColumnNum == -1:
-			self.correctColumnNum = load.correctColumnNum
+		self.correctColumnNum = load.correctColumnNum
 		held = sum(1 for value in target.values() if isinstance(value, list))
 		if held:
 			_warnOnce(self, 'held', self._fileName, f'{held} keys from older or compressed parts are held in memory (offsets cannot address them)')
-		if not load.state.sawDefaults and any(self._constructorDefaults[1:]) and not unreadable:
-			self._pendingDefaults = True
-		return self
+		self._pendingDefaults = not load.state.sawDefaults and any(self._constructorDefaults[1:]) and not unreadable
 
 	def _specFlushPendingDefaults(self):
 		"""Persist constructor defaults the store never declared (design §5.3)."""
@@ -9388,7 +9359,7 @@ class TSVZedLite(MutableMapping):
 		Lite closed, and its own clear_file() and other processes' appends waited). It does so only while the path still names
 		the file the Lite keeps open, since a row's offset is read through that file (_specAppendOwn): once the path names
 		another (a rename, a removal or a replace; not an os.chdir(), from 5.20) the append goes through the kept
-		file, as 5.17's did, until a reload() opens the other (_openThere). The kept fileObj drops what it read ahead."""
+		file, as 5.17's did, until a reload() opens the other (_hold). The kept fileObj drops what it read ahead."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
 
@@ -9442,25 +9413,58 @@ class TSVZedLite(MutableMapping):
 			self._constructorDefaults = list(defaults)  # (the defaults a whole read starts from)
 
 	def load(self):
-		if self._spec:
-			if self.verbose:
-				eprint(f"Loading {self._fileName}")
-			return self._specLiteLoad(self.indexes)
+		"""Read the file anew, as an open does (reload() is the same). Where it cannot be read, or not be opened for writing,
+		that raises, and the Lite goes on with the rows and the file it has. While it reads, both indexes are in memory."""
+		if self._spec and os.path.basename(self._activePath) != os.path.basename(self._fileName):
+			# (a store of several parts: raises where they cannot be listed, as a read would then take the named file for the store)
+			os.listdir(os.path.dirname(self._fileName) or '.')
+		index = self._read()
+		self.indexes.clear()  # (filled in place: a copy() shares it)
+		self.indexes.update(index)
+		self._specFlushPendingDefaults()
+		return self
+
+	def _read(self, hold=True):
+		"""The index of the file as it is now: key -> offset, or the row itself where an offset cannot address it. What says
+		how those rows read, and (``hold``) the file they are read from, change with it, once all that can fail is done."""
 		if self.verbose:
 			eprint(f"Loading {self._fileName}")
-		# (the read works on self.defaults: a row is read at its offset with the defaults the file ends with; it
+		index = dict()
+		if self._spec:
+			self._specLiteLoad(index, hold)
+			return index
+		# (the read works on ``defaults``: a row is read at its offset with the defaults the file ends with; it
 		# starts from the store's own, as a fresh open does, not from those the last read left)
-		self.defaults = list(self._constructorDefaults)
+		defaults = list(self._constructorDefaults)
 		lineOne = [None]  # (the line 1 the read met: what every row appended is padded to, _legacyAppendWidth)
 		width = _legacyRead(self._fileName, None, self.header, self.createIfNotExist, False, self.verifyHeader, self.verbose,
-							self.indexes, self.encoding if self.encoding else None, self.strict, self.delimiter, self.defaults,
-							-1, not self._inMemoryRows, self.errors, lineOne)[1]
+							index, self.encoding if self.encoding else None, self.strict, self.delimiter, defaults,
+							-1, not _isCompressedFile(self._fileName), self.errors, lineOne)[1]
+		if hold:
+			self._hold(self._fileName)
+		self.defaults = defaults
 		if self._givenColumns == -1 and width > 0:
 			# (as an open of this file: a one-column file is known from here on, and emptied it stays one column; any
 			# other count is read from the rows, not kept from a one-column file this was before a delete or a reload)
 			self.correctColumnNum = 1 if width == 1 else -1
 		self._appendWidth = _legacyAppendWidth(self.header, lineOne[0], self.delimiter) if self.verifyHeader else 0
-		return self
+		return index
+
+	def _hold(self, path):
+		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
+		it), less what was read ahead, as the file may have been written anew in place; else that one is closed once the
+		other is open (another program's mv or editor, another part begun). None for a compressed file, whose rows are in
+		memory."""
+		held = self.fileObj
+		if _isCompressedFile(path):
+			self.fileObj = None
+		elif held is None or held.closed or not os.path.samestat(os.stat(path), os.fstat(held.fileno())):
+			self.fileObj = open(path, 'r+b')
+		else:
+			held.seek(0, os.SEEK_END)
+			return
+		if held is not None:
+			held.close()
 
 	def _lineOneWidth(self):
 		"""_legacyAppendWidth of the file's line 1 as it is now, read (a clear's: load takes it from its own read): 0 without
@@ -9477,42 +9481,20 @@ class TSVZedLite(MutableMapping):
 		return self.indexes.values()
 
 	def reload(self):
-		name, part = self._fileName, self._activePath if self._spec else self._fileName
-		if os.path.basename(part) != os.path.basename(name) and _storeParts(name)[1] == name and _specFileStamp(part):
-			_warn('TSVZ warning: {}: not read again: its directory cannot be listed, and its last part, {}, is there'.format(name, part))
-			return self  # (a look that fails changes nothing: the named file alone is not the store)
-		self.indexes.clear()
-		self.load()
-		self._openThere()
-		return self
-
-	def _openThere(self):
-		"""After the file the path names was read or cleared: hold that one, where another program put it in the place of the
-		one held (mv, an editor), and drop what was read ahead, as the file may have been written anew in place."""
-		held, path = self.fileObj, self._activePath if self._spec else self._fileName
-		if held is None or held.closed or self._inMemoryRows:
-			return
-		held.seek(0, os.SEEK_END)
-		there = _specFileStamp(path)
-		if there is not None and there[0] != os.fstat(held.fileno()).st_ino:
-			self.fileObj = open(path, 'r+b')
-			held.close()
+		return self.load()
 
 	def getListView(self):
 		return getListView(self,header=self.header,delimiter=self.delimiter)
 
 	def clear_file(self):
-		"""Clear the store. For .tsvz, raise OSError when the clear was refused (the reason is
-		reported as a warning); memory is reloaded from the store either way."""
+		"""Clear the store, the file first; a clear that fails leaves memory as it is. For .tsvz, raise OSError when
+		the clear was refused (the reason is reported as a warning), with memory reloaded from the store."""
 		if self._spec:
 			cleared = _specClearTabularFile(self._fileName, header=self.header, verbose=self.verbose, delimiter=self.delimiter,
 											errors=self.errors)
-			if self.fileObj is not None:
-				self.fileObj.close()
-			self.indexes.clear()
-			self._specLiteLoad(self.indexes)
-			self.fileObj = None if self._inMemoryRows else open(self._activePath, 'r+b')
-			self._specFlushPendingDefaults()
+			if cleared:
+				self.indexes.clear()  # (those rows are gone, whatever the read below meets)
+			self.load()
 			if not cleared:
 				raise OSError('{} was not cleared: the clear was refused (see the warning above)'.format(self._fileName))
 			return self
@@ -9521,7 +9503,8 @@ class TSVZedLite(MutableMapping):
 		# Written over the file and cut under its lock, as TSVZed's rewrites are (the file object stays the file's).
 		clearTabularFile(self._fileName, header=self.header, verbose=self.verbose,
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
-		self._openThere()
+		self.indexes.clear()  # (no offset is right any more)
+		self._hold(self._fileName)
 		self._appendWidth = self._lineOneWidth()  # (the line 1 the clear kept)
 		return self
 
@@ -9538,16 +9521,9 @@ class TSVZedLite(MutableMapping):
 		if self._spec:
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(newFileName).ext]
 			self._specState = _SpecState(self._constructorDefaults)
-			self._transOffsets, self._transStates = [], []
 			self._activePath = self._fileName
-			self._pendingDefaults = False
-			self.reload()
-			self.fileObj = None if self._inMemoryRows else open(self._activePath, 'r+b')
-			self._specFlushPendingDefaults()
-		else:
-			self._inMemoryRows = _isCompressedFile(newFileName)
-			self.reload()
-			self.fileObj = None if self._inMemoryRows else open(self._fileName,'r+b')
+		self.indexes.clear()  # (the old file's rows are none of the new one's, whatever the read below meets)
+		self.load()
 		self.createIfNotExist = createIfNotExist
 		self.verifyHeader = verifyHeader
 		return self
@@ -9615,6 +9591,7 @@ class TSVZedLite(MutableMapping):
 													   self.encoding, self.delimiter):
 			# A lone key is a row in a one-column file: its lines went instead, and every offset after them moved.
 			held = [(k, v) for k, v in self.indexes.items() if k.startswith('#') and k != DEFAULTS_INDICATOR_KEY]  # (the rows memory alone holds)
+			self.indexes.clear()  # (no old offset is right, whatever the read below meets)
 			self.reload()
 			self.indexes.update(held)
 			return
@@ -9771,10 +9748,7 @@ class TSVZedLite(MutableMapping):
 		return reversed(self.indexes)
 
 	def clear(self):
-		# clear the dictionary and update the file
-		self.indexes.clear()
-		self.clear_file()
-		return self
+		return self.clear_file()
 
 	def popitem(self, last=True,return_pos = False):
 		if last:
