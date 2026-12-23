@@ -31,7 +31,6 @@ import stat
 import threading
 import _thread
 import time
-import traceback  # (here, not where it is used: an error handler may have no descriptor free to import it)
 import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
@@ -1059,7 +1058,7 @@ def format_bytes(size, use_1024_bytes=None, to_int=False, to_str=False,str_forma
 			return format_bytes(float(size), use_1024_bytes)
 		except Exception as e:
 			print(f"Error: {e}")
-			print(traceback.format_exc())
+			print(_traceText())
 			print(f"Invalid size: {size}")
 		return 0
 
@@ -1315,6 +1314,16 @@ def _checkRow(cells, delimiter, encoding='utf8', errors='strict', header=None, w
 	"""Raise ``TSVZEncodeError`` now when ``cells`` could not be written (nothing else: used before state changes)."""
 	if _mayRaise(errors):
 		_encodeRow(cells, delimiter, encoding, errors, header, what)
+
+
+def _traceText():
+	"""The traceback of the exception being handled, as text. It never raises: making it reads source files and imports modules,
+	which fails where no file descriptor is free, and an error raised in an error handler ended a store's writer thread."""
+	try:
+		import traceback
+		return traceback.format_exc()
+	except Exception as e:
+		return '(no traceback: {})'.format(e)
 
 
 def _warn(message, teeLogger=None):
@@ -6984,7 +6993,7 @@ class TSVZed(OrderedDict):
 			if not self._writeFailing:
 				self._writeFailing = True
 				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {part}: {e}; will retry",'error')
-				self.__teePrintOrNot(traceback.format_exc(),'error')
+				self.__teePrintOrNot(_traceText(),'error')
 			reporter.flush()
 			return False
 		reporter.flush()
@@ -7019,7 +7028,7 @@ class TSVZed(OrderedDict):
 		except Exception as e:
 			self.deSynced = True
 			self.__teePrintOrNot(f"Failed to write at clear_file() to {self._fileName}: {e}",'error')
-			self.__teePrintOrNot(traceback.format_exc(),'error')
+			self.__teePrintOrNot(_traceText(),'error')
 		return self
 
 	def getListView(self):
@@ -7453,7 +7462,7 @@ memoryOnly:{self.memoryOnly}
 		reported.add(message)
 		self.__teePrintOrNot(message if self._closing else f"{message}; not reported again until it works",'error')
 		if trace:
-			self.__teePrintOrNot(traceback.format_exc(),'error')
+			self.__teePrintOrNot(_traceText(),'error')
 		return True
 
 	def _worked(self, kind):
@@ -8632,7 +8641,7 @@ memoryOnly:{self.memoryOnly}
 					self.__teePrintOrNot(f"Append thread for {self._fileName} stopped")
 		except Exception as e:
 			self.__teePrintOrNot(f"Failed to stop append thread for {self._fileName}: {e}",'error')
-			self.__teePrintOrNot(traceback.format_exc(),'error')
+			self.__teePrintOrNot(_traceText(),'error')
 
 	def _afterFork(self):
 		"""In a child that fork() made (_storesAfterFork): the store goes on with no writer thread (_workerRuns: the pid).
@@ -12230,7 +12239,7 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 		text = e.reason if isinstance(e, TSVZEncodeError) else str(e)
 		logger.teelog('tsvz: {}: {}'.format(args.store, text or type(e).__name__), 'error')
 		if args.verbose:
-			logger.teelog(traceback.format_exc().rstrip(), 'error')
+			logger.teelog(_traceText().rstrip(), 'error')
 	return 1
 
 

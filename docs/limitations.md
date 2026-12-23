@@ -1172,7 +1172,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   finds the part at its next look, 10 ms later at most, and moves to it once no row is queued (an idle one looks for it before it
   writes); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look, and a
   `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is
-  made (NFS caches it; a pooled file system can show one disk's), only an idle store's look before it writes may find it. 5.19 the same.
+  made (NFS caches it; a pooled file system can show one disk's), only an idle store's look before it writes
+  may find it. 5.19 has no such look, and is otherwise the same.
 - Why: no program is known to begin such a part. 5.20 first had each commit ask for the highest part, and took it out again:
   the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
   (docs/lessons-full.md, 2026-12-21).

@@ -1992,8 +1992,8 @@ def test_a_rewrite_that_fails_part_way_puts_the_old_bytes_back(tmp_path):
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_NOFILE')
 def test_a_write_that_fails_for_want_of_a_descriptor_does_not_end_the_writer_thread(tmp_path):
-	# Its error handler imported traceback, which needs a descriptor too: the thread ended, and no later row reached the file before
-	# close(), also once descriptors were free again.
+	# Its error handler imported traceback, which needs a descriptor too (3.13's imports more as it formats): the thread ended, and no
+	# later row reached the file before close(), also once descriptors were free again.
 	p = str(tmp_path / 's.tsvz')
 	code = '\n'.join([
 		'import os, resource, sys, time',
@@ -2007,9 +2007,7 @@ def test_a_write_that_fails_for_want_of_a_descriptor_does_not_end_the_writer_thr
 		't = TSVZ.TSVZed(sys.argv[2], verbose=False)',
 		'sys.modules.pop("traceback", None)  # (whatever else had loaded it)',
 		'soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)',
-		'free = os.open("/", os.O_RDONLY)',
-		'os.close(free)',
-		'resource.setrlimit(resource.RLIMIT_NOFILE, (free, hard))',
+		'resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))',
 		't["a"] = ["a", "1"]',
 		'failed = until(lambda: t._writeFailing)',
 		'time.sleep(0.1)  # (the handler has run)',
