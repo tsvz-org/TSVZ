@@ -1,5 +1,10 @@
 # TSVZ: tests that failed before a release, and why; full gates
 
+### TSVZ 5.25, runs before its upload (2026-12-24)
+- The whole suite at first runs on the code that is released (dfe1331), no failure: Python 3.14 5,716 passed, 3.11 5,573, 3.6 5,572; the Mac on 3.11 5,507 and on 3.9.6 5,498.
+- By hand on the Mac, 5.24 beside it: 20 copies of 5 MB with `cp` over a store that `tsvz serve` serves, while a client sets rows: 5.24 damaged all 20, 5.25 none; every set made after a `mv` in place of the `cp` is in the new file.
+- Workers that take rows from one store (`popitem()`, `pop`), on the files and through a server: 0 of 13,200 rows given twice and none lost, as with 5.24.
+
 ### TSVZ 5.24, runs before its upload (2026-12-24)
 - The whole suite at first runs on the code that is released (a31a7a5; after it texts only), no failure: Python 3.14 5,526 passed, 3.11 5,386, 3.6 5,386; the Mac on 3.11 5,320 and on 3.9.6 5,311.
 - By hand on the Mac, 5.23 beside it: `tsvz set F.tsv a 1` in a file of three columns is read by a strict reader (5.23: the old row); `delete` and `clear` on a FIFO exit 1 at once (5.23 hung until killed).

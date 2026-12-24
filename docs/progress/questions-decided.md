@@ -96,3 +96,16 @@ The rows of docs/progress.md's "Questions waiting for the user" that were decide
   - (12) Released with one narrow case wider than 5.19, by chief's decision C1080 (undo: "mend the header case in a 5.20.1"): a `.tsvz` file removed beside a store idle for ten minutes can come back without its header line where a row is set within 0.1 s (5.19: about 10 ms). No row is lost; the entry and the notes have the way out; the mend is a 5.21 row.
   - (13) Agents' and the main session's rule slips, nothing in the repo or on the host affected: heredocs and `sed -i` for scratch files and in the worktree, short foreground sleeps, text comparisons with Python on the host that ran no test code, a `sed -i` and an `rm -f` that named a path at or under `/dev/null` (checked: unchanged), a text file run as a script by mistake (a syntax error, nothing ran), clock times written before the clock was read (corrected).
 
+
+## Calls to confirm from 5.23
+(Moved here word for word on 2026-12-24.)
+
+- **Calls to confirm from 5.23 (released 2026-12-24; no answer needed unless you would reverse one):**
+  - (1) A `TSVZClient` whose read fails raises `OSError` (`in`, `get()`, `[]`, `len()`, the views, `setdefault(key)`), where 5.22 answered as if the key were missing: a program that is to go on while a store cannot be read must catch it. The notes say it first. On Windows, and on an SMB mount of a Linux client before 7.0, a client on the files can raise now and then while another program appends.
+  - (2) Only a file, or a link to one, is a part of a `.tsvz` store (the spec's 17.2 says so now, tsvz-rs 0.2.8 too). A store of many parts gets slower for it: at 100 parts a client's get takes 0.5 ms (0.34).
+  - (3) A `TSVZedLite` of a `.tsv` file pads a shorter row to the file's column count from its open on, `strict` or not; to have it refused, a program gives `correctColumnNum=`.
+  - (4) Pops and deletes in one-column files were looked at from the top, after every review round of 5.22 had found something there: that branch stays as it is, but for one line.
+  - (5) README named "Version 5.20" at its top since 5.20; the line is gone, not updated, as it has to be kept by hand.
+  - (6) Deferred to 5.24, each with its entry, and built already: short rows of the writers without a header, a store given fewer defaults than columns, a `#` key set first, rows that a given column count hides.
+  - (7) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
+  - (8) Agents' rule slips, nothing in the repo or on a machine affected: heredocs, `sed -i` on their own copies, short foreground sleeps.
