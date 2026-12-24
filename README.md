@@ -478,13 +478,13 @@ damaged file, as asked, and warns.
 ## Upgrading to 5.25 from 5.24
 
 The file formats are unchanged. **`TSVZed.clear()` of a `.tsv`-family file keeps the defaults in effect again,** whether set as
-`t['#_defaults_#'] = ...` or found in the file, as up to 5.6 and as a `.tsvz` store does: the emptied file holds its header and a
-`#_defaults_#` line as wide as the rows were. 5.7 to 5.24 dropped them, unless they had been set a moment before: a row set after the
-clear had empty cells there, or the values given as `defaults=` in place of those set since. To clear them too, `del t['#_defaults_#']`
-first.
+`t['#_defaults_#'] = ...` or found in the file, as up to 5.6 (in memory alone then) and as a `.tsvz` store does: the emptied file holds
+its header and a `#_defaults_#` line as wide as the rows were. 5.7 to 5.24 dropped them, unless they had been set a moment before: a row
+set after the clear had empty cells there, or the values given as `defaults=` in place of those set since. To clear them too,
+`del t['#_defaults_#']` first.
 
-- Defaults given as `defaults=` or with `setDefaults()` stay without a line, as before. `clear_file()` of a store that holds no row does the
-  same as `clear()`.
+- Defaults given as `defaults=` or with `setDefaults()` stay without a line, as before, and come back where they were only deleted by key.
+  `clear_file()` of a store that holds no row does the same as `clear()`.
 - In a file with no header that line says the column count: a shorter row set after the clear is padded and filled (a strict store refuses
   it), as up to 5.6, and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, `del t['#_defaults_#']`
   before it.
@@ -499,7 +499,7 @@ What else changes:
   line for them.
 - **A delete in a compressed `.tsv`-family file no longer decodes the file's first member whole** (a `TSVZedLite`'s, a `TSVZClient`'s,
   `tsvz delete`, a `pop`): it reads the first lines, as an append does since 5.24. With 200,000 rows in one `.gz` member a delete took
-  some 6 ms, and takes 0.1 to 0.4 ms now. A file of one column is rewritten for each delete, as before.
+  4 to 6 ms, and takes 0.1 to 0.4 ms now. A file of one column is rewritten for each delete, as before.
 - **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and closes.** Its next look waited for good, and so did `close()`.
 
 ## Upgrading to 5.24 from 5.23
@@ -1831,9 +1831,9 @@ The file formats are unchanged.
   (`clear()`, or a rewrite of a store whose rows were all deleted) is followed the same way,
   and the store then takes the column count and the rows a reopen would from the file it
   wrote, so a row set after the clear is shaped at that count (the defaults in effect went
-  with the rows, until 5.25). This costs a few reads of the file. One visible change: under `verifyHeader=False`, the header line a clear writes is then
-  held as a row, as a newly opened store holds it, so `len(t)` is 1 after `clear()` where 5.6
-  gave 0.
+  with the rows, until 5.25). This costs a few reads of the file. One visible change: under
+  `verifyHeader=False`, the header line a clear writes is then held as a row, as a newly opened
+  store holds it, so `len(t)` is 1 after `clear()` where 5.6 gave 0.
 
 - **"Header mismatch" is said once for a line 1, across all of a store's reads.** A `TSVZed`
   whose line 1 is not its header used to say it at every whole read of the file (46 times for
