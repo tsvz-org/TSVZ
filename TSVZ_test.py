@@ -11036,10 +11036,9 @@ def test_tsvzed_legacy_compressed_append_read_while_it_is_written_loses_no_row(t
 	assert sum(1 for k in back if k.startswith('n')) == 3000 and back['k0'] == ['k0', 'updated']
 
 
-def test_tsvzed_legacy_another_process_row_takes_the_defaults_of_the_file(tmp_path):
-	# What another process appended was filled with this store's defaults (set in memory only by setDefaults()),
-	# not with the file's, as every read of the file fills it. Such a change is now read whole, as 4.9 read every
-	# change: memory then has the file's defaults again.
+def test_tsvzed_legacy_another_process_row_takes_the_defaults_in_effect_where_it_stands(tmp_path):
+	# What another process appended was filled with this store's defaults, not with the file's where the row stands. (Up to 5.24 the store
+	# also went back to the file's then: setDefaults() had written no line, and they were lost.)
 	p = str(tmp_path / 'defaults.tsv')
 	_touch(p, b'key\tval\tx\n#_defaults_#\tOLD\tOLDX\na\t1\t2\n')
 	t = _stopped(p, header='key\tval\tx')
@@ -11048,7 +11047,10 @@ def test_tsvzed_legacy_another_process_row_takes_the_defaults_of_the_file(tmp_pa
 	t.checkExternalChanges()
 	t.rewrite()
 	assert t['theirs'] == TSVZ.readTabularFile(p, header='key\tval\tx')['theirs'] == ['theirs', 'OLD', 'T']
-	assert t.defaults == ['#_defaults_#', 'OLD', 'OLDX']
+	assert t.defaults == ['#_defaults_#', 'NEW', 'NEWX']
+	t['mine'] = ['mine', '', 'T']
+	t.commitAppendToFile()
+	assert t['mine'] == TSVZ.readTabularFile(p, header='key\tval\tx')['mine'] == ['mine', 'NEW', 'T']
 
 
 def test_tsvzed_legacy_another_process_row_takes_the_defaults_this_store_wrote(tmp_path):
@@ -11494,7 +11496,7 @@ def test_tsvzed_legacy_read_that_fails_keeps_set_defaults_reading_the_next_chang
 	# A read cleared setDefaults()'s rule (another process's next change is read whole) before it read: one that
 	# failed left memory's defaults on the incremental path.
 	p = str(tmp_path / 'defaults.tsv')
-	_touch(p, b'key\tval\tx\n#_defaults_#\tOLD\tOLDX\na\t1\t2\n')
+	_touch(p, b'key\tval\tx\na\t1\t2\n')
 	t = _stopped(p, header='key\tval\tx')
 	t.setDefaults(['NEW', 'NEWX'])
 
@@ -15036,7 +15038,9 @@ def test_tsvzed_rewrite_appends_a_reset_when_it_has_no_defaults_and_the_file_end
 	p = str(tmp_path / 'r.tsv')
 	_touch(p, b'id\tv\na\t1\n#_defaults_#\tX\n')
 	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, append_check_delay=0.01)
+	t.memoryOnly = True  # (else setDefaults() writes the reset itself)
 	t.setDefaults([])
+	t.memoryOnly = False
 	t.hardMapToFile()
 	assert _bytes(p) == b'id\tv\na\t1\n#_defaults_#\tX\n#_defaults_#\n'
 	t.hardMapToFile()
@@ -19512,6 +19516,7 @@ CHANGES = {
 	'set-defaults-row': lambda t: t.__setitem__(D, [D, 'D']),
 	'del-defaults-row': lambda t: t.__delitem__(D),
 	'setdefaults': lambda t: t.setDefaults(['', 'D']),
+	'setdefaults-line': lambda t: t.setDefaults([D, 'D']),  # (where a line of the file sets those in effect: it writes its own)
 	'set-marker': lambda t: t.__setitem__(D, [D, 'D']),
 }
 STORE_OPS = dict(CHANGES, **{
@@ -19526,7 +19531,7 @@ STORE_OPS = dict(CHANGES, **{
 	'exit': None,
 })
 OPKEY = {'set': 'x', 'idle-set': 'x', 'set-sparse': 'x', 'set-existing': 'a', 'del': 'a', 'pop': 'a', 'popitem': 'c', 'move': 'a', 'move-first': 'c'}
-DEFAULTS_OPS = ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'set-marker')
+DEFAULTS_OPS = ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'setdefaults-line', 'set-marker')
 MOVE_OPS = ('move', 'move-first')
 
 
@@ -19540,7 +19545,7 @@ def opened(p, setup=True, delay=60):
 			t[k] = row(k)
 			if k == 'a' and STORE == 'hash':
 				t['#n'] = ['#n', 'note']  # (memory only: a move to the beginning leaves it where it is)
-		if OP == 'del-defaults-row':
+		if OP in ('del-defaults-row', 'setdefaults-line'):
 			t[D] = [D, 'S']
 		t.commitAppendToFile()
 	return t
@@ -19695,6 +19700,8 @@ def own(t):
 	'''The handler that sets what the operation sets, another way.'''
 	if OP == 'setdefaults':
 		t.setDefaults(['', 'H'])
+	elif OP == 'setdefaults-line':
+		t.setDefaults([D, 'H'])
 	elif OP in DEFAULTS_OPS:
 		t[D] = [D, 'H']
 	else:
@@ -19844,7 +19851,7 @@ def handlerCase(d, n):
 			notes.append('fail:memory-order:%r serial=%r' % (list(t.keys()), orders))
 	if OP in DEFAULTS_OPS:
 		# (memory's defaults are a serial run's, so that a change dropped is seen; and, where the operation writes a line, the
-		# file's: setDefaults() writes none)
+		# file's: setDefaults() writes none where no line of the file sets any)
 		if t.defaults not in defaults:
 			notes.append('fail:defaults mem=%r serial=%r' % (t.defaults, defaults))
 		elif OP != 'setdefaults' and t.defaults != fileDefaults(p):
@@ -19974,7 +19981,7 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 _INTERRUPT_SWEPT = ([(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in (
 	'set', 'set-existing', 'idle-set', 'del', 'pop', 'popitem', 'setdefaults', 'commit', 'reload', 'rewrite', 'close')]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('move', 'move-first')]
-	+ [('tsv', 'set-defaults-row', 1, 0), ('tsv', 'del-defaults-row', 1, 0), ('tsvz', 'set-marker', 1, 0)]
+	+ [('tsv', 'set-defaults-row', 1, 0), ('tsv', 'del-defaults-row', 1, 0), ('tsv', 'setdefaults-line', 1, 0), ('tsvz', 'set-marker', 1, 0)]
 	+ [('tsv+one', op, 1, 0) for op in ('set', 'del', 'popitem', 'move', 'move-first')]
 	+ [('tsv', 'closed-commit', 1, 0), ('tsvz', 'closed-commit', 1, 0), ('tsvz', 'closed-rewrite', 1, 0)]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('clear', 'exit')]  # (exit: _stopLiveStores, a row queued)
@@ -20005,7 +20012,7 @@ _PAIRS_SWEPT = ('commit,clear,10', 'reload,set,50', 'set,commit,2')
 _OTHER_STORES_OPS_SWEPT = ('set', 'del', 'popitem', 'move', 'move-first')
 _HANDLER_SWEPT = [(kind, op, handler) for kind, ops, handlers in (
 	('tsv', _ROW_OPS_SWEPT, _HANDLERS_SWEPT + _KEYS_GO_SWEPT + _MOVES_SWEPT + ('rewrite', 'move-own')),
-	('tsv', ('set-defaults-row', 'del-defaults-row', 'setdefaults'), _HANDLERS_SWEPT + _MOVES_SWEPT),
+	('tsv', ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'setdefaults-line'), _HANDLERS_SWEPT + _MOVES_SWEPT),
 	('tsvz', ('set', 'set-existing', 'del', 'pop', 'popitem'), _HANDLERS_SWEPT + _KEYS_GO_SWEPT),
 	('tsvz', ('set-marker', ), _HANDLERS_SWEPT),
 	('tsv+nohdr', _OTHER_STORES_OPS_SWEPT, ('reload', 'clear', 'sync', 'own', 'commit', 'set', 'del', 'move-other')),
@@ -31131,14 +31138,19 @@ def test_a_clear_keeps_the_defaults_with_a_line_as_wide_as_the_rows(tmp_path, ex
 	(b'x\t1\t2\n#_defaults_#\tP\n', None, lambda t: t.__delitem__(K), b'', ['a', '', '1']),
 	(b'x\t1\t2\n#_defaults_#\tP\t\tZ\n', None, lambda t: None, b'#_defaults_#\tP\t\n', ['a', 'P', '1']),
 	(b'x\t1\n#_defaults_#\t\tZ\n', None, lambda t: None, b'', ['a', '', '1']),
-	(b'x\t1\t2\n#_defaults_#\t\tF\n', [K, 'G'], lambda t: None, b'', ['a', 'G', '1'])],
+	(b'x\t1\t2\n#_defaults_#\t\tF\n', [K, 'G'], lambda t: None, b'#_defaults_#\tG\n', ['a', 'G', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'P', 'Q'], lambda t: None, b'#_defaults_#\tP\tQ\n', ['a', 'P', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', None, lambda t: t.setDefaults([K, 'Z']), b'#_defaults_#\tZ\t\n', ['a', 'Z', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'D', 'E'], lambda t: t.setDefaults([K, 'Z']),
+		b'#_defaults_#\t\t\n#_defaults_#\tZ\t\n', ['a', 'Z', '1'])],
 	ids=['changed', 'given', 'setDefaults', 'deleted', 'deleted-then-set', 'deleted-from-the-file', 'longer-than-the-rows', 'past-the-rows',
-		 'given-narrower'])
+		 'given-narrower', 'found-as-given', 'found-then-setDefaults', 'given-found-then-setDefaults'])
 @pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
 def test_which_defaults_a_clear_writes_a_line_for(tmp_path, text, given, change, line, after, written):
-	# (none for the program's own, which every read of this store starts from: where they were deleted a reset says so, or they came back.
-	# A cell past the count that the store reads at goes: with it, the table was wider after the clear, and a reader told no defaults filled
-	# a cell that this store has not)
+	# (none where no line of the file set any: they are the program's own, which every read of this store starts from. A reset goes first
+	# where a cell of those, or of the ones it was opened with, is empty now: it came back, here or at the next open. A cell past the count
+	# that the store reads at goes: with it, the table was wider after the clear, and a reader told no defaults filled a cell that this
+	# store has not)
 	p = _store_of(tmp_path, 'tsv', text)
 	t = _stopped(p, header='', defaults=given)
 	change(t)
@@ -31281,3 +31293,110 @@ def test_a_clear_after_close_leaves_nothing_to_write(tmp_path, capsys):
 	assert _bytes(p) == b'h\tv\n#_defaults_#\tP\n' and not t.appendQueue and t.defaults == [K, 'P']
 	t.close()
 	assert 'not written' not in capsys.readouterr().err
+
+
+def _their_defaults_line(t, p):
+	"""Another process's line for the defaults P, Q, followed."""
+	_append_store(p, b'#_defaults_#\tP\tQ\n')
+	t.checkExternalChanges()
+	t.rewrite()
+
+
+#: How a line of the file came to set the defaults P, Q: whether the file held it at the open, the program's own, and what was done.
+_DEFAULTS_LINED = {
+	'found': (True, None, lambda t, p: None),
+	'found-as-given': (True, [K, 'P', 'Q'], lambda t, p: None),
+	'set': (False, None, lambda t, p: t.__setitem__(K, [K, 'P', 'Q'])),
+	'cleared': (True, None, lambda t, p: t.clear()),
+	'cleared-as-given': (True, [K, 'P', 'Q'], lambda t, p: t.clear()),
+	'rewritten': (False, [K, 'P', 'Q'], lambda t, p: t.hardMapToFile()),
+	'moved': (False, None, lambda t, p: (t.setDefaults([K, 'P', 'Q']), t.move_to_end('x'))),  # (x's empty cell goes between a reset and them)
+	'appended': (False, None, _their_defaults_line),
+	'appended-as-given': (False, [K, 'P', 'Q'], _their_defaults_line)}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('how', sorted(_DEFAULTS_LINED))
+def test_set_defaults_takes_the_place_of_those_that_a_line_of_the_file_sets(tmp_path, ext, how):
+	# (they were in memory alone. The line stayed: readers, and the store opened again, filled b's empty cell with Q, and once another
+	# program had appended, or after a reload(), so did the store itself. After a clear(), which leaves the line from 5.25 on, 5.24 was right)
+	line, given, act = _DEFAULTS_LINED[how]
+	p = _store_of(tmp_path, ext, b'h\tv\tw\nx\t1\t\n' + (b'#_defaults_#\tP\tQ\n' if line else b''))
+	kwargs = dict(header='h\tv\tw', defaults=given)
+	t = _stopped(p, **kwargs)
+	act(t, p)
+	t.commitAppendToFile()
+	before = _content(p)
+	assert b'#_defaults_#\tP\tQ\n' in before
+	t.setDefaults([K, 'Z', ''])
+	t['a'] = ['a', '', '']
+	t['b'] = ['b', '1', '']
+	t.commitAppendToFile()
+	assert _content(p) == before + b'#_defaults_#\t\t\n#_defaults_#\tZ\t\na\tZ\t\nb\t1\t\n'
+	_append_store(p, b'o\t2\t\n')
+	t.checkExternalChanges()
+	t.rewrite()
+	t['c'] = ['c', '3', '']
+	t.reload()
+	t['d'] = ['d', '', '4']
+	t.commitAppendToFile()
+	t.close()
+	want = {'a': ['a', 'Z', ''], 'b': ['b', '1', ''], 'o': ['o', '2', ''], 'c': ['c', '3', ''], 'd': ['d', 'Z', '4']}
+	with TSVZ.TSVZed(p, **kwargs) as again:
+		assert again.defaults == t.defaults == [K, 'Z', '']
+	# (x stands above every line: a reload() reads it with the defaults given last, as it did)
+	for rows in (t, again, TSVZ.readTabularFile(p, header='h\tv\tw'), TSVZ_old.readTabularFile(p, header='h\tv\tw')):
+		assert {key: row for key, row in rows.items() if key != 'x'} == want
+
+
+@pytest.mark.parametrize('cleared', [False, True], ids=['', 'cleared'])
+@pytest.mark.parametrize('given', [None, [K, 'P', 'Q']], ids=['none-given', 'given'])
+def test_set_defaults_writes_no_line_where_no_line_of_the_file_sets_any(tmp_path, given, cleared):
+	# (a line there would fill the empty cells of other programs' rows, and outlast the defaults= that a program gives at its next open)
+	p = _store_of(tmp_path, 'tsv', b'h\tv\tw\nx\t1\t2\n')
+	t = _stopped(p, header='h\tv\tw', defaults=given)
+	if cleared:
+		t.clear()
+	before = _bytes(p)
+	for new in ([K, 'Z', ''], [], [K, '', 'Y']):
+		t.setDefaults(new)
+		assert not t.appendQueue
+	t['a'] = ['a', '1', '']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == before + b'a\t1\tY\n'
+
+
+@pytest.mark.parametrize('strict', [False, True], ids=['loose', 'strict'])
+@pytest.mark.parametrize('text, new, lines', [
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'P', 'Q'], b''),
+	(b'x\t1\t2\n#_defaults_#\tP\t\n', [K, 'P'], b''),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [], b'#_defaults_#\t\t\n'),
+	(b'x\t1\t2\n#_defaults_#\t\t\n', [K, 'Z'], b'#_defaults_#\t\t\n#_defaults_#\tZ\t\n'),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'Z', '', 'W'], b'#_defaults_#\t\t\n#_defaults_#\tZ\t\tW\n'),
+	(b'x\ny\n#_defaults_#\tP\n', [K, 'Z'], b'')],
+	ids=['the-same', 'the-same-shorter', 'none', 'after-a-reset', 'wider', 'one-column'])
+def test_the_lines_that_set_defaults_writes(tmp_path, text, new, lines, strict):
+	# (each as wide as the column count, or a strict reader drops it. At one column, where no row has a cell to fill, none)
+	p = _store_of(tmp_path, 'tsv', text)
+	t = _stopped(p, header='', strict=strict)
+	t.setDefaults(new)
+	assert TSVZ._trimmedCells(t.defaults) == TSVZ._trimmedCells(new or [K])
+	t.commitAppendToFile()
+	assert _bytes(p) == text + lines
+	t.memoryOnly = True
+	t.setDefaults([K, 'M'])
+	assert t.defaults == [K, 'M'] and not t.appendQueue
+	t.close()
+	assert _bytes(p) == text + lines
+
+
+def test_set_defaults_after_close_is_written_by_the_next_commit(tmp_path, capsys):
+	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZed(p, header='h\tv')
+	t.close()
+	t.setDefaults([K, 'Z'])
+	t.close()
+	assert 'not written' in capsys.readouterr().err
+	t.commitAppendToFile()
+	assert _bytes(p) == b'h\tv\nx\t1\n#_defaults_#\tP\n#_defaults_#\t\n#_defaults_#\tZ\n'

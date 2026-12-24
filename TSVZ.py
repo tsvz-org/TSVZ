@@ -6545,7 +6545,8 @@ class TSVZed(OrderedDict):
 		Stop the background append worker thread and perform final sync, as close() does. A set or delete made after this
 		call is written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
 	setDefaults(defaults)
-		Set default values for columns.
+		Set the default values of the columns. In a .tsv-family file they stay in memory, as those given as defaults= do, unless a line of
+		the file sets defaults: then the file gets lines for these in its place (5.25). A .tsvz file always gets one.
 	getListView()
 		Get a list representation of the data with headers.
 	getResourceUsage(return_dict=False)
@@ -6640,7 +6641,8 @@ class TSVZed(OrderedDict):
 		_checkRow(self.header, self.delimiter, self.encoding, self.errors, what='header')  # before a thread or a file exists
 		self.correctColumnNum = correctColumnNum
 		# A whole read of a legacy file starts from the column count and defaults the program gave (the last
-		# setDefaults()'s), never from those a previous read ended with.
+		# setDefaults()'s), never from those a previous read ended with. Where no line of the file sets defaults, those in
+		# effect are these, the same object (_readFrom); once a line does, or one is queued, ``defaults`` is another.
 		self._givenColumns = correctColumnNum
 		self._givenDefaults = list(self.defaults)
 		self.createIfNotExist = createIfNotExist
@@ -6710,10 +6712,19 @@ class TSVZed(OrderedDict):
 			self.defaults = defaults
 			return
 		lock = self._memLock
-		if not next(zip(lock.gate or lock.open(), self._setting('_givenDefaults', list(defaults)),  # (the defaults a whole read starts from)
-						# memory's defaults now differ from the file's: another process's change is read whole
-						self._setting('_readWhole', True), self._setting('defaults', defaults), *lock.shutting()), None):
-			self._alone(TSVZed.setDefaults, defaults)
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		own, columns, rows = self.defaults is self._givenDefaults, self.correctColumnNum, []
+		lined = not (own or columns <= 1 or self.memoryOnly)  # (at one column no line could)
+		if lined and _trimmedCells(defaults) != _trimmedCells(self.defaults):
+			# A line of the file sets those in effect, and would outlast these: a reset and a line for these go after it.
+			rows = [[DEFAULTS_INDICATOR_KEY] + [''] * (columns - 1)] + ([_fitRow(defaults, columns)] if any(defaults[1:]) else [])
+		if not next(zip(gate, self._setting('_givenDefaults', defaults if own else list(defaults)),  # (the defaults a whole read starts from)
+						# with no line for them memory's defaults differ from the file's: another process's change is read whole
+						self._setting('_readWhole', self._readWhole or not lined), self._setting('defaults', defaults),
+						map(self.appendQueue.extend, (iter(rows),)), *lock.shutting()), None):
+			return self._alone(TSVZed.setDefaults, defaults)
+		if rows and self._idle:
+			self._rouse()
 
 	def load(self):
 		self.reload()
@@ -7357,8 +7368,8 @@ class TSVZed(OrderedDict):
 		"""clear_file() for a legacy file; ``dropRows`` (clear()), or where memory holds no row, also empties memory and drops
 		what is queued, once the file is open and locked (when it cannot be, nothing changed), under _memLock: no set is half
 		done, and no row set before it is kept or appended after the emptied file. The defaults in effect stay, as a .tsvz store's
-		do: the file gets a line for them, as wide as it reads, unless they are the program's own, which every read of this store
-		starts from."""
+		do: where a line of the file set them it gets one for them again, as wide as it reads; else they are the program's own, which
+		every read of this store starts from."""
 		header = self._headerLine(None, clearing=True)
 
 		def emptied():
@@ -7369,12 +7380,13 @@ class TSVZed(OrderedDict):
 					self.appendQueue.clear()
 					# (the count that the emptied file reads at: the header can have more columns than the rows had)
 					count = len(self.header) if any(self.header) and self.verifyHeader else self.correctColumnNum
-					now, own = (_fitRow(row[:count], count) for row in (self.defaults, self._givenDefaults))
-					rows = [now] if any(now[1:]) else []
-					if any(cell and not kept for cell, kept in zip(own, now)):  # (a reset first, or that cell reads as the program's own again)
-						rows.insert(0, [DEFAULTS_INDICATOR_KEY] + [''] * (count - 1))
 					# (at one column no row has a cell to fill, and a line would make a lone key a deletion)
-					if count > 1 and now != own:
+					if count > 1 and self.defaults is not self._givenDefaults:
+						now = _fitRow(self.defaults[:count], count)
+						rows = [now] if any(now[1:]) else []
+						# (a reset first, or a cell they leave empty reads as the program's own again: here, or when it next opens the file)
+						if any(cell and not kept for own in (self._givenDefaults, self._constructorDefaults) for cell, kept in zip(own, now)):
+							rows.insert(0, [DEFAULTS_INDICATOR_KEY] + [''] * (count - 1))
 						try:
 							lines = [_encodeRow(_sanitize(row,delimiter=self.delimiter),self.delimiter,self.encoding,self.errors,what='defaults') for row in rows]
 						except TSVZEncodeError:
@@ -7512,9 +7524,11 @@ memoryOnly:{self.memoryOnly}
 		lines = [] if self.memoryOnly else self._moveLines(moved)
 		if lines:
 			self.dirty = True
+		# (a line for the defaults among them: from here on the file sets them, see __init__)
+		said = [self._setting('defaults', list(self.defaults))] if any(line[0] == DEFAULTS_INDICATOR_KEY for line in lines) else []
 		# (iter(lines): the queue's extend() makes no iterator of its own once memory has changed)
 		if not next(zip(*same, gate, itertools.starmap(OrderedDict.move_to_end, ((self, key, last),)),
-						map(self.appendQueue.extend, (iter(lines),))), None):
+						map(self.appendQueue.extend, (iter(lines),)), *said), None):
 			del moved, same, lines  # (beside a signal handler that keeps writing, try after try: none keeps its listing)
 			return self._alone(TSVZed._move, key, last)
 		if self._idle:
@@ -8097,6 +8111,9 @@ memoryOnly:{self.memoryOnly}
 				if getattr(lines, 'widened', False) or not self:
 					# (no row left: the column count is what the file now says, as a reopen takes it)
 					self._readFrom(f, True, notes=True)
+				elif not snapshot and any(self.defaults[1:]):
+					with self._memLock:
+						self.defaults = list(self.defaults)  # (a line of the file sets them now, see __init__)
 			except BaseException:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
@@ -8239,7 +8256,7 @@ memoryOnly:{self.memoryOnly}
 					return line, False
 			defaults = list(read[2] if read else self.defaults)
 			given = None if read and (self._readWhole or self.defaults != defaults) else self._givenDefaults  # (None: the program's stay)
-			changes = _TSVZedMerge(self, self.correctColumnNum, list(defaults))
+			changes = _TSVZedMerge(self, self.correctColumnNum, [''] + defaults[1:])  # (a line that sets defaults puts its key there)
 			width = _legacyReadLoop(io.BytesIO(rest), '', changes, self.correctColumnNum, 0,
 									self.strict and not self._followedWidening,  # (as the whole read took this file)
 									self.delimiter, changes.defaults, False, self.encoding, reporter)[0]
@@ -8267,7 +8284,7 @@ memoryOnly:{self.memoryOnly}
 					OrderedDict.__setitem__(self, key, row)
 					if readded:  # deleted and set again: a read of the file has it at the end, not in its old place
 						OrderedDict.move_to_end(self, key)
-			if changes.defaults != defaults and DEFAULTS_INDICATOR_KEY not in queued and self._givenDefaults is given:
+			if changes.defaults[0] and DEFAULTS_INDICATOR_KEY not in queued and self._givenDefaults is given:
 				self.defaults = changes.defaults  # (not when setDefaults() gave others during the read: they stay)
 			if self.correctColumnNum == -1 and width > 0:  # (the count what follows took; a '#' key's row gives none)
 				self.correctColumnNum = width
@@ -8286,7 +8303,7 @@ memoryOnly:{self.memoryOnly}
 		does: it follows another process's change, or a line 1 this store widened. reload() drops them (5.20)."""
 		seen = getFileUpdateTimeNs(self._fileName)  # before the read: a change during or after it is seen by the next check
 		given = self._givenDefaults
-		loaded = _TSVZedLoad(self, self._givenColumns, list(given))  # (as the first read did)
+		loaded = _TSVZedLoad(self, self._givenColumns, [''] + given[1:])  # (as the first read did; a line that sets defaults puts its key there)
 		width = -1
 		known = _KNOWN_NOTHING
 		damaged = False
@@ -8343,7 +8360,7 @@ memoryOnly:{self.memoryOnly}
 			self._replaceRows(self._withNotes(loaded) if notes else loaded)
 			if self._givenDefaults is given:  # (not when setDefaults() gave others during the read: they stay)
 				self._readWhole = False
-				self.defaults = loaded.defaults
+				self.defaults = loaded.defaults if loaded.defaults[0] else given
 			if loaded.dirty:
 				self.dirty = True  # a key the file holds twice
 			self._followedWidening = widened

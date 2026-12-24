@@ -438,7 +438,7 @@ read ([docs/limitations.md](docs/limitations.md)).
 It knows the size and SHA-256 of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
 those bytes, nothing this store set is still waiting to be written, and
-`setDefaults()` has not changed its defaults since, only what follows is read and
+`setDefaults()` has not given it defaults since that no line of the file sets, only what follows is read and
 applied to memory, as a read of the file applies it: memory keeps an order set by
 `move_to_end`. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
@@ -477,13 +477,19 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.25 from 5.24
 
-The file formats are unchanged. **`TSVZed.clear()` of a `.tsv`-family file keeps the defaults in effect again,** as up to 5.6 and as a
-`.tsvz` store does: the emptied file holds its header and a `#_defaults_#` line as wide as that (with no header, as the rows were). 5.7 to
-5.24 dropped the defaults set as `t['#_defaults_#'] = ...` or found in the file, unless they had been set a moment before, and a row set
-after the clear had empty cells there. To clear them too, `del t['#_defaults_#']` first.
+The file formats are unchanged. Two things change for the defaults of a `TSVZed` of a `.tsv`-family file **where a `#_defaults_#` line of the
+file sets them** (written by `t['#_defaults_#'] = ...`, another program, or a rewrite such as `mapToFile()`). Where the file has none, those
+given as `defaults=` or with `setDefaults()` stay in memory alone, as before.
 
-- Defaults given as `defaults=` or with `setDefaults()` stay without a line, as before. A store that reads at one column, also under a
-  header of one cell, keeps no others. `clear_file()` of a store that holds no row does the same as `clear()`.
+- **`clear()` keeps them,** as up to 5.6 and as a `.tsvz` store's does: the emptied file holds its header and a `#_defaults_#` line as wide as
+  that (with no header, as the rows were). 5.7 to 5.24 dropped them, unless they had been set a moment before: a row set after the clear
+  had empty cells there, or the values that the program had given in place of those. Look at such files. To clear the defaults too,
+  `del t['#_defaults_#']` first: the values given then stay off as well.
+- **`setDefaults()` replaces them in the file:** it writes an empty `#_defaults_#` line, then one for the new defaults, which are then in
+  effect for every program, and when this one next opens the file. It changed memory alone: a cell that they leave empty was still filled
+  for every reader, and after another program's append, or a `reload()`, the store went back to the old ones.
+- A store that reads at one column, also under a header of one cell, writes no such line: a clear keeps no defaults there but those the
+  program gave. `clear_file()` of a store that holds no row does the same as `clear()`.
 - In a file with no header the line says the column count: a shorter row set after the clear is padded and filled (a strict store refuses
   it), as up to 5.6, and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, `del t['#_defaults_#']`
   before it.
@@ -2024,7 +2030,8 @@ writes.
   or more set the column count a reader takes, so defaults with another cell count change
   how the file reads: a reader pads the rows narrower than that and fills them with the
   defaults, and a strict reader's check moves with them. The store itself leaves memory's
-  rows as they are and does not change the file at the commit. In a one-column file the
+  rows as they are and does not change the file at the commit (from 5.25 on it writes the
+  defaults where a line of the file sets some). In a one-column file the
   lone keys are deletions at two columns: a store opened with such defaults, or given them
   by `setDefaults()` and then `reload()`, does not hold them, where a plain open does. 5.5
   took all but the first lone key out of the file at any rewrite of that store, with no

@@ -1169,9 +1169,9 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect
 - Changed: `TSVZed.clear()` of a `.tsv`-family file, and `clear_file()` of one that holds no row, leave the header and a `#_defaults_#`
-  line for the defaults in effect, cut or padded to the column count that the emptied file reads at (its header's, else the rows'), after a
-  reset where the program's own defaults (`defaults=`, `setDefaults()`) fill a cell that these leave empty. None is written for the
-  program's own, at one column, or where the encoding cannot write it.
+  line for the defaults in effect where a line of the file set them, cut or padded to the column count that the emptied file reads at (its
+  header's, else the rows'), after a reset where the program's own defaults (`defaults=`, `setDefaults()`) fill a cell that these leave
+  empty. None is written for the program's own, at one column, or where the encoding cannot write it.
 - Why we had to change: up to 5.6 the defaults stayed in memory after a clear, so a row set then was filled. From 5.7 they went (200 of
   200 rows filled with 5.6, 36 with 5.24 right after they were set, none 20 ms later), and defaults changed by key fell back to those
   given as `defaults=`.
@@ -1183,6 +1183,24 @@ entries go last, in the same commit as the change:
   the count (a reader told no defaults fills cells that this store has not).
 - Lesson: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes
   without a word.
+
+## 2026-12-24 TSVZ 5.25: setDefaults() replaces the defaults that a line of the file sets
+- Changed: `TSVZed.setDefaults()` on a `.tsv`-family file whose lines set the defaults in effect (one it held, one set as
+  `t['#_defaults_#'] = ...`, one that a rewrite, a `move_to_end()` or another program wrote) queues a reset and a line for the new ones. With no
+  such line, at one column and while `memoryOnly` is on, it changes memory alone, as before; and the defaults given last are still what a
+  whole read starts from.
+- Why we had to change: the line outlasted what memory held. A row with a cell that the new defaults leave empty read with the old value,
+  and once another program had appended, or after a `reload()`, the store filled with the old ones again. So it was in every version, but
+  not after a `clear()`, which left no line until 5.25: `t.clear(); t.setDefaults([...])` was right in 5.24. In 2,581 random programs with a
+  `setDefaults()` somewhere among their steps, a row got another default than the program had last asked for in 363 with 5.24, 380 with 5.25
+  before this, and none now.
+- Original design was wrong because: `setDefaults()` was taken for `defaults=` given late, a thing of the program's. But a line of the file goes
+  before those at every read, so where there is one, the call changed the one of two places that does not count.
+- Tried and not taken: writing the line always, as in a `.tsvz` store. It ends every difference of memory and file, but a file that had none
+  gets one: it fills the empty cells of other programs' rows, goes before the `defaults=` that a program gives at its next open, and is one
+  more line for a program that is not ours. And, where a line is written, starting a whole read from the defaults of the open: after
+  another program's clear, which leaves no line, the store then lost those it had been given.
+- Lesson: where a value can come from two places, setting it changes the one that is in effect, or the next read brings the old one back.
 
 ## 2026-12-24 TSVZ 5.25: a Lite counts its defaults where its file holds no row
 - Changed: `TSVZedLite` on a `.tsv`-family file with no row takes its column count from the header given, else from its defaults (two cells
