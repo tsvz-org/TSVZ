@@ -5,6 +5,9 @@
 - By hand on the Mac, 5.24 beside it: 20 copies of 5 MB with `cp` over a store that `tsvz serve` serves, while a client sets rows: 5.24 damaged all 20, 5.25 none; every set made after a `mv` in place of the `cp` is in the new file.
 - Workers that take rows from one store (`popitem()`, `pop`), on the files and through a server: 0 of 13,200 rows given twice and none lost, as with 5.24.
 
+### TSVZ 5.25: a test that failed once in main's CI, and why (written 2026-12-24)
+- **`test_a_move_to_the_beginning_made_again_and_again_keeps_no_listing_of_a_try_that_failed`** failed in the Python 3.6 job of run 51625309567 (5,571 others passed; the whole suite had passed on 3.6 before the release). Cause: a limit in the test that is too tight, not the code. The test holds the memory of 30 tries of a move against that of one: less than 3 times; it was 3.14 times. On Python 3.6 the lists of a try or two can still wait for the garbage collector when the peak is taken. Shown on 3.6, 120 times for each version: 5.24 1.02 to 3.28 times, over 3 in 9 of 120; 5.25 1.03 to 3.40, over 3 in 19 of 120; the middle 1.1 in both. With the fault that the test is there for, 30 tries take about 15 times what one does. The limit becomes 6 in 5.26.
+
 ### TSVZ 5.24, runs before its upload (2026-12-24)
 - The whole suite at first runs on the code that is released (a31a7a5; after it texts only), no failure: Python 3.14 5,526 passed, 3.11 5,386, 3.6 5,386; the Mac on 3.11 5,320 and on 3.9.6 5,311.
 - By hand on the Mac, 5.23 beside it: `tsvz set F.tsv a 1` in a file of three columns is read by a strict reader (5.23: the old row); `delete` and `clear` on a FIFO exit 1 at once (5.23 hung until killed).
