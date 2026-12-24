@@ -943,21 +943,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a file is seen to grow this way, or the compaction is redesigned.
 - Approved: chief's decision C985, 2026-12-21, not the user's words. Until 5.20 a deferral.
 
-### A TSVZedLite delete looks at the file's first lines every time
-- Kind: deferred
-- What the operator sees: unless the program gave a column count of two or more, each `delete`, `pop`
-  and `popitem`, whatever was read first, takes the file's rewrite lock to read its first lines, which say the width; at two columns or more the
-  delete is then the appended line. Measured on a `.tsv` of 200k rows: 29 us (5.5: 6.3 us, 5.6 before its second fix round:
-  17.7 ms, the whole file read under the exclusive lock); of 2M rows: 31 us (before: 171 ms). On a `.tsv.gz` the first
-  member is read whole, so the cost follows its size: 2.5 ms for 200k rows in one member, 30 ms for 2M (before: 42 ms and
-  411 ms; 5.5: 12 us). In a file of one column the delete is a whole rewrite (see "A one-column delete rewrites the whole
-  file").
-- Why: the width is a fact of the file and another writer can change it, so the delete asks the file; a cached width
-  would be a second answer to the same question. (A set does remember the count it pads to, 5.24, as a `TSVZedLite` is its file's
-  only writer. By a stale one a delete would do worse: take a row for a deletion or the other way round.) The reader the delete uses takes a
-  compressed member whole; the look of an append, which decodes the first lines alone (5.24), could take its place.
-- Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
-
 ### No deterministic test of the read gate
 - Kind: deferred
 - What the operator sees: nothing; the gate that keeps a reader out while a rewrite is mid-way (byte 2 of the lock layout)

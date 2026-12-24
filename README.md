@@ -497,6 +497,9 @@ What else changes:
   and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D`; 5.24 wrote `a<TAB>1`, and a Lite opened on that file again read the `D` there and wrote
   rows of three cells. After its `clear()` it counts, and a `reload()` keeps, the defaults in effect: in memory alone, as a Lite writes no
   line for them.
+- **A delete in a compressed `.tsv`-family file no longer decodes the file's first member whole** (a `TSVZedLite`'s, a `TSVZClient`'s,
+  `tsvz delete`, a `pop`): it reads the first lines, as an append does since 5.24. With 200,000 rows in one `.gz` member a delete took
+  some 6 ms, and takes 0.1 to 0.4 ms now. A file of one column is rewritten for each delete, as before.
 
 ## Upgrading to 5.24 from 5.23
 

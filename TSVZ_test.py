@@ -18310,6 +18310,28 @@ def test_a_delete_on_a_compressed_file_of_two_columns_reads_only_its_first_lines
 		assert g.read().endswith(b'k6\n')
 
 
+@pytest.mark.parametrize('ext', ['gz', 'bz2', 'xz', pytest.param('zst', marks=pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14'))])
+@pytest.mark.parametrize('door', ['Lite', 'cli', 'client'])
+def test_a_delete_on_a_compressed_file_of_two_columns_decodes_no_member_whole(tmp_path, monkeypatch, ext, door):
+	# (its first member was decoded to the end for the width that the first line says: 5.5 ms a delete for 200,000 rows in one, 5.24)
+	p = str(tmp_path / ('s.tsv.' + ext))
+	_touch(p, _compressedAs('tsv.' + ext, b'k1\t1\nk2\t2\n'))
+	t = TSVZ.TSVZedLite(p) if door == 'Lite' else TSVZ.TSVZClient(p) if door == 'client' else None
+	whole, real = [], TSVZ._checkedMembers
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_checkedMembers', lambda *args, **kwargs: whole.append(1) or real(*args, **kwargs))
+		if door == 'cli':
+			assert _run('delete', p, 'k1')[0] == 0
+		else:
+			del t['k1']
+		assert not whole
+	if t is not None:
+		t.close()
+	assert TSVZ.readTabularFile(p) == {'k2': ['k2', '2']}
+	with TSVZ.openFileAsCompressed(p, mode='rb') as f:
+		assert f.read() == b'k1\t1\nk2\t2\nk1\n'
+
+
 def test_tsvzedlite_delete_after_set_defaults_to_two_cells_takes_the_lone_key_out_of_the_file(tmp_path):
 	# a\nb\nc\n, setDefaults() of two cells, del t['a'] appended a lone `a`: a row to any reader that opens the file without
 	# those defaults. A store of one column asks the file with its own width.

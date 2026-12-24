@@ -3659,43 +3659,32 @@ def _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter):
 	return _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 
 
-@contextlib.contextmanager
-def _legacyLinesOf(f, fileName):
-	"""The lines of the open legacy file ``f`` (named ``fileName``) as an iterator, bytes without their newline, read
-	through that descriptor, which the caller holds locked (never by name: closing another descriptor would drop a lockf
-	lock); it yields nothing for a file that holds nothing, and raises when the read meets damage. Read as far as the caller
-	takes it. ``f`` is left at offset 0."""
+def _legacyLinesIn(f, fileName):
+	"""All the lines of the open legacy file ``f`` (named ``fileName``), bytes without their newline, read through that
+	descriptor, which the caller holds locked (never by name: closing another descriptor would drop a lockf lock); [] when it
+	holds nothing. Raises when the read meets damage. ``f`` is left at offset 0."""
 	codec = _fileCodec(fileName)
-	stream = None
 	try:
 		f.flush()
 		f.seek(0)
 		if _holdsNothing(f, codec, os.fstat(f.fileno()).st_size):
-			yield iter(())
-			return
+			return []
 		f.seek(0)
-		stream = _openStreams(codec, f) if codec else f
-		yield map(_legacyRawLine, stream)
+		if not codec:
+			return list(map(_legacyRawLine, f))
+		with contextlib.closing(_openStreams(codec, f)) as stream:
+			return list(map(_legacyRawLine, stream))
 	finally:
-		if stream is not None and codec:
-			stream.close()
 		f.seek(0)
-
-
-def _legacyLinesIn(f, fileName):
-	"""All the lines of the open legacy file ``f`` (_legacyLinesOf), as a list; [] when it holds nothing."""
-	with _legacyLinesOf(f, fileName) as lines:
-		return list(lines)
 
 
 def _legacyWidthNow(fileName, header, verifyHeader, encoding, delimiter):
 	"""_legacyFileWidth of the legacy file as it is now, under the READ lock; -1 too where it could not be read that far. That says
 	nothing of the width (on Windows a read fails while another program appends): _legacyDropKeys then looks through the locked file."""
 	try:
-		if _fileHoldsNothing(fileName):
-			return -1
-		with _readLock(fileName), openFileAsCompressed(fileName, mode='rb', encoding=encoding) as f:
-			return _legacyFileWidth(map(_legacyRawLine, f), header, bool(any(header) and verifyHeader), encoding, delimiter)
+		with _readLock(fileName), open(fileName, 'rb') as f:
+			return _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, bool(any(header) and verifyHeader),
+									encoding, delimiter)
 	except Exception:
 		return -1
 
@@ -3726,18 +3715,11 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			done.append(None if named is None else True)
 			return None
 		try:
-			with _legacyLinesOf(f, fileName) as lines:
-				# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
-				seen = []
-
-				def tap():
-					for line in lines:
-						seen.append(line)
-						yield line
-				width = _legacyFileWidth(tap(), header, consumed, encoding, delimiter)
-				lineOneIsRow = bool(xHeader and any(header) and seen
-									and not _isHeaderLine(header, seen[0].decode(encoding or 'utf8', errors='replace'), delimiter))
-				raw = seen + list(lines) if width == 1 or lineOneIsRow and width == -1 else None
+			# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
+			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, consumed, encoding, delimiter), []
+			if width <= 1:  # (damage before the first keyed line ends that look without a word: this read raises)
+				raw = _legacyLinesIn(f, fileName)
+				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
 			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete can only be a deletion line, which deletes '
@@ -3745,7 +3727,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			done.append(False)
 			return None
 		done.append(width <= 1)
-		if raw:
+		if raw and width <= 1:
+			lineOneIsRow = bool(xHeader and any(header) and not _isHeaderLine(header, raw[0].decode(encoding or 'utf8', errors='replace'), delimiter))
 			fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
 			kept = _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow,
 									fromLines, delimiter, encoding, lineOneIsRow, True)
