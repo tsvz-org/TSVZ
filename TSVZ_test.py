@@ -267,9 +267,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.24)
-	assert TSVZ.version == '5.24'
-	assert TSVZ.__version__ == '5.24'
+	# (the scripts report the full form; pip and PyPI show it as 5.25)
+	assert TSVZ.version == '5.25'
+	assert TSVZ.__version__ == '5.25'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -745,23 +745,23 @@ def test_locked_append_newline_policy(tmp_path, capsys):
 	assert _tsvz_warnings(capsys) == ['TSVZ warning: %s: last line had no trailing newline; added one before appending' % p]
 
 
-def test_locked_append_truncate_policy(tmp_path, capsys):
+def test_spec_append_cuts_an_uncommitted_tail(tmp_path, capsys):
 	p = str(tmp_path / 'a.tsvz')
 	_touch(p, b'a\t1\nbo')
 	reporter = TSVZ._Reporter(p)
-	TSVZ._lockedAppend(p, b'c\t3\n', 'truncate', reporter)
+	TSVZ._specAppendPayload(p, b'c\t3\n', reporter)
 	reporter.flush()
 	assert open(p, 'rb').read() == b'a\t1\nc\t3\n'
 	assert _tsvz_warnings(capsys) == ["TSVZ warning: %s: removed uncommitted tail b'bo' before appending" % p]
 
 
-def test_locked_append_whole_file_uncommitted_and_missing_file(tmp_path):
+def test_spec_append_whole_file_uncommitted_and_missing_file(tmp_path):
 	p = str(tmp_path / 'a.tsvz')
 	_touch(p, b'no newline at all')
-	TSVZ._lockedAppend(p, b'c\t3\n', 'truncate', TSVZ._Reporter(p))
+	TSVZ._specAppendPayload(p, b'c\t3\n', TSVZ._Reporter(p))
 	assert open(p, 'rb').read() == b'c\t3\n'
 	q = str(tmp_path / 'new.tsvz')
-	TSVZ._lockedAppend(q, b'd\t4\n', 'truncate', TSVZ._Reporter(q))
+	TSVZ._specAppendPayload(q, b'd\t4\n', TSVZ._Reporter(q))
 	assert open(q, 'rb').read() == b'd\t4\n'
 
 
@@ -1544,14 +1544,14 @@ def test_a_forked_child_does_not_wait_for_a_path_lock_its_parent_held(tmp_path, 
 	holder = subprocess.Popen([sys.executable, '-c', hold, p], stdout=subprocess.PIPE)
 	try:
 		assert holder.stdout.readline().strip() == b'held'
-		writer = threading.Thread(target=TSVZ._lockedAppend, args=(p, b'b\t2\n', 'truncate', TSVZ._Reporter(p)))
+		writer = threading.Thread(target=TSVZ._specAppendPayload, args=(p, b'b\t2\n', TSVZ._Reporter(p)))
 		writer.start()
 		time.sleep(0.2)  # waiting for the lock, holding the path's in-process lock
 		pid = os.fork()
 		if pid == 0:
 			try:
 				signal.alarm(8)
-				TSVZ._lockedAppend(p, b'c\t3\n', 'truncate', TSVZ._Reporter(p))
+				TSVZ._specAppendPayload(p, b'c\t3\n', TSVZ._Reporter(p))
 				os._exit(0)
 			except BaseException:
 				os._exit(1)
@@ -11036,10 +11036,9 @@ def test_tsvzed_legacy_compressed_append_read_while_it_is_written_loses_no_row(t
 	assert sum(1 for k in back if k.startswith('n')) == 3000 and back['k0'] == ['k0', 'updated']
 
 
-def test_tsvzed_legacy_another_process_row_takes_the_defaults_of_the_file(tmp_path):
-	# What another process appended was filled with this store's defaults (set in memory only by setDefaults()),
-	# not with the file's, as every read of the file fills it. Such a change is now read whole, as 4.9 read every
-	# change: memory then has the file's defaults again.
+def test_tsvzed_legacy_another_process_row_takes_the_defaults_in_effect_where_it_stands(tmp_path):
+	# A row that another process appended before the lines that setDefaults() writes takes the defaults in effect where it stands (OLD; it
+	# once took this store's), and the store's own stay. (Up to 5.24 it went back to the file's then: setDefaults() had written no line.)
 	p = str(tmp_path / 'defaults.tsv')
 	_touch(p, b'key\tval\tx\n#_defaults_#\tOLD\tOLDX\na\t1\t2\n')
 	t = _stopped(p, header='key\tval\tx')
@@ -11048,7 +11047,10 @@ def test_tsvzed_legacy_another_process_row_takes_the_defaults_of_the_file(tmp_pa
 	t.checkExternalChanges()
 	t.rewrite()
 	assert t['theirs'] == TSVZ.readTabularFile(p, header='key\tval\tx')['theirs'] == ['theirs', 'OLD', 'T']
-	assert t.defaults == ['#_defaults_#', 'OLD', 'OLDX']
+	assert t.defaults == ['#_defaults_#', 'NEW', 'NEWX']
+	t['mine'] = ['mine', '', 'T']
+	t.commitAppendToFile()
+	assert t['mine'] == TSVZ.readTabularFile(p, header='key\tval\tx')['mine'] == ['mine', 'NEW', 'T']
 
 
 def test_tsvzed_legacy_another_process_row_takes_the_defaults_this_store_wrote(tmp_path):
@@ -11494,7 +11496,7 @@ def test_tsvzed_legacy_read_that_fails_keeps_set_defaults_reading_the_next_chang
 	# A read cleared setDefaults()'s rule (another process's next change is read whole) before it read: one that
 	# failed left memory's defaults on the incremental path.
 	p = str(tmp_path / 'defaults.tsv')
-	_touch(p, b'key\tval\tx\n#_defaults_#\tOLD\tOLDX\na\t1\t2\n')
+	_touch(p, b'key\tval\tx\na\t1\t2\n')
 	t = _stopped(p, header='key\tval\tx')
 	t.setDefaults(['NEW', 'NEWX'])
 
@@ -15036,7 +15038,9 @@ def test_tsvzed_rewrite_appends_a_reset_when_it_has_no_defaults_and_the_file_end
 	p = str(tmp_path / 'r.tsv')
 	_touch(p, b'id\tv\na\t1\n#_defaults_#\tX\n')
 	t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, append_check_delay=0.01)
+	t.memoryOnly = True  # (else setDefaults() writes the reset itself)
 	t.setDefaults([])
+	t.memoryOnly = False
 	t.hardMapToFile()
 	assert _bytes(p) == b'id\tv\na\t1\n#_defaults_#\tX\n#_defaults_#\n'
 	t.hardMapToFile()
@@ -18310,6 +18314,28 @@ def test_a_delete_on_a_compressed_file_of_two_columns_reads_only_its_first_lines
 		assert g.read().endswith(b'k6\n')
 
 
+@pytest.mark.parametrize('ext', ['gz', 'bz2', 'xz', pytest.param('zst', marks=pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14'))])
+@pytest.mark.parametrize('door', ['Lite', 'cli', 'client'])
+def test_a_delete_on_a_compressed_file_of_two_columns_decodes_no_member_whole(tmp_path, monkeypatch, ext, door):
+	# (its first member was decoded to the end for the width that the first line says: 5.5 ms a delete for 200,000 rows in one, 5.24)
+	p = str(tmp_path / ('s.tsv.' + ext))
+	_touch(p, _compressedAs('tsv.' + ext, b'k1\t1\nk2\t2\n'))
+	t = TSVZ.TSVZedLite(p) if door == 'Lite' else TSVZ.TSVZClient(p) if door == 'client' else None
+	whole, real = [], TSVZ._checkedMembers
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_checkedMembers', lambda *args, **kwargs: whole.append(1) or real(*args, **kwargs))
+		if door == 'cli':
+			assert _run('delete', p, 'k1')[0] == 0
+		else:
+			del t['k1']
+		assert not whole
+	if t is not None:
+		t.close()
+	assert TSVZ.readTabularFile(p) == {'k2': ['k2', '2']}
+	with TSVZ.openFileAsCompressed(p, mode='rb') as f:
+		assert f.read() == b'k1\t1\nk2\t2\nk1\n'
+
+
 def test_tsvzedlite_delete_after_set_defaults_to_two_cells_takes_the_lone_key_out_of_the_file(tmp_path):
 	# a\nb\nc\n, setDefaults() of two cells, del t['a'] appended a lone `a`: a row to any reader that opens the file without
 	# those defaults. A store of one column asks the file with its own width.
@@ -19490,6 +19516,7 @@ CHANGES = {
 	'set-defaults-row': lambda t: t.__setitem__(D, [D, 'D']),
 	'del-defaults-row': lambda t: t.__delitem__(D),
 	'setdefaults': lambda t: t.setDefaults(['', 'D']),
+	'setdefaults-line': lambda t: t.setDefaults([D, 'D']),  # (where a line of the file sets those in effect: it writes its own)
 	'set-marker': lambda t: t.__setitem__(D, [D, 'D']),
 }
 STORE_OPS = dict(CHANGES, **{
@@ -19504,7 +19531,7 @@ STORE_OPS = dict(CHANGES, **{
 	'exit': None,
 })
 OPKEY = {'set': 'x', 'idle-set': 'x', 'set-sparse': 'x', 'set-existing': 'a', 'del': 'a', 'pop': 'a', 'popitem': 'c', 'move': 'a', 'move-first': 'c'}
-DEFAULTS_OPS = ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'set-marker')
+DEFAULTS_OPS = ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'setdefaults-line', 'set-marker')
 MOVE_OPS = ('move', 'move-first')
 
 
@@ -19518,7 +19545,7 @@ def opened(p, setup=True, delay=60):
 			t[k] = row(k)
 			if k == 'a' and STORE == 'hash':
 				t['#n'] = ['#n', 'note']  # (memory only: a move to the beginning leaves it where it is)
-		if OP == 'del-defaults-row':
+		if OP in ('del-defaults-row', 'setdefaults-line'):
 			t[D] = [D, 'S']
 		t.commitAppendToFile()
 	return t
@@ -19625,6 +19652,7 @@ CLIENT_OPS = {
 	'oneshot-clear': lambda c, p, d: T.clearTabularFile(p, verbose=False),
 	'lite-set': lambda c, p, d: c.__setitem__('x', ['x', '1']),  # (a TSVZedLite: its file stays open between calls)
 	'lite-del': lambda c, p, d: c.__delitem__('a'),  # (an appended deletion in a .tsvz file)
+	'oneshot-torn': lambda c, p, d: T.appendTabularFile(p, ['x', '1'], verbose=False),  # (behind an unfinished line: it looks twice)
 }
 
 
@@ -19635,6 +19663,9 @@ def clientCase(d, n):
 	p = os.path.join(d, 'f.' + KIND)
 	for k in 'abc':
 		T.appendTabularFile(p, [k, '1'], verbose=False, createIfNotExist=True)
+	if OP == 'oneshot-torn':
+		with open(p, 'ab') as f:
+			f.write(b'half')
 	if OP == 'oneshot-create':
 		p = os.path.join(d, 'new.' + KIND)  # (made by the append)
 	lite = OP.startswith('lite')
@@ -19673,6 +19704,8 @@ def own(t):
 	'''The handler that sets what the operation sets, another way.'''
 	if OP == 'setdefaults':
 		t.setDefaults(['', 'H'])
+	elif OP == 'setdefaults-line':
+		t.setDefaults([D, 'H'])
 	elif OP in DEFAULTS_OPS:
 		t[D] = [D, 'H']
 	else:
@@ -19822,7 +19855,7 @@ def handlerCase(d, n):
 			notes.append('fail:memory-order:%r serial=%r' % (list(t.keys()), orders))
 	if OP in DEFAULTS_OPS:
 		# (memory's defaults are a serial run's, so that a change dropped is seen; and, where the operation writes a line, the
-		# file's: setDefaults() writes none)
+		# file's: setDefaults() writes none where no line of the file sets any)
 		if t.defaults not in defaults:
 			notes.append('fail:defaults mem=%r serial=%r' % (t.defaults, defaults))
 		elif OP != 'setdefaults' and t.defaults != fileDefaults(p):
@@ -19952,7 +19985,7 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 _INTERRUPT_SWEPT = ([(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in (
 	'set', 'set-existing', 'idle-set', 'del', 'pop', 'popitem', 'setdefaults', 'commit', 'reload', 'rewrite', 'close')]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('move', 'move-first')]
-	+ [('tsv', 'set-defaults-row', 1, 0), ('tsv', 'del-defaults-row', 1, 0), ('tsvz', 'set-marker', 1, 0)]
+	+ [('tsv', 'set-defaults-row', 1, 0), ('tsv', 'del-defaults-row', 1, 0), ('tsv', 'setdefaults-line', 1, 0), ('tsvz', 'set-marker', 1, 0)]
 	+ [('tsv+one', op, 1, 0) for op in ('set', 'del', 'popitem', 'move', 'move-first')]
 	+ [('tsv', 'closed-commit', 1, 0), ('tsvz', 'closed-commit', 1, 0), ('tsvz', 'closed-rewrite', 1, 0)]
 	+ [(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in ('clear', 'exit')]  # (exit: _stopLiveStores, a row queued)
@@ -19960,6 +19993,7 @@ _INTERRUPT_SWEPT = ([(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in (
 		# its .tsvz rows sweep the append's lock, its .tsv rows a clean Ctrl-C (lite-set) and the legacy delete's lock (lite-del))
 		'client-set', 'client-del', 'client-get', 'client-pop', 'oneshot-append', 'oneshot-create', 'oneshot-scrub', 'oneshot-clear',
 		'lite-set', 'lite-del')]
+	+ [('tsvz', 'oneshot-torn', 1, 0)]
 	+ [('tsv', 'closed-rewrite', start, start + 1299 if start < 7801 else 0) for start in range(1, 9100, 1300)])
 
 
@@ -19983,7 +20017,7 @@ _PAIRS_SWEPT = ('commit,clear,10', 'reload,set,50', 'set,commit,2')
 _OTHER_STORES_OPS_SWEPT = ('set', 'del', 'popitem', 'move', 'move-first')
 _HANDLER_SWEPT = [(kind, op, handler) for kind, ops, handlers in (
 	('tsv', _ROW_OPS_SWEPT, _HANDLERS_SWEPT + _KEYS_GO_SWEPT + _MOVES_SWEPT + ('rewrite', 'move-own')),
-	('tsv', ('set-defaults-row', 'del-defaults-row', 'setdefaults'), _HANDLERS_SWEPT + _MOVES_SWEPT),
+	('tsv', ('set-defaults-row', 'del-defaults-row', 'setdefaults', 'setdefaults-line'), _HANDLERS_SWEPT + _MOVES_SWEPT),
 	('tsvz', ('set', 'set-existing', 'del', 'pop', 'popitem'), _HANDLERS_SWEPT + _KEYS_GO_SWEPT),
 	('tsvz', ('set-marker', ), _HANDLERS_SWEPT),
 	('tsv+nohdr', _OTHER_STORES_OPS_SWEPT, ('reload', 'clear', 'sync', 'own', 'commit', 'set', 'del', 'move-other')),
@@ -28038,7 +28072,8 @@ def test_engine_takes_the_first_half_of_a_line_that_is_being_written_for_no_row_
 
 def _cut_at_line(n, call):
 	"""Run ``call()`` with a KeyboardInterrupt raised at the ``n``-th line of TSVZ.py that it runs, and caught. False where it ran
-	fewer. (One raised as a generator is closed is dropped by Python, and the call goes on.)"""
+	fewer. (One raised as a generator is closed is dropped by Python, and the call goes on.) No garbage is collected meanwhile: a
+	store that an earlier test left in a cycle would run its __del__ here, and could take the interrupt in the call's place."""
 	seen = [0]
 
 	def trace(frame, event, arg):
@@ -28050,6 +28085,7 @@ def _cut_at_line(n, call):
 			if seen[0] == n:
 				raise KeyboardInterrupt
 		return trace
+	gc.disable()
 	sys.settrace(trace)
 	try:
 		call()
@@ -28057,6 +28093,7 @@ def _cut_at_line(n, call):
 		pass
 	finally:
 		sys.settrace(None)
+		gc.enable()
 	return seen[0] >= n
 
 
@@ -30785,7 +30822,7 @@ def test_the_look_at_the_first_lines_is_made_under_the_appends_lock_and_through_
 			yield line
 	monkeypatch.setattr(TSVZ, '_firstLines', looked)
 	_write_through(writer, p, ['x', 'NEW'])
-	assert looks == [True]
+	assert looks == ([False, True] if 'setdefault' in writer else [True])  # (the delete before it looks too, 5.25: for the count alone)
 
 
 def test_an_append_looks_at_the_first_lines_only_for_a_row_of_a_tsv_file_that_holds_a_value(tmp_path, monkeypatch):
@@ -30799,8 +30836,9 @@ def test_an_append_looks_at_the_first_lines_only_for_a_row_of_a_tsv_file_that_ho
 	for writer in _WRITERS:
 		_write_through(writer, q, ['x', 'NEW'])
 	TSVZ.appendTabularFile(p, ['a'])
-	assert _run('delete', p, 'b')[0] == 0
+	TSVZ.appendTabularFile(p, ['b', ''])  # (not a delete: from 5.25 on that looks itself, for the count)
 	_touch(str(tmp_path / 'e.tsv'))  # (nor at one of no byte: a link to /dev/zero is one, whose first line never ends)
+	assert TSVZ._legacyWidthNow(str(tmp_path / 'e.tsv'), [''], True, 'utf8', '\t') == -1  # (a delete's look)
 	TSVZ.appendTabularFile(str(tmp_path / 'e.tsv'), ['x', 'NEW'])
 	assert not looks and list(TSVZ.readTabularFile(p)) == ['c'] and TSVZ.readTabularFile(q)['x'] == ['x', 'NEW']
 
@@ -31019,6 +31057,27 @@ def test_a_stop_answers_where_a_fifo_has_taken_the_stores_name(tmp_path, suffix)
 		os.close(reader)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs')
+def test_a_running_store_closes_where_a_fifo_has_taken_its_files_name(tmp_path, capsys):
+	# (5.24: the writer thread's next look opened the FIFO and waited on it for good, and close() waited for the thread. Both ends are
+	# held open here, so with the fault back it says another thing)
+	p = _store_of(tmp_path, 'tsv')
+	t = TSVZ.TSVZed(p)
+	os.mkfifo(p + '.pipe')
+	ends = [os.open(p + '.pipe', os.O_RDONLY | os.O_NONBLOCK)]
+	try:
+		ends.append(os.open(p + '.pipe', os.O_WRONLY | os.O_NONBLOCK))
+		os.replace(p + '.pipe', p)
+		t['d'] = ['d', 'D']
+		t.close()
+	finally:
+		for end in ends:
+			os.close(end)
+	assert 'not a regular file' in capsys.readouterr().out
+	assert list(t) == ['a', 'b', 'c', 'd'] and len(t.appendQueue) == 1  # (which the program's exit says)
+	t.appendQueue.clear()
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
 @pytest.mark.parametrize('kind', sorted(_NOT_A_STORE))
 @pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
@@ -31041,3 +31100,508 @@ def test_a_link_to_a_device_at_the_stores_name_takes_writes_as_before(tmp_path, 
 	os.symlink('/dev/null', p)
 	for command in (['set', p, 'k', 'v'], ['append', p, 'k', 'v'], ['delete', p, 'k']):
 		assert _run(*command)[0] == 0
+
+
+# --------------------------------------------------------------------------
+# 5.25: a clear takes the rows and leaves the defaults in effect
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('header', ['', 'h\tv\tw'], ids=['no-header', 'header'])
+@pytest.mark.parametrize('how', ['queued', 'written', 'found'])
+def test_a_clear_keeps_the_defaults_with_a_line_as_wide_as_the_rows(tmp_path, ext, header, how):
+	# (up to 5.6 they stayed in memory; from 5.7 on they went, but where the writer thread had not yet written their line, a hundredth
+	# of a second after they were set)
+	begin = (header + '\n').encode()
+	p = _store_of(tmp_path, ext, begin.lstrip(b'\n') + b'x\t1\t2\n' + (b'#_defaults_#\tP\n' if how == 'found' else b''))
+	t = _stopped(p, header=header)
+	if how != 'found':
+		t[K] = [K, 'P']
+	if how == 'written':
+		t.commitAppendToFile()
+	t['q'] = ['q', '3', '4']
+	t.clear()
+	assert not len(t) and not t.appendQueue and t.correctColumnNum == 3
+	assert _content(p) == begin + b'#_defaults_#\tP\t\n'  # (a line of two cells had readers up to 5.4 cut the rows after it, with no header)
+	t['a'] = ['a', '', '1']
+	t['b'] = ['b', '2']
+	assert dict(t) == {'a': ['a', 'P', '1'], 'b': ['b', '2', '']}
+	t.commitAppendToFile()
+	t.close()
+	for reader in (TSVZ, TSVZ_old):
+		assert reader.readTabularFile(p, header=header) == {'a': ['a', 'P', '1'], 'b': ['b', '2', '']}
+	with TSVZ.TSVZed(p, header=header) as again:
+		assert dict(again) == dict(t) and again.defaults == [K, 'P', '']
+
+
+@pytest.mark.parametrize('text, given, change, line, after', [
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__setitem__(K, [K, 'P']), b'#_defaults_#\tP\tE\n', ['a', 'P', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: None, b'', ['a', 'D', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.setDefaults([K, 'P']), b'', ['a', 'P', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__delitem__(K), b'#_defaults_#\t\t\n', ['a', '', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: (t.__delitem__(K), t.__setitem__(K, [K, '', 'Q'])),
+		b'#_defaults_#\t\t\n#_defaults_#\t\tQ\n', ['a', '', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\n', None, lambda t: t.__delitem__(K), b'', ['a', '', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\t\tZ\n', None, lambda t: None, b'#_defaults_#\tP\t\n', ['a', 'P', '1']),
+	(b'x\t1\n#_defaults_#\t\tZ\n', None, lambda t: None, b'', ['a', '', '1']),
+	(b'x\t1\t2\n#_defaults_#\t\tF\n', [K, 'G'], lambda t: None, b'#_defaults_#\tG\n', ['a', 'G', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'P', 'Q'], lambda t: None, b'#_defaults_#\tP\tQ\n', ['a', 'P', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', None, lambda t: t.setDefaults([K, 'Z']), b'#_defaults_#\tZ\t\n', ['a', 'Z', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'D', 'E'], lambda t: t.setDefaults([K, 'Z']),
+		b'#_defaults_#\t\t\n#_defaults_#\tZ\t\n', ['a', 'Z', '1'])],
+	ids=['changed', 'given', 'setDefaults', 'deleted', 'deleted-then-set', 'deleted-from-the-file', 'longer-than-the-rows', 'past-the-rows',
+		 'given-narrower', 'found-as-given', 'found-then-setDefaults', 'given-found-then-setDefaults'])
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+def test_which_defaults_a_clear_writes_a_line_for(tmp_path, text, given, change, line, after, written):
+	# (none where no line of the file set any: they are the program's own, which every read of this store starts from. A reset goes first
+	# where a cell of those, or of the ones it was opened with, is empty now: it came back, here or at the next open. A cell past the count
+	# that the store reads at goes: with it, the table was wider after the clear, and a reader told no defaults filled a cell that this
+	# store has not)
+	p = _store_of(tmp_path, 'tsv', text)
+	t = _stopped(p, header='', defaults=given)
+	change(t)
+	if written:
+		t.commitAppendToFile()
+	t.clear()
+	assert _bytes(p) == b'\n' + line and not t.appendQueue
+	t['b'] = ['b', '5']
+	t['a'] = ['a', '', '1']
+	assert t['a'] == after
+	t.commitAppendToFile()
+	t.close()
+	assert [TSVZ._trimmedCells(row) for row in TSVZ.readTabularFile(p).values()] == [TSVZ._trimmedCells(row) for row in t.values()]
+
+
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+def test_a_clear_keeps_the_default_of_a_column_that_only_the_header_has_yet(tmp_path, written):
+	# (the rows were read at two columns, and the emptied file reads at the header's three: a line cut to two left the default out)
+	p = _store_of(tmp_path, 'tsv', b'id\tv\nx\t1\n')
+	t = _stopped(p, header='id\tv\tw')
+	t[K] = [K, '', 'P']
+	if written:
+		t.commitAppendToFile()
+	t.clear()
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+	t.close()
+	assert t['a'] == ['a', '1', 'P'] and _bytes(p) == b'id\tv\tw\n#_defaults_#\t\tP\na\t1\tP\n'
+
+
+def test_a_clear_in_a_one_column_store_writes_no_defaults_line(tmp_path):
+	# (it would have the next lone key read as a deletion)
+	p = _store_of(tmp_path, 'tsv', b'x\ny\n')
+	t = _stopped(p, header='')
+	t[K] = [K, 'P']
+	t.clear()
+	t['a'] = ['a']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == b'\na\n' and TSVZ.readTabularFile(p) == {'a': ['a']}
+
+
+def test_a_clear_drops_a_defaults_line_that_its_encoding_cannot_write(tmp_path):
+	# (read under encoding='ascii' as U+FFFD. The clear is the way out of such text: it must not fail on it)
+	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\t\xff\n')
+	t = _stopped(p, header='h\tv', encoding='ascii')
+	assert t.defaults == [K, '\ufffd']
+	t.clear()
+	assert _bytes(p) == b'h\tv\n' and not len(t) and t.defaults == [K]
+	t.close()
+
+
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+def test_a_clear_file_of_a_store_with_no_row_keeps_the_defaults_too(tmp_path, written):
+	p = _store_of(tmp_path, 'tsv', b'h\tv\tw\n')
+	t = _stopped(p, header='h\tv\tw')
+	t[K] = [K, '', 'P']
+	if written:
+		t.commitAppendToFile()
+	t.clear_file()
+	assert _bytes(p) == b'h\tv\tw\n#_defaults_#\t\tP\n' and t.defaults == [K, '', 'P'] and not t.appendQueue
+	t['x'] = ['x', '1']
+	t.commitAppendToFile()
+	t['y'] = ['y', '2']
+	t.clear_file()  # (with rows, memory keeps all it has, and what is queued goes after the header)
+	assert _bytes(p) == b'h\tv\tw\n' and dict(t) == {'x': ['x', '1', 'P'], 'y': ['y', '2', 'P']} and t.defaults == [K, '', 'P']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == b'h\tv\tw\ny\t2\tP\n'
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('text', [None, b'', b'\n', b'# note\n'], ids=['new', 'empty', 'blank-line', 'comment'])
+@pytest.mark.parametrize('kwargs, row', [
+	(dict(defaults=[K, '', 'D']), ['a', '1', 'D']), (dict(defaults=[K, 'D']), ['a', '1']),
+	(dict(defaults=[K, '', '', 'D'], header='id\tv\tw'), ['a', '1', '']),
+	(dict(defaults=[K, '', 'D'], header='# id', verifyHeader=False), ['a', '1', 'D'])], ids=['wider', 'as-wide', 'header', 'comment-not-verified'])
+def test_tsvzedlite_counts_its_defaults_where_a_file_holds_no_row(tmp_path, ext, text, kwargs, row):
+	# (the first row set said the count: it went in without the default, and a Lite opened again read it with it and wrote wider rows)
+	files = []
+	for cls in (TSVZ.TSVZed, TSVZ.TSVZedLite):
+		p = str(tmp_path / (cls.__name__ + '.' + ext))
+		if text is not None:
+			_touch(p, _member(ext, text) if text else b'')
+		t = cls(p, strict=False, **kwargs)
+		t['a'] = ['a', '1']
+		assert t['a'] == row and t.correctColumnNum == len(row)
+		t.close()
+		files.append(_content(p))
+		if kwargs.get('header') != 'id\tv\tw':
+			with cls(p, strict=False, **kwargs) as again:
+				again['b'] = ['b', '2']
+				assert again['a'] == row and again['b'] == ['b', '2'] + row[2:]
+	assert files[0] == files[1]
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+@pytest.mark.parametrize('how', ['found', 'set'])
+@pytest.mark.parametrize('way', ['switchFile', 'copy', 'reload', 'pickle', 'cleared-again'])
+def test_the_defaults_a_tsvzedlite_keeps_over_its_clear_go_into_no_other_read(tmp_path, ext, how, way):
+	# (taken for the program's own, those of one file filled the rows of the next that the store was switched to, and a .tsvz one got their
+	# marker; and defaults deleted since came back with a reload)
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'x\t1\t2\n' + (b'#_defaults_#\t\tP\n' if how == 'found' else b'')))
+	if how == 'set':
+		t[K] = [K, '', 'P']
+	t.clear()
+	t['a'] = ['a', '1', '']
+	assert t['a'] == ['a', '1', 'P'] and t.defaults == [K, '', 'P']  # (in memory alone, until another read)
+	if way == 'cleared-again':
+		del t[K]
+		t.clear()
+		t.reload()
+		t['a'] = ['a', '1', '']
+	other = str(tmp_path / ('other.' + ext))
+	_touch(other, _member(ext, b'a\t1\t\n'))
+	u = t.copy() if way == 'copy' else _pickled(t) if way == 'pickle' else t
+	if way in ('switchFile', 'copy'):
+		u.switchFile(other)
+	u.reload()
+	assert u.defaults == [K] and u['a'] == ['a', '1', 'P' if way in ('reload', 'pickle') else '']
+	assert _content(other) == b'a\t1\t\n'
+	t.close()
+	u.close()
+
+
+def test_tsvzedlite_a_clear_leaves_the_next_row_as_wide_as_it_is_set(tmp_path):
+	# (a defaults line longer than the rows made the table wider, with a cell that no row before the clear had)
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'x\t1\n#_defaults_#\t\tZ\n'))
+	t.clear()
+	t['a'] = ['a', '5']
+	assert t['a'] == ['a', '5'] and _bytes(t._fileName) == b'\na\t5\n'
+	t.close()
+
+
+def test_a_clear_after_close_leaves_nothing_to_write(tmp_path, capsys):
+	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZed(p, header='h\tv')
+	t.close()
+	t.clear()
+	assert _bytes(p) == b'h\tv\n#_defaults_#\tP\n' and not t.appendQueue and t.defaults == [K, 'P']
+	t.close()
+	assert 'not written' not in capsys.readouterr().err
+
+
+def _their_defaults_line(t, p):
+	"""Another process's line for the defaults P, Q, followed."""
+	_append_store(p, b'#_defaults_#\tP\tQ\n')
+	t.checkExternalChanges()
+	t.rewrite()
+
+
+#: How a line of the file came to set the defaults P, Q: whether the file held it at the open, the program's own, and what was done.
+_DEFAULTS_LINED = {
+	'found': (True, None, lambda t, p: None),
+	'found-as-given': (True, [K, 'P', 'Q'], lambda t, p: None),
+	'set': (False, None, lambda t, p: t.__setitem__(K, [K, 'P', 'Q'])),
+	'cleared': (True, None, lambda t, p: t.clear()),
+	'cleared-as-given': (True, [K, 'P', 'Q'], lambda t, p: t.clear()),
+	'rewritten': (False, [K, 'P', 'Q'], lambda t, p: t.hardMapToFile()),
+	'moved': (False, None, lambda t, p: (t.setDefaults([K, 'P', 'Q']), t.move_to_end('x'))),  # (x's empty cell goes between a reset and them)
+	'appended': (False, None, _their_defaults_line),
+	'appended-as-given': (False, [K, 'P', 'Q'], _their_defaults_line)}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('how', sorted(_DEFAULTS_LINED))
+def test_set_defaults_takes_the_place_of_those_that_a_line_of_the_file_sets(tmp_path, ext, how):
+	# (they were in memory alone. The line stayed: readers, and the store opened again, filled b's empty cell with Q, and once another
+	# program had appended, or after a reload(), so did the store itself. After a clear(), which leaves the line from 5.25 on, 5.24 was right)
+	line, given, act = _DEFAULTS_LINED[how]
+	p = _store_of(tmp_path, ext, b'h\tv\tw\nx\t1\t\n' + (b'#_defaults_#\tP\tQ\n' if line else b''))
+	kwargs = dict(header='h\tv\tw', defaults=given)
+	t = _stopped(p, **kwargs)
+	act(t, p)
+	t.commitAppendToFile()
+	before = _content(p)
+	assert b'#_defaults_#\tP\tQ\n' in before
+	t.setDefaults([K, 'Z', ''])
+	t['a'] = ['a', '', '']
+	t['b'] = ['b', '1', '']
+	t.commitAppendToFile()
+	assert _content(p) == before + b'#_defaults_#\t\t\n#_defaults_#\tZ\t\na\tZ\t\nb\t1\t\n'
+	_append_store(p, b'o\t2\t\n')
+	t.checkExternalChanges()
+	t.rewrite()
+	t['c'] = ['c', '3', '']
+	t.reload()
+	t['d'] = ['d', '', '4']
+	t.commitAppendToFile()
+	t.close()
+	want = {'a': ['a', 'Z', ''], 'b': ['b', '1', ''], 'o': ['o', '2', ''], 'c': ['c', '3', ''], 'd': ['d', 'Z', '4']}
+	with TSVZ.TSVZed(p, **kwargs) as again:
+		assert again.defaults == t.defaults == [K, 'Z', '']
+	# (x stands above every line: a reload() reads it with the defaults given last, as it did)
+	for rows in (t, again, TSVZ.readTabularFile(p, header='h\tv\tw'), TSVZ_old.readTabularFile(p, header='h\tv\tw')):
+		assert {key: row for key, row in rows.items() if key != 'x'} == want
+
+
+@pytest.mark.parametrize('cleared', [False, True], ids=['', 'cleared'])
+@pytest.mark.parametrize('given', [None, [K, 'P', 'Q']], ids=['none-given', 'given'])
+def test_set_defaults_writes_no_line_where_no_line_of_the_file_sets_any(tmp_path, given, cleared):
+	# (a line there would fill the empty cells of other programs' rows, and outlast the defaults= that a program gives at its next open)
+	p = _store_of(tmp_path, 'tsv', b'h\tv\tw\nx\t1\t2\n')
+	t = _stopped(p, header='h\tv\tw', defaults=given)
+	if cleared:
+		t.clear()
+	before = _bytes(p)
+	for new in ([K, 'Z', ''], [], [K, '', 'Y']):
+		t.setDefaults(new)
+		assert not t.appendQueue
+	t['a'] = ['a', '1', '']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == before + b'a\t1\tY\n'
+
+
+@pytest.mark.parametrize('strict', [False, True], ids=['loose', 'strict'])
+@pytest.mark.parametrize('text, new, lines', [
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'P', 'Q'], b''),
+	(b'x\t1\t2\n#_defaults_#\tP\t\n', [K, 'P'], b''),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [], b'#_defaults_#\t\t\n'),
+	(b'x\t1\t2\n#_defaults_#\t\t\n', [K, 'Z'], b'#_defaults_#\t\t\n#_defaults_#\tZ\t\n'),
+	(b'x\t1\t2\n#_defaults_#\tP\tQ\n', [K, 'Z', '', 'W'], b'#_defaults_#\t\t\n#_defaults_#\tZ\t\tW\n'),
+	(b'x\ny\n#_defaults_#\tP\n', [K, 'Z'], b'')],
+	ids=['the-same', 'the-same-shorter', 'none', 'after-a-reset', 'wider', 'one-column'])
+def test_the_lines_that_set_defaults_writes(tmp_path, text, new, lines, strict):
+	# (each as wide as the column count, or a strict reader drops it. At one column, where no row has a cell to fill, none)
+	p = _store_of(tmp_path, 'tsv', text)
+	t = _stopped(p, header='', strict=strict)
+	t.setDefaults(new)
+	assert TSVZ._trimmedCells(t.defaults) == TSVZ._trimmedCells(new or [K])
+	t.commitAppendToFile()
+	assert _bytes(p) == text + lines
+	t.memoryOnly = True
+	t.setDefaults([K, 'M'])
+	assert t.defaults == [K, 'M'] and not t.appendQueue
+	t.close()
+	assert _bytes(p) == text + lines
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root writes a file of mode 444')
+def test_set_defaults_of_a_file_that_the_program_may_only_read_stay_in_memory(tmp_path, capsys):
+	# (lines for them were queued for good: an error, "not written" at the close, and the file read whole at every change of it: with
+	# 100,000 rows and ten changes a second 4.0 s of CPU in 4.5, where 5.24 took 0.7)
+	text = b'h\tv\nx\t1\n#_defaults_#\tP\n'
+	p = _store_of(tmp_path, 'tsv', text)
+	os.chmod(p, 0o444)
+	t = _stopped(p, header='h\tv')
+	t.setDefaults([K, 'Z'])
+	assert t.defaults == [K, 'Z'] and not t.appendQueue
+	os.chmod(p, 0o644)
+	t.setDefaults([K, 'Y'])
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == text + b'#_defaults_#\t\n#_defaults_#\tY\n' and 'not written' not in capsys.readouterr().err
+
+
+def test_set_defaults_after_close_is_written_by_the_next_commit(tmp_path, capsys):
+	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZed(p, header='h\tv')
+	t.close()
+	t.setDefaults([K, 'Z'])
+	t.close()
+	assert 'not written' in capsys.readouterr().err
+	t.commitAppendToFile()
+	assert _bytes(p) == b'h\tv\nx\t1\n#_defaults_#\tP\n#_defaults_#\t\n#_defaults_#\tZ\n'
+
+
+# --------------------------------------------------------------------------
+# 5.25: an append behind an end that is within a line (a copy under way, `cp new.tsvz s.tsvz`)
+# --------------------------------------------------------------------------
+def _in_each_wait(monkeypatch, p, *steps):
+	"""What another program does while an append waits to look again at the end of the part ``p``: ``steps``, one a wait (none after the
+	last). Both locks of the part are free then. Returns the list of the waits."""
+	waits, sleep = [], time.sleep
+
+	def waiting(seconds):
+		if seconds != TSVZ._HOLD_STILL:
+			return sleep(seconds)
+		assert not TSVZ._pathLock(p)._is_owned()
+		with open(p, 'r+b') as f:
+			taken = threading.Thread(target=TSVZ._lockFile, args=(f, ), kwargs={'mode': TSVZ._REWRITE}, daemon=True)
+			taken.start()
+			taken.join(20)
+			assert not taken.is_alive(), 'the append waits with the file locked'
+			TSVZ._unlockFile(f)
+		waits.append(seconds)
+		if len(waits) <= len(steps):
+			steps[len(waits) - 1]()
+	monkeypatch.setattr(TSVZ.time, 'sleep', waiting)
+	return waits
+
+
+def _spec_lite(p):
+	with TSVZ.TSVZedLite(p, verbose=False) as t:
+		t['k'] = ['k', 'v']
+
+
+def _spec_client(p):
+	with TSVZ.TSVZClient(p) as c:
+		c['k'] = ['k', 'v']
+
+
+def _spec_zed(p):
+	t = _stopped(p, header='')
+	t['k'] = ['k', 'v']
+	t.commitAppendToFile()
+	t.close()
+
+
+_SPEC_WRITERS = {
+	'command': lambda p: _run('set', p, 'k', 'v'),
+	'appendTabularFile': lambda p: TSVZ.appendTabularFile(p, ['k', 'v']),
+	'TSVZed': _spec_zed,
+	'TSVZedLite': _spec_lite,
+	'client': _spec_client}
+
+
+@pytest.mark.parametrize('writer', sorted(_SPEC_WRITERS))
+def test_an_append_in_the_middle_of_a_copy_over_a_store_cuts_no_line_of_it(tmp_path, monkeypatch, capsys, writer):
+	# (the half line at the copy's end was taken for one that a killed writer had left, and cut off: the copy went on behind the gap)
+	p = str(tmp_path / 's.tsvz')
+	copy = b''.join(b'r%d\t%s\n' % (i, b'x' * 30) for i in range(9))
+	_touch(p, copy[:100])
+	waits = _in_each_wait(monkeypatch, p, lambda: _append_external(p, copy[100:200]), lambda: _append_external(p, copy[200:]))
+	_SPEC_WRITERS[writer](p)
+	monkeypatch.undo()
+	assert _bytes(p) == copy + b'k\tv\n' and len(waits) == 2
+	assert 'removed uncommitted tail' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('steps, waits, left', [
+	([], 1, b'a\t1\n'),  # (what a killed program left: one wait, then it goes, as before)
+	([lambda p: _append_external(p, b'x')], 2, b'a\t1\n'),
+	([lambda p: _touch(p, b'ab\t1\nbb')], 2, b'ab\t1\n'),  # (as long, but the last whole line ends elsewhere)
+	([lambda p: _touch(p, b'a\t'), lambda p: _touch(p, b'')], 2, b''),
+	([lambda p: _touch(p, b'a\t1\nb\t2\n')], 1, b'a\t1\nb\t2\n')], ids=['left', 'longer', 'as-long', 'cut-short', 'whole'])
+def test_an_append_cuts_an_unfinished_line_that_is_the_same_at_two_looks(tmp_path, monkeypatch, steps, waits, left):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\nb\t2')
+	waited = _in_each_wait(monkeypatch, p, *[functools.partial(step, p) for step in steps])
+	TSVZ.appendTabularFile(p, ['k', 'v'])
+	monkeypatch.undo()
+	assert len(waited) == waits and _bytes(p) == left + b'k\tv\n'
+
+
+@pytest.mark.parametrize('writer', sorted(_SPEC_WRITERS))
+def test_an_append_writes_over_nothing_that_came_since_its_look(tmp_path, monkeypatch, writer):
+	# (a TSVZedLite wrote at the end that it had seen: over what a copy had written there meanwhile)
+	p, real, came = str(tmp_path / 's.tsvz'), TSVZ._writeAll, []
+	_touch(p, b'a\t1\n')
+
+	def after_another(fd, data):
+		if not came:
+			came.append(1)
+			_append_external(p, b'theirs\t2\n')
+		real(fd, data)
+	monkeypatch.setattr(TSVZ, '_writeAll', after_another)
+	_SPEC_WRITERS[writer](p)
+	assert came and _bytes(p) == b'a\t1\ntheirs\t2\nk\tv\n'
+
+
+@pytest.mark.parametrize('strict', [True, False], ids=['strict', 'loose'])
+def test_a_lite_reads_its_row_back_where_the_append_put_it(tmp_path, monkeypatch, strict):
+	# (it noted the end that it had seen before the write: there stood another program's row, which it gave, or a KeyError)
+	p, real, came = str(tmp_path / 's.tsvz'), TSVZ._writeAll, []
+	_touch(p, b'a\t1\n')
+
+	def after_another(fd, data):
+		if not came:
+			came.append(1)
+			_append_external(p, b'theirs\t2\n')
+		real(fd, data)
+	with TSVZ.TSVZedLite(p, strict=strict) as t:
+		monkeypatch.setattr(TSVZ, '_writeAll', after_another)
+		t['k'] = ['k', 'v']
+		t['l'] = ['l', 'w']
+		assert came and [t[key] for key in 'akl'] == [['a', '1'], ['k', 'v'], ['l', 'w']]
+
+
+def test_an_append_waits_for_no_line_of_a_loose_file_nor_of_nothing_to_write(tmp_path, monkeypatch):
+	# (a loose file's last line is a row, and is ended, not cut; and to open a store writes nothing to one that is there)
+	loose, strict = str(tmp_path / 's.tsv'), str(tmp_path / 's.tsvz')
+	for p in (loose, strict):
+		_touch(p, b'a\t1\nb\t2')
+	waits = _in_each_wait(monkeypatch, strict)
+	TSVZ.appendTabularFile(loose, ['k', 'v'])
+	_stopped(strict, header='').close()
+	assert not waits and _bytes(loose) == b'a\t1\nb\t2\nk\tv\n' and _bytes(strict) == b'a\t1\nb\t2'
+
+
+def test_a_pop_in_the_middle_of_a_copy_gives_the_row_of_the_copy(tmp_path, monkeypatch):
+	# (what it decides from is looked at again under the lock that it writes under)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'k\told\nx\t')
+	_in_each_wait(monkeypatch, p, lambda: _touch(p, b'k\tnew\nx\t1\n'))
+	with TSVZ.TSVZClient(p) as c:
+		assert c.pop('k') == ['k', 'new']
+	monkeypatch.undo()
+	assert TSVZ.readTabularFile(p) == {'x': ['x', '1']}
+
+
+@pytest.mark.parametrize('last', [True, False], ids=['last', 'first'])
+def test_a_popitem_behind_an_unfinished_line_deletes_the_row_that_it_gives(tmp_path, last):
+	# (it decides at each look: at the second it wrote the deletion made before the first, of another row, which nobody was given)
+	p = str(tmp_path / 's.tsvz')
+	keys = ['k%02d' % i for i in range(40)]
+	_touch(p, b''.join(b'%s\tv\n' % key.encode() for key in keys))
+	with TSVZ.TSVZClient(p) as c:
+		assert len(c) == 40
+		_append_external(p, b'z\tv\ny\t' if last else b'k00\ny\t')  # (another program's change since the client's look, and its unfinished line)
+		assert c.popitem(last=last) == (('z', ['z', 'v']) if last else ('k01', ['k01', 'v']))
+	assert list(TSVZ.readTabularFile(p)) == (keys if last else keys[2:])
+
+
+def test_a_ctrl_c_while_an_append_waits_for_a_copy_leaves_the_file_and_no_lock(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\nb\t2')
+
+	def interrupt():
+		raise KeyboardInterrupt
+	_in_each_wait(monkeypatch, p, interrupt)
+	with pytest.raises(KeyboardInterrupt):
+		TSVZ.appendTabularFile(p, ['k', 'v'])
+	assert _bytes(p) == b'a\t1\nb\t2' and not TSVZ._pathLock(p)._is_owned()
+	TSVZ.appendTabularFile(p, ['k', 'v'])
+	assert _bytes(p) == b'a\t1\nk\tv\n'
+
+
+def test_a_writer_thread_that_waits_for_a_copy_without_an_end_gives_up_once_the_exit_lets_go_of_the_store(tmp_path, monkeypatch):
+	p, sleep, waits = str(tmp_path / 's.tsvz'), time.sleep, []
+	_touch(p, b'a\t1\n')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=0.001)
+
+	def waiting(seconds):
+		if threading.current_thread() is t.appendThread:
+			_append_external(p, b'x')  # (more of a copy, never the end of a line)
+			waits.append(seconds)
+		sleep(seconds)
+	_append_external(p, b'x')
+	monkeypatch.setattr(TSVZ.time, 'sleep', waiting)
+	t['k'] = ['k', 'v']
+	assert _wait_for(lambda: len(waits) > 3, 20) and t._writing and len(t.appendQueue) == 1  # (for as long as another program goes on)
+	t._letGo = True  # (what a second Ctrl-C at the exit does)
+	assert _wait_for(lambda: not t._writing, 20) and len(t.appendQueue) == 1
+	monkeypatch.undo()
+	t.commitAppendToFile()  # (in this thread now: the end stands still, and goes)
+	t.close()
+	assert _bytes(p) == b'a\t1\nk\tv\n'

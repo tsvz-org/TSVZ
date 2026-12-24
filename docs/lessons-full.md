@@ -1166,3 +1166,75 @@ entries go last, in the same commit as the change:
   there", and a writer told that made one: an exclusive create that failed meant that another writer had made the file.
 - Lesson: "no file there" and "something else is there" are two answers: what makes a missing thing must ask which, before it
   opens anything.
+
+## 2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect
+- Changed: `TSVZed.clear()` of a `.tsv`-family file, and `clear_file()` of one that holds no row, leave the header and a `#_defaults_#`
+  line for the defaults in effect where a line of the file set them, cut or padded to the column count that the emptied file reads at (its
+  header's, else the rows'), after a reset where the program's own defaults (`defaults=`, `setDefaults()`) fill a cell that these leave
+  empty. None is written for the program's own, at one column, or where the encoding cannot write it.
+- Why we had to change: up to 5.6 the defaults stayed in memory after a clear, so a row set then was filled. From 5.7 they went (200 of
+  200 rows filled with 5.6, 36 with 5.24 right after they were set, none 20 ms later), and defaults changed by key fell back to those
+  given as `defaults=`.
+- Original design was wrong because: 5.7 had a store with no row read its file again after its own write, for the column count. The
+  defaults in memory were not in that file, and the read dropped them; what kept them now and then was a line still queued. A test
+  that sets the defaults and clears at once saw only that.
+- Tried and not taken: keeping them in memory alone (another program's rows then read filled in this store only, and a set of the same
+  row wrote nothing); a line as short as the last value (readers up to 5.4 cut the rows after it, 5.24's first build); a line longer than
+  the count (a reader told no defaults fills cells that this store has not).
+- Lesson: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes
+  without a word.
+
+## 2026-12-24 TSVZ 5.25: setDefaults() replaces the defaults that a line of the file sets
+- Changed: `TSVZed.setDefaults()` on a `.tsv`-family file whose lines set the defaults in effect (one it held, one set as
+  `t['#_defaults_#'] = ...`, one that a rewrite, a `move_to_end()` or another program wrote) queues a reset and a line for the new ones. With no
+  such line, at one column, while `memoryOnly` is on and where the program may not write the file, it changes memory alone, as before; and
+  the defaults given last are still what a whole read starts from.
+- Why we had to change: the line outlasted what memory held. A row with a cell that the new defaults leave empty read with the old value,
+  and once another program had appended, or after a `reload()`, the store filled with the old ones again. So it was in every version, but
+  not after a `clear()`, which left no line until 5.25: `t.clear(); t.setDefaults([...])` was right in 5.24. In 2,581 random programs with a
+  `setDefaults()` somewhere among their steps, a row got another default than the program had last asked for in 363 with 5.24, 380 with 5.25
+  before this, and none now.
+- Original design was wrong because: `setDefaults()` was taken for `defaults=` given late, a thing of the program's. But a line of the file wins
+  over those at every read, so where there is one, the call changed the one of two places that does not count.
+- Tried and not taken: writing the line always, as in a `.tsvz` store. It ends nearly every difference of memory and file, but a file that had none
+  gets one: it fills the empty cells of other programs' rows, wins over the `defaults=` that a program gives at its next open, and is one
+  more line for a program that is not ours. And, where a line is written, starting a whole read from the defaults of the open: after
+  another program's clear, which leaves no line, the store then lost those it had been given.
+- Lesson: where a value can come from two places, setting it changes the one that is in effect, or the next read brings the old one back.
+
+## 2026-12-24 TSVZ 5.25: a Lite counts its defaults where its file holds no row
+- Changed: `TSVZedLite` on a `.tsv`-family file with no row takes its column count from the header given, else from its defaults (two cells
+  or more), else one column stays one, else the first row set says it.
+- Why we had to change: the first row set said the count, so a program that began a file with `defaults=` wider than its rows wrote them
+  short, without the default, until it was started again: then it read the default there and wrote full rows. Of 3,000 random programs
+  of the usual shape, a reader given the same arguments found another row than the store held in 114 with 5.24, and in none now.
+- Original design was wrong because: each store worked the count out by itself. A reader takes that of its defaults before it looks at a
+  line, a `TSVZed` too, and the Lite took it only where there was a line to read.
+- Not taken: one function for both stores. A `TSVZed` also counts the rows it has queued, and a Lite a header that it does not verify: a
+  strict `TSVZed` that did so would refuse rows that it takes. Tried and taken out: a `clear()` that made the defaults in effect the
+  program's own, for the count: `switchFile()` then read the next file with them, wrote a `.tsvz` one their marker, and a `reload()` brought
+  back defaults deleted since.
+- Lesson: what a store takes for a fact before its file says it must be what a reader given the same arguments will take, or the first
+  session writes what the next one reads otherwise.
+
+## 2026-12-24 TSVZ 5.25: an append looks twice at an unfinished line
+- Changed: where a `.tsvz` part that is not compressed ends within a line, an append lets go of both its locks, looks again after 10 ms,
+  and cuts that line only where the file's size and the end of its last whole line are the same then. There is no count of looks.
+- Why we had to change: `cp new.tsvz s.tsvz` over a store that programs write to. A write in the middle of the copy took the half line at
+  its end for one that a killed writer had left and cut it off; the copy went on behind the gap, and rows of the new file were missing: 157
+  of 200 copies of 5 MB and 14 of 20 of 50 MB, with one write each, and none now. tsvz-rs 0.2.9 had found it, and has the same rule.
+- Original design was wrong because: the lock was taken to keep every other writer out, so what stood at the end was a dead one's. It keeps
+  out only those that take it, and one look at a file cannot tell what a dead writer left from what a live one is writing.
+- What does not work: to look, and then to look again in the append itself: the copy goes on between the two. The look that decides is the
+  one that cuts. To look again at once: the write then lands in the middle of the copy, which goes over it (tsvz-rs's measurement).
+- What ends the loop: past the second look another one follows only a change that another program made. A program that never ends a line
+  holds the append for as long as it goes on, as one that kept the lock would; what is written is asked for anew at each look, so a pop
+  decides again, and a store that the exit has let go of writes nothing.
+- Found beside it: a `TSVZedLite` appended at the end that it had seen, through a descriptor opened `r+b`, and so over what the copy had
+  written there meanwhile (2 of 60 copies). It appends through one that the system keeps at the end (`O_APPEND`) now, as the others do, and
+  notes for its row where the write went, not the end seen before it.
+- Found by the review: `popitem()` made its deletion before the first look and compared each look's row with the look before, so at the
+  second one the two agreed: it gave the row found under the lock and wrote the deletion of another, which nobody was given. A step that
+  was made once and is now repeated compares with what its result was made from, not with its last turn.
+- Lesson: a lock says nothing of a program that takes none: before you cut off what looks left behind, look twice with some time between,
+  and do it in the look that finds it unchanged.

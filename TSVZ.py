@@ -46,7 +46,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.24'
+version = '5.25'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-24'
@@ -1803,10 +1803,19 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
+#: Seconds between two looks at a .tsvz part that ends within a line (_specAppendTo). A copy under way (`cp new.tsvz s.tsvz`) has written more by
+#: then: looks 10 ms apart took none of 600 for an end that a program left behind, 1 ms apart 10 of 200 (measured with tsvz-rs).
+_HOLD_STILL = 0.01
+
+
+class _EndsInLine(Exception):
+	"""A .tsvz part ends within a line, not where the last look found it to: args[0] is that end (_appendOpen). Nothing was written."""
+
+
 def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', reporter=None, fsync=False, memberSize=None,
 				wide=None, written=None):
 	"""Append ``payload`` (whole lines, each ending in b'\\n') to the open file ``f``: the one write of every append
-	to a legacy file (and of _lockedAppend's to a spec part). Returns the offset in ``f`` where the payload's first
+	to a legacy file (and of _specAppendTo's to a spec part). Returns the offset in ``f`` where the payload's first
 	line begins (for a compressed file, where what was written begins).
 
 	``f`` is binary, readable and seekable, opened at its raw level ('a+b' or 'r+b', never through a codec) and
@@ -1814,8 +1823,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	legacy file, owned alone. What is written depends on what the file holds:
 
 	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
-	  legacy reader it is a record) or cut off ('truncate': spec, those bytes were never committed, spec §4.3), noted on
-	  ``reporter``; a compressed file's last line is not looked at;
+	  legacy reader it is a record) or, in a spec part, cut off, as those bytes were never committed (spec §4.3), noted on
+	  ``reporter``; a compressed file's last line is not looked at. It is cut off only where ``tailPolicy`` is that same end, the file's
+	  size and where its last whole line ends, from a look before this one: else _EndsInLine is raised, and nothing changed;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
 	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for
 	  nothing, or a function that makes it, called only then (a header that cannot be encoded refuses only an append
@@ -1847,6 +1857,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 					reporter.note('missing-newline', None, 'last line had no trailing newline; added one before appending')
 			else:
 				keep = _lastNewlineEnd(f, size)
+				if tailPolicy != (size, keep):
+					raise _EndsInLine((size, keep))
 				f.seek(keep)
 				tail = f.read(size - keep)
 				f.truncate(keep)
@@ -1876,6 +1888,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 			except Exception:
 				pass  # the error raised says the append failed
 			raise
+		# (where it went: in append mode behind what a program that takes no lock put there since that look. /dev/null has no end)
+		start = max(start, os.lseek(fd, 0, os.SEEK_CUR) - len(data))
 		if written is not None:
 			written.append(data)
 		if fsync:
@@ -3659,43 +3673,34 @@ def _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter):
 	return _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 
 
-@contextlib.contextmanager
-def _legacyLinesOf(f, fileName):
-	"""The lines of the open legacy file ``f`` (named ``fileName``) as an iterator, bytes without their newline, read
-	through that descriptor, which the caller holds locked (never by name: closing another descriptor would drop a lockf
-	lock); it yields nothing for a file that holds nothing, and raises when the read meets damage. Read as far as the caller
-	takes it. ``f`` is left at offset 0."""
+def _legacyLinesIn(f, fileName):
+	"""All the lines of the open legacy file ``f`` (named ``fileName``), bytes without their newline, read through that
+	descriptor, which the caller holds locked (never by name: closing another descriptor would drop a lockf lock); [] when it
+	holds nothing. Raises when the read meets damage. ``f`` is left at offset 0."""
 	codec = _fileCodec(fileName)
-	stream = None
 	try:
 		f.flush()
 		f.seek(0)
 		if _holdsNothing(f, codec, os.fstat(f.fileno()).st_size):
-			yield iter(())
-			return
+			return []
 		f.seek(0)
-		stream = _openStreams(codec, f) if codec else f
-		yield map(_legacyRawLine, stream)
+		if not codec:
+			return list(map(_legacyRawLine, f))
+		with contextlib.closing(_openStreams(codec, f)) as stream:
+			return list(map(_legacyRawLine, stream))
 	finally:
-		if stream is not None and codec:
-			stream.close()
 		f.seek(0)
-
-
-def _legacyLinesIn(f, fileName):
-	"""All the lines of the open legacy file ``f`` (_legacyLinesOf), as a list; [] when it holds nothing."""
-	with _legacyLinesOf(f, fileName) as lines:
-		return list(lines)
 
 
 def _legacyWidthNow(fileName, header, verifyHeader, encoding, delimiter):
 	"""_legacyFileWidth of the legacy file as it is now, under the READ lock; -1 too where it could not be read that far. That says
 	nothing of the width (on Windows a read fails while another program appends): _legacyDropKeys then looks through the locked file."""
 	try:
-		if _fileHoldsNothing(fileName):
-			return -1
-		with _readLock(fileName), openFileAsCompressed(fileName, mode='rb', encoding=encoding) as f:
-			return _legacyFileWidth(map(_legacyRawLine, f), header, bool(any(header) and verifyHeader), encoding, delimiter)
+		with _readLock(fileName), open(fileName, 'rb') as f:
+			if not os.fstat(f.fileno()).st_size:
+				return -1  # (a link to /dev/zero too, whose first line never ends)
+			return _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, bool(any(header) and verifyHeader),
+									encoding, delimiter)
 	except Exception:
 		return -1
 
@@ -3726,18 +3731,11 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			done.append(None if named is None else True)
 			return None
 		try:
-			with _legacyLinesOf(f, fileName) as lines:
-				# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
-				seen = []
-
-				def tap():
-					for line in lines:
-						seen.append(line)
-						yield line
-				width = _legacyFileWidth(tap(), header, consumed, encoding, delimiter)
-				lineOneIsRow = bool(xHeader and any(header) and seen
-									and not _isHeaderLine(header, seen[0].decode(encoding or 'utf8', errors='replace'), delimiter))
-				raw = seen + list(lines) if width == 1 or lineOneIsRow and width == -1 else None
+			# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
+			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, consumed, encoding, delimiter), []
+			if width <= 1:  # (damage before the first keyed line ends that look without a word: this read raises)
+				raw = _legacyLinesIn(f, fileName)
+				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
 			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete can only be a deletion line, which deletes '
@@ -3745,7 +3743,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			done.append(False)
 			return None
 		done.append(width <= 1)
-		if raw:
+		if raw and width <= 1:
+			lineOneIsRow = bool(xHeader and any(header) and not _isHeaderLine(header, raw[0].decode(encoding or 'utf8', errors='replace'), delimiter))
 			fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
 			kept = _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow,
 									fromLines, delimiter, encoding, lineOneIsRow, True)
@@ -5420,30 +5419,36 @@ def _specBackupPart(path, reporter):
 
 def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4), and return what _appendStamped does,
-	which also takes a function for ``payload``.
+	which also takes a function for ``payload`` (called at each look, so more than once: what it gives must follow from that look alone).
 
-	Uncompressed: an uncommitted tail is truncated first. Compressed: the
+	Uncompressed: an uncommitted tail is truncated first, once it is the same at two looks _HOLD_STILL apart, both locks let go of
+	between them: one look cannot tell what a killed writer left from a copy under way (`cp` over the store), whose next piece
+	would go behind the cut. No count of looks: another one follows only a change that another program made. Compressed: the
 	payload becomes new members of at most ``memberSize`` bytes (spec §16.7);
 	the part is not read or checked for damage, since readers handle a damaged
 	member (spec §16.6).
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
-	lock = _pathLock(path)
-	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-		with lock:
-			_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
-			_lockFile(f, mode=_APPEND)
-			try:
-				return _appendStamped(f, payload, _parsePartName(path).codec, header, 'truncate', reporter, fsync, memberSize)
-			finally:
+	lock, end = _pathLock(path), None  # (end: where the last look found the part to end within a line)
+	while True:
+		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
+			with lock:
+				_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
+				_lockFile(f, mode=_APPEND)
 				try:
-					_seekRawStart(f)
-				except OSError:
-					pass  # a failed write is already propagating; the lock must still be released
-				_unlockFile(f)
-	except BaseException:
-		lock.letGo()
-		raise
+					return _appendStamped(f, payload, _parsePartName(path).codec, header, end, reporter, fsync, memberSize)
+				finally:
+					try:
+						_seekRawStart(f)
+					except OSError:
+						pass  # a failed write is already propagating; the lock must still be released
+					_unlockFile(f)
+		except _EndsInLine as e:
+			end = e.args[0]
+		except BaseException:
+			lock.letGo()
+			raise
+		time.sleep(_HOLD_STILL)
 
 
 def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, header=None):
@@ -6550,16 +6555,18 @@ class TSVZed(OrderedDict):
 	hardMapToFile()
 		The same.
 	clear()
-		Clear all data from memory and optionally the file.
+		Take every row out of memory and the file. The header and the defaults in effect stay.
 	clear_file()
-		Clear the file, keeping only the header.
+		Empty the file to its header (a .tsvz file keeps its markers too): memory stays as it is. With no row in memory, the
+		same as clear().
 	commitAppendToFile()
 		Write all queued append operations to the file.
 	stopAppendThread()
 		Stop the background append worker thread and perform final sync, as close() does. A set or delete made after this
 		call is written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
 	setDefaults(defaults)
-		Set default values for columns.
+		Set the default values of the columns. In a .tsv-family file they stay in memory, as those given as defaults= do, unless a line of
+		the file sets defaults and the program may write it: then it gets lines for these in its place (5.25). A .tsvz file always gets one.
 	getListView()
 		Get a list representation of the data with headers.
 	getResourceUsage(return_dict=False)
@@ -6654,7 +6661,8 @@ class TSVZed(OrderedDict):
 		_checkRow(self.header, self.delimiter, self.encoding, self.errors, what='header')  # before a thread or a file exists
 		self.correctColumnNum = correctColumnNum
 		# A whole read of a legacy file starts from the column count and defaults the program gave (the last
-		# setDefaults()'s), never from those a previous read ended with.
+		# setDefaults()'s), never from those a previous read ended with. Where no line of the file sets defaults, those in
+		# effect are these, the same object (_readFrom); once a line does, or one is queued, ``defaults`` is another.
 		self._givenColumns = correctColumnNum
 		self._givenDefaults = list(self.defaults)
 		self.createIfNotExist = createIfNotExist
@@ -6724,10 +6732,21 @@ class TSVZed(OrderedDict):
 			self.defaults = defaults
 			return
 		lock = self._memLock
-		if not next(zip(lock.gate or lock.open(), self._setting('_givenDefaults', list(defaults)),  # (the defaults a whole read starts from)
-						# memory's defaults now differ from the file's: another process's change is read whole
-						self._setting('_readWhole', True), self._setting('defaults', defaults), *lock.shutting()), None):
-			self._alone(TSVZed.setDefaults, defaults)
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		own, columns, rows = self.defaults is self._givenDefaults, self.correctColumnNum, []
+		# (at one column no line could; and a program that may only read the file would keep lines that never land, and read it whole at every
+		# change of it meanwhile)
+		lined = not (own or columns <= 1 or self.memoryOnly) and os.access(self._fileName, os.W_OK)
+		if lined and _trimmedCells(defaults) != _trimmedCells(self.defaults):
+			# A line of the file sets those in effect, and would outlast these: a reset and a line for these go after it.
+			rows = [[DEFAULTS_INDICATOR_KEY] + [''] * (columns - 1)] + ([_fitRow(defaults, columns)] if any(defaults[1:]) else [])
+		if not next(zip(gate, self._setting('_givenDefaults', defaults if own else list(defaults)),  # (the defaults a whole read starts from)
+						# with no line for them memory's defaults differ from the file's: another process's change is read whole
+						self._setting('_readWhole', self._readWhole or not lined), self._setting('defaults', defaults),
+						map(self.appendQueue.extend, (iter(rows),)), *lock.shutting()), None):
+			return self._alone(TSVZed.setDefaults, defaults)
+		if rows and self._idle:
+			self._rouse()
 
 	def load(self):
 		self.reload()
@@ -7368,19 +7387,33 @@ class TSVZed(OrderedDict):
 		return self._call(self._clearFile, False)
 
 	def _clearFile(self, dropRows):
-		"""clear_file() for a legacy file; ``dropRows`` (clear()) also empties memory and drops the queued rows, once the
-		file is open and locked (when it cannot be, nothing changed), under _memLock: no set is half done, and no row
-		set before it is kept or appended after the emptied file. Queued defaults lines are kept: the defaults stay."""
+		"""clear_file() for a legacy file; ``dropRows`` (clear()), or where memory holds no row, also empties memory and drops
+		what is queued, once the file is open and locked (when it cannot be, nothing changed), under _memLock: no set is half
+		done, and no row set before it is kept or appended after the emptied file. The defaults in effect stay, as a .tsvz store's
+		do: where a line of the file set them it gets one for them again, as wide as it reads; else they are the program's own, which
+		every read of this store starts from."""
 		header = self._headerLine(None, clearing=True)
 
 		def emptied():
-			if dropRows:
-				with self._memLock:
+			lines = []
+			with self._memLock:
+				if dropRows or not self:
 					OrderedDict.clear(self)
-					kept = [row for row in _listed(self.appendQueue) if row and row[0] == DEFAULTS_INDICATOR_KEY]
 					self.appendQueue.clear()
-					self.appendQueue.extend(kept)
-			return header, [], ()
+					# (the count that the emptied file reads at: the header can have more columns than the rows had)
+					count = len(self.header) if any(self.header) and self.verifyHeader else self.correctColumnNum
+					# (at one column no row has a cell to fill, and a line would make a lone key a deletion)
+					if count > 1 and self.defaults is not self._givenDefaults:
+						now = _fitRow(self.defaults[:count], count)
+						rows = [now] if any(now[1:]) else []
+						# (a reset first, or a cell they leave empty reads as the program's own again: here, or when it next opens the file)
+						if any(cell and not kept for own in (self._givenDefaults, self._constructorDefaults) for cell, kept in zip(own, now)):
+							rows.insert(0, [DEFAULTS_INDICATOR_KEY] + [''] * (count - 1))
+						try:
+							lines = [_encodeRow(_sanitize(row,delimiter=self.delimiter),self.delimiter,self.encoding,self.errors,what='defaults') for row in rows]
+						except TSVZEncodeError:
+							pass  # (read under an encoding that cannot write them back: they go with the rows)
+			return header, lines, ()
 
 		try:
 			if not self._writeFile(sync=None, snapshot=emptied):
@@ -7513,9 +7546,11 @@ memoryOnly:{self.memoryOnly}
 		lines = [] if self.memoryOnly else self._moveLines(moved)
 		if lines:
 			self.dirty = True
+		# (a line for the defaults among them: from here on the file sets them, see __init__)
+		said = [self._setting('defaults', list(self.defaults))] if any(line[0] == DEFAULTS_INDICATOR_KEY for line in lines) else []
 		# (iter(lines): the queue's extend() makes no iterator of its own once memory has changed)
 		if not next(zip(*same, gate, itertools.starmap(OrderedDict.move_to_end, ((self, key, last),)),
-						map(self.appendQueue.extend, (iter(lines),))), None):
+						map(self.appendQueue.extend, (iter(lines),)), *said), None):
 			del moved, same, lines  # (beside a signal handler that keeps writing, try after try: none keeps its listing)
 			return self._alone(TSVZed._move, key, last)
 		if self._idle:
@@ -8098,6 +8133,9 @@ memoryOnly:{self.memoryOnly}
 				if getattr(lines, 'widened', False) or not self:
 					# (no row left: the column count is what the file now says, as a reopen takes it)
 					self._readFrom(f, True, notes=True)
+				elif not snapshot and any(self.defaults[1:]):
+					with self._memLock:
+						self.defaults = list(self.defaults)  # (a line of the file sets them now, see __init__)
 			except BaseException:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
@@ -8125,6 +8163,7 @@ memoryOnly:{self.memoryOnly}
 		lock (_readLock), so another process's rewrite is waited out, never met part way; a read still cut short by
 		damage is read again under the write lock, once the READ lock is let go of (_readLocked)."""
 		def sync():
+			_refuseNoFile(self._fileName)  # (a FIFO that has taken the file's name: the open would wait on it for good, and close() too)
 			with _readLock(self._fileName), open(self._fileName, 'rb') as f:
 				cut = self._syncFrom(f, False)
 			if cut:
@@ -8239,7 +8278,7 @@ memoryOnly:{self.memoryOnly}
 					return line, False
 			defaults = list(read[2] if read else self.defaults)
 			given = None if read and (self._readWhole or self.defaults != defaults) else self._givenDefaults  # (None: the program's stay)
-			changes = _TSVZedMerge(self, self.correctColumnNum, list(defaults))
+			changes = _TSVZedMerge(self, self.correctColumnNum, [''] + defaults[1:])  # (a line that sets defaults puts its key there)
 			width = _legacyReadLoop(io.BytesIO(rest), '', changes, self.correctColumnNum, 0,
 									self.strict and not self._followedWidening,  # (as the whole read took this file)
 									self.delimiter, changes.defaults, False, self.encoding, reporter)[0]
@@ -8267,7 +8306,7 @@ memoryOnly:{self.memoryOnly}
 					OrderedDict.__setitem__(self, key, row)
 					if readded:  # deleted and set again: a read of the file has it at the end, not in its old place
 						OrderedDict.move_to_end(self, key)
-			if changes.defaults != defaults and DEFAULTS_INDICATOR_KEY not in queued and self._givenDefaults is given:
+			if changes.defaults[0] and DEFAULTS_INDICATOR_KEY not in queued and self._givenDefaults is given:
 				self.defaults = changes.defaults  # (not when setDefaults() gave others during the read: they stay)
 			if self.correctColumnNum == -1 and width > 0:  # (the count what follows took; a '#' key's row gives none)
 				self.correctColumnNum = width
@@ -8286,7 +8325,7 @@ memoryOnly:{self.memoryOnly}
 		does: it follows another process's change, or a line 1 this store widened. reload() drops them (5.20)."""
 		seen = getFileUpdateTimeNs(self._fileName)  # before the read: a change during or after it is seen by the next check
 		given = self._givenDefaults
-		loaded = _TSVZedLoad(self, self._givenColumns, list(given))  # (as the first read did)
+		loaded = _TSVZedLoad(self, self._givenColumns, [''] + given[1:])  # (as the first read did; a line that sets defaults puts its key there)
 		width = -1
 		known = _KNOWN_NOTHING
 		damaged = False
@@ -8343,7 +8382,7 @@ memoryOnly:{self.memoryOnly}
 			self._replaceRows(self._withNotes(loaded) if notes else loaded)
 			if self._givenDefaults is given:  # (not when setDefaults() gave others during the read: they stay)
 				self._readWhole = False
-				self.defaults = loaded.defaults
+				self.defaults = loaded.defaults if loaded.defaults[0] else given
 			if loaded.dirty:
 				self.dirty = True  # a key the file holds twice
 			self._followedWidening = widened
@@ -9537,7 +9576,7 @@ class TSVZedLite(MutableMapping):
 		second way too. The part's path is the one ``reporter`` was made with: each look at _activePath is one at the
 		working directory, for a relative name."""
 		try:
-			own = open(reporter.path, 'r+b')
+			own = _openToAppend(reporter.path)  # (opened r+b, it wrote over what a program that takes no lock had just put at the end)
 		except OSError:
 			own = None
 		if own is not None:
@@ -9607,10 +9646,12 @@ class TSVZedLite(MutableMapping):
 			self._hold(self._fileName)
 		self.defaults = defaults
 		# (the file's count. Where the read met no row: that of the header given, as a TSVZed takes it, but for a comment that is not
-		# verified, which no reader counts; else one column stays one, where a lone key is a row; else the first row set says it. One
-		# that the program gave stays)
+		# verified, which no reader counts; else that of the defaults the next read starts from; else one column stays one, where a lone
+		# key is a row; else the first row set says it. One that the program gave stays)
 		if width <= 0 and any(self.header) and (self.verifyHeader or not self.header[0].startswith('#')):
 			width = len(self.header)
+		elif width <= 0 and len(self._constructorDefaults) > 1:
+			width = len(self._constructorDefaults)
 		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
 			self.correctColumnNum = width
 		return index
@@ -9662,7 +9703,7 @@ class TSVZedLite(MutableMapping):
 		defaults = self.defaults
 		self._anew()
 		self.indexes.clear()  # (a header that is not verified reads as a row)
-		self.defaults = defaults  # (those in effect stay)
+		self.defaults = defaults  # (those in effect stay, in memory alone: a Lite writes no line for them)
 		return self
 
 	def switchFile(self,newFileName,createIfNotExist = ...,verifyHeader = ...):
@@ -10778,9 +10819,8 @@ class _ServeStore(object):
 				rows = None  # (nobody waits for the answer any more: the row stays)
 			return rows
 
-		def payload(f):
-			before = rows
-			return asNow(f) and (text if rows == before else self._payload(rows, log, None if self.spec else first))
+		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
+			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
 		def append():
 			self._append(payload, durable)
@@ -10803,7 +10843,7 @@ class _ServeStore(object):
 					if rows and drops:
 						rows, first = self._dropKeys(rows, log, asNow)
 					if rows:
-						text, durable = self._payload(rows, log, first), self._durable(sync)
+						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)
 					fresh = True
 			except BaseException:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)

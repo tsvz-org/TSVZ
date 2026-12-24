@@ -268,6 +268,7 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 `setDefaults`, but for a key that ends in a line break (in a `.tsv` or `.tsvz` file, also a tab): its set
 always right-strips it, and in a `.tsv`-family file its lookups and `pop` do too, also where
 the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
+Its `clear` of a `.tsv`-family file is `tsvz clear`'s: it leaves the header its server was given, if any, and no defaults.
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
@@ -437,7 +438,7 @@ read ([docs/limitations.md](docs/limitations.md)).
 It knows the size and SHA-256 of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
 those bytes, nothing this store set is still waiting to be written, and
-`setDefaults()` has not changed its defaults since, only what follows is read and
+`setDefaults()` has not changed its defaults in memory alone since, only what follows is read and
 applied to memory, as a read of the file applies it: memory keeps an order set by
 `move_to_end`. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
@@ -473,6 +474,50 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.25 from 5.24
+
+The file formats are unchanged. **Restart a running `tsvz serve`.**
+
+- **Put a new file in the place of a `.tsvz` store that programs write to with `mv`, not with `cp` alone:**
+  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz` keeps the store's owner and mode (where the store is a link,
+  name the file it leads to; [more](docs/limitations.md#a-write-in-the-middle-of-a-cp-over-a-store-can-cut-a-line-out-of-the-copy)).
+  **Stop a program that has the store open in a `TSVZedLite` before the `mv`:** it goes on with the old file until its `reload()`, and what it
+  sets there is lost. A `TSVZed`, a `TSVZClient`, `tsvz serve` and commands find the new file by themselves. If you have
+  copied over a store while programs wrote to it, compare it with its source.
+- **Why not `cp` alone:** a write in the middle of `cp new.tsvz s.tsvz` took the half line at the copy's end for one that a killed program
+  had left, and cut it out of the copy. It now waits until the file ends where a line does, or has not changed for 10 ms: a local `cp` hardly
+  ever loses a line now, but one that stands still for longer (as over a network) still can, and the write itself can still be gone.
+
+**Two calls of a `TSVZed` change for a `.tsv`-family file that has a `#_defaults_#` line** (an empty one too), written by
+`t['#_defaults_#'] = ...`, another program, or a rewrite such as `mapToFile()`. Without one they do as before: defaults given as `defaults=`
+or with `setDefaults()` stay in memory alone.
+
+- **`setDefaults()` writes the new defaults to the file:** an empty `#_defaults_#` line, then theirs, which every reader takes for the rows
+  after it, and the store when it next opens the file. Do not call it for defaults meant for your program alone. The same defaults again
+  write nothing; each change adds up to two lines, which a rewrite keeps. (It changed memory alone: readers went on with the old ones, and so
+  did the store after another program's append or a `reload()`. It still does so where the program may not write the file.)
+- **`clear()` keeps the defaults:** the emptied file now holds them in a `#_defaults_#` line, as a `.tsvz` store's does (up to 5.6 they stayed
+  in memory alone). So does `clear_file()` of a store that holds no row. To drop them, `del t['#_defaults_#']` first. 5.7 to 5.24 dropped
+  them, unless they had just been set: look at rows set after such a clear, which have empty cells there, or the values that the program had
+  given.
+- In a file with no header the line that a clear leaves says the column count: a shorter row set later is padded and filled (a strict store
+  refuses it), and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, drop the defaults before it.
+- A store that reads at one column writes no such line, so there a clear still drops those that the program did not give. `tsvz clear`,
+  `clearTabularFile()`, a `TSVZClient`'s `clear()` and a `TSVZedLite`'s leave no line in the file, as before
+  ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps it).
+
+What else changes:
+
+- **Beside a program that appends to a `.tsvz` store directly, with no lock and no pause,** in blocks that end within a line, a write can
+  wait for as long as that goes on (in one run 0.2 s in the median and 0.8 s at most), and a server's reads, its stop and a `close()` with
+  it. 5.24 did not wait, and broke that program's lines.
+- **A `TSVZedLite` given no header takes the column count of a file with no row from its `defaults=`,** as a `TSVZed` does: on a new file,
+  `defaults=['#_defaults_#', '', 'D']` and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D` (5.24: `a<TAB>1`).
+- **A delete in a compressed `.tsv`-family file of two columns or more reads its first lines alone,** and so no longer warns of damage after
+  them (a read does). With 200,000 rows in one `.gz` member, and no header given to `tsvz` or its server, it takes 0.1 to 0.4 ms (5.24: 4 to
+  6). A file of one column is rewritten for each delete, as before.
+- **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and `close()` returns** (it waited for good).
 
 ## Upgrading to 5.24 from 5.23
 
@@ -544,7 +589,7 @@ What changes:
     row, no longer widen a row. Where `defaults=`, or a comment given as the header, has fewer cells than the file's rows, a strict reader
     that is not given it can miss a row set there (until 5.24): give `defaults=` a cell for every column, an empty one too.
   - After a `clear()`, or a reload of an emptied file, without a header the first row set gives the count anew (one column stays one), as
-    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it.
+    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it. (From 5.25 on `defaults=` and `setDefaults()` give it first.)
   - A `copy()` or a pickle of it reads its file, and one that it is switched to, with the column count and the defaults that the program
     gave, no longer with those found in the file or set as `t['#_defaults_#'] = ...`.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
@@ -1997,7 +2042,8 @@ writes.
   or more set the column count a reader takes, so defaults with another cell count change
   how the file reads: a reader pads the rows narrower than that and fills them with the
   defaults, and a strict reader's check moves with them. The store itself leaves memory's
-  rows as they are and does not change the file at the commit. In a one-column file the
+  rows as they are and does not change the file at the commit (from 5.25 on it writes the
+  defaults where a line of the file sets some). In a one-column file the
   lone keys are deletions at two columns: a store opened with such defaults, or given them
   by `setDefaults()` and then `reload()`, does not hold them, where a plain open does. 5.5
   took all but the first lone key out of the file at any rewrite of that store, with no
@@ -2504,7 +2550,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S5 | Automatic rewrites are ignored with a warning; `rewrite_on_load` effectively defaults to `False`; `move_to_end` only reorders memory. |
 | S6 | Rows are never trimmed or dropped for their width; `strict` no longer drops rows; `appendLinesTabularFile` does not pad. |
 | S7 | The header is written as a `#` comment; a new file without a header is empty. |
-| S8 | An unterminated tail is ignored on read and truncated on append. |
+| S8 | An unterminated tail is ignored on read and truncated on append (from 5.25 on once it is the same 10 ms later). |
 | S9 | `clear` keeps the active markers; scrub keeps the header comment and drops other comments, custom markers and checksums. |
 | S10 | Files named `x.tsvz.<hex>` beside `x.tsvz` are read as parts of the store. |
 | S11 | `lastLineOnly` reads forward (slower on large files). |

@@ -813,7 +813,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds
 - Kind: known limitation
 - What the operator sees: `setDefaults()` with another cell count than the file's rows (two cells or more set the
-  column count a reader takes) leaves memory's rows as they are, and the file unchanged at the commit. A rewrite
+  column count a reader takes) leaves memory's rows as they are, and the file unchanged at the commit (from
+  5.25 on, where a line of the file sets defaults, it gets lines for the new ones). A rewrite
   then keeps those rows and adds the defaults line. At two columns a lone key is a deletion, so a store opened with
   such defaults, or given them by `setDefaults()` and then `reload()`, does not hold a one-column file's lone keys
   (`a\nb\n` reads `{}`; a plain open reads the rows). A rewrite of that store (`mapToFile()`, `hardMapToFile()`,
@@ -829,7 +830,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone needs the store to hold the lone keys under such defaults (see "A file of lone keys does not
   widen").
 - Approved: 2026-11-05, the user chose "Allow it, document it (Recommended)" when asked whether `setDefaults()` may
-  change the column count; 2026-11-06, "Fix in 5.6 (Recommended)" on the rows a rewrite took out.
+  change the column count; 2026-11-06, "Fix in 5.6 (Recommended)" on the rows a rewrite took out. The words
+  on 5.25: chief's decision C1224, 2026-12-24, not the user's words. To undo, the user says: "setDefaults() writes no line where the
+  cell count differs".
 
 
 ### After a line 1 of one cell, a delete under a header can change a cell for readers given it
@@ -942,21 +945,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   read against one spare line.
 - Revisit when: a file is seen to grow this way, or the compaction is redesigned.
 - Approved: chief's decision C985, 2026-12-21, not the user's words. Until 5.20 a deferral.
-
-### A TSVZedLite delete looks at the file's first lines every time
-- Kind: deferred
-- What the operator sees: unless the program gave a column count of two or more, each `delete`, `pop`
-  and `popitem`, whatever was read first, takes the file's rewrite lock to read its first lines, which say the width; at two columns or more the
-  delete is then the appended line. Measured on a `.tsv` of 200k rows: 29 us (5.5: 6.3 us, 5.6 before its second fix round:
-  17.7 ms, the whole file read under the exclusive lock); of 2M rows: 31 us (before: 171 ms). On a `.tsv.gz` the first
-  member is read whole, so the cost follows its size: 2.5 ms for 200k rows in one member, 30 ms for 2M (before: 42 ms and
-  411 ms; 5.5: 12 us). In a file of one column the delete is a whole rewrite (see "A one-column delete rewrites the whole
-  file").
-- Why: the width is a fact of the file and another writer can change it, so the delete asks the file; a cached width
-  would be a second answer to the same question. (A set does remember the count it pads to, 5.24, as a `TSVZedLite` is its file's
-  only writer. By a stale one a delete would do worse: take a row for a deletion or the other way round.) The reader the delete uses takes a
-  compressed member whole; the look of an append, which decodes the first lines alone (5.24), could take its place.
-- Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
 
 ### No deterministic test of the read gate
 - Kind: deferred
@@ -1202,6 +1190,32 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   there, and on Windows), 2026-12-23, not the user's words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
   on a Windows share mounted by an older Linux".
 
+### A write in the middle of a cp over a store can cut a line out of the copy
+- Kind: known limitation
+- What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while a program or `tsvz serve` writes to the
+  store.
+  (1) A write made before the copy is done can be gone, though it was answered: of 200 writes sent through a server in the middle of a copy
+  of 5 MB 16 were, at 50 MB 11 of 20 (5.24: 169 and 20).
+  (2) A write can cut a line out of a copy that stands still for more than 10 ms part way. A local `cp` hardly ever does (none in these
+  runs, where 5.24 damaged 157 and 14; with tsvz-rs 0.2.9, which has the same rule, 1 of some 2,400). One from a network or a slow disk does:
+  at 10 MB a second in blocks of 256 KiB each write damaged the copy, as with 5.24. In one of 32 KiB every 3 ms none was damaged (5.24: 29 of
+  30), but every write was gone (5.24: 3).
+  A compressed store loses the write, not a line of the copy; a `.tsv`-family file loses nothing of the copy this way.
+- The way out: copy the new file beside the store, with the store's owner and mode, then `mv` it over the store:
+  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz` (where the store is a link, name the file it leads to: `mv`
+  replaces the link). Stop a program that has the store open in a `TSVZedLite` before the `mv`: it goes on with the old file until its
+  `reload()`, and what it sets there is lost. A server, a client and a command find the new file by themselves at the next request, a
+  `TSVZed` at its next look at the file (with `monitor_external_changes=False` what it sets goes there too, but it reads the new rows only at
+  a `reload()`). In a store of several parts the `mv` replaces `s.tsvz` alone: the numbered parts still apply over it, and a running `TSVZed`
+  reads it only at a `reload()`, or once another program changes the newest part or the list of parts. Or stop every program that writes for
+  as long as the copy takes.
+- Why: the copy takes no lock. An append waits where the file ends within a line, and cuts that line (spec §4.3) only where the end is the
+  same 10 ms later; it cannot tell a copy that has written nothing yet, or whole lines by chance, from a store that is as it should be.
+- Revisit when: someone loses rows this way.
+- Approved: chief's decision C1223, 2026-12-24, not the user's words. To undo, the user says: "wait longer behind an unfinished line, for the
+  copy that stands still".
+- Noted: 2026-12-24, found by the build of tsvz-rs 0.2.9.
+
 ### On an SMB mount of a Linux client, programs that write a store at once can lose a row or be given one twice
 - Kind: known limitation
 - What the operator sees: such a client goes on for a second with the size it has of a file, under a lock too (measured on RHEL 8's 4.18 and
@@ -1322,28 +1336,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone keeps comment headers and writes without naming them, or reads such a file with 5.4 or earlier.
 - Approved: 1: chief's decision C1201, 2026-12-24, not the user's words. To undo, the user says: "take a comment on line 1 for the header".
   2: chief's decision C1205, 2026-12-24, not the user's words. To undo, the user says: "pad rows to the comment's width". Asked for: no.
-
-### TSVZed.clear() on a .tsv file keeps the defaults set just before it only by chance
-- Kind: deferred
-- What the operator sees: a `TSVZed` of a `.tsv`-family file, `t['#_defaults_#'] = [...]`, then `t.clear()`. The defaults stay in effect, with
-  their line in the file, only where the writer thread had not written that line yet: in 47 of 200 runs with nothing between the two, in
-  none from 20 ms on. Else they go with the rows, as those found in the file do: a row set after the clear has empty cells there. 5.22 and
-  5.23 the same.
-- The way out: set the defaults after the `clear()`, or give them as `defaults=` or with `setDefaults()`: those stay.
-- Why: tried in 5.24 and taken out. A line for them in the emptied file sets the column count of a file with no header, and kept in memory
-  alone they fill the empty cells of another program's rows, which a rewrite then writes into the file. The other ways to clear such a file
-  (`tsvz clear`, `clearTabularFile()`, a `TSVZClient`) leave the header alone, and `clear_file()` and a `TSVZedLite` keep the defaults in
-  memory. In a `.tsvz` store every way keeps them in the file.
-- Plan (5.25): one rule for every way to clear a `.tsv`-family file, its line as wide as the store's rows.
-- Revisit when: 5.25.
-- Noted: 2026-12-23, a deferral, not asked.
-
-### A TSVZedLite of a file with no row does not count its defaults= as a TSVZed does
-- Kind: deferred
-- What the operator sees: on a `.tsv`-family file that holds no row, `TSVZedLite(p, defaults=['#_defaults_#', '', 'D'])` and `t['a'] = ['a', '1']` write
-  `a<TAB>1`, where a `TSVZed` writes `a<TAB>1<TAB>D`. 5.23 the same.
-- The way out: give the header, or every cell of the first row.
-- Why: each store works out the count of such a file by itself, and only the `TSVZed` counts the defaults that the program gave.
-- Plan (5.25): one function for both.
-- Revisit when: 5.25.
-- Noted: 2026-12-24, found by the final review of 5.24; a deferral, not asked.
