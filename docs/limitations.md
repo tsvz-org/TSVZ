@@ -360,10 +360,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     | As forked, ends by close | header only (25 bytes) | the damage kept (199 bytes), still unreadable |
 
     (The 5.17 re-review's `daemon_p2.py`, Python 3.14; a plain `.tsv` read right in every case.)
-  - To have a child mend the file, call `rewrite(force=True)` in the child (the README's advice to a daemon; up to 5.25 it was to set
+  - To have a child mend the file, call `rewrite(force=True)` in the child (the README's advice to a daemon; up to 5.26 it was to set
     `rewrite_on_exit` again there, which a later version will ignore). Opening the
     store after the fork mends nothing: it reads what the damaged file still yields.
-    Either mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
+    The call, as that setting did, mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
     row the parent appended after it, the child's rewrite left it reading as empty (close) or as the child's row alone
     (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14; a plain `.tsv` read right).
   - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):
@@ -810,6 +810,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program needs in-place changes beside another writer.
 - Approved: chief's decision C1046, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must keep rows changed in
   place".
+
+### A row set again unchanged adds a line, and a copy made after a change adds none
+- Kind: deferred
+- What the operator sees: a `TSVZed` cannot tell whether a program changed a list that the store gave it. (1) From 5.26 on a set of such a
+  list always writes: `t.update(dict(t))` on 1,000 rows adds 1,000 lines at each run. `tsvz scrub` takes them out, in a `.tsv`-family file
+  `t.rewrite(force=True)` too; where the file holds nothing else to compact, `t.dirty` is false after an open, so call it without asking
+  `t.dirty`. (2) A copy made after the change equals the row in memory: `row = t['a']`, `row[1] = 'x'`, `t['a'] = list(row)` writes nothing and
+  says nothing, in every version so far.
+- The way out: set only the rows that you changed, and set the row itself (`t['a'] = row`), or copy it before the change (`row = list(t['a'])`).
+- Why: the program and memory hold one list. A row that marks its own change would end both, and would let the store save a row changed in
+  place and not set. But `t['a']` would then give a class of our own (`type(row) is list` is false), so it needs a design.
+- Revisit when: 5.27, with that design.
+- Noted: 2026-12-24, found by the build and the review of 5.26; a deferral, not asked.
 
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds
 - Kind: known limitation

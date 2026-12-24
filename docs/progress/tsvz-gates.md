@@ -1,5 +1,18 @@
 # TSVZ: tests that failed before a release, and why; full gates
 
+### TSVZ 5.26, runs before its upload (2026-12-24)
+- The whole suite on the code that is released, first runs: Python 3.14 5,786 passed and 1 failed, 3.11 5,644 passed, 3.6 5,643; the Mac on 3.11 5,577 and on 3.9.6 5,568, each with 1 failed. The one that failed is `test_version`, the same everywhere: it still asked for 5.25, since the version had been raised without it (the main session's slip). Mended before 3.11 and 3.6 ran, and run alone on 3.14 and on the Mac: passed.
+- After those runs one test was changed (the memory of a move, below) and a sentence of README; the changed test and those of the new code ran ten times on each Python: passed.
+- By hand on the Mac, 5.25 beside it, `.tsv` and `.tsvz`, read again by a second process: a row changed in place and set again is lost with 5.25 and there with 5.26, also in a loop over `items()`; 1,000 rows set back unchanged twice add 2,000 lines, which `t.rewrite(force=True)` or a scrub takes out.
+
+### TSVZ 5.25, runs before its upload (2026-12-24)
+- The whole suite at first runs on the code that is released (dfe1331), no failure: Python 3.14 5,716 passed, 3.11 5,573, 3.6 5,572; the Mac on 3.11 5,507 and on 3.9.6 5,498.
+- By hand on the Mac, 5.24 beside it: 20 copies of 5 MB with `cp` over a store that `tsvz serve` serves, while a client sets rows: 5.24 damaged all 20, 5.25 none; every set made after a `mv` in place of the `cp` is in the new file.
+- Workers that take rows from one store (`popitem()`, `pop`), on the files and through a server: 0 of 13,200 rows given twice and none lost, as with 5.24.
+
+### TSVZ 5.25: a test that failed once in main's CI, and why (written 2026-12-24)
+- **`test_a_move_to_the_beginning_made_again_and_again_keeps_no_listing_of_a_try_that_failed`** failed in the Python 3.6 job of run 51625309567 (5,571 others passed; the whole suite had passed on 3.6 before the release). Cause: the test, not the code. It holds the memory of 30 tries of a move against that of one: less than 3 times; it was 3.14 times. The store's writer thread wrote the 4,000 lines of the move before while the peak was taken, and the peak counts that memory. (First written here as the garbage collector: wrong. With the collector off the ratio still reaches 3.7; with the lines written before the measurement it stays under 1.4 in 540 runs.) As it was, measured 120 times for each version on each Python, the test's steps by themselves: at most 3.40 times on 3.6, 3.50 on 3.11 and 3.94 on 3.14, over 3 in 9, 12 and 38 of 120 with 5.24 and in 19, 23 and 47 of 120 with 5.25; mostly 1.1. With the fault that the test is there for, 30 tries take 14 times what one does, or more. From 5.26 on the test commits before it measures, and its limit is 6.
+
 ### TSVZ 5.24, runs before its upload (2026-12-24)
 - The whole suite at first runs on the code that is released (a31a7a5; after it texts only), no failure: Python 3.14 5,526 passed, 3.11 5,386, 3.6 5,386; the Mac on 3.11 5,320 and on 3.9.6 5,311.
 - By hand on the Mac, 5.23 beside it: `tsvz set F.tsv a 1` in a file of three columns is read by a strict reader (5.23: the old row); `delete` and `clear` on a FIFO exit 1 at once (5.23 hung until killed).

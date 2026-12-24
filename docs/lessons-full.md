@@ -1243,14 +1243,18 @@ entries go last, in the same commit as the change:
 - Changed: `t[key] = row` on a `TSVZed` writes a line where `row` is the very list that memory holds for the key (what `t[key]`, `get()`,
   `items()` and the like give), changed or not. Another list, a tuple or a text is compared with memory's row, as before, and writes
   nothing where they are equal. The same for `setDefaults()` given the store's own `defaults`, where a line of the file sets them.
-- Why we had to change: `row = t['a']`, `row[1] = 'x'`, `t['a'] = row` wrote nothing and said nothing, in 3.39 and in every version since, for a
-  `.tsv` and a `.tsvz` file. Memory held the change, and the file, other programs and the next start the old row. README told programs
+- Why we had to change: `row = t['a']`, `row[1] = 'x'`, `t['a'] = row` wrote nothing and said nothing, in every version up to 5.25 (a `.tsv`
+  file in 3.39 too). Memory held the change, and the file, other programs and the next start the old row. README told programs
   to set a row to change it.
 - Original design was wrong because: a set was skipped where memory held an equal row, and memory was taken for what the file says. But the
   program holds the same list, so the comparison was of a list with itself, and could never say "changed".
 - What it costs: a program that sets rows of the store again without a change adds a line for each (one that saves all of its 1,000 rows
-  with `t.update(dict(t))` left 5,001 lines after five runs, where it had left 1,005), and for as long as its store has not looked (10 ms,
-  up to 0.1 s in an idle one) writes over another program's change of such a row.
+  with `t.update(dict(t))` left 5,001 lines after five runs, where it had left 1,005), and writes over another program's change of such a
+  row until its store has read that change (within 0.1 s mostly; later in a busy `.tsvz` store, never with
+  `monitor_external_changes=False`).
+- Found by the review: the first build put its copy of the row into memory in the place of the program's list. What the program then changed
+  in its list (`row[2] = 'y'; t.mapToFile()`) was lost, where 5.25, which did nothing at such a set, had kept it. Memory goes on holding
+  that list, and the line queued is the copy.
 - Looked at and not taken: a note of what each line says, a hash of its row. It would also see a copy made after the change
   (`t['a'] = list(row)`, which is not written, as before) and need no line for an unchanged row. But it takes 74 bytes a row beside 461 (five
   cells) and 7% of a load in every store, and each place where a row comes from the file or goes to it (sets, deletes, follows, rewrites,
@@ -1260,7 +1264,7 @@ entries go last, in the same commit as the change:
 - Lesson: "nothing changed" is no answer to be had from an object that the caller holds too: where the value given is the very object that
   it would be compared with, take it as changed.
 
-## 2026-12-24 TSVZ 5.26: the automatic rewrites say which call to make
+## 2026-12-24 TSVZ 5.27: the automatic rewrites say which call to make
 - Changed: a `TSVZed` of a `.tsv`-family file that is given `rewrite_on_load`, `rewrite_on_exit` or `rewrite_interval`, as it is opened or as an
   attribute later, says that a later version will ignore it and which call to make instead: once a process for each of the three, to the
   store's `teeLogger`, else on standard error. They work as before. A `.tsvz` store says for itself that it ignores them, as before, and now
@@ -1268,8 +1272,8 @@ entries go last, in the same commit as the change:
 - Why we had to change: the user wants rewrites to be calls. `rewrite_on_exit` also saves rows changed in place and not set, so a program
   that is not told would lose them on the day the option stops working. And `rewrite_interval` never did what its text said ("minimum
   time between full rewrites"): it counts from the file's last write by any program, so a file that is written more often is never compacted.
-- Original design was wrong because: the options stood for a call that a program could not make at the time (`rewrite(force=True)` always writes
-  only since 5.6), and hid when a file is rewritten, and that a store in memory and its file differ until then.
+- Original design was wrong because: the options rewrite by themselves where a call says when, and so hid when a file is rewritten, and that a
+  store in memory and its file differ until then.
 - Not taken: a `DeprecationWarning` (hidden by default outside `__main__`, and with `-W error` the store would not open); a line for each
   store, as a `.tsvz` store says it (a program that opens a thousand stores, or one for each request, would say the same thing each
   time); naming `mapToFile()` as the call (it can write over what another program changed).

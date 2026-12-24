@@ -271,9 +271,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.25)
-	assert TSVZ.version == '5.25'
-	assert TSVZ.__version__ == '5.25'
+	# (the scripts report the full form; pip and PyPI show it as 5.26)
+	assert TSVZ.version == '5.26'
+	assert TSVZ.__version__ == '5.26'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -20829,6 +20829,7 @@ def test_a_move_to_the_beginning_made_again_and_again_keeps_no_listing_of_a_try_
 	monkeypatch.setattr(t, '_moveLines', writing)
 
 	def most(tries, key):
+		t.commitAppendToFile()  # (else the writer thread may write the lines of the move before meanwhile, and the peak counts what that takes)
 		left.extend(range(1, tries + 1))
 		tracemalloc.start()
 		try:
@@ -20839,8 +20840,8 @@ def test_a_move_to_the_beginning_made_again_and_again_keeps_no_listing_of_a_try_
 		assert not left and next(iter(t)) == key
 		return peak
 	once, many = most(1, 'k1'), most(30, 'k2')
-	# (Each listing kept, 30 tries took about 15 times what one did. Up to 3.5 times without that fault: what a try or two left can wait for the
-	# garbage collector when the peak is taken.)
+	# (Each listing kept, 30 tries took about 15 times what one did. Up to 4 times without that fault, where the writer thread writes a move's
+	# lines just as the peak is taken.)
 	assert many < 6 * once, (once, many)
 	t.close()
 
@@ -22283,7 +22284,7 @@ def test_a_forked_child_takes_none_of_its_parents_single_writer_settings(tmp_pat
 	# The parent writes the file too, so a forked child takes none of the settings that assume one writer: it follows the
 	# file (monitor_external_changes reads True there, 5.16) and does not rewrite it on its own (rewrite_on_exit False,
 	# rewrite_interval 0, 5.17). The parent keeps what it was given. So the child's exit only appends: the superseded line of
-	# a stays, until a rewrite by anyone; a child that calls rewrite(force=True) compacts the file (the README's way from 5.26 on), and one
+	# a stays, until a rewrite by anyone; a child that calls rewrite(force=True) compacts the file (the README's way from 5.27 on), and one
 	# that sets rewrite_on_exit again does at its exit, as before.
 	p = str(tmp_path / 's.tsv')
 	script = tmp_path / 'forked.py'
@@ -31693,14 +31694,53 @@ def test_a_set_writes_a_line_for_the_row_that_the_store_gave_and_none_for_anothe
 	t['a'] = ['a', '1']
 	for value in (['a', '1'], ('a', '1'), ['1'], 'a\t1', list(t['a'])):
 		t['a'] = value
-	assert lines() == [b'a\t1']
+	assert lines() == [b'a\t1'] and not t.dirty
 	t['a'] = t['a']  # (the store cannot tell whether the program changed it)
-	assert lines() == [b'a\t1', b'a\t1']
+	assert lines() == [b'a\t1', b'a\t1'] and t.dirty
 	t['a'] = list(_changed(t['a']))  # (README: a copy made after the change is like memory's row, and is not written)
 	assert lines() == [b'a\t1', b'a\t1'] and t['a'] == ['a', 'x']
 	t['a'] = t['a']
 	assert lines() == [b'a\t1', b'a\t1', b'a\tx']
 	t.close()
+
+
+@pytest.mark.parametrize('alone', [False, True], ids=['at once', 'made again alone'])
+@pytest.mark.parametrize('ext, key, memoryOnly', [('tsv', 'a', False), ('tsvz', 'a', False), ('tsv', '#a', False), ('tsv', 'a', True)],
+						 ids=['tsv', 'tsvz', 'a note', 'memory only'])
+def test_memory_goes_on_holding_the_list_that_the_program_changed_and_set(tmp_path, monkeypatch, ext, key, memoryOnly, alone):
+	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False, append_check_delay=60)
+	t.memoryOnly = memoryOnly
+	t[key] = [key, '1']
+	row = t[key]
+	if alone:
+		_a_section_after_every_gate(monkeypatch)
+		t._memLock.gate = None
+	_ends(lambda: t.__setitem__(key, _changed(row)))
+	monkeypatch.undo()
+	assert t[key] is row
+	t.update(dict(t))
+	assert t[key] is row and row == [key, 'x']
+	t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+def test_a_row_changed_again_after_its_set_is_written_as_it_was_set_and_then_as_it_is(tmp_path, ext):
+	# (a copy in memory in the place of the program's list, and mapToFile() wrote the row without what was changed after the set)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	t.commitAppendToFile()
+	row = t['a']
+	t['a'] = _changed(row)
+	row[2] = 'y'
+	t.commitAppendToFile()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', '2']}
+	if ext == 'tsvz':
+		t['a'] = row
+	else:
+		t.mapToFile()
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', 'y']}
 
 
 @pytest.mark.parametrize('alone', [False, True], ids=['at once', 'made again alone'])
@@ -31719,7 +31759,7 @@ def test_the_stores_own_defaults_changed_in_place_and_given_again_reach_the_file
 
 
 # --------------------------------------------------------------------------
-# 5.26: the three automatic rewrites are to go: each says once which call to make, and goes on working
+# 5.27: the three automatic rewrites are to go: each says once which call to make, and goes on working
 # --------------------------------------------------------------------------
 _AUTOMATIC = [('rewrite_on_load', True, 'after the open'), ('rewrite_on_exit', True, 'before close()'),
 			  ('rewrite_interval', 3600, 'now and then where dirty is True')]
@@ -31758,6 +31798,14 @@ def test_a_store_given_no_automatic_rewrite_says_nothing_of_them(tmp_path, monke
 		t.rewrite_on_exit = False
 		t.close()
 	TSVZ.TSVZed.fromkeys(['a'], ['a', '1'], fileName=p, header='id\tv').close()
+
+	class Early(TSVZ.TSVZed):  # (sets it before the constructor, whose own argument counts, as up to 5.25)
+		def __init__(self, path):
+			self.rewrite_on_exit = True
+			super().__init__(path, header='id\tv')
+	t = Early(p)
+	assert t.rewrite_on_exit is False
+	t.close()
 	assert tuple(capsys.readouterr()) == ('', '') and not TSVZ._saidRewrites
 
 
@@ -31775,7 +31823,7 @@ def test_each_tsvz_store_says_that_it_ignores_an_automatic_rewrite(tmp_path, mon
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
 @pytest.mark.parametrize('name', ['rewrite_on_load', 'rewrite_on_exit', 'rewrite_interval'])
 def test_the_call_leaves_the_file_as_the_automatic_rewrite_does(tmp_path, name, ext):
-	# README, "Upgrading to 5.26": the call for each option, on a file with a superseded line, a deletion, a comment, a line 1 that
+	# README, "Upgrading to 5.27": the call for each option, on a file with a superseded line, a deletion, a comment, a line 1 that
 	# is the beginning of the header given, and defaults given that it does not hold.
 	content, left = b'id\tv\na\t1\n# note\na\t2\nb\t1\nc\t1\nb\t\n', []
 	for how in ('option', 'call'):
