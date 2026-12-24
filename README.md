@@ -226,9 +226,9 @@ status stay the same.
   `TSVZClient` raises `ConnectionError`, and it may or may not have been applied.
 - **`pop` and `popitem`.** The answer is the only copy of the row. When it cannot
   be handed over (the server finds its client gone as it answers, the command
-  cannot print it) the row is put back into the store, at the end, unless its key
-  was set since; where that fails (the server is stopping, the store takes no
-  write) the row is printed on standard error. When the server or the client is
+  cannot print it) the row is put back into the store, at the end; where it cannot
+  be (its key was set since, the server is stopping, the store takes no write) it
+  is printed on standard error. When the server or the client is
   killed at the wrong moment, the row is lost
   ([known](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment)):
   where one program takes the rows, to be sure of a row `get` it, use it, then
