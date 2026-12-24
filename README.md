@@ -474,13 +474,21 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.22 from 5.21
 
-**Slower than 5.21: a big uncompressed file that another program appends to directly.** 5.22 compares all it has read of it before it goes
-on from there; 5.21 did not, and could show an old value for good or give two workers the same row. A `tsvz serve` of a 100 MB file,
-with a row appended to it every 10 ms by another program, answers about 18 gets or 17 pops a second (5.21: 475 and 440). Four workers on
-the files of a 100 MB store, with 20 ms of work a row and a program that appends beside them, take about 19 rows a second (193), as each
-one's `pop` is a change to the others too, and an append waits 0.16 s behind them (0.2 ms). At 3 MB there is little difference (175 for
-193). **The way round:** let the programs that append go through the server (`tsvz append`, `tsvz set`, a `TSVZClient`), and run workers
-on a big store through it: it compares nothing after its own writes.
+**Slower than 5.21: a big uncompressed file that several programs write directly, and so one that several workers take rows from without
+a server.** After another program's write, `tsvz serve` and a `TSVZClient` now compare all they have read of the file before they go on
+from there, about 45 ms for 100 MB; 5.21 did not, and could show an old value for good or give two workers the same row. **The way
+round:** run `tsvz serve` on the store, and let the programs that append (`tsvz append`, `tsvz set`, a `TSVZClient`) and the workers all
+go through it: it compares nothing after its own writes. Measured at 100 MB:
+
+- a server beside a program that appends a row every 10 ms directly answers a client that pauses 2 ms after each request about 18 gets
+  or 17 pops a second (5.21: 475 and 440). With a row a second there is hardly a difference;
+- four workers on the files, with 20 ms of work a row, beside a program that appends every 50 ms, take about 19 rows a second (193), as
+  each one's `pop` is a change to the others too, and that program's append waits 0.16 s (0.2 ms; medians). With the workers on a server
+  and that program still appending directly it is no better: 20 (190).
+
+At 3 MB the same four take about 165 rows a second (193), and with no work between two pops some hundreds, where 5.21 gave thousands, most
+of them twice.
+
 The file formats are unchanged. **Stop the programs that take rows with `pop()` or `popitem()`, or claim keys with
 `setdefault()`; upgrade (tsvz-rs too, to 0.2.7); restart a running `tsvz serve`; then start them again:** an older one left
 running can take a row that another was given. A program may need a change where it
@@ -505,10 +513,13 @@ What changes:
 - **`tsvz serve`, or a `TSVZClient` without a server, no longer keeps a row's old value** after another program rewrote a file
   that is not compressed and appended to it between two requests: it went on with that value until it was started again.
   After another program's write it now compares all it has read of the file, about 45 ms for 100 MB (0.02 ms before; above), and
-  nothing after its own writes. On macOS another program's append to a `.tsv` file waits meanwhile.
+  nothing after its own writes. On macOS another program's append to a `.tsv` file waits meanwhile. For this
+  comparison, reading an uncompressed `.tsvz` file whole takes longer where its rows are long (60 MB in rows of 1,000 bytes: 224 ms,
+  172 before; in rows of 100 bytes no difference).
 - **`pop`, `popitem` and `setdefault` are one step on the files too.** With `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on,
   and tsvz-rs from 0.2.7 on, no two `pop`s or `popitem`s are given the same row, and no two `setdefault`s both set a key, with a
-  server, without one, or both at once. With 5.21, four workers on the files were given 3,931 of 4,500 rows twice. Not covered: a
+  server, without one, or both at once. With 5.21, four workers that took rows from the files as fast as they could were given 3,931 of
+  4,500 twice. Not covered: a
   `TSVZed`'s or `TSVZedLite`'s own `pop`, `popitem` and `setdefault` (use a `TSVZClient`), older versions, and a file system
   that does not pass locks on to other hosts. A program killed or cut by a Ctrl-C at the wrong moment still loses the row it
   was taking. Through a server, another client's request waits while a pop is written: four clients that set beside four that pop
@@ -548,6 +559,12 @@ What changes:
   empty cell could then show a default set later in the file.
 - **`tsvz serve` removes the socket folder** (`tsvz-*` in `$XDG_RUNTIME_DIR` or the temporary directory) that a killed server
   of the same store left.
+- **Known:** on Windows, or where only `lockf` locks work,
+  [a `pop` can wait for as long as the file keeps changing](docs/limitations.md#on-windows-or-with-lockf-locks-alone-a-pop-can-wait-for-as-long-as-the-file-keeps-changing);
+  [a Ctrl-C on a `pop` in a one-column file](docs/limitations.md#a-ctrl-c-on-a-pop-in-a-one-column-file-that-waits-for-another-program-ends-it-only-once-that-is-done)
+  that waits for another program's lock ends it only once that lock is free (5.21 did neither); and
+  [a signal handler that uses the `TSVZClient` it interrupted](docs/limitations.md#a-signal-handler-that-uses-the-tsvzclient-whose-request-it-interrupted-can-wait-for-ever)
+  can wait for ever, as in 5.21.
 
 ## Upgrading to 5.21 from 5.20
 
@@ -654,9 +671,10 @@ What changes:
   rewrote the file and appended a row between two requests (`touch` the file, or start the handler again); `pop` was atomic only
   through a server, so workers that went on calling it once the server had stopped could take the same row; a look that failed at
   the first open, in a one-shot read or in a rewrite was taken for what it said, and a `TSVZedLite` did not keep its rows through
-  one. Two parts of that stay, as known limitations:
-  [an I/O error as a `.tsv` rewrite reads the file](docs/limitations.md#a-disk-that-gives-a-read-error-can-cost-a-tsv-file-the-lines-that-memory-does-not-hold)
-  and [a store of several parts whose directory cannot be listed](docs/limitations.md#a-tsvz-store-of-several-parts-in-a-directory-that-cannot-be-listed-is-its-named-file-alone).
+  one. Three parts of that stay, as known limitations:
+  [an I/O error as a `.tsv` rewrite reads the file](docs/limitations.md#a-disk-that-gives-a-read-error-can-cost-a-tsv-file-the-lines-that-memory-does-not-hold),
+  [a store of several parts whose directory cannot be listed](docs/limitations.md#a-tsvz-store-of-several-parts-in-a-directory-that-cannot-be-listed-is-its-named-file-alone)
+  and [one with an earlier part that cannot be read](docs/limitations.md#a-part-before-the-last-that-cannot-be-read-is-left-out-of-a-tsvz-store).
 
 ## Upgrading to 5.20 from 5.19
 

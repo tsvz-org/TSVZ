@@ -1151,8 +1151,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
   (docs/lessons-full.md, 2026-12-21).
 - Revisit when: a program that begins parts beside an open store turns up.
-- Approved: chief's decision C1077, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must look for the highest part at
-  every write".
+- Approved: chief's decisions C1077, 2026-12-22, and C1172 (the two `pop`s), 2026-12-23, not the user's words. To undo, the user says:
+  "TSVZ must look for the highest part at every write".
 
 ### A pop or popitem through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
@@ -1166,8 +1166,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's acknowledgement was
   measured: it needs a new exchange in both tools, helps only new clients, and turns some losses into rows given twice.
 - Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
-- Approved: chief's decision C1092, 2026-12-23, not the user's words. To undo, the user says: "a pop through tsvz serve must never
-  lose its row to a kill".
+- Approved: chief's decisions C1092 and C1172 (without a server), 2026-12-23, not the user's words. To undo, the user says: "a pop through
+  tsvz serve must never lose its row to a kill".
 
 ### A delete made while a popped row is put back is undone
 - Kind: known limitation
@@ -1250,7 +1250,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on Windows, or on a file system that takes `lockf` locks only, a `pop`, `popitem` or `setdefault` looks again for as
   long as another program rewrites the file faster than it can be read, or keeps appending rows with the newline in front of them. It has
-  no bound, and a `tsvz serve` there answers nobody else meanwhile. 5.21 answered at once, and could give the row twice.
+  no bound, and a `tsvz serve` on such a file system answers nobody else meanwhile. 5.21 answered at once, and could give the row twice.
 - Why: under such a lock the file cannot be opened again, so what changed is read without it. An error after some time would need a number
   that nothing gives.
 - Revisit when: someone meets it.
@@ -1261,7 +1261,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: `tsvz pop` or a `TSVZClient` waits for the lock of a one-column `.tsv` file (another program's long rewrite, or one
   that holds the file), and a Ctrl-C ends the program only once that lock is free; the row stays. So does a `tsvz serve` stopped by a Ctrl-C
-  while such a `pop` waits. 5.21 ended at once, as a delete still does. Files of two columns and `.tsvz` stores did so before.
+  while such a `pop` waits. 5.21 ended at once (the server 2 s after the Ctrl-C), as a delete in such a file still does. On files of two
+  columns and `.tsvz` stores a `pop` waited like this in 5.21 too.
 - Why: the step runs on the thread that writes. In the caller's thread, a signal handler that sets a row would hold up every program that
   appends.
 - Revisit when: someone meets it.
@@ -1272,8 +1273,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
   `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. A
-  `TSVZClient`'s `get` and `in` find no key at all there, and its `pop` and `setdefault` raise. The last part, or a store of one, raises. 5.21 the
-  same.
+  `TSVZClient`'s `get` and `in` find no key at all there, and its `pop` and `setdefault` raise. 5.21 the same. Where the last part, or a store
+  of one, cannot be read, the first three raise from 5.22 on.
 - The way out: mend the part, then `reload()`.
 - Why: the other parts' rows stay usable. No program known to us begins a second part.
 - Revisit when: a program begins a second part.
