@@ -6322,7 +6322,7 @@ class _TSVZedLoad(OrderedDict):
 
 	Its rows are shaped as ``TSVZed.__setitem__`` shapes them in memory only (keys and cells right-stripped,
 	the column count and the defaults applied), with a column count and defaults of its own. ``dirty`` tells
-	that the file holds a key twice (two values, or a row and its deletion).
+	that the file holds a key twice (two rows, equal or not, or a row and its deletion).
 	"""
 
 	def __init__(self, owner, columns, defaults):
@@ -6357,10 +6357,7 @@ class _TSVZedLoad(OrderedDict):
 		if value is None:
 			OrderedDict.pop(self, key, None)
 			return
-		old = OrderedDict.get(self, key)
-		if old is not None:
-			if old == value:
-				return
+		if OrderedDict.__contains__(self, key):
 			self.dirty = True
 		OrderedDict.__setitem__(self, key, value)
 
@@ -6521,8 +6518,10 @@ class TSVZed(OrderedDict):
 	version : str
 		Version of the TSVZed implementation.
 	dirty : bool
-		True once a key is restated with another row or a live key is deleted, in the file or by this store, once this store writes a
-		row of its own list again (5.26, see Notes), and after some failed writes. A new row does not set it.
+		True once this store restates or deletes a key, once it reads a second line for a key in a .tsv-family file that is not
+		damaged (another row, an equal one (5.27) or a deletion), and after some failed writes. A new row does not set it, nor do
+		comments and deletions of a key that is not there, which a rewrite drops too. A rewrite keeps two lines of a key where their cell
+		counts differ, or where one is line 1 of a file with no header: a store that opens such a file is dirty again.
 		rewrite_interval writes only then. mapToFile(), hardMapToFile(), rewrite(force=True), rewrite_on_load and
 		rewrite_on_exit always write (the last two not over damage no row went after: see _rewrite); nothing else
 		rewrites the file, except to make a damaged or removed file again from memory and to compact a one-column file
@@ -7023,7 +7022,7 @@ class TSVZed(OrderedDict):
 							self.__teePrintOrNot(f"Key {key} already exists with the same value")
 						return
 					kept = held
-				self.dirty = True
+				self._dirty = True
 			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, kept),))
 		same = filter(seen.__eq__, (given,))  # (before the gate: a cell's __eq__ can be the program's code)
 		steps = (same, gate, change, map(self.appendQueue.append, (row,))) if written else (same, gate, change)
@@ -7257,7 +7256,7 @@ class TSVZed(OrderedDict):
 				if held is not given:
 					return
 				row = held  # (memory goes on holding the program's list: __setitem__)
-			self.dirty = True
+			self._dirty = True
 		steps = (filter(seen.__eq__, (given,)), gate, itertools.starmap(OrderedDict.__setitem__, ((self, key, row),)),
 				 map(self.appendQueue.append, (record,)))
 		if self.memoryOnly:
@@ -7680,7 +7679,7 @@ memoryOnly:{self.memoryOnly}
 		if not self.deSynced and not due:
 			return False
 		try:
-			clean = reloadInternalFromFile is None and not (self.dirty or self._damaged)  # (memory holds nothing the file lacks)
+			clean = reloadInternalFromFile is None and not (self._dirty or self._damaged)  # (memory holds nothing the file lacks)
 			if reloadInternalFromFile is None:
 				reloadInternalFromFile = self.monitor_external_changes
 			# Not while a failed rewrite of this store's has left the file damaged: memory holds the only good copy,
@@ -7720,7 +7719,7 @@ memoryOnly:{self.memoryOnly}
 
 	def _rewriteDue(self):
 		"""True when a legacy file is due for a rewrite nobody asked for (_rewrite)."""
-		return (self._damaged or (self._remake and self.dirty) or 'rewrite' in self._failures or (
+		return (self._damaged or (self._remake and self._dirty) or 'rewrite' in self._failures or (
 			self.dirty and self.rewrite_interval != 0
 			and time.time() - getFileUpdateTimeNs(self._fileName) / 1e9 >= self.rewrite_interval))
 
@@ -7734,6 +7733,19 @@ memoryOnly:{self.memoryOnly}
 			return False
 		return (self._unseen or self.externalFileUpdateTime < _updateTimeNs(st)
 				or (self._known is not None and st.st_size != self._known[1]))
+
+	# dirty's two halves: _dirty, this store changed or deleted a row the file holds, or a write of its own failed; _twice, a read
+	# found a key a second time in a file that is whole. A read alone is a reason to write for rewrite_interval only (5.27): a store
+	# that sets nothing follows another program's change and leaves a damaged file as it is, whatever its file holds.
+	_twice = False
+
+	@property
+	def dirty(self):
+		return self._dirty or self._twice
+
+	@dirty.setter
+	def dirty(self, value):
+		self._dirty, self._twice = value, False
 
 	# ``(identity, size, sha256)`` of the bytes this store last read or wrote in its legacy file; None when not known.
 	_known = None
@@ -8334,10 +8346,10 @@ memoryOnly:{self.memoryOnly}
 				if row is None:
 					if held is not None:
 						OrderedDict.__delitem__(self, key)  # not OrderedDict.pop: on 3.6 it calls TSVZed.__delitem__
-						self.dirty = True  # the file holds the key twice
+						self._twice = True
 				else:
-					if held is not None and held != row:
-						self.dirty = True
+					if held is not None:
+						self._twice = True
 					OrderedDict.__setitem__(self, key, row)
 					if readded:  # deleted and set again: a read of the file has it at the end, not in its old place
 						OrderedDict.move_to_end(self, key)
@@ -8418,8 +8430,7 @@ memoryOnly:{self.memoryOnly}
 			if self._givenDefaults is given:  # (not when setDefaults() gave others during the read: they stay)
 				self._readWhole = False
 				self.defaults = loaded.defaults if loaded.defaults[0] else given
-			if loaded.dirty:
-				self.dirty = True  # a key the file holds twice
+			self._twice = loaded.dirty and not damaged  # (a rewrite over damage drops what lies behind it: only when asked for)
 			self._followedWidening = widened
 			self._widthOpen = width <= 0
 			if width > 0:
@@ -9021,7 +9032,7 @@ memoryOnly:{self.memoryOnly}
 					self._closing = True
 					self._reported = {}  # a failure that lasts to the end is reported once more: nothing tries after it
 					try:
-						# A damaged file, or one another writer left damaged that rows went after (_remake and dirty), is
+						# A damaged file, or one another writer left damaged that rows went after (_remake and _dirty), is
 						# tried once more, however lately a rewrite was refused (no failed one's back-off is waited out
 						# here either): memory holds the only good copy, and goes with the store. Over damage no row went
 						# after, only an explicit call rewrites: the bytes past it hold rows no read reached.

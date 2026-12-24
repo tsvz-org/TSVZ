@@ -1285,3 +1285,21 @@ entries go last, in the same commit as the change:
 - Price: about 0.15 µs a set on Python 3.14 (0.95 µs before in memory alone, 1.42 with its line queued; `.tsvz` 1.85 and 2.05).
 - Lesson: a step that is all or nothing is only as good as what it was made from: whatever another can change without your lock is looked at
   inside the step, not before it.
+
+## 2026-12-24 TSVZ 5.27: dirty sees an equal row, and a read alone gives no reason to write
+- Changed: a `TSVZed` that reads a second line for a key in a `.tsv`-family file is `dirty`, also where the two rows are equal; not where
+  the file is damaged. What only a read found makes no store write but for `rewrite_interval`: one that set nothing leaves a damaged file
+  as it is, and with `monitor_external_changes=False` its `rewrite(force=True)` keeps the rows that others added. `dirty` is a property of
+  two halves now, what this store did and what it read. A later whole read of the file sets the second half anew.
+- Why we had to change: from 5.26 on a set of a row that the store gave writes a line, changed or not, so files grow by equal lines. The
+  read passed over an equal row, `dirty` stayed False after an open, and `if t.dirty: t.rewrite(force=True)` and `rewrite_interval`
+  never compacted such a file.
+- Original design was wrong because: one flag answered three questions: does the file hold more than memory needs, does memory
+  hold something that the file lacks, and did a row go in after damage. A read can only say the first. A store that opened a damaged
+  `.tsv.gz` in which a key stood twice with different rows took it for the third, and made the file again within moments, though the
+  program had set nothing: the rows behind the damage were gone (5.26 and before). With equal rows counted, more files would have met that.
+- What stays: `dirty` says that a key stands twice, not that a rewrite makes the file smaller. A rewrite keeps two lines of a key whose
+  cell counts differ, and line 1 of a file with no header, as readers given other arguments need them, so such a file is dirty at each
+  open (with two different rows it was before).
+- Lesson: before a flag is set in one more case, list who reads it and which question each asks of it. Where the questions differ, the new
+  case is a second flag.

@@ -490,6 +490,11 @@ The file formats are unchanged.
 - **Two different lists still need a lock of your own**, as the last set has the whole row: a copy (`list(t['a'])`), or the list that you
   still hold after a set in which the store changed a cell and so took a new list (a number that became text, spaces at a cell's end, an empty
   cell that got a default).
+- **`t.dirty` is true after you open a `.tsv`-family file that holds the same row twice**, as it was for two different rows of a key. So
+  `if t.dirty: t.rewrite(force=True)` after an open, and `rewrite_interval`, compact a file that sets of unchanged rows made grow.
+- **A `TSVZed` that sets nothing leaves a damaged compressed file as it is.** Up to 5.26, where a key stood twice with different rows
+  before the damage, the store made the file again within moments of the open, and the rows behind the damage were gone. `t.dirty` is
+  false there now; `t.rewrite(force=True)` still makes the file again.
 
 ## Upgrading to 5.26 from 5.25
 

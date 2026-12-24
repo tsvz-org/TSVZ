@@ -31887,3 +31887,108 @@ def test_a_set_of_a_list_that_goes_on_changing_ends_and_asks_a_cell_for_its_text
 	assert t['a'] == ['a', 'x', row[2]]
 	t.close()
 	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'b': ['b', '', 'z'], 'a': ['a', 'x', row[2]]}
+
+
+# --------------------------------------------------------------------------
+# 5.27: dirty after an open, where the file holds the same row twice
+# --------------------------------------------------------------------------
+#: What a file holds after its header: (the rows, whether a store that read it is dirty)
+_READ_TWICE = {
+	'each key once': (b'a\t1\nb\t2\n', False),
+	'an equal row again': (b'a\t1\nb\t2\na\t1\n', True),
+	'another row for a key': (b'a\t1\nb\t2\na\t3\n', True),
+	'a deletion of a key': (b'a\t1\nb\t2\na\t\n', True),
+	'a deletion of no key': (b'a\t1\nb\t2\nc\t\n', False),
+	'a comment': (b'a\t1\n# note\nb\t2\n', False),
+}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('case', sorted(_READ_TWICE))
+def test_a_store_is_dirty_after_it_read_a_key_twice_equal_rows_too(tmp_path, case, ext):
+	# An equal row did not count, and from 5.26 on a set of a row that the store gave writes one: ``if t.dirty: t.rewrite(force=True)``
+	# and rewrite_interval never compacted a file that only such sets made grow.
+	p, (rows, dirty) = str(tmp_path / ('s.' + ext)), _READ_TWICE[case]
+	pack = gzip.compress if ext.endswith('gz') else bytes
+	content = pack(b'id\tv\n' + rows)
+	_touch(p, content)
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as t:
+		assert t.dirty is dirty
+		rowsHeld = dict(t)
+	assert _bytes(p) == content  # (it says so, and no more: nobody asked for a rewrite)
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as t:
+		if t.dirty:
+			assert t.rewrite(force=True)
+		assert not t.dirty and dict(t) == rowsHeld
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as t:
+		assert not t.dirty and dict(t) == rowsHeld
+
+
+def test_rewrite_interval_compacts_a_file_that_equal_rows_made_grow(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\na\t1\na\t1\n')
+	os.utime(p, (time.time() - 100, time.time() - 100))
+	TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_interval=1000).close()  # (not due yet)
+	assert _bytes(p) == b'id\tv\na\t1\nb\t2\na\t1\na\t1\n'
+	TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_interval=50).close()
+	assert _bytes(p) == b'id\tv\na\t1\nb\t2\n'
+
+
+def _legacyTick(t):
+	"""What the writer thread of the stopped legacy store ``t`` does at a tick."""
+	t.checkExternalChanges()
+	t._rewrite(background=True)
+
+
+@pytest.mark.parametrize('later', [False, True], ids=['damaged before the open', 'damaged while it is open'])
+@pytest.mark.parametrize('again', [b'a\t1\n', b'a\t3\n'], ids=['equal', 'another'])
+def test_a_store_that_only_reads_leaves_a_damaged_file_with_a_key_twice_as_it_is(tmp_path, again, later):
+	# (a rewrite drops what lies behind the damage. A key that the file held with two rows made one, though the store had set nothing)
+	p = str(tmp_path / 's.tsv.gz')
+	whole = gzip.compress(b'id\tv\na\t1\nb\t2\n' + again)
+	bad = gzip.compress(b'c\t1\n')
+	damaged = whole + bad[:-8] + b'\1\2\3\4' + bad[-4:] + gzip.compress(b'd\t1\n')  # (its check is wrong: every read stops there)
+	_touch(p, whole if later else damaged)
+	t = _stopped(p, header='id\tv', verbose=False)
+	assert t.dirty is later
+	if later:
+		_touch(p, damaged)
+		_legacyTick(t)
+	assert t._remake and not t.dirty
+	_legacyTick(t)
+	t.close()
+	assert _bytes(p) == damaged
+
+
+@pytest.mark.parametrize('again', [b'a\t1\n', b'a\t3\n'], ids=['equal', 'another'])
+def test_a_store_that_does_not_follow_others_keeps_their_rows_when_it_compacts_a_file_it_only_read(tmp_path, again):
+	# (monitor_external_changes=False is for writing over what others did to the rows that the program changed itself: 5.6)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\n' + again)
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+	_append_external(p, b'c\t9\n')
+	assert t.dirty and t.rewrite(force=True)
+	t.close()
+	assert _bytes(p) == b'id\tv\n' + (b'a\t1\n' if again == b'a\t1\n' else b'a\t3\n') + b'b\t2\nc\t9\n'
+
+
+def test_dirty_follows_what_another_program_does_to_the_file(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\n')
+	t = _stopped(p, header='id\tv', verbose=False)
+	assert not t.dirty
+	_append_external(p, b'c\t3\n')
+	_legacyTick(t)
+	assert not t.dirty and 'c' in t
+	_append_external(p, b'a\t1\n')
+	_legacyTick(t)
+	assert t.dirty
+	_touch(p, b'id\tv\na\t1\nb\t2\nc\t3\n')  # (compacted there)
+	_legacyTick(t)
+	assert not t.dirty
+	t['a'] = ['a', '5']
+	t.commitAppendToFile()
+	_touch(p, b'id\tv\nb\t2\nc\t3\na\t5\n')
+	_legacyTick(t)
+	assert t.dirty  # (what the store did itself stays noted until it rewrites the file)
+	t.close()
