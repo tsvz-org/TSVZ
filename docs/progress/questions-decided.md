@@ -109,3 +109,15 @@ The rows of docs/progress.md's "Questions waiting for the user" that were decide
   - (6) Deferred to 5.24, each with its entry, and built already: short rows of the writers without a header, a store given fewer defaults than columns, a `#` key set first, rows that a given column count hides.
   - (7) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
   - (8) Agents' rule slips, nothing in the repo or on a machine affected: heredocs, `sed -i` on their own copies, short foreground sleeps.
+
+## Calls to confirm from 5.24
+(Moved here word for word on 2026-12-24.)
+
+- **Calls to confirm from 5.24 (released 2026-12-24; no answer needed unless you would reverse one):**
+  - (1) Every writer of a `.tsv` file pads a row with empty cells to what the file's first lines say, whatever the store reads by, where `tsvz set`, a `TSVZClient` and `appendTabularFile()` without a header wrote it short: a strict reader left such a row out and gave the old one. An append takes 5 to 15 µs longer for it (some 20 to 30 before), more in a compressed file.
+  - (2) Accepted by chief, not by you: a comment on line 1 counts as the header only for a writer that is given it (C1201; to undo: "take a comment on line 1 for the header"), and a strict reader of 3.39 to 5.4 given a comment header can miss a row where the file's first row has another width (C1205; to undo: "pad rows to the comment's width"). One entry holds both.
+  - (3) A directory, a FIFO or a socket at a store's own name is refused before it is opened, by every command, a client and both stores.
+  - (4) The spec says now in which words a server answers for a missing store (`no such store`, 21.10.4, a SHOULD), and the conformance check looks at it: tsvz-rs 0.2.8 gets one warning for its `scrub`, mended in 0.2.9.
+  - (5) A rule for every way to clear a `.tsv` file was built for 5.24 and taken out again by its first review: the line it wrote could be narrower than the rows, and old readers then cut later ones. It is 5.25's first row.
+  - (6) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits). The last wordings of the texts were applied by the main session in the last reader's words.
+  - (7) Agents' and the main session's rule slips, nothing in the repo or on a machine affected: heredocs, `sed -i` on their own copies, short foreground sleeps.

@@ -1,5 +1,10 @@
 # TSVZ: tests that failed before a release, and why; full gates
 
+### TSVZ 5.26, runs before its upload (2026-12-24)
+- The whole suite on the code that is released, first runs: Python 3.14 5,786 passed and 1 failed, 3.11 5,644 passed, 3.6 5,643; the Mac on 3.11 5,577 and on 3.9.6 5,568, each with 1 failed. The one that failed is `test_version`, the same everywhere: it still asked for 5.25, since the version had been raised without it (the main session's slip). Mended before 3.11 and 3.6 ran, and run alone on 3.14 and on the Mac: passed.
+- After those runs one test was changed (the memory of a move, below) and a sentence of README; the changed test and those of the new code ran ten times on each Python: passed.
+- By hand on the Mac, 5.25 beside it, `.tsv` and `.tsvz`, read again by a second process: a row changed in place and set again is lost with 5.25 and there with 5.26, also in a loop over `items()`; 1,000 rows set back unchanged twice add 2,000 lines, which `t.rewrite(force=True)` or a scrub takes out.
+
 ### TSVZ 5.25, runs before its upload (2026-12-24)
 - The whole suite at first runs on the code that is released (dfe1331), no failure: Python 3.14 5,716 passed, 3.11 5,573, 3.6 5,572; the Mac on 3.11 5,507 and on 3.9.6 5,498.
 - By hand on the Mac, 5.24 beside it: 20 copies of 5 MB with `cp` over a store that `tsvz serve` serves, while a client sets rows: 5.24 damaged all 20, 5.25 none; every set made after a `mv` in place of the `cp` is in the new file.
