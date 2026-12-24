@@ -474,6 +474,13 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.22 from 5.21
 
+**Slower than 5.21: a big uncompressed file that another program appends to directly.** 5.22 compares all it has read of it before it goes
+on from there; 5.21 did not, and could show an old value for good or give two workers the same row. A `tsvz serve` of a 100 MB file,
+with a row appended to it every 10 ms by another program, answers about 18 gets or 17 pops a second (5.21: 475 and 440). Four workers on
+the files of a 100 MB store, with 20 ms of work a row and a program that appends beside them, take about 19 rows a second (193), as each
+one's `pop` is a change to the others too, and an append waits 0.16 s behind them (0.2 ms). At 3 MB there is little difference (175 for
+193). **The way round:** let the programs that append go through the server (`tsvz append`, `tsvz set`, a `TSVZClient`), and run workers
+on a big store through it: it compares nothing after its own writes.
 The file formats are unchanged. **Stop the programs that take rows with `pop()` or `popitem()`, or claim keys with
 `setdefault()`; upgrade (tsvz-rs too, to 0.2.7); restart a running `tsvz serve`; then start them again:** an older one left
 running can take a row that another was given. A program may need a change where it
@@ -497,20 +504,17 @@ What changes:
 
 - **`tsvz serve`, or a `TSVZClient` without a server, no longer keeps a row's old value** after another program rewrote a file
   that is not compressed and appended to it between two requests: it went on with that value until it was started again.
-  After another program's write it now compares all it has read of the file, about 45 ms for 100 MB (0.02 ms before), and
-  nothing after its own writes. On macOS another program's append to a `.tsv` file waits meanwhile. Where programs append to a big
-  served file directly and often, let them go through the server.
+  After another program's write it now compares all it has read of the file, about 45 ms for 100 MB (0.02 ms before; above), and
+  nothing after its own writes. On macOS another program's append to a `.tsv` file waits meanwhile.
 - **`pop`, `popitem` and `setdefault` are one step on the files too.** With `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on,
   and tsvz-rs from 0.2.7 on, no two `pop`s or `popitem`s are given the same row, and no two `setdefault`s both set a key, with a
   server, without one, or both at once. With 5.21, four workers on the files were given 3,931 of 4,500 rows twice. Not covered: a
   `TSVZed`'s or `TSVZedLite`'s own `pop`, `popitem` and `setdefault` (use a `TSVZClient`), older versions, and a file system
   that does not pass locks on to other hosts. A program killed or cut by a Ctrl-C at the wrong moment still loses the row it
-  was taking. Through a server, another client's request waits while a pop is written. On the files, each row that one worker
-  takes makes the next compare the file, one worker at a time: four took about 20 rows a second from 100 MB, and hundreds from
-  3 MB. Another program's append waits behind that compare (about 0.16 s beside four workers on 100 MB, 0.2 ms with 5.21). Run
-  workers on a big store through `tsvz serve`, and let the programs that add rows go through it too. A file of one column is
-  rewritten for each row taken and read whole for the next, with a server too, as in 5.21: about one row a second from 3 MB of
-  short keys. Keep a queue in two columns.
+  was taking. Through a server, another client's request waits while a pop is written: four clients that set beside four that pop
+  make about a quarter fewer sets. On the files, each row that one worker takes makes the next compare the file, one worker at a
+  time (above). A file of one column is rewritten for each row taken and read whole for the next, with a server too, as in 5.21: about
+  one row a second from 3 MB of short keys. Keep a queue in two columns.
 - **With `tsvz`, a `TSVZClient` or a `TSVZedLite`, a `pop` or a delete in a `.tsv`-family file fails where the file cannot be read at
   that moment** (an I/O error, no file descriptor free), and changes nothing. 5.21 wrote a deletion line all the same, which is a row in
   a file of one column: the pop gave its row and left it for the next. A `TSVZed` tries its queued delete again, as before.

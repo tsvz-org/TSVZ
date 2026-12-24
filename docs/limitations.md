@@ -1146,7 +1146,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   writes); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look, and a
   `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is
   made (NFS caches it; a pooled file system can show one disk's), only an idle store's look before it writes
-  may find it. 5.19 has no such look, and is otherwise the same.
+  may find it. 5.19 has no such look, and is otherwise the same. And two `pop`s at that moment can be given the same row.
 - Why: no program is known to begin such a part. 5.20 first had each commit ask for the highest part, and took it out again:
   the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
   (docs/lessons-full.md, 2026-12-21).
@@ -1158,8 +1158,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. The handler is killed
   (SIGKILL, out of memory) after it wrote the deletion and before it answered: the command exits 1 (a `TSVZClient` raises
-  `ConnectionError`) naming no row, and the row is gone. Or the client is killed after the answer was sent and before it used it. An answer that cannot be sent, or a row that the
-  command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
+  `ConnectionError`) naming no row, and the row is gone. Or the client is killed after the answer was sent and before it used it. Without a
+  server the same: the program is killed, or cut by a Ctrl-C, after it deleted the row and before it used or printed it. An answer that
+  cannot be sent, or a row that the command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
   printed on standard error.
 - The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's acknowledgement was
@@ -1231,6 +1232,53 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1142, 2026-12-23, not the user's words. To undo, the user says: "warn when a store's directory
   can't be listed". Asked for: no.
+
+### A signal handler that uses the TSVZClient whose request it interrupted can wait for ever
+- Kind: known limitation
+- What the operator sees: a program's signal handler (SIGUSR1, SIGALRM) sets or reads a row through the `TSVZClient` that the signal
+  interrupted, and that request never returns: always through `tsvz serve`; without a server, inside a `clear()` or a delete in a file of
+  one column, and in a `.tsv` file inside a request's own reads (on macOS more often). Where it does return, a row can rarely be given twice
+  (38 of 12,377, with a signal every 1.7 ms). 5.21 the same.
+- The way out: set a flag in the handler, and make the request in the program's loop.
+- Why: without a server each request would need a thread of its own, a thread switch for every read, and a Ctrl-C would no longer stop a
+  long read; through a server the handler would need a connection of its own.
+- Revisit when: a program meets it.
+- Approved: chief's decision C1171, 2026-12-23, not the user's words. To undo, the user says: "design a safe client for signal handlers".
+  Asked for: no.
+
+### On Windows, or with lockf locks alone, a pop can wait for as long as the file keeps changing
+- Kind: known limitation
+- What the operator sees: on Windows, or on a file system that takes `lockf` locks only, a `pop`, `popitem` or `setdefault` looks again for as
+  long as another program rewrites the file faster than it can be read, or keeps appending rows with the newline in front of them. It has
+  no bound, and a `tsvz serve` there answers nobody else meanwhile. 5.21 answered at once, and could give the row twice.
+- Why: under such a lock the file cannot be opened again, so what changed is read without it. An error after some time would need a number
+  that nothing gives.
+- Revisit when: someone meets it.
+- Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
+  Asked for: no.
+
+### A Ctrl-C on a pop in a one-column file that waits for another program ends it only once that is done
+- Kind: known limitation
+- What the operator sees: `tsvz pop` or a `TSVZClient` waits for the lock of a one-column `.tsv` file (another program's long rewrite, or one
+  that holds the file), and a Ctrl-C ends the program only once that lock is free; the row stays. So does a `tsvz serve` stopped by a Ctrl-C
+  while such a `pop` waits. 5.21 ended at once, as a delete still does. Files of two columns and `.tsvz` stores did so before.
+- Why: the step runs on the thread that writes. In the caller's thread, a signal handler that sets a row would hold up every program that
+  appends.
+- Revisit when: someone meets it.
+- Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
+  Asked for: no.
+
+### A part before the last that cannot be read is left out of a .tsvz store
+- Kind: known limitation
+- What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
+  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. A
+  `TSVZClient`'s `get` and `in` find no key at all there, and its `pop` and `setdefault` raise. The last part, or a store of one, raises. 5.21 the
+  same.
+- The way out: mend the part, then `reload()`.
+- Why: the other parts' rows stay usable. No program known to us begins a second part.
+- Revisit when: a program begins a second part.
+- Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
+  Asked for: no.
 
 ### A TSVZClient's read that fails reads as a missing key
 - Kind: deferred
