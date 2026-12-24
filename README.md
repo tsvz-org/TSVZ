@@ -87,7 +87,8 @@ tsvz -V
   §19.10, and holds the store's whole state) and skips the history before it;
   `verify` and `parts` still read every part. A store whose parts change while
   they are read (another tool's in-place scrub) is read again, up to three
-  times; a read still changing then is incomplete, as an unreadable part is.
+  times; a read still changing then is incomplete, as is one that leaves out an
+  unreadable older part.
 - **Writes** one file: the named file, or the highest-numbered part of a
   multi-part store. Rows are written as given (no padding); a lone key is a
   tombstone; a row of empty cells (`k\t\t`) is a live row.
@@ -116,7 +117,8 @@ tsvz -V
   `reload()` first. A read that fails (no file descriptor or memory free, an I/O
   error, a file it may no longer read) leaves memory as it is, says so once and
   is made again, soon at first, then up to a minute apart; a `reload()` the
-  program calls raises. In a `.tsvz` store of several parts, a part before the
+  program calls raises, and so does opening a store, or reading one once
+  (`readTabularFile()`). In a `.tsvz` store of several parts, a part before the
   last that cannot be read for an I/O or permission error is left out, with a
   warning, until the next change or `reload()`. A `.tsvz` store that always has a
   row waiting, because rows come faster than its disk syncs, gives its reads of
@@ -185,9 +187,10 @@ local socket ([tsvz-spec-v1 §21](tsvz-spec-v1.md#21-write-handler-protocol)).
 `STORE.serve` and use it instead of re-reading the store. Their output and exit
 status stay the same.
 
-- **One appender.** The server batches the writes it receives into single appends.
+- **One appender.** The server batches the sets and deletes it receives into single appends.
   Other writers may still append to the files; the server reads what they add
-  before it answers.
+  before it answers. It then compares all it has read of the last part, about 45 ms
+  for 100 MB, so let programs that write often go through the server.
 - **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
   `memory`, the default), or after `fsync` (`#_write_ack_#` `disk`, or
   `TSVZClient(..., sync=True)`). Reads always see acknowledged writes.
@@ -223,18 +226,19 @@ status stay the same.
   `TSVZClient` raises `ConnectionError`, and it may or may not have been applied.
 - **`pop` and `popitem`.** The answer is the only copy of the row. When it cannot
   be handed over (the server finds its client gone as it answers, the command
-  cannot print it) the row is put back into the store, at the end, unless its key
-  was set since; where that fails (the server is stopping, the store takes no
-  write) the row is printed on standard error. When the server or the client is
+  cannot print it) the row is put back into the store, at the end; where it cannot
+  be (its key was set since, the server is stopping, the store takes no write) it
+  is printed on standard error. When the server or the client is
   killed at the wrong moment, the row is lost
   ([known](docs/limitations.md#a-pop-or-popitem-through-a-handler-can-lose-its-row-when-a-process-is-killed-at-the-wrong-moment)):
   where one program takes the rows, to be sure of a row `get` it, use it, then
   `delete` it.
-  Only through a server is a `pop` atomic: on the files, so also once the server
-  has stopped, two processes can take the same row. A `TSVZClient` on the files
-  (opened while no server ran, or gone on after one stopped) stays there when a
-  server starts: open a new one
-  ([deferred](docs/limitations.md#workers-that-go-on-after-a-server-stopped-take-rows-twice)).
+  Workers that take rows with `tsvz` or a `TSVZClient` from 5.22 on, or with tsvz-rs
+  from 0.2.7 on, are never given the same row, through a server, on the files, or
+  both at once; nor do two `setdefault`s both set a key. Not covered: a `TSVZed`'s
+  or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, a file system that
+  does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
+  row can still be given twice and an append be lost.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`
@@ -267,7 +271,8 @@ the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-wr
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
-program exits. A client used in a child that `fork()` made connects anew (or opens its
+program exits. It goes on so when a server starts later: open a new client to use
+that. A client used in a child that `fork()` made connects anew (or opens its
 own engine) at its first request there (5.18). A server of a `.tsv`-family file names its delimiter in
 `STORE.serve`, and `TSVZClient` splits string values on it.
 
@@ -287,8 +292,14 @@ compressed member or a zero-filled line (a member cut short by a crash keeps
 the whole lines it decoded; a corrupt member or a zero-filled line is
 recovered, skipped or stops the read, as the store's `#_on_corruption_#` says,
 `recover` by default, spec §4.9, §4.10, §16.6; a scrub that rewrites such a
-part keeps the original as `<part>.damaged-<time>`), an unreadable part, and a
-delimiter or encoding argument that conflicts with the extension.
+part keeps the original as `<part>.damaged-<time>`), a part before the last that
+an I/O or permission error keeps from being read, and a delimiter or encoding
+argument that conflicts with the extension. A store that cannot be read (no
+permission, an I/O error, no file descriptor free) is not one of them: opening or
+reading it with `TSVZed`, `TSVZedLite` or `readTabularFile()` raises the `OSError`, or
+`ImportError` for a codec this Python lacks. A `TSVZClient` warns, and answers as for a
+missing key: claim a key with its `setdefault()`, which raises
+([deferred](docs/limitations.md#a-tsvzclients-read-that-fails-reads-as-a-missing-key)).
 
 Writing is stricter than reading: a key, value, header or marker that cannot be
 encoded as UTF-8, such as the lone surrogate `os.fsdecode` gives for a
@@ -462,6 +473,101 @@ empty; the keys it sets or deletes then take its values, and the keys it left ou
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
 
+## Upgrading to 5.22 from 5.21
+
+**Slower than 5.21: a big uncompressed file that several programs write directly, and so one that several workers take rows from without
+a server.** After another program's write, `tsvz serve` and a `TSVZClient` now compare all they have read of the file before they go on
+from there, about 45 ms for 100 MB; 5.21 did not, and could show an old value for good or give two workers the same row. **The way
+round:** run `tsvz serve` on the store, and let the programs that append (`tsvz append`, `tsvz set`, a `TSVZClient`) and the workers all
+go through it: it compares nothing after its own writes. Measured at 100 MB:
+
+- a server beside a program that appends a row every 10 ms directly answers a client that pauses 2 ms after each request about 18 gets
+  or 17 pops a second (5.21: 475 and 440). With a row a second there is hardly a difference;
+- four workers on the files, with 20 ms of work a row, beside a program that appends every 50 ms, take about 19 rows a second (193), as
+  each one's `pop` is a change to the others too, and that program's append waits 0.16 s (0.2 ms; medians). With the workers on a server
+  and that program still appending directly it is no better: 20 (190).
+
+At 3 MB the same four take about 165 rows a second (193), and with no work between two pops some hundreds, where 5.21 gave thousands, most
+of them twice.
+
+The file formats are unchanged. **Stop the programs that take rows with `pop()` or `popitem()`, or claim keys with
+`setdefault()`; upgrade (tsvz-rs too, to 0.2.7); restart a running `tsvz serve`; then start them again:** an older one left
+running can take a row that another was given. A program may need a change where it
+
+- opens or reads a `.tsvz` store that it may not be able to read at that moment: `TSVZed`, `TSVZedLite`,
+  `readTabularFile()`, `scrubTabularFile()` and `clearTabularFile()` raise `OSError` now (`ImportError` for a part in a codec this
+  Python lacks, such as `.zst` before 3.14), whatever `strict` is, as they do for a `.tsv` file. 5.21 opened a `TSVZed` empty and
+  read the store again soon after; from 5.22 a program that is to outlast a passing error catches it and opens the store again.
+  For the rows that can be read, pass a dict as `taskDic` to `readTabularFile()`: they are in it when it raises. `tsvz read`
+  still prints them and exits 1;
+- opens, reads or appends to a store in a directory it may not enter, or at a link loop: that raises `PermissionError`, or
+  the loop's `OSError`. With `strict=False` the store was taken for a missing one; with `strict=True` the error was
+  `FileNotFoundError`, and an `except` for that no longer catches it;
+- calls `TSVZedLite.reload()` with `strict` off on a file that may have been removed and is not made again (`createIfNotExist` off,
+  its directory gone or not writable): it raises `FileNotFoundError` now, but for a compressed `.tsv`-family file. On a store of several
+  parts whose directory cannot be listed it raises that `OSError`;
+- calls `TSVZedLite.load()` to add the file's rows to those it holds: it is the same as `reload()` now, and a key the file does
+  not hold goes.
+
+What changes:
+
+- **`tsvz serve`, or a `TSVZClient` without a server, no longer keeps a row's old value** after another program rewrote a file
+  that is not compressed and appended to it between two requests: it went on with that value until it was started again.
+  After another program's write it now compares all it has read of the file, about 45 ms for 100 MB (0.02 ms before; above), and
+  nothing after its own writes. On macOS another program's append to a `.tsv` file waits meanwhile. For this
+  comparison, reading an uncompressed `.tsvz` file whole takes longer where its rows are long (60 MB in rows of 1,000 bytes: 224 ms,
+  172 before; in rows of 100 bytes no difference).
+- **`pop`, `popitem` and `setdefault` are one step on the files too.** With `tsvz`, `TSVZClient` and `tsvz serve` from 5.22 on,
+  and tsvz-rs from 0.2.7 on, no two `pop`s or `popitem`s are given the same row, and no two `setdefault`s both set a key, with a
+  server, without one, or both at once. With 5.21, four workers that took rows from the files as fast as they could were given 3,931 of
+  4,500 twice. Not covered: a
+  `TSVZed`'s or `TSVZedLite`'s own `pop`, `popitem` and `setdefault` (use a `TSVZClient`), older versions, a file system
+  that does not pass locks on to other hosts, and an SMB mount of a Linux client (there rows are given twice far less often than with
+  5.21, not never, and an append can be lost). A program killed or cut by a Ctrl-C at the wrong moment still loses the row it
+  was taking. Through a server, another client's request waits while a pop is written: four clients that set beside four that pop
+  make about a quarter fewer sets. On the files, each row that one worker takes makes the next compare the file, one worker at a
+  time (above). A file of one column is rewritten for each row taken and read whole for the next, with a server too, as in 5.21: about
+  one row a second from 3 MB of short keys. Keep a queue in two columns.
+- **With `tsvz`, a `TSVZClient` or a `TSVZedLite`, a `pop` or a delete in a `.tsv`-family file fails where the file cannot be read at
+  that moment** (an I/O error, no file descriptor free), and changes nothing. 5.21 wrote a deletion line all the same, which is a row in
+  a file of one column: the pop gave its row and left it for the next. A `TSVZed` tries its queued delete again, as before.
+- **A `.tsvz` store that cannot be read raises.** The error is the system's own `OSError` and names the file (no permission,
+  an I/O error, no file descriptor free), or `ImportError` for a part in a codec this Python lacks (`.zst` before 3.14). Such
+  a store opened and read as empty, or with part of its rows, and a warning; a program that sets what it finds missing then
+  wrote its first values over the store's. Of several parts, one before the last that cannot be read for an I/O or permission
+  error is left out with a warning, as before. Where a writer's lock keeps readers out (Windows, an SMB mount of a Linux
+  client before 7.0), the error can also be the moment another program writes: open or read the store again.
+- **The library no longer takes a store in a directory that may not be entered for a missing one**, `.tsv` files included. With
+  `strict=False` it read as empty and `appendTabularFile()` dropped its row, both without a word; a `TSVZed` opened empty.
+- **`TSVZedLite` keeps its rows when a `reload()` fails, or a `clear()` does not clear the file.** It was left with fewer, or
+  none. `reload()` raises where an open of the file would, and where the parts of a store of several cannot be listed. A row set
+  after that goes into the file the Lite has open, and is lost if that one was removed or replaced. `reload()` follows a
+  compressed part begun after a plain one, or a plain one after a compressed one (rows set then were lost, or a get raised
+  `AttributeError`). As an open does, it takes the column count a `.tsvz` file has now, and writes the `defaults` given to one
+  without them. It takes up to twice the index's memory. `clear_file()` of a `.tsv` one empties memory too.
+- **`TSVZedLite.switchFile()` reads the new file by the `createIfNotExist` and `verifyHeader` it is given.** They took effect
+  after the read: a missing file was made, and a header checked, all the same. After a switch that fails, or a `clear()` or
+  delete that cannot read back the file it changed, a set raises until a `reload()` works; after a switch from a compressed
+  file, 5.21 wrote the row to the file just refused.
+- **`get_file_obj('rb')` and `('r')` work on Linux.** They returned None since 5.0. Other programs read, and on Linux append,
+  while the file is held (on Windows neither, as before); a rewrite waits, and new reads and appends behind it.
+- **A `TSVZed`'s rewrite of a `.tsv` file no longer takes a file it cannot look at for a removed one**, which could bring back
+  a row another program had taken out.
+- **`tsvz` commands, and a running server's answers, say `Permission denied` for a store in a directory that may not be
+  entered**, not `no such store`; the exit status is 1 as before.
+- **A `.tsv` file removed under a running `tsvz serve` is made again as a command makes it.** A `delete` left its key there as a
+  row.
+- **A `TSVZClient` without a server that catches a Ctrl-C as it reads what was appended reads the file again.** In 5.21 an
+  empty cell could then show a default set later in the file.
+- **`tsvz serve` removes the socket folder** (`tsvz-*` in `$XDG_RUNTIME_DIR` or the temporary directory) that a killed server
+  of the same store left.
+- **Known:** on Windows, or where only `lockf` locks work,
+  [a `pop` can wait for as long as the file keeps changing](docs/limitations.md#on-windows-or-with-lockf-locks-alone-a-pop-can-wait-for-as-long-as-the-file-keeps-changing);
+  [a Ctrl-C on a `pop` in a one-column file](docs/limitations.md#a-ctrl-c-on-a-pop-in-a-one-column-file-that-waits-for-another-program-ends-it-only-once-that-is-done)
+  that waits for another program's lock ends it only once that lock is free (5.21 did neither); and
+  [a signal handler that uses the `TSVZClient` it interrupted](docs/limitations.md#a-signal-handler-that-uses-the-tsvzclient-whose-request-it-interrupted-can-wait-for-ever)
+  can wait for ever, as in 5.21.
+
 ## Upgrading to 5.21 from 5.20
 
 The file formats are unchanged. **Restart a running `tsvz serve` after upgrading:** until then it stops as 5.20 did, which
@@ -563,14 +669,14 @@ What changes:
     no rule was found that is right in every order of the two programs' writes;
   - [a `close()` after a Ctrl-C, which waits for a read of another process's change](docs/limitations.md#a-ctrl-c-while-the-writer-thread-reads-another-processs-change-waits-for-that-read):
     a closed store can still be read and written, so it needs that read.
-- **Known, and planned for 5.22:** a handler on a file that is not compressed can
-  [keep a row's old value](docs/limitations.md#a-handler-on-a-file-that-is-not-compressed-can-keep-an-old-row-after-another-program-rewrites-it)
-  when another program rewrites the file and appends a row between two requests (`touch` the file, or start the handler
-  again); `pop` is atomic only through a server, so workers that go on calling it once the server has stopped
-  [can take the same row](docs/limitations.md#workers-that-go-on-after-a-server-stopped-take-rows-twice) (open a new
-  `TSVZClient` when a server runs again); a look that fails
-  [at the first open, in a one-shot read or in a rewrite](docs/limitations.md#a-look-that-fails-at-the-first-open-in-a-one-shot-read-or-in-a-rewrite-is-taken-for-what-it-says),
-  and [a `TSVZedLite`'s rows then](docs/limitations.md#a-tsvzedlite-does-not-keep-its-rows-through-a-look-that-fails).
+- **Mended in 5.22 (above):** a handler on a file that is not compressed could keep a row's old value when another program
+  rewrote the file and appended a row between two requests (`touch` the file, or start the handler again); `pop` was atomic only
+  through a server, so workers that went on calling it once the server had stopped could take the same row; a look that failed at
+  the first open, in a one-shot read or in a rewrite was taken for what it said, and a `TSVZedLite` did not keep its rows through
+  one. Three parts of that stay, as known limitations:
+  [an I/O error as a `.tsv` rewrite reads the file](docs/limitations.md#a-disk-that-gives-a-read-error-can-cost-a-tsv-file-the-lines-that-memory-does-not-hold),
+  [a store of several parts whose directory cannot be listed](docs/limitations.md#a-tsvz-store-of-several-parts-in-a-directory-that-cannot-be-listed-is-its-named-file-alone)
+  and [one with an earlier part that cannot be read](docs/limitations.md#a-part-before-the-last-that-cannot-be-read-is-left-out-of-a-tsvz-store).
 
 ## Upgrading to 5.20 from 5.19
 
@@ -2319,7 +2425,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S9 | `clear` keeps the active markers; scrub keeps the header comment and drops other comments, custom markers and checksums. |
 | S10 | Files named `x.tsvz.<hex>` beside `x.tsvz` are read as parts of the store. |
 | S11 | `lastLineOnly` reads forward (slower on large files). |
-| S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first. |
+| S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first; where that cannot be read, it stays as it was. For a part in a codec this Python lacks they raise `ImportError` (5.22). |
 | S13 | Compressed parts are written in members of at most 1 MiB of records (`#_member_size_#`), Zstandard frames with a checksum; an append never reads or repairs the part. |
 | S14 | A zero byte in a value is written `<NUL>`, and a raw zero byte in a record is read as zero-fill damage (spec §4.9): under the default `recover` only the bytes after it are read. **A value that 4.2 or 4.3 wrote with a raw zero byte therefore reads differently in 4.4.** Such values are rare; before upgrading, `grep -c -P '\x00' store.tsvz` (any `.tsvz`, `.csvz` or `.psvz` part) finds them. Stop 4.2 and 4.3 handlers before upgrading: they read `<NUL>` as text, as they read `<CR>`. |
 | S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key right-strips it, unless the live key it names is one no reader strips (`a<LF>`, or `a ` while stripping is off; 5.20); a `TSVZClient`'s set always right-strips it. |
@@ -2360,7 +2466,7 @@ Conformance testing).
 - §20.3: a bulk input line with an empty key is skipped, with a warning.
 - §20.6: a write whose store cannot be created, and a `read`, `get` or `verify` that cannot read every part, or whose parts kept changing through three reads, exit 1 with an error that `-q` keeps.
 - §21: a served `.tsv` file with a header line shows that line as a row, as `tsvz read` does (`TSVZed` hides it when given the header).
-- §21.8: the server notices changes with `stat()`. It re-reads the part list while the store's directory changed less than 2 s ago, and reloads a part whose size stayed the same but whose inode, modification time or change time changed. The change time catches a rewrite whose modification time was set back (`cp -p`, `rsync --inplace -a`); a rewrite in place that keeps a part's size within one clock tick is not seen until the part changes again.
+- §21.8: the server notices changes with `stat()`. It re-reads the part list while the store's directory changed less than 2 s ago. Where another program changed the last part's size, inode, modification time or change time, it compares all it has read of it (5.22) and goes on after that, or, where the bytes differ or an older part changed, reads the store whole. The change time catches a rewrite whose modification time was set back (`cp -p`, `rsync --inplace -a`); a rewrite in place that keeps a part's size within one clock tick is not seen until another program changes the part again.
 - §21.9: `tsvz` commands and `TSVZClient` ask the server to answer writes once they are written (`--x-written`), so a write the server cannot make fails as it would on the files. While writes fail, every answer carries a warning.
 - §21.3: `tsvz serve` needs Unix-domain sockets. Where Python has none (Windows), it exits 1, and `tsvz` commands and `TSVZClient` work on the files.
 - §20.7: on `.tsv`-family files a `-d` longer than one character is used, as in 3.39, with a warning; a `-d` that does not decode is a usage error.

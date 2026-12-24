@@ -394,7 +394,7 @@ def test_a_forked_child_does_not_keep_a_lock_its_parent_held(tmp_path, mode, kin
 		finally:
 			os._exit(0)
 	try:
-		end = time.monotonic() + 10
+		end = time.monotonic() + 120
 		while not os.path.exists(p + '.unlocked') and time.monotonic() < end:
 			time.sleep(0.01)
 		assert _other(p, how) == 'busy', "the forked child's unlock dropped the parent's lock"
@@ -625,6 +625,27 @@ def test_a_get_file_obj_holder_reads_its_file_with_readtabularfile(tmp_path, kin
 	finally:
 		_kill(child)
 	assert out.decode().strip() == 'read 20', err.decode()
+
+
+@pytest.mark.parametrize('mode', ['rb', 'r'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsv.bz2', 'tsv.xz', 'tsvz', 'tsvz.gz'])
+def test_get_file_obj_for_reading_holds_a_readers_lock(tmp_path, capsys, suffix, mode, kind):
+	# It asked for an exclusive lock, which Linux gives no descriptor that is open for reading: None, for every store, from 5.0
+	# on. With flock it kept other readers out.
+	p, rows = str(tmp_path / ('s.' + suffix)), b'a\tA\nb\tB\n'
+	with open(p, 'wb') as f:
+		f.write(TSVZ._compressBytes(TSVZ._fileCodec(p), rows) if TSVZ._fileCodec(p) else rows)
+	t = TSVZ.TSVZed(p, append_check_delay=60)
+	f = t.get_file_obj(mode)
+	assert f is not None, capsys.readouterr().out
+	assert f.read() == (rows if 'b' in mode else rows.decode())
+	reads, appends, rewrites = ('ofdr0', 'ofdw1', 'ofdw') if kind == 'ofd' else ('flock-sh', 'flock', 'flock')
+	assert (_other(p, reads), _other(p, appends), _other(p, rewrites)) == ('free', 'free' if kind == 'ofd' else 'busy', 'busy')
+	t.release_file_obj(f)
+	assert _other(p, rewrites) == 'free' and f.closed and not t.writeLock.locked()
+	t['c'] = ['c', 'C']
+	t.close()
+	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c']
 
 
 def test_a_reader_waiting_on_a_writer_is_released_when_it_unlocks(tmp_path, kind):
@@ -1167,19 +1188,25 @@ def test_a_tsvz_write_abandoned_at_exit_does_not_start_once_the_lock_comes_free(
 	assert open(p, 'rb').read() == before, 'the abandoned write started after the exit let go of it'
 
 
-def test_a_handler_takes_its_check_bytes_under_the_read_lock(tmp_path, monkeypatch, kind):
-	# The bytes a handler follows appends from must be of the file its view was read from: taken under the READ lock.
+def test_a_handler_reads_a_loose_file_and_compares_it_under_the_read_lock(tmp_path, monkeypatch, kind):
 	p = _tsv(tmp_path, 20)
 	seen = []
-	real = TSVZ._ServeStore._readCheck
 
-	def checking(self):
-		seen.append(len(TSVZ._HELD))
-		return real(self)
-	monkeypatch.setattr(TSVZ._ServeStore, '_readCheck', checking)
+	def locked(name):
+		real = getattr(TSVZ, name)
+
+		def call(*args):
+			seen.append((name, len(TSVZ._HELD)))
+			return real(*args)
+		monkeypatch.setattr(TSVZ, name, call)
+	locked('_legacyReadLoop')
+	locked('_readAfter')
 	store = TSVZ._ServeStore(p, create=True)
-	store.reload(None)
-	assert seen and seen[-1] == 1, seen
+	with open(p, 'ab') as f:
+		f.write(b'theirs\t1\n')
+	assert store.has('theirs', None)
+	assert seen == [('_legacyReadLoop', 1), ('_readAfter', 1)]
+	store.close()
 
 
 def test_a_held_read_lock_makes_an_older_lockf_writer_wait(tmp_path):

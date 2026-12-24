@@ -86,8 +86,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   TSVZ store of the same file in the same process (its `reload()`, `close()`, a write, or its constructor's load)
   hangs: that store's writer thread waits for the lock this thread holds, which is let go of only at
   `release_file_obj()`. 5.2 hung the same way when the other store's job was a write; from 5.3 its reads wait too
-  (on Linux only for the rewrite lock: a `get_file_obj()` in an `a` mode holds the append lock, which reads do not
-  wait for). A `readTabularFile` of the file in the holding thread itself does not wait.
+  (on Linux only for the rewrite lock: a `get_file_obj()` in an `a` mode, or an `r` one without `+`, holds a lock that
+  reads do not wait for, though under an `r` one they wait behind a rewrite that waits for it). A `readTabularFile` of
+  the file in the holding thread itself does not wait.
 - Why: the lock is held for the caller across calls, which TSVZ cannot see into; telling another store's thread
   that this thread's lock is its own would need a lock table across stores, the kind of in-process gate that 4.9
   removed after its hangs.
@@ -801,19 +802,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)"; 2026-11-05, "Known limitation
   (Recommended)" again on the default-tick figures.
 
-### A handler on a file that is not compressed can keep an old row after another program rewrites it
-- Kind: deferred
-- What the operator sees: a `tsvz serve` handler, or a `TSVZClient` with none, goes on answering with a row's old value, also
-  after it has set other rows. It takes another program that, between two requests, sets an early row to a value as long as the old one,
-  writes the file whole (`mapToFile()`; for a `.tsvz` file a scrub) and appends a row. It happened in every forced round on
-  `.tsv`, `.csv` and `.tsvz` files, 5.20 the same, and in none on a compressed file.
-- The way out: `touch` the file (after any change that does not make it longer, the handler reads it whole), or start the
-  handler again (a client without one: a new client). More appends do not mend it.
-- Why: to follow a file that is not compressed, the handler compares only the last 64 bytes before where it stopped reading.
-- Plan (5.22): compare everything read, as for a compressed file, though not after the handler's own appends.
-- Revisit when: 5.22.
-- Noted: 2026-12-23, a deferral, not asked.
-
 ### A row changed in place and not set can be lost when the store follows another process's change
 - Kind: known limitation
 - What the operator sees: `t['a'][1] = 'X'` changes memory only. After another process changed the file, the store's next look (after 10 ms by default, up to 0.1 s in an idle store) or `rewrite(force=True)` can read the file over it, without a message: when the file was replaced, compacted or emptied, and also after an append to the same key or while a row of the program's own waits to be written. Setting a new row instead (`t['a'] = ['a', 'X']`) keeps it.
@@ -1158,27 +1146,28 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   writes); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look, and a
   `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is
   made (NFS caches it; a pooled file system can show one disk's), only an idle store's look before it writes
-  may find it. 5.19 has no such look, and is otherwise the same.
+  may find it. 5.19 has no such look, and is otherwise the same. And two `pop`s at that moment can be given the same row.
 - Why: no program is known to begin such a part. 5.20 first had each commit ask for the highest part, and took it out again:
   the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
   (docs/lessons-full.md, 2026-12-21).
 - Revisit when: a program that begins parts beside an open store turns up.
-- Approved: chief's decision C1077, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must look for the highest part at
-  every write".
+- Approved: chief's decisions C1077, 2026-12-22, and C1172 (the two `pop`s), 2026-12-23, not the user's words. To undo, the user says:
+  "TSVZ must look for the highest part at every write".
 
 ### A pop or popitem through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
 - What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. The handler is killed
   (SIGKILL, out of memory) after it wrote the deletion and before it answered: the command exits 1 (a `TSVZClient` raises
-  `ConnectionError`) naming no row, and the row is gone. Or the client is killed after the answer was sent and before it used it. An answer that cannot be sent, or a row that the
-  command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
+  `ConnectionError`) naming no row, and the row is gone. Or the client is killed after the answer was sent and before it used it. Without a
+  server the same: the program is killed, or cut by a Ctrl-C, after it deleted the row and before it used or printed it. An answer that
+  cannot be sent, or a row that the command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
   printed on standard error.
 - The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
 - Why: a program killed just after its `pop` has lost the row too, so a kill can always cost one. A client's acknowledgement was
   measured: it needs a new exchange in both tools, helps only new clients, and turns some losses into rows given twice.
 - Revisit when: someone runs a job queue on `pop` and loses a row to a kill.
-- Approved: chief's decision C1092, 2026-12-23, not the user's words. To undo, the user says: "a pop through tsvz serve must never
-  lose its row to a kill".
+- Approved: chief's decisions C1092 and C1172 (without a server), 2026-12-23, not the user's words. To undo, the user says: "a pop through
+  tsvz serve must never lose its row to a kill".
 
 ### A delete made while a popped row is put back is undone
 - Kind: known limitation
@@ -1189,19 +1178,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone meets it. tsvz-rs does the same, and has the same entry.
 - Approved: chief's decision C1106, 2026-12-23, not the user's words. To undo, the user says: "a delete must hold while a
   popped row is put back".
-
-### Workers that go on after a server stopped take rows twice
-- Kind: deferred
-- What the operator sees: several `TSVZClient`s call `pop()` or `popitem()` in a loop through `tsvz serve`, and the server stops.
-  Each raises once, goes on with the files, where a `pop` is not atomic, and stays there when a server starts again: two of them
-  take the same row (four of them over 2,500 rows: a third to a half of the rows given twice; 5.20 as many or more).
-- The way out: open a new `TSVZClient` once the server runs again; without a server, one worker.
-- Why: on the files a `pop` reads and then deletes, and the spec (§20.2.5) leaves it to the tool whether another writer can
-  come between.
-- Plan (5.22): a client on the files looks for the pointer file before a request, or a `pop` on the files is made atomic under
-  the store's write lock.
-- Revisit when: 5.22.
-- Noted: 2026-12-23, a deferral, not asked.
 
 ### On an SMB mount of an older Linux client, commands do not reach tsvz serve, and a read can fail beside an append
 - Kind: known limitation
@@ -1220,6 +1196,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
   on a Windows share mounted by an older Linux".
 
+### On an SMB mount of a Linux client, programs that write a store at once can lose a row or be given one twice
+- Kind: known limitation
+- What the operator sees: such a client goes on for a second with the size it has of a file, under a lock too (measured on RHEL 8's 4.18 and
+  Samba 4.19). Where several programs write one store there, on one host or on two, a row can be written over another's, so that a set that was
+  answered is gone; two `pop`s can be given the same row; and where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of
+  one column) while another waits to append, a gap of NUL characters can stay in the file, which readers skip. Commands on two hosts can wait
+  a minute and more for each other. 5.21 the same, with far more rows given twice (891 of 3,000; 5.22 none there, 2 of 3,000 in another run).
+  On NFS, from one host, no row was lost or given twice.
+- The way out: let one program write, or keep the store on a local disk or on NFS. `tsvz serve` does not help there (the entry above).
+- Why: each step would have to ask the server for the file's size and bytes again. A line that does so before an append was tried: a file of
+  one column then lost more sets, not fewer. The mount options `cache=none` and `actimeo=0` each ended a part of it only.
+- Revisit when: someone shares a store on such a mount.
+- Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB mounts". Asked for: no.
+
 ### A write under way as tsvz serve stops fails for a user who may use its socket but not write the files
 - Kind: known limitation
 - What the operator sees: a store served with `--x-group`, and a user of that group who may not write the store's files. Their
@@ -1232,29 +1222,110 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1118, 2026-12-23, not the user's words. To undo, the user says: "a write at a server's stop must try
   again for a user of its socket only". Asked for: no.
 
-### A look that fails at the first open, in a one-shot read or in a rewrite is taken for what it says
+### A disk that gives a read error can cost a .tsv file the lines that memory does not hold
+- Kind: known limitation
+- What the operator sees: a `TSVZed` rewrites its `.tsv`-family file (`mapToFile()`, `hardMapToFile()`, a scrub of its own) on a disk that
+  gives an I/O error as the file is read: what memory holds is written over the file. A row that a `strict=True` store leaves out for
+  its width is gone then. So is, under `mapToFile()` or `hardMapToFile()`, a row that another program appended and the store had not read
+  yet, with the warning that it overwrites external changes; a scrub of its own writes nothing then. 5.21 and before the same.
+- The way out: before a rewrite on a disk that gives errors, copy the file to another one; what the copy holds can be added later.
+- Why: a rewrite that raised there would leave a program on a failing disk no way to save the rows it holds.
+- Revisit when: someone loses such a line.
+- Approved: chief's decision C1141, 2026-12-23, not the user's words. To undo, the user says: "a rewrite must stop when the disk
+  gives a read error". Asked for: no.
+
+### A .tsvz store of several parts in a directory that cannot be listed is its named file alone
+- Kind: known limitation
+- What the operator sees: the store's directory may be entered but not listed (`chmod 711` for another user), or its listing fails for another
+  reason than a lack of file descriptors or memory. The store then reads as the named file alone, without a word, and rows written go
+  into that file, below the later parts, whose rows for the same keys still win. A `TSVZedLite` opened while the directory could still
+  be listed keeps its rows, and its `reload()` raises.
+- The way out: give the reader the right to list the directory (`chmod o+r`).
+- Why: such a directory cannot be told from one that holds a store of one file, and refusing every store there would stop stores that
+  work today. No program known to us begins a second part.
+- Revisit when: a program begins a second part.
+- Approved: chief's decision C1142, 2026-12-23, not the user's words. To undo, the user says: "warn when a store's directory
+  can't be listed". Asked for: no.
+
+### A signal handler that uses the TSVZClient whose request it interrupted can wait for ever
+- Kind: known limitation
+- What the operator sees: a program's signal handler (SIGUSR1, SIGALRM) sets or reads a row through the `TSVZClient` that the signal
+  interrupted, and that request never returns: always through `tsvz serve`; without a server, inside a `clear()` or a delete in a file of
+  one column, and in a `.tsv` file inside a request's own reads (on macOS more often). Where it does return, a row can rarely be given twice
+  (38 of 12,377, with a signal every 1.7 ms). 5.21 the same.
+- The way out: set a flag in the handler, and make the request in the program's loop.
+- Why: without a server each request would need a thread of its own, a thread switch for every read, and a Ctrl-C would no longer stop a
+  long read; through a server the handler would need a connection of its own.
+- Revisit when: a program meets it.
+- Approved: chief's decision C1171, 2026-12-23, not the user's words. To undo, the user says: "design a safe client for signal handlers".
+  Asked for: no.
+
+### On Windows, or with lockf locks alone, a pop can wait for as long as the file keeps changing
+- Kind: known limitation
+- What the operator sees: on Windows, or on a file system that takes `lockf` locks only, a `pop`, `popitem` or `setdefault` looks again for as
+  long as another program rewrites the file faster than it can be read, or keeps appending rows with the newline in front of them. It has
+  no bound, and a `tsvz serve` on such a file system answers nobody else meanwhile. 5.21 answered at once, and could give the row twice.
+- Why: under such a lock the file cannot be opened again, so what changed is read without it. An error after some time would need a number
+  that nothing gives.
+- Revisit when: someone meets it.
+- Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
+  Asked for: no.
+
+### A Ctrl-C on a pop in a one-column file that waits for another program ends it only once that is done
+- Kind: known limitation
+- What the operator sees: `tsvz pop` or a `TSVZClient` waits for the lock of a one-column `.tsv` file (another program's long rewrite, or one
+  that holds the file), and a Ctrl-C ends the program only once that lock is free; the row stays. So does a `tsvz serve` stopped by a Ctrl-C
+  while such a `pop` waits. 5.21 ended at once (the server 2 s after the Ctrl-C), as a delete in such a file still does. On files of two
+  columns and `.tsvz` stores a `pop` waited like this in 5.21 too.
+- Why: the step runs on the thread that writes. In the caller's thread, a signal handler that sets a row would hold up every program that
+  appends.
+- Revisit when: someone meets it.
+- Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
+  Asked for: no.
+
+### A part before the last that cannot be read is left out of a .tsvz store
+- Kind: known limitation
+- What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
+  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. A
+  `TSVZClient`'s `get` and `in` find no key at all there, and its `pop` and `setdefault` raise. 5.21 the same. Where the last part, or a store
+  of one, cannot be read, the first three raise from 5.22 on.
+- The way out: mend the part, then `reload()`.
+- Why: the other parts' rows stay usable. No program known to us begins a second part.
+- Revisit when: a program begins a second part.
+- Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
+  Asked for: no.
+
+### A TSVZClient's read that fails reads as a missing key
 - Kind: deferred
-- What the operator sees: a file cannot be looked at (no file descriptor free, an I/O error) just as a `.tsvz` store is
-  opened or read once. `readTabularFile()` returns what it could read, with a warning, where a `.tsv` one raises. A `TSVZed`
-  opens the same way and reads again soon after, but with `monitor_external_changes=False` never (5.20: only once the file
-  changed). Where the directory cannot be listed, a store of several parts is the named file alone, and rows written then go
-  into that file, where a later part's row for the same key still wins over them. A `.tsv` rewrite whose look at the file
-  fails takes the file for removed and merges it whole: a row that another program had taken out comes back. One that meets an
-  I/O error as it reads the file writes memory over it: a row that a `strict=True` store leaves out, for its width, goes. 5.20
-  the same.
-- Why: a first open and a one-shot read take what they can read.
-- Plan (5.22): with no descriptor or memory free these raise too, which changes the API.
-- Revisit when: 5.22.
+- What the operator sees: a `TSVZClient`, through `tsvz serve` or without it, asks for a key while the store's file cannot be read (an I/O
+  error, no file descriptor free, no permission). It prints a warning, and for every key `k in c` is False and `c.get(k)` None; `len(c)` and
+  `c.keys()` give what could be read, nothing where the file cannot be opened. A program that then sets a first value for `k` writes it over
+  the stored one where the write works. `TSVZed`, `TSVZedLite` and `readTabularFile()` raise there from 5.22 on. 5.21 the same.
+- The way out: claim a key with `c.setdefault(k, first)`, which raises `OSError` then and writes nothing, and so do `pop()` and `popitem()`.
+- Why: the client answers with what could be read, as `tsvz read` does; a store that is missing, or damaged where its read stops, gives the same
+  status, and those are to go on as they do.
+- Plan (5.23): a read of the client raises `OSError` where the store could not be read, and goes on answering in those two cases.
+- Revisit when: 5.23.
 - Noted: 2026-12-23, a deferral, not asked.
 
-### A TSVZedLite does not keep its rows through a look that fails
+### A directory named like a part takes a .tsvz store's writes
 - Kind: deferred
-- What the operator sees: `reload()` of a `.tsvz` `TSVZedLite` with no file descriptor free, or over an I/O error, returns
-  with a warning and can hold fewer rows than the file, or none. The way out: `reload()` again once the error is gone. And a Lite
-  opened with `createIfNotExist=False, strict=False` whose file another program removed goes on writing into the removed file
-  after a `reload()`: those rows are lost. So are the rows set once another program began a compressed part after a plain one;
-  a plain one begun after a compressed one makes a get raise `AttributeError`. 5.20 the same, in all of these.
-- Why: it empties its index before it reads, and keeps the file it holds where the path names none.
-- Plan (5.22): read into a new index that takes the old one's place once the read worked, and let go of a file that is gone.
-- Revisit when: 5.22.
+- What the operator sees: a directory `s.tsvz.d` beside `s.tsvz` (or any other name of hexadecimal digits: `d` is part 13). `tsvz read`
+  prints the rows, warns of an unreadable part and exits 1; a `TSVZClient`'s `get()` and `in` find no key; a `TSVZedLite` does not open. Every
+  write fails: a set or a delete with `Is a directory`, a pop with `could not read every part of the store`. 5.21 the same.
+- The way out: give the directory another name.
+- Why: a store's parts are found by their names alone, in tsvz-rs too.
+- Plan (5.23, and tsvz-rs with it): only a file is a part.
+- Revisit when: 5.23.
+- Noted: 2026-12-23, a deferral, not asked.
+
+### A TSVZedLite set before any read writes a short row to a .tsv file
+- Kind: deferred
+- What the operator sees: a `TSVZedLite`, `strict` or not, opened on a `.tsv` or `.tsv.gz` file without a header or a column count, sets a
+  row that is shorter than the file's before it has read one (in a compressed file also after). The row is written as given; strict readers
+  then leave it out and give the key's old row. 5.21 the same.
+- The way out: set rows of the file's full width, or open it with the header where the file's first line is that header (a shorter row is then
+  padded). With `correctColumnNum=` the file's count, a strict one refuses a shorter row with a message.
+- Why: it learns the file's width from the first row it reads, not when it opens the file.
+- Revisit when: 5.23.
 - Noted: 2026-12-23, a deferral, not asked.

@@ -982,3 +982,90 @@ entries go last, in the same commit as the change:
   lost, and a get raised `KeyError`; after a rewrite in place a get could use the bytes read before it.
 - Original design was wrong because: `reload()` read the index anew by the path and kept the file object it had opened before.
 - Lesson: what is read again by name must be held again by name: offsets into a new file mean nothing in the old one.
+
+## 2026-12-23 TSVZ 5.22: a store that cannot be read is not an empty one
+- Changed: where a `.tsvz` store (of several parts, the last one) cannot be read, or no file descriptor or memory is free,
+  opening it with `TSVZed` or `TSVZedLite`, and `readTabularFile()`, `scrubTabularFile()` and `clearTabularFile()`, raise that
+  `OSError`, whatever `strict` is, as they do for a `.tsv` file. For a part in a codec this Python lacks they raise
+  `ImportError` (spec §16.5). In a directory that may not be entered, every one of them, and `appendTabularFile()`, raises
+  `PermissionError`, for a `.tsv` file too, and at a link loop its `OSError` (with `strict=True`: `FileNotFoundError` before). The rows read before the error are in the
+  `taskDic` the caller gave. `tsvz` and a handler print or send what they could read, with status 1, as before; but a delete or a pop of
+  theirs in a `.tsv` file fails where its column count cannot be read: taken for unknown, it made the deletion a line, which is a row in
+  a file of one column. A look by name that fails is not that yet (on Windows any does while another program appends): the count is
+  looked at again through the file they lock.
+- Why we had to change: `readTabularFile()` gave `{}`, with a line on stderr, for a `.tsvz` store the user may not read; with
+  `strict=False`, in a directory the user may not enter, it gave `{}` and `appendTabularFile()` dropped its row, both without a
+  word. A program that sets what it finds missing then writes its first values over the store's. A `TSVZed` read the store again a
+  second later, but never with `monitor_external_changes=False`.
+- Original design was wrong because: 5.21's rule, that a look which fails keeps what is known, was given to running stores
+  alone. A first look has nothing to keep, so its answer was made up: no rows.
+- Left as it was: an older part of several that cannot be read for an I/O or permission error is left out with a warning, and
+  where the directory cannot be listed the named file is the store (most stores are one file).
+- Lesson: where a look that fails has no older view to keep, it raises. "Empty" and "not there" are answers a program acts on.
+
+## 2026-12-23 TSVZ 5.22: a Lite takes over a read once all of it worked
+- Changed: `TSVZedLite.reload()` (and `load()`, now the same) reads into a new index and opens the file it is of; only then do
+  the two take the old ones' place, with what says how the rows read. Where any of it fails it raises, and the Lite goes on
+  as it was: so too where the file is gone and may not be made, as at an open (a compressed `.tsv`-family file apart, which both take for
+  an empty one with `strict` off), and where the parts of a store of several
+  cannot be listed (5.21 warned and returned). `clear()` empties the index only once the file is cleared, and `clear_file()` of
+  a `.tsv` file, which left it with the old offsets, is the same now. Where the read after a clear, a one-column delete or a
+  switch fails, the Lite has no row and a closed file, so a set raises. `switchFile()` takes its two arguments before it reads,
+  not after. `load()` added the file's rows to the index. As an open does, `reload()` now takes the column count the file has, writes the defaults given to
+  a file without them, and opens a closed Lite's file again.
+- Why we had to change: the index was emptied before the read, so a read that failed left fewer rows, or none; a file put in
+  its place that could not be opened for writing left the new index over the old file, where a get raised `KeyError`; a compressed
+  part begun after a plain one left the plain file open, where a set was lost, and a plain one begun after a compressed one made a
+  get raise `AttributeError`.
+- Original design was wrong because: the index, the file and the marker state are one view of one file, and were changed one
+  by one, each with its own rule for when.
+- Lesson: state that has a meaning only together is read together and taken over together, after the last step that can fail.
+
+## 2026-12-23 TSVZ 5.22: a hold for reading takes the reader's lock
+- Changed: `get_file_obj('rb')` and `('r')` take the READ lock, as a reader does. Other processes' reads go on meanwhile, on Linux
+  their appends too, until a rewrite waits. On Windows it is the one lock there is, which keeps both out, as before. `release_file_obj()` of such a hold notes
+  nothing of the file, so what was appended meanwhile is read.
+- Why we had to change: on Linux they returned None ("Failed to open file ...: Bad file descriptor") for every store since 5.0:
+  an exclusive lock needs a descriptor open for writing. 3.39 to 4.9 printed the same and handed the file out, not locked.
+- Original design was wrong because: one lock was asked for whatever the mode, and a release took the file's time for the
+  hold's own whatever the hold could have written.
+- Lesson: ask for no stronger lock than the handle is open for, and let the end of a hold that could not write note nothing as its
+  own.
+
+## 2026-12-23 TSVZ 5.22: a follower compares all it has read
+- Changed: a handler, and a `TSVZClient` without one, that finds another program's write in a file that is not compressed compares
+  every byte it has read of it (a SHA-256, as for a compressed file since 5.21) before it reads on; after its own writes it
+  compares nothing. Spec §18.6 gave the identity, the size and the last bytes as the check to make. While it takes in what was
+  appended it counts as not read, so a Ctrl-C that the program catches there makes it read the file again. `tsvz` and a handler
+  report a store in a directory they may not enter as that error, where they said "no such store".
+- Why we had to change: another program set an early row to a value of the same length, rewrote the file in place and appended
+  a row. The last 64 bytes were the same and the file longer, so the handler went on with the old value, for good: in 20 of 20
+  forced rounds on `.tsv`, `.csv` and `.tsvz`.
+- Original design was wrong because: it took "longer, and its last bytes are there" for "appended to". No mark that another
+  program leaves on a file (inode, size, times, any part of its bytes) says that the rest of it is as it was. What a store does itself
+  under the lock it does know: the file's stamps just before and after its own append.
+- What it costs: about 0.45 ms per MB, at the first look after each write of another program. A limit on how often it compares
+  would keep a wrong value for that long; a memory map saved nothing that could be measured, and a file cut short while it is
+  mapped kills the process.
+- Lesson: a reader that goes on from what it read before compares all of that, or knows from its own writes under the lock that
+  nobody else wrote.
+
+## 2026-12-23 TSVZ 5.22: a pop is one step on the files too
+- Changed: `pop`, `popitem` and `setdefault` of `tsvz`, a `TSVZClient` and a handler take the store's append lock (a `pop` or
+  `popitem` in a file of one column the rewrite lock), follow what was appended since the last look, decide again, and write, all under it. In 5.21 they
+  were one step only between the requests of one handler, and the spec (§20.2.5) asked no more. Another client's request
+  waits while a pop is written, where a `set` was acknowledged.
+- Why we had to change: workers that go on after a server stops work on the files, and stay there when a server starts again.
+  Four of them were given 3,931 of 4,500 rows twice.
+- Original design was wrong because: it read, decided, and only then took the lock that it wrote under. What was
+  decided was of a file that others had changed since.
+- A trial wrote only where the file was as the pop had read it, and else tried again. Beside a program that appends all the
+  time, on a file that takes longer to compare than the next row takes to come, that need never end. Under the lock the
+  file stands still, so one more look is enough; only a file that changed in another way than by appends (rewritten, replaced, a new
+  part) is read whole, first without the lock and, where it changes so again, under it (with `lockf`, and on Windows, without it until
+  it held still: there it may not be opened again under the lock).
+- The locked step runs on the store's writer thread, as the appends of a set and of a delete do (a delete in a file of one column, a
+  rewrite, still runs in the caller's thread, where a signal handler that sets a row can hang, as in 5.21). Run in the caller's thread it hung a program
+  whose signal handler set a row: the handler waited for the writer thread, that one for the lock, and the lock for the pop that the
+  handler had interrupted; and every other program that appends waited with it.
+- Lesson: decide under the lock you write under. Look again there and decide again; do not try until nothing moved.
