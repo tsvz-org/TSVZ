@@ -9172,8 +9172,9 @@ class TSVZedLite(MutableMapping):
 	defaults : str, list, or None, optional
 		Default values for columns. Can be a delimited string, list, or None (default: None).
 	strict : bool, optional
-		If True (the default), a header that the file's line 1 is not raises, and a read leaves out a row narrower than the
-		column count. A narrower row that is set is padded with empty cells (5.23), or refused where correctColumnNum is given.
+		If True (the default), a header that the file's line 1 is not raises, and a read of a .tsv-family file leaves out a
+		row narrower than the column count. A narrower row that is set there is padded with empty cells (5.23), or refused
+		where correctColumnNum is given; a .tsvz store refuses a row of another length.
 	correctColumnNum : int, optional
 		Number of columns that rows are to have. -1 (the default): the file's own.
 	indexes : dict, optional
