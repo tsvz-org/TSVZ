@@ -360,9 +360,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     | As forked, ends by close | header only (25 bytes) | the damage kept (199 bytes), still unreadable |
 
     (The 5.17 re-review's `daemon_p2.py`, Python 3.14; a plain `.tsv` read right in every case.)
-  - To have a child mend the file, set `rewrite_on_exit` again in the child (the README's advice to a daemon). Opening the
+  - To have a child mend the file, call `rewrite(force=True)` in the child (the README's advice to a daemon; up to 5.25 it was to set
+    `rewrite_on_exit` again there, which a later version will ignore). Opening the
     store after the fork mends nothing: it reads what the damaged file still yields.
-    Setting `rewrite_on_exit` mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
+    Either mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
     row the parent appended after it, the child's rewrite left it reading as empty (close) or as the child's row alone
     (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14; a plain `.tsv` read right).
   - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):

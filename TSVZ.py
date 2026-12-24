@@ -1495,6 +1495,27 @@ def _warnNoGil(teeLogger=None):
 			  'rewrite can fail. PYTHON_GIL=1 in its environment turns the lock on', teeLogger)
 
 
+_saidRewrites = set()  # the automatic rewrites of which _rewriteOption's warning was given
+
+
+def _rewriteOption(name, when):
+	"""A TSVZed's attribute ``name``, one of its three automatic rewrites. They are to go, for a call of the program's: a store that is
+	given one, as it is opened or later, says which call, ``when``. Once a process for each, however many stores a program opens (all
+	of them get it from the same few lines of its code). A .tsvz store, which never had them, says so for itself."""
+	def put(store, value):
+		store.__dict__[name] = value
+		if not value:
+			return
+		if store._spec:
+			_warnOnce(store, name, store._fileName, f'{name}={value!r} is ignored for .tsvz; behaviour undefined; use scrubTabularFile '
+					  'for archival compaction', store.teeLogger)
+		elif name not in _saidRewrites:
+			_saidRewrites.add(name)
+			_warn(f'TSVZ warning: {store._fileName}: {name}={value!r} works as before, but a later version will ignore it, in every store: '
+				  f'call rewrite(force=True) {when} instead (see "Upgrading to 5.26" in TSVZ\'s README; said once)', store.teeLogger)
+	return property(lambda store: store.__dict__[name], put)
+
+
 _PATH_LOCKS = {}
 
 
@@ -6469,16 +6490,17 @@ class TSVZed(OrderedDict):
 	verifyHeader : bool, default=True
 		If True, verifies that the file header matches the provided header.
 	rewrite_on_load : bool, default=False
-		If True, rewrites (compacts) the file when loading, dirty or not (5.6). 5.5 turned the default off (3.39 to 5.4: on); call
-		mapToFile() or hardMapToFile(), or scrub the file, to compact it. The three automatic rewrites
-		(rewrite_on_load, rewrite_on_exit, rewrite_interval) are planned to go in a future version, for explicit calls.
+		If True, rewrites (compacts) the file when loading, dirty or not (5.6). 5.5 turned the default off (3.39 to 5.4: on).
+		The three automatic rewrites (rewrite_on_load, rewrite_on_exit, rewrite_interval) are to go: a later version will ignore them,
+		and the first store that is given one says so (5.26). Call rewrite(force=True) instead: after the open, before close(), or now
+		and then where ``dirty`` is True.
 	rewrite_on_exit : bool, default=False
 		If True, rewrites the entire file when closing/exiting, dirty or not (5.6). In a child that fork() made it is False
-		(5.17): the parent writes the file too, so the child's close and exit only append; set it again there to have the
-		child's close rewrite.
+		(5.17): the parent writes the file too, so the child's close and exit only append; call rewrite(force=True) there to have the
+		child write the file whole.
 	rewrite_interval : float, default=0
-		Minimum time interval (in seconds) between full file rewrites. 0 means do not rewrite. In a child that fork() made
-		it is 0 (5.17), as rewrite_on_exit is False.
+		Rewrites the file of a ``dirty`` store once nobody has written to it for this many seconds: never one that is written more
+		often. 0: no such rewrite. In a child that fork() made it is 0 (5.17), as rewrite_on_exit is False.
 	append_check_delay : float, default=0.01
 		Time (in seconds) between the worker thread's looks: a row set is written to the file at the next one, and another
 		process's change is read into memory there. A store with nothing to do (reading rows is not something to do) waits one part in
@@ -6615,11 +6637,16 @@ class TSVZed(OrderedDict):
 	...     tsv['key2'] = ['key2', 'Jane', '200']
 	...     print(tsv['key1'])
 	['key1', 'John', '100']
-	>>> tsv = TSVZed('data.tsv', verbose=True, rewrite_on_exit=True)
+	>>> tsv = TSVZed('data.tsv')
 	>>> tsv['key3'] = 'key3\tBob\t300'
+	>>> tsv.rewrite(force=True)  # compact the file: one line for each key
+	True
 	>>> tsv.close()
 	"""
 	_fileName, _activePath = _keptPath, _keptPart
+	rewrite_on_load = _rewriteOption('rewrite_on_load', 'after the open')
+	rewrite_on_exit = _rewriteOption('rewrite_on_exit', 'before close()')
+	rewrite_interval = _rewriteOption('rewrite_interval', 'now and then where dirty is True')
 
 	def __teePrintOrNot(self,message,level = 'info'):
 		def write():
@@ -6693,12 +6720,6 @@ class TSVZed(OrderedDict):
 		self._reported = {}  # and the failures of each kind reported since it last went through
 		self.shutdownEvent = _Flag()
 		if self._spec:
-			for flag, given in (('rewrite_on_load', rewrite_on_load), ('rewrite_on_exit', rewrite_on_exit),
-								('rewrite_interval', rewrite_interval)):
-				if given:
-					_warnOnce(self, flag, fileName,
-							  f'{flag}={given!r} is ignored for .tsvz; behaviour undefined; use scrubTabularFile for archival compaction',
-							  teeLogger)
 			self._specState = _SpecState(self.defaults)
 			self._parts = []
 			self._activePath = self._fileName
@@ -9041,7 +9062,7 @@ memoryOnly:{self.memoryOnly}
 		it could not merge and wrote over it, and the child's rows were lost (the 5.15 re-review). Its close and exit now
 		only append, and the parent's merge rule takes the rows in. So a forked child no longer compacts the file at its
 		exit, and does not make the file again after a failed rewrite of the parent's that the parent never gets through
-		(a compressed file stays unreadable: docs/limitations.md): a program that wants either sets rewrite_on_exit again
+		(a compressed file stays unreadable: docs/limitations.md): a program that wants either calls rewrite(force=True)
 		in the child.
 
 		A grandchild learns of an ancestor's hold too (_parentHeldFile holds the warning's text for it): the child's own hook
