@@ -1189,7 +1189,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   on a Windows share mounted by an older Linux".
 
 ### A write in the middle of a cp over a store can cut a line out of the copy
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while a program or `tsvz serve` writes to the
   store.
   (1) A write made before the copy is done can be gone, though it was answered: of 200 writes sent through a server in the middle of a copy
@@ -1200,12 +1200,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   30), but every write was gone (5.24: 3).
   A compressed store loses the write, not a line of the copy; a `.tsv`-family file loses nothing of the copy this way.
 - The way out: copy the new file beside the store, with the store's owner and mode, then `mv` it over the store:
-  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz` (where the store is a link, the file it leads to). Or stop the
-  programs that write for as long as the copy takes.
+  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz` (where the store is a link, name the file it leads to: `mv`
+  replaces the link). Stop a program that has the store open in a `TSVZedLite` before the `mv`: it goes on with the old file until its
+  `reload()`, and what it sets there is lost. A server, a client and a command find the new file by themselves at the next request, a
+  `TSVZed` at its next look at the file (with `monitor_external_changes=False` what it sets goes there too, but it reads the new rows only at
+  a `reload()`). Or stop every program that writes for as long as the copy takes.
 - Why: the copy takes no lock. An append waits where the file ends within a line, and cuts that line (spec §4.3) only where the end is the
   same 10 ms later; it cannot tell a copy that has written nothing yet, or whole lines by chance, from a store that is as it should be.
-- Revisit when: 5.26, unless this is accepted as a known limitation (proposed 2026-12-24: nothing more is planned for it).
-- Noted: 2026-12-24, found by the build of tsvz-rs 0.2.9; a deferral, not asked.
+- Revisit when: someone loses rows this way.
+- Approved: chief's decision C1223, 2026-12-24, not the user's words. To undo, the user says: "wait longer behind an unfinished line, for the
+  copy that stands still".
+- Noted: 2026-12-24, found by the build of tsvz-rs 0.2.9.
 
 ### On an SMB mount of a Linux client, programs that write a store at once can lose a row or be given one twice
 - Kind: known limitation
