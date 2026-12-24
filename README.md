@@ -478,18 +478,19 @@ damaged file, as asked, and warns.
 
 The file formats are unchanged. **A program that reads through a `TSVZClient` must now catch `OSError` if it is to go on while the store
 cannot be read:** `in`, `get()`, `[]`, `len()`, `keys()`, `values()`, `items()`, iteration and `setdefault(key)` raise it (an I/O error,
-no permission, no file descriptor free, a codec this Python lacks, a `.tsvz` file that others keep rewriting), with a server or without
-one. They answered as if the key, or every key, were missing, with a warning, so `if k not in c: c[k] = first` wrote over the row stored
-under `k`. Catch the error and ask again after a moment: each request looks at the files anew. **Restart a running `tsvz serve`:** a 5.22
-one goes on leaving out a part before the last after an I/O error there has passed, and a 5.23 client then raises at every read.
+no permission, no file descriptor free, a `.tsvz` part in a codec this Python lacks, a `.tsvz` file that others keep rewriting), with a
+server or without one. They answered as if the key, or every key, were missing, with a warning, so `if k not in c: c[k] = first` could
+write over the row stored under `k`. Catch the error and ask again after a moment: each request looks at the files anew. **Restart a
+running `tsvz serve`:** a 5.22 one goes on leaving out a part before the last after an I/O error there has passed, and a 5.23 client then
+raises at every read.
 
 - A store that is missing, on a disk that is not mounted too, raises nothing, as before, and holds no key. A damaged one raises nothing
   either, and the client gives its readable rows, unless its `#_on_corruption_#` is `stop` and the damage ended the read.
 - Of a store of several parts, one that cannot be read is enough: `c[key]`, `len()`, `keys()`, `values()`, `items()` and iteration gave
   the other parts' rows. `tsvz read` and `tsvz get` still print those, and exit 1.
 - Where a writer's lock keeps readers out (Windows, an SMB mount of a Linux client before 7.0), a read can fail for the moment that
-  another program appends: a client on the files raises there now and then, where 5.22 now and then answered that there was no such key.
-  Asked again at once, it mostly meets the same append.
+  another program appends: a client on the files can raise there now and then, where 5.22 now and then answered that there was no such
+  key. Asked again at once, it mostly meets the same append.
 
 What changes:
 
@@ -502,23 +503,23 @@ What changes:
 - **A `.tsvz` store of many parts is slower,** as each numbered part is looked at: at 100 parts a client's get takes 0.5 ms (0.34 in
   5.22) and a set 0.5 ms (0.32). A store of one part is as before.
 - **`TSVZedLite` knows a `.tsv`-family file's column count from its open on** (the header's, else that of `defaults=`, else the first
-  row's), as `TSVZed` does; it took that of the first row got or set, as one given `indexes=`, which reads no file then, still does.
-  - A shorter row is padded with empty cells now, with `strict` on too, so `t[k] = ''` deletes the key after a get as it did before one.
-    5.22 wrote such a row short before the first get where no header was given (strict readers, `readTabularFile()` by default, then gave
-    the key's old row), and with `strict` on refused it after one; to have it refused, give the store `correctColumnNum=`.
+  row's), as `TSVZed` does; it took that of the first row got or set.
+  - A shorter row is padded now, with `strict` on too. 5.22 wrote it short before the first get where no header was given (strict readers,
+    `readTabularFile()` by default, then gave the key's old row), and with `strict` on refused it after one; to have it refused, give the
+    store `correctColumnNum=`. `t[k] = ''` deletes the key, after a get too, unless a default fills one of its cells: the row is then set
+    to the defaults, where 5.22 could delete the key. Use `del t[k]` there.
   - Empty cells past the count are left out of a row it sets or reads, and defaults set after the open, or met after the file's first
     row, no longer widen a row. Where `defaults=`, or a comment given as the header, has fewer cells than the file's rows, a strict reader
-    that is not given it can miss a row set there, as with a `TSVZed`: give `defaults=` a cell for every column, an empty one too
+    that is not given it can miss a row set there: give `defaults=` a cell for every column, an empty one too
     ([deferred](docs/limitations.md#a-store-given-defaults-of-fewer-cells-than-its-tsv-files-rows-writes-a-row-without-its-last-empty-cells)).
-  - `clear()`, or a reload of a file that another program emptied, forgets the count of a file without a header (but one column), as in a
-    `TSVZed`: the first row set gives it again. 5.22 kept one that a row got or set had given it: a shorter row set first was then
-    padded, or, with `strict` on, refused.
+  - After a `clear()`, or a reload of an emptied file, without a header the first row set gives the count anew (one column stays one), as
+    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it.
   - A `copy()` or a pickle of it reads its file, and one that it is switched to, with the column count and the defaults that the program
     gave, no longer with those found in the file or set as `t['#_defaults_#'] = ...`.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
 - **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
   store's last, which was left out until it changed. While such an error lasts, each request that needs the rows reads the store whole
-  (0.4 s for 3.6 MB in 200,000 rows), and a `pop`, `popitem` or `setdefault` twice; a set reads nothing.
+  (0.4 s for 3.6 MB in 200,000 rows).
 - **A `pop`, `popitem` or delete in a one-column `.tsv` file works also where the key of a later line ends in a NUL character.** The pop
   could look at the file for ever, and the delete left the row there.
 

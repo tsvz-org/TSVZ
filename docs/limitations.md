@@ -1324,7 +1324,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: `TSVZedLite(p, defaults=['#_defaults_#', 'D'])`, without a header, on a file of three columns takes the defaults' two
   cells for its column count, as every reader given them does. `t['x'] = ['x', 'NEW', '']` is then written as `x<TAB>NEW`: a reader given the
   defaults finds it, a strict one that is not (`readTabularFile(p)`) leaves it out and gives the key's old row. A `TSVZed` does the same,
-  before 5.23 too; a `TSVZedLite` did so after a get only. So does a comment given as the header (`#h<TAB>v`) over rows of more cells.
+  before 5.23 too; a `TSVZedLite` did so after a get only. A comment given as the header (`#h<TAB>v`) over rows of more cells
+  does the same, in a `TSVZedLite` from 5.23 on.
 - The way out: give `defaults=` a cell for every column, an empty one too (`['#_defaults_#', 'D', '']`).
 - Why: the count that a store reads by is also the one it pads by.
 - Plan (5.24): what a row is padded to is what the file's first lines say, in every writer (the entry above), whatever the store reads by.
