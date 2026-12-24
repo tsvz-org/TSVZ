@@ -122,3 +122,17 @@ The rows of docs/progress.md's "Questions waiting for the user" that were decide
   - (5) A rule for every way to clear a `.tsv` file was built for 5.24 and taken out again by its first review: the line it wrote could be narrower than the rows, and old readers then cut later ones. It is 5.25's first row.
   - (6) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits). The last wordings of the texts were applied by the main session in the last reader's words.
   - (7) Agents' and the main session's rule slips, nothing in the repo or on a machine affected: heredocs, `sed -i` on their own copies, short foreground sleeps.
+
+## Calls to confirm from 5.25
+(Moved here word for word on 2026-12-24.)
+
+- **Calls to confirm from 5.25 (released 2026-12-24; no answer needed unless you would reverse one):**
+  - (1) `setDefaults()` of a `TSVZed` writes the new defaults into a `.tsv`-family file that has a `#_defaults_#` line, so they hold for every program that reads it. It changed memory alone, and readers went on with the old ones. README tells programs not to use it for defaults of their own. In a file that the program may not write it stays in memory, as before.
+  - (2) `TSVZed.clear()` leaves a line for the defaults in the emptied `.tsv` file, as a `.tsvz` store does; 5.7 to 5.24 dropped them, unless they had just been set.
+  - (3) Accepted by chief, not by you: what a `cp` over a store in use can still lose (C1223; to undo: "wait longer behind an unfinished line, for the copy that stands still"), and a clause in an entry that you approved in November, on `setDefaults()` to another cell count (C1224; to undo: "setDefaults() writes no line where the cell count differs").
+  - (4) A write to a store waits 10 ms or longer where the file ends within a line, as in tsvz-rs 0.2.9: beside a program that appends without a lock and without a pause, up to as long as that goes on, for a server's reads, its stop and a `close()` too. In a copy that trickles in, every write made meanwhile is answered and then gone, where 5.24 cut lines out of the copy.
+  - (5) README advises `mv` in place of `cp` to put a new file in a store's place, and says that a program with a `TSVZedLite` on that store has to be stopped first: a Lite is for one program and goes on with the file it opened. Making it follow the name would be a new feature; it is not planned.
+  - (6) The release was held twice for faults of its own, both found by reviews and never released: `setDefaults()` after a `clear()` (right in 5.24), and a `popitem()` that gave one row and deleted another where it had to wait.
+  - (7) Left as they are, not worse than 5.24: `setDefaults()` with the same values after one made while `memoryOnly` was on writes no line; two threads that set defaults and move a key within a few microseconds.
+  - (8) Reviews with fewer readers than the rule asks: two outside second opinions were out (their plans' limits).
+  - (9) Agents' rule slips, nothing in the repo or on a machine affected: a removal command on a path that does not exist, which the safety check refused; foreground waits, three containers at once, `sed -i` on their own copies, `$(` inside double quotes.
