@@ -28060,7 +28060,8 @@ def test_engine_takes_the_first_half_of_a_line_that_is_being_written_for_no_row_
 
 def _cut_at_line(n, call):
 	"""Run ``call()`` with a KeyboardInterrupt raised at the ``n``-th line of TSVZ.py that it runs, and caught. False where it ran
-	fewer. (One raised as a generator is closed is dropped by Python, and the call goes on.)"""
+	fewer. (One raised as a generator is closed is dropped by Python, and the call goes on.) No garbage is collected meanwhile: a
+	store that an earlier test left in a cycle would run its __del__ here, and could take the interrupt in the call's place."""
 	seen = [0]
 
 	def trace(frame, event, arg):
@@ -28072,6 +28073,7 @@ def _cut_at_line(n, call):
 			if seen[0] == n:
 				raise KeyboardInterrupt
 		return trace
+	gc.disable()
 	sys.settrace(trace)
 	try:
 		call()
@@ -28079,6 +28081,7 @@ def _cut_at_line(n, call):
 		pass
 	finally:
 		sys.settrace(None)
+		gc.enable()
 	return seen[0] >= n
 
 
