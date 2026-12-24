@@ -3545,7 +3545,7 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 			if not pick and not (both and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] == 1):
 				pick = [j for j in later if keys[j] not in named]
 		if pick:
-			stand[i] = raw[pick[0]].strip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)
+			stand[i] = raw[pick[0]].lstrip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)  # (NULs at its end are the key's)
 	return [stand.get(i, line) for i, line in enumerate(raw) if i in stand or not goes(i)]
 
 
@@ -3664,7 +3664,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 				raw = seen + list(lines) if width == 1 or lineOneIsRow and width == -1 else None
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
-			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete is written as a deletion line, which deletes '
+			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete can only be a deletion line, which deletes '
 				  'nothing if the file is of one column'.format(fileName, e))
 			done.append(False)
 			return None

@@ -472,6 +472,15 @@ empty; the keys it sets or deletes then take its values, and the keys it left ou
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
 
+## Upgrading to 5.23 from 5.22
+
+The file formats are unchanged.
+
+What changes:
+
+- **A `pop` or `popitem` in a one-column `.tsv` file ends also where the key of a later line ends in a NUL character.** It could
+  look at the file for ever (5.21 gave the same row again and again).
+
 ## Upgrading to 5.22 from 5.21
 
 **Slower than 5.21: a big uncompressed file that several programs write directly, and so one that several workers take rows from without

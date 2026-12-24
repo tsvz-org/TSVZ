@@ -3674,9 +3674,9 @@ def test_lite_switch_file_between_dialects(tmp_path):
 # ==========================================================================
 # CLI
 # ==========================================================================
-def _cli(*args, script='TSVZ.py'):
+def _cli(*args, script='TSVZ.py', timeout=None):
 	return subprocess.run([sys.executable, os.path.join(HERE, script)] + list(args),
-						  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+						  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
 
 
 def test_cli_spec_operations(tmp_path):
@@ -30146,3 +30146,25 @@ def test_a_client_made_while_its_store_cannot_be_looked_at_reads_it_once_it_can(
 	del failing[:]
 	assert c['a'] == ['a', 'A']
 	c.close()
+
+
+# -- 5.23 --------------------------------------------------------------------
+@pytest.mark.parametrize('op', [('pop', 'x'), ('popitem', 'first')])
+def test_a_pop_ends_where_the_line_put_in_the_rows_place_is_of_a_key_that_ends_in_a_nul(tmp_path, op):
+	# The line put in x's place, so that the file stays at one column, lost the NUL: x again, so the pop looked again for ever
+	# (5.21 gave the row and left it there).
+	p = str(tmp_path / 'q.tsv')
+	_touch(p, b'x\nb\t1\nx\x00\n')
+	done = _cli(op[0], p, op[1], timeout=120)
+	assert (done.returncode, done.stdout) == (0, 'x\n')
+	assert _bytes(p) == b'x\x00\nb\t1\nx\x00\n'
+	assert list(TSVZ.readTabularFile(p, strict=False)) == ['x\x00', 'b']
+
+
+def test_a_delete_that_writes_nothing_does_not_say_that_it_is_written(tmp_path):
+	p = str(tmp_path / 's.tsv.gz')
+	_touch(p, gzip.compress(b'id\tv\na\t1\n')[:-6] + b'\0' * 6)  # (its one member fails its check)
+	before = _bytes(p)
+	done = _cli('--x-header', 'id\\tv', 'delete', p, 'a')
+	assert (done.returncode, _bytes(p)) == (1, before) and 'can only be a deletion line' in done.stderr, done.stderr
+	assert 'is written' not in done.stderr
