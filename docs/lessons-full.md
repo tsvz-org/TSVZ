@@ -1279,13 +1279,15 @@ entries go last, in the same commit as the change:
   changing another cell, nor does one that changes the list itself. Only a row so wide that a try takes longer than the 5 ms after which
   the interpreter lets another thread run waits for as long as that thread goes on changing it: 100,000 cells did, 30,000 took up to
   0.24 s; and so does a set that prints (`verbose=True`, a row that the store corrects) to a logger that takes 2 ms a message, beside a
-  thread that changes the list each millisecond (3 to 5 s in a test, 7 ms in 5.26). (A set that also ends there would make its text with the lock held, and tell a handler's set from a thread's change.)
+  thread that changes the list each millisecond (3.5 s in a test, 7 ms in 5.26). (A set that also ends there would make its text with the
+  lock held, and tell a handler's set from a thread's change.)
 - Looked at and not taken: a second look once the line is queued, and a set more where the list differs. Memory and the file hold the older
   row until then, and a program that reads it there and sets it makes it last. Writing the cells into the program's own list, so that
   there is only ever one: `row[1] = 5; t['a'] = row` would turn the program's 5 into '5'.
 - What it does not end: two lists. A set that changes a cell (a number, spaces at its end, a default filled in) gives memory a new list, as
   before, so threads that put numbers in lose changes as in 5.26 unless they have a lock of their own.
-- Price: about 0.15 µs a set on Python 3.14 (0.95 µs before in memory alone, 1.42 with its line queued; `.tsvz` 1.85 and 2.05).
+- Price: about 0.15 µs a set on Python 3.14 (0.95 µs before in memory alone, 1.42 with its line queued; `.tsvz` 1.85 and 2.05), up to
+  0.5 in a second measurement; both on a loaded host.
 - Lesson: a step that is all or nothing is only as good as what it was made from: whatever another can change without your lock is looked at
   inside the step, not before it.
 

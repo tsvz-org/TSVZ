@@ -488,9 +488,9 @@ The file formats are unchanged.
   `row = t['a']`, `row[1] = 'x'`, `t['a'] = row`, the other the same with `row[2]`. Once each has set the list after its change, memory and the
   file have both. Up to 5.26 a set could write an older copy of the list over the other's change, in memory and in the file, without a word,
   where the two came at the same moment.
-- **Two different lists still need a lock of your own**, as the last set has the whole row. Yours is not the list in memory where it is a copy
-  (`list(t['a'])`), where you made it yourself (memory takes a copy), or after a set in which the store changed a cell (a number that
-  became text, spaces at a cell's end, an empty cell that got a default).
+- **Where the two change different lists, you still need a lock of your own:** the last set writes its whole row. Your list is not the store's if
+  it is a copy (`list(t['a'])`) or one that you made yourself (the store keeps a copy), and no longer is after a set in which the store changed
+  a cell (a number became text, spaces at a cell's end went, an empty or missing cell was filled): `t['a']` gives a new list from then on.
 - **`t.dirty` is true after you open a `.tsv`-family file that holds the same row twice**, as it was for two different rows of a key. So
   `if t.dirty: t.rewrite(force=True)` after an open, and `rewrite_interval`, compact a file that sets of unchanged rows made grow.
 - **A `TSVZed` that changes nothing leaves a damaged compressed file as it is.** Up to 5.26, where a key stood twice (two different rows, or a
