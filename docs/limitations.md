@@ -1202,7 +1202,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   Samba 4.19). Where several programs write one store there, on one host or on two, a row can be written over another's, so that a set that was
   answered is gone; two `pop`s can be given the same row; and where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of
   one column) while another waits to append, a gap of NUL characters can stay in the file, which readers skip. Commands on two hosts can wait
-  a minute and more for each other. 5.21 the same, with far more rows given twice (891 of 3,000; 5.22: 1 at most). None of it was seen on NFS.
+  a minute and more for each other. 5.21 the same, with far more rows given twice (891 of 3,000; 5.22 none there, 2 of 3,000 in another run).
+  On NFS, from one host, no row was lost or given twice.
 - The way out: let one program write, or keep the store on a local disk or on NFS. `tsvz serve` does not help there (the entry above).
 - Why: each step would have to ask the server for the file's size and bytes again. A line that does so before an append was tried: a file of
   one column then lost more sets, not fewer. The mount options `cache=none` and `actimeo=0` each ended a part of it only.
