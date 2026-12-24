@@ -830,7 +830,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone needs the store to hold the lone keys under such defaults (see "A file of lone keys does not
   widen").
 - Approved: 2026-11-05, the user chose "Allow it, document it (Recommended)" when asked whether `setDefaults()` may
-  change the column count; 2026-11-06, "Fix in 5.6 (Recommended)" on the rows a rewrite took out.
+  change the column count; 2026-11-06, "Fix in 5.6 (Recommended)" on the rows a rewrite took out. The words
+  on 5.25: chief's decision C1224, 2026-12-24, not the user's words. To undo, the user says: "setDefaults() writes no line where the
+  cell count differs".
 
 
 ### After a line 1 of one cell, a delete under a header can change a cell for readers given it
