@@ -30412,7 +30412,7 @@ def test_tsvzedlite_a_comment_set_first_in_a_file_with_no_row_gives_no_column_co
 @pytest.mark.parametrize('verify', [True, False])
 def test_tsvzedlite_a_clear_that_writes_the_header_takes_its_column_count(tmp_path, verify):
 	# (the old rows' count stayed, two: k went in as two cells under a header of three, and strict readers left it out)
-	p = _store_of(tmp_path, 'tsv', b'a\t1\n')
+	p = _store_of(tmp_path, 'tsv', b'a\t1\nb\t2\n')  # (two rows: with verifyHeader on, line 1 is taken for the header)
 	t = TSVZ.TSVZedLite(p, header='id\tv\tw', verifyHeader=verify, strict=False)
 	t.clear()
 	t['k'] = ['k', 'x', '']
@@ -30444,7 +30444,19 @@ def test_tsvzedlite_a_count_the_program_gave_still_refuses_a_shorter_row(tmp_pat
 		t.close()
 	assert _bytes(p) == b'x\t1\t2\ny\t1\n'
 	with TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'y\t1\n'), correctColumnNum=3) as t:
-		assert 'y' not in t  # (nor does it read one: the count is the program's, not the file's)
+		assert 'y' not in t  # (nor does it find one in a plain file: docs/limitations.md, "lists narrower rows")
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_tsvzedlite_a_copy_pads_to_line_1_as_its_store_does(tmp_path, ext):
+	# (a copy() reads no line 1: its rows went in short of a line 1 that widens the header, and strict readers left them out, 5.22)
+	p = _store_of(tmp_path, ext, b'id\tv\tw\nx\t1\n')
+	t = TSVZ.TSVZedLite(p, header='id\tv', strict=False)
+	u = t.copy()
+	u['n'] = ['n', '5']
+	assert _content(p).endswith(b'\nn\t5\t\n')
+	u.close()
+	t.close()
 
 
 def test_tsvzedlite_reads_a_row_that_defaults_made_wide_after_they_are_reset(tmp_path):

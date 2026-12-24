@@ -845,8 +845,8 @@ once promoted (§19.9). Renamed by `#_rotate_# rename`, it becomes
    Only a file is a part. A directory, or anything else that is not a regular file,
    **MUST NOT** be taken for one, whatever its name. A symbolic link counts as what
    it points to. A numbered name that cannot be looked at, such as a link that leads
-   nowhere, is a part that cannot be read; an unnumbered link that leads nowhere is
-   no part.
+   nowhere, is a part that cannot be read; an unnumbered link whose target does not
+   exist is no part.
 
    A formal grammar appears in Appendix A.
 

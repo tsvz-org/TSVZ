@@ -1083,8 +1083,9 @@ entries go last, in the same commit as the change:
   and dropped the status: a mapping has no place for one but an exception.
 - A missing store goes on holding no key: there the store was asked and answered. Damage that is read around goes on answering, as
   every reader does; under `#_on_corruption_#` `stop` the spec (§4.10) calls the read failed, so it raises.
-- An error that ends with a change of the file, its mode's too (no permission, a part that is gone), is not looked at again before
-  that change: a 5.21 build that read the store at every request for it was taken back then.
+- Of a part before the last, an error that ends with a change of the file, its mode's too (no permission, a part that is gone), is not
+  looked at again before that change: a 5.21 build that read the store at every request for it was taken back then. A store of one
+  part that may not be read is looked at again at every request.
 - Lesson: an answer that a program acts on ("not there") is given only where the store was asked and answered; a look that failed is
   said as an error, and asked again next time.
 
@@ -1096,18 +1097,21 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: any hexadecimal number is an ordinal, and so are names that people give (`d`, `bad`, `2026`);
   the name alone was taken for proof that a part is there.
 - A numbered link that leads nowhere, or a loop, stays a part that cannot be read. Left out, a store with a part on a disk that is not
-  mounted would read as whole, without that part's rows, and without a word. (The unnumbered file so is no part, as before: alone, the
-  store is missing.)
+  mounted would read as whole, without that part's rows, and without a word. (An unnumbered link whose target does not exist is
+  no part, as before: alone, the store is missing.)
 - What it costs: about 2 µs a numbered part at each look at the list; nothing for a store of one file.
 - Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
 
 ## 2026-12-23 TSVZ 5.23: a Lite takes its column count from its read
 - Changed: `TSVZedLite` on a `.tsv`-family file takes the column count its read of the file took (the header's, else the first keyed
   line's), as `TSVZed` does since 5.5, at the open and at each `reload()` and `switchFile()`. A file that holds no row has none, but
-  under a header, or where it was of one column: the first row set gives it, not a `#` key, which memory alone holds. A row is judged
-  by `strict` in that read, and again at a get only by a count that the program gave. A pickle carries the count and the defaults that
-  the program gave, not those found: it started its read from the defaults the file ends with, and so read two columns as four. A
-  `copy()` shares the rows, and what this store's read found, but starts its own reads from what the program gave.
+  under a header, or where it was of one column: the first row set gives it (or a `#_defaults_#` set before it), not another `#` key. So
+  a `clear()` without a header forgets it, as `TSVZed`'s does: kept, a wider row set first left the later ones short, and the rows of a
+  program that now sets fewer columns would be padded to the old file's for good (run). A row is judged by `strict` in that read, and
+  again at a get only by a count that the program gave. A pickle carries the count and the defaults that the program gave, not those found
+  (but the one column of a store with no row): one that carried those found started its read from the defaults the file ends with, and so
+  read two columns as four. A `copy()` shares the rows, and what this store's read found, but starts its own reads from what the program
+  gave.
 - Why we had to change: a row shorter than the file's, set before any get, went in as it was. Strict readers (`readTabularFile()`
   by default) left it out and gave the key's old row: a stand-in with random small files found another row than was set in 1,233
   of 10,660 of them. And a wider row got or set first hid the others from a strict Lite: `in` was False for them.

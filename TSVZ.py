@@ -9523,7 +9523,7 @@ class TSVZedLite(MutableMapping):
 		return index
 
 	def _takeCount(self, width):
-		"""Take the column count ``width`` that a read of a loose file took, as a TSVZed does; one that the program gave stays. -1
+		"""Take the column count ``width`` that a read of a loose file took; one that the program gave stays. -1
 		for a file that holds no row: then the header's, which goes first (but for a comment that is not verified: no reader counts
 		it), or where it was one column that (a lone key stays a row), or none: the first row set says it. 5.22 took any but one
 		column from the first row got or set: a shorter row set first went in short, and a wider one got first hid the others."""
