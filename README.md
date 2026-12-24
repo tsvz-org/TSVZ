@@ -545,7 +545,8 @@ they refuse it, as before). Given no header, `tsvz set`, `append` and `setdefaul
 wrote it as it was; strict readers (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) then left it out and gave the key's old
 row, with only a warning (`dropped a line whose column count is not 3 (strict mode)`). Restart a running `tsvz serve`: an older one goes on
 writing such rows. Those in the file already stay as they are: set them again (with `tsvz set`, a `TSVZClient` or a `TSVZedLite`, or from
-5.26 on with `t[k] = t[k]` in a `TSVZed`), or read them with `strict=False`.
+5.26 on with `t[k] = t[k]` in a `TSVZed`, but not a strict one: it holds the key's old row, and would write that over the new one), or read
+them with `strict=False`.
 
 - The empty cells are written into the file (`x<TAB>NEW<TAB>`), so a program that reads it without TSVZ sees them too. A wider row stays
   whole, and a deletion line as it was.
