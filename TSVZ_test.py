@@ -20839,7 +20839,9 @@ def test_a_move_to_the_beginning_made_again_and_again_keeps_no_listing_of_a_try_
 		assert not left and next(iter(t)) == key
 		return peak
 	once, many = most(1, 'k1'), most(30, 'k2')
-	assert many < 3 * once, (once, many)  # (each listing kept, 30 tries took about 15 times what one did)
+	# (Each listing kept, 30 tries took about 15 times what one did. Up to 3.5 times without that fault: what a try or two left can wait for the
+	# garbage collector when the peak is taken.)
+	assert many < 6 * once, (once, many)
 	t.close()
 
 
