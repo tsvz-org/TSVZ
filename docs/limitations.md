@@ -813,13 +813,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A row set again unchanged adds a line, and a copy made after a change adds none
 - Kind: deferred
 - What the operator sees: a `TSVZed` cannot tell whether a program changed a list that the store gave it. (1) From 5.26 on a set of such a
-  list always writes: `t.update(dict(t))` on 1,000 rows adds 1,000 lines at each run. `tsvz scrub` takes them out, in a `.tsv`-family file
-  `if t.dirty: t.rewrite(force=True)` after an open too (5.27). (2) A copy made after the change equals the row in memory: `row = t['a']`,
+  list always writes: `t.update(dict(t))` on 1,000 rows adds 1,000 lines at each run. `tsvz scrub` takes them out; in a `.tsv`-family file
+  `if t.dirty: t.rewrite(force=True)` after an open does too (5.27). (2) A copy made after the change equals the row in memory: `row = t['a']`,
   `row[1] = 'x'`, `t['a'] = list(row)` writes nothing and says nothing, in every version so far.
 - The way out: set only the rows that you changed, and set the row itself (`t['a'] = row`), or copy it before the change (`row = list(t['a'])`).
 - Why: the program and memory hold one list. A row that marks its own change would end both, and would let the store save a row changed in
   place and not set. But `t['a']` would then give a class of our own (`type(row) is list` is false), so it needs a design.
-- Revisit when: 5.27, with that design.
+- Revisit when: the next version. The design is written (2026-12-24); whether a row may become a class of our own is not decided.
 - Noted: 2026-12-24, found by the build and the review of 5.26; a deferral, not asked.
 
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds

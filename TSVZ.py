@@ -6582,7 +6582,8 @@ class TSVZed(OrderedDict):
 	-----
 	- Setting a row writes a line, unless memory holds an equal one. The list that ``t[key]`` gave the program is always written, as the
 	  program may have changed it in place (5.26); a copy of it made after such a change is not. Where threads, or a thread and a signal
-	  handler, change one list and each sets it after its change, memory and the file have every change (5.27).
+	  handler, change one list (a plain ``list``, as ``t[key]`` gives) and each sets it after its change, memory and the file have every
+	  change (5.27).
 	- The class uses a background thread to handle asynchronous file operations.
 	- File locking is implemented for both POSIX and Windows systems.
 	- Keys starting with '#' are treated as comments and not persisted to file.
@@ -7040,8 +7041,9 @@ class TSVZed(OrderedDict):
 		"""The set of ``given``, the program's value, whose one call gave None: made again in a section of this thread's own (_alone)
 		until the list is as it was looked at. From text, made before the section: a cell's __str__ is the program's code, which may
 		wait for a thread that waits for the store's lock. A cell that is still in the list is not asked again, so that a slow one does
-		not keep the set behind a thread that goes on changing the list, nor one whose __str__ changes it. (What can: a row so wide that a
-		try takes longer than the 5 ms after which the interpreter lets another thread run, some 100,000 cells: 30,000 ended.)"""
+		not keep the set behind a thread that goes on changing the list, nor one whose __str__ changes it. (What can, for as long as that
+		thread goes on: a try that lets it run every time. One that takes longer than the 5 ms after which the interpreter does, on a row of
+		some 100,000 cells (30,000 ended), or, with verbose=True, one that prints to a slow logger what the store corrects in the row.)"""
 		seen, texts = (), ()
 		while True:
 			known, now = dict(zip(map(id, seen), texts)), given[:]  # (id: ``seen`` still holds the cells)
@@ -8347,10 +8349,10 @@ memoryOnly:{self.memoryOnly}
 				if row is None:
 					if held is not None:
 						OrderedDict.__delitem__(self, key)  # not OrderedDict.pop: on 3.6 it calls TSVZed.__delitem__
-						self._twice = True
+						self._twice = not self._remake  # (not over damage: _readFrom)
 				else:
 					if held is not None:
-						self._twice = True
+						self._twice = not self._remake
 					OrderedDict.__setitem__(self, key, row)
 					if readded:  # deleted and set again: a read of the file has it at the end, not in its old place
 						OrderedDict.move_to_end(self, key)
