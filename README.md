@@ -481,8 +481,8 @@ be read at that moment:** `in`, `get()`, `[]`, `len()`, `keys()`, `values()`, `i
 They answered as if the key, or every key, were missing, with a warning, so `if k not in c: c[k] = first` wrote over the row stored
 under `k`. Catch the error and ask again: the next request looks at the files anew.
 
-- A store that is missing raises nothing, as before, and holds no key. Nor does a damaged one, whose readable rows it gives, unless its
-  `#_on_corruption_#` is `stop` and the damage ended the read.
+- A store that is missing, on a disk that is not mounted too, raises nothing, as before, and holds no key. Nor does a damaged one raise,
+  whose readable rows the client gives, unless its `#_on_corruption_#` is `stop` and the damage ended the read.
 - Of a store of several parts, one that cannot be read is enough: `c[key]`, `keys()`, `values()` and `items()` gave the other parts'
   rows. `tsvz read` and `tsvz get` still print those, and exit 1.
 - Where a writer's lock keeps readers out (Windows, an SMB mount of a Linux client before 7.0), a read can fail for the moment that
@@ -493,17 +493,19 @@ What changes:
 - **A directory whose name looks like a part's no longer stops a `.tsvz` store.** With a directory `s.tsvz.d` beside `s.tsvz` (`d` is a
   hexadecimal number) every write failed, `tsvz read` exited 1, and a `TSVZedLite` did not open; with a FIFO of such a name a read
   hung. Only a file is a part now ([spec §17.2](tsvz-spec-v1.md#17-multi-part-files)), or a link to one. A link that leads nowhere
-  is still a part that cannot be read, as its rows may be on a disk that is not mounted. Upgrade tsvz-rs too, to 0.2.8: 0.2.7 takes such a
-  directory for a part, and a `tsvz set` of its own writes its row into the FIFO, where it is lost.
+  is still a part that cannot be read, as its rows may be on a disk that is not mounted. Restart a running `tsvz serve`, and upgrade
+  [tsvz-rs](https://github.com/tsvz-org/tsvz-rs) too, to 0.2.8: older ones go on taking such a directory for a part, and 0.2.7 writes
+  rows into the FIFO, where they are lost.
 - **`TSVZedLite` knows a `.tsv`-family file's column count from its open on**, as `TSVZed` does. It took the count of the first row got or
   set. A row shorter than the file's that was set before any get went in short, and strict readers (`readTabularFile()` by default) then
   left it out and gave the key's old row; and once a wider row was got or set, a `TSVZedLite` with `strict` on no longer found the others.
   A shorter row is padded with empty cells now, with `strict` on too, which refused it after a get: to have it refused, give the
-  store `correctColumnNum=`. Empty cells past the count are left out of a row it reads, as every reader leaves them out.
+  store `correctColumnNum=`. Empty cells past the count are left out of a row it reads, as every reader leaves them out. Its `copy()`
+  and a pickle of it start from the column count and the defaults that the program gave, no longer from those found in the file.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
 - **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
-  store's last. That one was left out until it changed.
-
+  store's last, which was left out until it changed. While such an error lasts, each request reads the store whole (0.4 s for 3.6 MB
+  in 200,000 rows).
 - **A `pop` or `popitem` in a one-column `.tsv` file ends also where the key of a later line ends in a NUL character.** It could
   look at the file for ever (5.21 gave the same row again and again).
 

@@ -9908,7 +9908,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		return (
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
-			 self.verbose, self.encoding, self.delimiter, self.defaults, self.strict, 
+			 self.verbose, self.encoding, self.delimiter, self._constructorDefaults, self.strict, 
 			 self._givenColumns, ..., ..., self.errors),
 			None,
 			None,
@@ -9924,7 +9924,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.verbose,
 			self.encoding,
 			self.delimiter,
-			self.defaults,
+			self._constructorDefaults,
 			self.strict,
 			self._givenColumns,
 			self.indexes,
@@ -9932,6 +9932,8 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.errors,
 		)
 		new.correctColumnNum, new._appendWidth = self.correctColumnNum, self._appendWidth  # (what this one's read of the file took)
+		if not self._spec:  # (a .tsvz copy has read the file's)
+			new.defaults = self.defaults
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 

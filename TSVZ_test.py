@@ -30476,3 +30476,26 @@ def test_tsvzedlite_rows_set_in_an_emptied_file_are_read_whatever_their_order(tm
 	want = {key: row + [''] * (len(first) - len(row)) for key, row in rows.items()}
 	assert _rows_of(t) == want and TSVZ.readTabularFile(p) == want
 	t.close()
+
+
+@pytest.mark.parametrize('make', [_pickled, TSVZ.TSVZedLite.copy], ids=['pickle', 'copy'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_tsvzedlite_a_copy_or_a_pickle_starts_from_the_defaults_the_program_gave(tmp_path, ext, make):
+	# (they got those the file ends with, for its first lines too: a pickle then read, and padded, two columns as four, and a copy
+	# took them along to the file it switched to)
+	p, q = _store_of(tmp_path, ext, b'h\tv\nx\t1\n#_defaults_#\tP\tQ\tR\n'), str(tmp_path / ('q.' + ext))
+	_touch(q, _member(ext, b'h\tv\nz\t7\n') if ext == 'tsv.gz' else b'h\tv\nz\t7\n')
+	t = TSVZ.TSVZedLite(p)
+	u = make(t)
+	assert u.defaults == t.defaults == ['#_defaults_#', 'P', 'Q', 'R'] and u.correctColumnNum == t.correctColumnNum == 2
+	u['n'] = ['n', '5']
+	assert u['n'] == ['n', '5'] and u['x'] == t['x']
+	u.switchFile(q)
+	assert _rows_of(u) == {'h': ['h', 'v'], 'z': ['z', '7']} and u.defaults == ['#_defaults_#']
+	u.close()
+	t.close()
+	given = TSVZ.TSVZedLite(q, defaults=['#_defaults_#', '', 'D'])
+	u = make(given)
+	assert u.defaults == ['#_defaults_#', '', 'D'] and u.correctColumnNum == 3
+	u.close()
+	given.close()

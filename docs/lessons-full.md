@@ -1104,7 +1104,8 @@ entries go last, in the same commit as the change:
 - Changed: `TSVZedLite` on a `.tsv`-family file takes the column count its read of the file took (the header's, else the first keyed
   line's), as `TSVZed` does since 5.5, at the open and at each `reload()` and `switchFile()`. A file that holds no row has none, but
   under a header, or where it was of one column. A row it reads is judged by `strict` only once, by that read. `copy()` and a
-  pickle carry the count the program gave, not the one found.
+  pickle carry the count and the defaults that the program gave, not those found: a pickle started its read from the defaults the
+  file ends with, and so read two columns as four.
 - Why we had to change: a row shorter than the file's, set before any get, went in as it was. Strict readers (`readTabularFile()`
   by default) left it out and gave the key's old row: a stand-in with random small files found another row than was set in 1,233
   of 10,660 of them. And a wider row got or set first hid the others from a strict Lite: `in` was False for them.
