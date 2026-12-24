@@ -30890,3 +30890,119 @@ def test_tsvzedlite_a_pickle_of_an_emptied_one_column_store_that_holds_a_comment
 	assert list(u) == ['a'] and u.correctColumnNum == 1
 	u.close()
 	t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.24: a directory, a FIFO or a socket with a store's own name is refused, and not opened
+# --------------------------------------------------------------------------
+def _link_to_a_fifo(name):
+	os.mkfifo(name + '.pipe')
+	os.symlink(name + '.pipe', name)
+
+
+_NOT_A_STORE = {'directory': os.mkdir, 'fifo': lambda name: os.mkfifo(name), 'socket': _socket_at, 'link-to-a-fifo': _link_to_a_fifo}
+
+
+#: The start of a program that says on stdout when it opens the store's path, also where the command line sends sys.stdout
+#: elsewhere; an 'x' open opens nothing that is there, so it is not said.
+_WATCHED = '''
+import builtins, os, sys
+sys.path.insert(0, {here!r})
+import TSVZ
+p = sys.argv[1]
+
+def watched(real):
+	def opening(path, *args, **kwargs):
+		if path in (p, os.path.realpath(p)) and not (args and 'x' in str(args[0])):
+			os.write(1, 'opened {{}}\\n'.format(args).encode())
+		return real(path, *args, **kwargs)
+	return opening
+builtins.open, os.open = watched(builtins.open), watched(os.open)
+'''
+
+
+def _run_watched(code, p):
+	"""Run ``code`` on the store path ``p`` in a process of its own, which a hang ends (it takes a few seconds at most). Where a
+	FIFO is there a reader is held meanwhile, so a write that opens it goes through, and it must get nothing."""
+	reader = os.open(p, os.O_RDONLY | os.O_NONBLOCK) if stat.S_ISFIFO(os.stat(p).st_mode) else None
+	try:
+		done = subprocess.run([sys.executable, '-c', _WATCHED.format(here=HERE) + code, p], stdout=subprocess.PIPE,
+							  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+		if reader is not None:
+			assert os.read(reader, 100) == b''
+	finally:
+		if reader is not None:
+			os.close(reader)
+	return done
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(_NOT_A_STORE))
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz', 's.tsvz.gz'])
+def test_no_command_opens_what_is_no_file_at_the_stores_name(tmp_path, kind, name):
+	# The writes opened a FIFO before they failed, delete and clear of a .tsv one waited for good, and serve started on each
+	# of these, where every request then failed (on a FIFO, stop did not return).
+	p = str(tmp_path / name)
+	_NOT_A_STORE[kind](p)
+	before = sorted(os.listdir(str(tmp_path)))
+	commands = _COMMANDS + [['serve']]
+	done = _run_watched('for c in {!r}:\n\tprint(c[0], TSVZ._cliMain([c[0], p] + c[1:]), flush=True)\n'.format(commands), p)
+	assert done.stdout == ''.join(c[0] + ' 1\n' for c in commands)
+	why = (IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), p) if kind == 'directory' else
+		   OSError(errno.EINVAL, 'not a regular file', p))
+	assert done.stderr == 'tsvz: {}: {}\n'.format(p, why) * len(commands)
+	assert sorted(os.listdir(str(tmp_path))) == before
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(set(_NOT_A_STORE) - {'directory'}))
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz', 's.tsvz.gz'])
+def test_the_library_makes_no_store_at_a_fifo_or_a_socket(tmp_path, kind, name):
+	# A .tsv FIFO was taken for a file that another writer had just made: TSVZed, TSVZedLite and clearTabularFile() then
+	# waited on it for good. A .tsvz one was opened, and a TSVZed lost its rows with a warning.
+	p = str(tmp_path / name)
+	_NOT_A_STORE[kind](p)
+	done = _run_watched('''
+for call in (lambda: TSVZ.TSVZed(p, verbose=False), lambda: TSVZ.TSVZedLite(p), lambda: TSVZ.TSVZClient(p),
+			 lambda: TSVZ.readTabularFile(p, createIfNotExist=True), lambda: TSVZ.clearTabularFile(p),
+			 lambda: TSVZ.appendTabularFile(p, ['k', 'v'], createIfNotExist=True),
+			 lambda: TSVZ.scrubTabularFile(p, createIfNotExist=True)):
+	try:
+		call()
+		print('no error', flush=True)
+	except OSError as e:
+		print(e.strerror, flush=True)
+''', p)
+	assert (done.returncode, done.stdout) == (0, 'not a regular file\n' * 7), done.stderr
+
+
+def test_a_client_of_a_directory_is_refused(tmp_path):
+	# Without a handler it read as an empty store, and every write failed.
+	p = str(tmp_path / 's.tsvz')
+	os.mkdir(p)
+	with pytest.raises(IsADirectoryError):
+		TSVZ.TSVZClient(p)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(_NOT_A_STORE))
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
+def test_a_numbered_part_beside_what_is_no_file_is_the_store(tmp_path, kind, name):
+	p = str(tmp_path / name)
+	_NOT_A_STORE[kind](p)
+	row = b'x\t9\n'
+	_touch(p.replace('.tsvz', '.tsvz.1'), TSVZ._compressBytes('gzip', row) if name.endswith('.gz') else row)
+	assert _run('read', p) == (0, 'x\t9\n', '')
+	assert _run('set', p, 'k', 'v')[0] == 0
+	c = TSVZ.TSVZClient(p)  # (with no handler: an engine of its own, made as a handler's is)
+	assert c['k'] == ['k', 'v'] and c['x'] == ['x', '9']
+	c.close()
+
+
+@pytest.mark.skipif(not os.path.exists('/dev/null') or os.name != 'posix', reason='needs /dev/null and links')
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
+def test_a_link_to_a_device_at_the_stores_name_takes_writes_as_before(tmp_path, name):
+	p = str(tmp_path / name)
+	os.symlink('/dev/null', p)
+	for command in (['set', p, 'k', 'v'], ['append', p, 'k', 'v'], ['delete', p, 'k']):
+		assert _run(*command)[0] == 0

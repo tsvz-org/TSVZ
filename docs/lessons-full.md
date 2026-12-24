@@ -1153,3 +1153,16 @@ entries go last, in the same commit as the change:
   spec did not say them: another implementation's handler would have made it raise for a missing store.
 - Original design was wrong because: status 1 stands for every failure, and the message was left to each tool as text for people.
 - Lesson: words that a program decides by are part of the protocol: write them in the spec when the first program does.
+
+## 2026-12-24 TSVZ 5.24: what is no file at a store's own name is refused
+- Changed: where a store's own name is a directory, a FIFO or a socket, and no numbered part goes with it, every command, `tsvz
+  serve` included, says `Is a directory` or `not a regular file` and exits 1 without opening it (reads said `no such store`), and a
+  `TSVZClient` without a server raises. From the library, what would make a store at a FIFO or a socket raises `OSError`. A device
+  (/dev/null) is as before.
+- Why we had to change: writes opened a FIFO before they failed; `delete`, `clear`, `TSVZed`, `TSVZedLite` and
+  `clearTabularFile()` waited for good on a `.tsv` one, or, where someone read it, wrote into it; `serve` started on each of the
+  three, every request then failed, and on a FIFO `stop` did not return.
+- Original design was wrong because: a name with nothing at it and a name with something else at it had one answer, "no file
+  there", and a writer told that made one: an exclusive create that failed meant that another writer had made the file.
+- Lesson: "no file there" and "something else is there" are two answers: what makes a missing thing must ask which, before it
+  opens anything.

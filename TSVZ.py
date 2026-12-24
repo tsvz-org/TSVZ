@@ -2460,6 +2460,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 				return True
 			except FileExistsError:
 				if os.path.exists(fileName) and not os.path.isdir(fileName):
+					_refuseNoFile(fileName)  # (raises for a FIFO or a socket: no writer's file)
 					return True  # another writer made it meanwhile (not a directory, nor a link that leads nowhere)
 			except Exception:
 				pass
@@ -4875,6 +4876,24 @@ def _noFile(path):
 	return not (_fileThere(path, look) or look.failed)
 
 
+def _refuseNoFile(path):
+	"""Raise where a directory, a FIFO or a socket has a store's name and no numbered part goes with it (spec §17.2: only a
+	file is a part; a link counts as what it points to): no store is there and none can be made, and an open of a FIFO can
+	wait for good or take what is written. A device (/dev/null) is left to be one; a look that fails says nothing."""
+	try:
+		mode = os.stat(path).st_mode
+	except (OSError, ValueError):
+		return
+	if stat.S_ISDIR(mode):
+		error = IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+	elif stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+		error = OSError(errno.EINVAL, 'not a regular file', path)
+	else:
+		return
+	if not (_isSpecPath(path) and _storeParts(path)[0]):
+		raise error
+
+
 def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
@@ -4935,6 +4954,7 @@ def _storeMissing(store):
 		return False
 	if look.failed:
 		raise look.failed
+	_refuseNoFile(store)
 	return True
 
 
@@ -5288,6 +5308,8 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
 			raise FileNotFoundError("File not found")
 		return False
+	if not os.path.isdir(fileName):  # (the append fails at a directory by itself, and strict=False only says so, as for a .tsv)
+		_refuseNoFile(fileName)
 	beginning = _specBeginning(fileName, fileName, header, defaults, delimiter, errors)  # (one that cannot be written makes no file)
 	try:
 		_specAppendPayload(fileName, b'', _Reporter(fileName), header=beginning)
@@ -10255,6 +10277,7 @@ class _ServeStore(object):
 		self.writer = _ServeWriter(self)
 
 	def _create(self):
+		_refuseNoFile(self.path)  # (a handler, and a client's own engine, would go on and fail at every request)
 		if self.spec:
 			with contextlib.suppress(OSError):  # (a look that failed: the read or write that follows says so)
 				_specEnsureStore(self.path, True, self.given, self.createDefaults, False, self.teeLogger, self.delimiter)
