@@ -1972,6 +1972,46 @@ def check_second_serve(cx):
 	return problems
 
 
+@procedural('21.10.4-a-missing-store-is-named', 'handler', ['21.10.4', '20.2.2'], 'SHOULD',
+	'Once the store is gone, the operations that need one answer status 1 with the message "no such store".', requires=['handler'])
+def check_missing_store_message(cx):
+	store, handler = _serving(cx)
+	problems = []
+	try:
+		os.remove(store)
+		client = handler.client()
+		try:
+			for request in (['read'], ['get', 'k'], ['has', 'k'], ['len'], ['keys'], ['pop', 'k'], ['popitem'], ['scrub'], ['verify'], ['parts']):
+				response = client.request(request)
+				if (response.status, response.message) != (1, 'no such store'):
+					problems.append('%s answered #%d %s, expected #1 "no such store"' % (request[0], response.status, show(response.message)))
+		finally:
+			client.close()
+	finally:
+		problems.extend(handler.stop())
+	return problems
+
+
+@procedural('21.10.4-an-unreadable-store-is-not-called-missing', 'handler', ['21.10.4', '17.2'], 'MUST',
+	'A read of a store whose one part is a link that leads nowhere is not answered with "no such store".', requires=['handler'])
+def check_unreadable_store_message(cx):
+	store, handler = _serving(cx)
+	problems = []
+	try:
+		os.symlink(store + '.gone', store + '.1')
+		os.remove(store)
+		client = handler.client()
+		try:
+			response = client.request(['read'])
+			if response.status == 0 or response.message == 'no such store':
+				problems.append('read answered #%d %s for a store that cannot be read' % (response.status, show(response.message)))
+		finally:
+			client.close()
+	finally:
+		problems.extend(handler.stop())
+	return problems
+
+
 @procedural('21.2.3-stale-pointer-is-replaced', 'handler', ['21.2.3'], 'MUST',
 	'A pointer file that no process locks is stale: serve replaces it and starts.', requires=['handler'])
 def check_stale_pointer(cx):

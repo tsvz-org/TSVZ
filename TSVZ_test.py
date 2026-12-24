@@ -267,9 +267,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.23)
-	assert TSVZ.version == '5.23'
-	assert TSVZ.__version__ == '5.23'
+	# (the scripts report the full form; pip and PyPI show it as 5.24)
+	assert TSVZ.version == '5.24'
+	assert TSVZ.__version__ == '5.24'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -11487,7 +11487,7 @@ def test_tsvzed_legacy_commit_whose_read_of_another_process_change_fails_still_a
 	_touch(p, TSVZ._compressBytes('gzip', b'key\tval\tnote\nb\t2\tn\n'))
 	t['mine'] = ['mine', 'M']
 	t.commitAppendToFile()
-	assert not t.appendQueue and b'mine\tM\n' in gzip.decompress(open(p, 'rb').read())
+	assert not t.appendQueue and gzip.decompress(open(p, 'rb').read()).endswith(b'\nmine\tM\t\n')  # (as wide as that file's line 1)
 
 
 def test_tsvzed_legacy_read_that_fails_keeps_set_defaults_reading_the_next_change_whole(tmp_path, monkeypatch):
@@ -11648,10 +11648,11 @@ def test_tsvzed_legacy_remake_that_fails_to_open_keeps_its_rows_when_another_sto
 	assert 'a1' in a and 'a1' in _back(p) and 'Overwriting external changes' in capsys.readouterr().out
 
 
-def test_a_directory_at_the_store_path_is_reported_as_not_made(tmp_path):
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_a_directory_at_the_store_path_is_reported_as_not_made(tmp_path, suffix):
 	# Making the file with 'xb' took a directory at the path for a file another writer had made: the read that followed
 	# raised IsADirectoryError even with strict=False, where 4.9 reported that the file could not be made.
-	d = tmp_path / 'store.tsv'
+	d = tmp_path / ('store.' + suffix)
 	d.mkdir()
 	assert TSVZ.readTabularFile(str(d), header='key\tval', createIfNotExist=True, strict=False, verbose=False) == {}
 	with pytest.raises(FileNotFoundError):
@@ -17007,7 +17008,7 @@ def _append_through(writer, p, row):
 @pytest.mark.parametrize('row', [['c', '4', '5'], ['c', '4']])
 def test_every_writer_pads_an_appended_row_to_the_cells_line_1_counts(tmp_path, writer, line1, width, row):
 	# A line 1 that holds the header given, or widens it, with empty cells at its end (a spreadsheet's unnamed last column):
-	# a strict reader given no header counts them, and dropped a narrower row. One rule (_legacyAppendWidth) for every writer;
+	# a strict reader given no header counts them, and dropped a narrower row. One rule (_RowsAsWide) for every writer;
 	# 5.07 had it for TSVZed's widened line 1 only.
 	p = str(tmp_path / 'w.tsv')
 	_touch(p, (line1 + '\na\t1\t2\n').encode())
@@ -23521,7 +23522,7 @@ def test_a_lite_load_does_not_read_line_1_a_second_time(tmp_path, monkeypatch):
 	original = TSVZ._legacyFirstLine
 	monkeypatch.setattr(TSVZ, '_legacyFirstLine', lambda *args: reads.append(1) or original(*args))
 	t = TSVZ.TSVZedLite(p, header='id\tv', strict=False, verbose=False)
-	assert not reads and t._appendWidth == 4
+	assert not reads
 	t['c'] = ['c', '4']
 	t.close()
 	assert _bytes(p) == b'id\tv\tw\t\na\t1\t2\t\nc\t4\t\t\n'
@@ -23529,7 +23530,6 @@ def test_a_lite_load_does_not_read_line_1_a_second_time(tmp_path, monkeypatch):
 
 def test_a_lite_keeps_its_docstring():
 	assert TSVZ.TSVZedLite.__doc__ and TSVZ.TSVZedLite.__doc__.lstrip().startswith('A mutable mapping class')
-	assert TSVZ.TSVZedLite._appendWidth == 0
 
 
 @pytest.mark.parametrize('route', ['commit', 'hardMapToFile'])
@@ -30444,7 +30444,8 @@ def test_tsvzedlite_a_count_the_program_gave_still_refuses_a_shorter_row(tmp_pat
 		t.close()
 	assert _bytes(p) == b'x\t1\t2\ny\t1\n'
 	with TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'y\t1\n'), correctColumnNum=3) as t:
-		assert 'y' not in t  # (nor does it find one in a plain file: docs/limitations.md, "lists narrower rows")
+		# (a get judged a plain file's row again, by that count: listed, and not found, 3.39 to 5.23)
+		assert len(t) == 1 and 'y' in t and dict(t) == {'y': ['y', '1', '']}
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
@@ -30567,3 +30568,476 @@ def test_tsvzedlite_a_copy_or_a_pickle_starts_from_the_defaults_the_program_gave
 	assert u.defaults == ['#_defaults_#', '', 'D'] and u.correctColumnNum == 3
 	u.close()
 	given.close()
+
+
+# --------------------------------------------------------------------------
+# 5.24: every writer pads a row to what the first lines of a .tsv file say
+# --------------------------------------------------------------------------
+_WRITERS = ['TSVZed', 'TSVZed rewrite', 'TSVZedLite', 'TSVZClient', 'handler', 'handler setdefault', 'tsvz set', 'tsvz set -', 'appendTabularFile']
+
+
+def _write_through(writer, p, row, **given):
+	"""``row`` written to the file ``p`` through one of the writers, given nothing but what ``given`` says to a store."""
+	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+		if writer.startswith('TSVZed') and writer != 'TSVZedLite':
+			t = TSVZ.TSVZed(p, append_check_delay=60, **given)
+			t[row[0]] = list(row)
+			t.hardMapToFile() if 'rewrite' in writer else t.commitAppendToFile()
+			t.close()
+		elif writer == 'TSVZedLite':
+			with TSVZ.TSVZedLite(p, **given) as t:
+				t[row[0]] = list(row)
+		elif writer == 'TSVZClient':
+			c = TSVZ.TSVZClient(p)
+			c[row[0]] = list(row)
+			c.close()
+		elif writer.startswith('handler'):
+			s = TSVZ._ServeStore(p)
+			if 'setdefault' in writer:
+				TSVZ._serveRespond(s, 'delete\t' + row[0])
+			TSVZ._serveRespond(s, '\t'.join([writer.partition(' ')[2] or 'set'] + row))
+			s.close()
+		elif writer == 'appendTabularFile':
+			TSVZ.appendTabularFile(p, row)
+		else:
+			args = (row, '') if not writer.endswith('-') else (['-'], (',' if p.endswith('.csv') else '\t').join(row) + '\n')
+			assert _run('set', p, *args[0], stdin=args[1])[0] == 0
+
+
+@pytest.mark.parametrize('writer', _WRITERS)
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'csv'])
+@pytest.mark.parametrize('first', [b'', b'id\tv\tw\n', b'# a note\n\n#b\tc\n', b'#_defaults_#\t\t\n', b'# a\n' * 3000],
+						 ids=['row', 'header', 'comments', 'reset', 'many-comments'])
+def test_every_writer_pads_a_short_row_to_the_files_first_keyed_line(tmp_path, writer, ext, first):
+	# Without a header the CLI, a client and appendTabularFile() wrote it as given (3.39 to 5.23): every strict reader left it out
+	# and gave the key's old row.
+	p, text = str(tmp_path / ('s.' + ext)), first + b'x\tOLD\t2\ny\t3\t4\n'
+	d = b',' if ext == 'csv' else b'\t'
+	_touch(p, _member(ext, text.replace(b'\t', d)) if ext == 'tsv.gz' else text.replace(b'\t', d))
+	_write_through(writer, p, ['x', 'NEW'])
+	if 'rewrite' not in writer:
+		assert _content(p) == (text + (b'x\n' if 'setdefault' in writer else b'') + b'x\tNEW\t\n').replace(b'\t', d)
+	for reader in (TSVZ, TSVZ_old):
+		rows = reader.readTabularFile(p, verbose=False)
+		assert rows['x'] == ['x', 'NEW', ''] and rows['y'] == ['y', '3', '4'], reader.__name__
+	with TSVZ.TSVZedLite(p) as t:
+		assert t['x'] == ['x', 'NEW', '']
+
+
+@pytest.mark.parametrize('writer', ['TSVZClient', 'tsvz set', 'appendTabularFile'])
+@pytest.mark.parametrize('name, text, row, line', [
+	('w.tsv', b'x\t1\t2\n', ['a', '1', '2', '3', ''], b'a\t1\t2\t3\t\n'),  # (a wider row is whole)
+	('d.tsv', b'x\t1\t2\n', ['x'], b'x\n'),  # (a deletion line: a reader that counts cells as the spec does reads it as one)
+	('o.tsv', b'x\ny\t1\t2\n', ['z'], b'z\n'),  # (a row of a one-column file)
+	('v.tsv', b'x\ny\t1\t2\n', ['z', '1'], b'z\t1\n'),
+	('c.tsv', b'# id\tv\tw\n', ['z', '1'], b'z\t1\n'),  # (a comment that the writer is not told is a header says nothing)
+	('e.tsv', b'', ['z', '1'], b'z\t1\n'),
+	('s.tsvz', b'x\t1\t2\n', ['z', '1'], b'z\t1\n')])
+def test_no_writer_pads_or_cuts_what_reads_as_it_is(tmp_path, writer, name, text, row, line):
+	p = str(tmp_path / name)
+	_touch(p, text)
+	_write_through(writer, p, row)
+	assert _bytes(p) == text + line
+
+
+def _stores(p, **given):
+	return [lambda: TSVZ.TSVZed(p, append_check_delay=60, **given), lambda: TSVZ.TSVZedLite(p, **given)]
+
+
+@pytest.mark.parametrize('cls', [0, 1], ids=['TSVZed', 'TSVZedLite'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('first, given', [(b'', {'defaults': ['#_defaults_#', 'D']}), (b'#h\tv\n', {'header': '#h\tv'})], ids=['defaults', 'comment'])
+def test_a_store_that_reads_by_fewer_columns_pads_to_the_files(tmp_path, ext, cls, first, given):
+	# The count it reads by was also the one it padded by, so the empty cell at the row's end went, and with it the row to a strict
+	# reader given nothing.
+	p = _store_of(tmp_path, ext, first + b'x\tOLD\t2\ny\t3\t4\n')
+	t = _stores(p, **given)[cls]()
+	assert t.correctColumnNum == 2
+	t['x'] = ['x', 'NEW', '']
+	if not cls:
+		t.commitAppendToFile()
+	assert _content(p).endswith(b'\nx\tNEW\t\n') and t['x'] == ['x', 'NEW']
+	assert TSVZ.readTabularFile(p)['x'] == ['x', 'NEW', '']
+	if not cls:  # (what a rewrite adds from memory, and a row it takes from the queue)
+		t['y'][1:] = ['MINE']
+		t['z'] = ['z', '5', '']
+		t.rewrite(force=True)
+		assert TSVZ.readTabularFile(p) == {'x': ['x', 'NEW', ''], 'y': ['y', 'MINE', ''], 'z': ['z', '5', '']}
+		if first:
+			assert TSVZ_old.readTabularFile(p, verbose=False)['y'] == ['y', 'MINE', '']
+		else:
+			assert _content(p).split(b'\n')[-3:-1].count(b'#_defaults_#\tD\t') == 1
+	t.close()
+
+
+@pytest.mark.parametrize('cls', [0, 1], ids=['TSVZed', 'TSVZedLite'])
+@pytest.mark.parametrize('text', [None, b'', b'# note\n'], ids=['new', 'empty', 'comment-alone'])
+def test_a_comment_set_first_in_a_store_with_no_row_gives_no_column_count(tmp_path, cls, text):
+	# (memory alone holds it: its two cells were a TSVZed's count, and b went in short of a, 5.23)
+	p = str(tmp_path / 'n.tsv')
+	if text is not None:
+		_touch(p, text)
+	t = _stores(p)[cls]()
+	t['#n'] = ['#n', 'q']
+	assert t.correctColumnNum == -1
+	t['a'] = ['a', '1', '2']
+	t['b'] = ['b', '1']
+	assert t.correctColumnNum == 3 and t['b'] == ['b', '1', ''] and t['#n'] == ['#n', 'q']
+	t.close()
+	assert TSVZ.readTabularFile(p) == {'a': ['a', '1', '2'], 'b': ['b', '1', '']}
+
+
+def test_a_file_made_again_from_memory_is_as_wide_as_its_first_row(tmp_path):
+	# (under a comment of one cell for a header the store reads one column, which says nothing of what its rows are to have)
+	p = str(tmp_path / 'r.tsv')
+	t = _stopped(p, header='# note')  # (its first tick could write both rows before the file goes)
+	t['d'] = ['d', '1', '2', '3']
+	t['e'] = ['e', '4', '']
+	os.remove(p)
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == b'# note\nd\t1\t2\t3\ne\t4\t\t\n'
+
+
+@pytest.mark.parametrize('cls', [0, 1], ids=['TSVZed', 'TSVZedLite'])
+@pytest.mark.parametrize('text, header, rows, held, lines', [
+	(b'# my notes\n', 'id\tv\tw', [['a', '1']], [['a', '1', '']], b'a\t1\t\n'),
+	(b'Name\n', 'name', [['a'], ['b']], [['a'], ['b']], b'a\nb\n'),
+	(b'e\t1\t3\t1\n', 'h\tv', [['c', '5', '3', '1', ''], ['b', '7']], [['c', '5', '3', '1'], ['b', '7']], b'c\t5\t3\t1\nb\t7\t\t\n')],
+						 ids=['notes', 'one-cell', 'a-row-on-line-1'])
+def test_a_store_whose_read_meets_no_row_counts_by_the_header_given(tmp_path, cls, text, header, rows, held, lines):
+	# (line 1 is not that header. One rule for both stores. The file's rows are as wide as its first keyed line all the same: line 1,
+	# which a reader given no header counts from)
+	p = _store_of(tmp_path, 'tsv', text)
+	t = _stores(p, header=header, strict=False)[cls]()
+	assert t.correctColumnNum == len(header.split('\t'))
+	for row in rows:
+		t[row[0]] = list(row)
+	if not cls:
+		t.commitAppendToFile()
+	assert list(t.values()) == held and _bytes(p) == text + lines
+	t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_tsvzedlite_a_lone_key_is_a_row_under_a_header_of_one_cell_that_is_not_verified(tmp_path, ext):
+	with TSVZ.TSVZedLite(_store_of(tmp_path, ext, b''), header='name', verifyHeader=False) as t:
+		t['a'] = ['a']
+		assert dict(t) == {'a': ['a']} and _content(t._fileName).endswith(b'\na\n')
+
+
+def test_tsvzedlite_takes_no_count_of_one_from_a_title_on_line_1(tmp_path):
+	# (it is no one-column file to a reader given the header, which skips line 1: a lone key is a deletion there)
+	p = _store_of(tmp_path, 'tsv', b'My table\n')
+	with TSVZ.TSVZedLite(p, header='h\tv', strict=False) as t:
+		t['c'] = ['c', '5', '3']
+		t['b'] = ['b', '7']
+		t['c'] = ['c']
+		with TSVZ.TSVZedLite(p, header='h\tv', strict=False) as again:
+			assert t.correctColumnNum == again.correctColumnNum == 3 and dict(t) == dict(again) == {'b': ['b', '7', '']}
+
+
+def test_the_first_row_written_to_a_file_with_none_says_the_count_of_those_after_it():
+	rows = [b'# c\tc\tc\tc', b'a\t1\t2', b'b\t1', b'c', b'c\t\t', b'd\t1\t2\t3', b'\tno key', b'']
+	want = [b'# c\tc\tc\tc', b'a\t1\t2', b'b\t1\t', b'c', b'c\t\t', b'd\t1\t2\t3', b'\tno key\t', b'']
+	assert TSVZ._RowsAsWide((), None, '\t')(rows, iter([b'# note\n'])) == want
+	named = TSVZ._RowsAsWide(['# note', 'v'], None, '\t')  # (a comment that is the header given)
+	assert named(rows, [b'# note\tv\tw\tx'])[2] == b'b\t1\t\t' and not named.width
+	assert named(rows, [b'# note\tv', b'k\t1\t2\t3\t4'])[2] == b'b\t1\t\t\t' and named.width == 5
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_tsvzedlite_looks_at_the_first_lines_once_until_it_reads_its_file_again(tmp_path, monkeypatch, ext):
+	# (it is its file's only writer. A look at every set nearly doubled what a set costs)
+	p, looks, real = _store_of(tmp_path, ext, b'# note\n'), [], TSVZ._firstLines
+
+	def looked(f, codec):
+		looks.append(codec)
+		for line in real(f, codec):
+			yield line
+	monkeypatch.setattr(TSVZ, '_firstLines', looked)
+	t = TSVZ.TSVZedLite(p)
+	t['a'] = ['a', '1', '2']  # (a file with no row says nothing: this one will)
+	for n in range(5):
+		t['b%d' % n] = ['b%d' % n, '1']
+	assert len(looks) == 2
+	_touch(p, _member(ext, b'x\t1\t2\t3\n') if ext == 'tsv.gz' else b'x\t1\t2\t3\n')
+	t.reload()
+	t['y'] = ['y', '1']
+	t['z'] = ['z', '1']
+	assert len(looks) == 3 and _content(p) == b'x\t1\t2\t3\ny\t1\t\t\nz\t1\t\t\n'
+	t.clear()
+	t['z'] = ['z', '1']
+	t['y'] = ['y', '1', '']
+	assert len(looks) == 5 and _content(p) == b'\nz\t1\ny\t1\n'
+	t.close()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='the locks a descriptor holds are listed for these')
+@pytest.mark.parametrize('writer', [w for w in _WRITERS if w not in ('TSVZedLite', 'TSVZed rewrite')])
+def test_the_look_at_the_first_lines_is_made_under_the_appends_lock_and_through_its_descriptor(tmp_path, monkeypatch, writer):
+	# (closing another descriptor of the file would drop a lockf lock, and a rewrite could change them between the look and the write)
+	p, looks, real = _store_of(tmp_path, 'tsv', b'x\tOLD\t2\n'), [], TSVZ._firstLines
+
+	def looked(f, codec):  # (a generator, as the real one: it looks once it is asked for a line)
+		looks.append(f.fileno() in TSVZ._HELD)
+		for line in real(f, codec):
+			yield line
+	monkeypatch.setattr(TSVZ, '_firstLines', looked)
+	_write_through(writer, p, ['x', 'NEW'])
+	assert looks == [True]
+
+
+def test_an_append_looks_at_the_first_lines_only_for_a_row_of_a_tsv_file_that_holds_a_value(tmp_path, monkeypatch):
+	looks = []  # (listed, not raised: a store reports an append that fails, and goes on)
+
+	def looked(f, codec):
+		looks.append(f.name)
+		yield from ()
+	p, q = _store_of(tmp_path, 'tsv'), _store_of(tmp_path, 'tsvz')
+	monkeypatch.setattr(TSVZ, '_firstLines', looked)
+	for writer in _WRITERS:
+		_write_through(writer, q, ['x', 'NEW'])
+	TSVZ.appendTabularFile(p, ['a'])
+	assert _run('delete', p, 'b')[0] == 0
+	_touch(str(tmp_path / 'e.tsv'))  # (nor at one of no byte: a link to /dev/zero is one, whose first line never ends)
+	TSVZ.appendTabularFile(str(tmp_path / 'e.tsv'), ['x', 'NEW'])
+	assert not looks and list(TSVZ.readTabularFile(p)) == ['c'] and TSVZ.readTabularFile(q)['x'] == ['x', 'NEW']
+
+
+@pytest.mark.parametrize('codec', ['gz', 'xz', 'zst', 'bz2'])
+def test_the_first_lines_of_a_compressed_file_are_read_without_the_rest_of_its_member(tmp_path, codec):
+	if not TSVZ._codecSupported(codec):
+		pytest.skip('no {} here'.format(codec))
+	rng = random.Random(5)
+	p, rows = str(tmp_path / ('b.tsv.' + codec)), b''.join(b'k%d\t%x\t\n' % (i, rng.getrandbits(200)) for i in range(60000))
+	_touch(p, TSVZ._codecModule(codec).compress(b'# note\n') + (b'\0' * 8 if codec in ('gz', 'xz') else b'') + TSVZ._codecModule(codec).compress(rows))
+	with open(p, 'rb') as f:
+		lines = TSVZ._firstLines(f, codec)
+		assert next(lines) == b'# note' and next(lines) == rows.split(b'\n')[0]
+		assert f.tell() < os.path.getsize(p) / (2 if codec == 'bz2' else 5)  # (a block of bzip2 is 900 KB of text)
+		assert sum(1 for line in lines) == 59999
+	TSVZ.appendTabularFile(p, ['k1', 'NEW'])
+	assert TSVZ.readTabularFile(p)['k1'] == ['k1', 'NEW', '']
+
+
+@pytest.mark.parametrize('codec', ['gz', 'xz', 'zst', 'bz2'])
+def test_a_long_first_row_of_a_compressed_file_is_joined_once(tmp_path, codec):
+	# (joined and split again at every 256 bytes, a first row of 10 MB took an append 24 s under the file's lock, and 0.05 s now)
+	if not TSVZ._codecSupported(codec):
+		pytest.skip('no {} here'.format(codec))
+	module = TSVZ._codecModule(codec)
+	p, value = str(tmp_path / ('l.tsv.' + codec)), random.Random(5).getrandbits(40000000).to_bytes(5000000, 'big').hex().encode()
+	text = b'k\t' + value + b'\t2\nx\tOLD\t2\n'
+	_touch(p, module.compress(text, 1) if codec in ('gz', 'bz2') else module.compress(text, preset=0) if codec == 'xz' else module.compress(text))
+	began = time.process_time()  # (this process's own work, so a loaded machine does not count)
+	with open(p, 'rb') as f:
+		assert next(TSVZ._firstLines(f, codec)) == text.split(b'\n')[0]
+	assert time.process_time() - began < 8
+	TSVZ.appendTabularFile(p, ['x', 'NEW'])
+	assert TSVZ.readTabularFile(p)['x'] == ['x', 'NEW', '']
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_an_append_whose_look_meets_an_io_error_writes_nothing_and_says_so(tmp_path, monkeypatch, ext):
+	# (a short row written without the count would be left out by a strict reader. A store keeps it queued)
+	p = _store_of(tmp_path, ext, b'x\tOLD\t2\n')
+	before, real = _bytes(p), TSVZ._firstLines
+
+	class Failing(object):
+		def __init__(self, f):
+			self.seek = f.seek
+
+		def read(self, size=-1):
+			raise OSError(errno.EIO, os.strerror(errno.EIO))
+		readline = read
+	t = _stopped(p, header='')
+	monkeypatch.setattr(TSVZ, '_firstLines', lambda f, codec: real(Failing(f), codec))
+	with pytest.raises(OSError):
+		TSVZ.appendTabularFile(p, ['x', 'NEW'])
+	t['x'] = ['x', 'NEW']
+	t.commitAppendToFile()
+	assert _bytes(p) == before and len(t.appendQueue) == 1
+	monkeypatch.undo()
+	t.commitAppendToFile()
+	t.close()
+	assert TSVZ.readTabularFile(p) == {'x': ['x', 'NEW', '']}
+
+
+@pytest.mark.parametrize('damage', ['cut', 'garbage'])
+def test_a_row_still_goes_into_a_file_whose_first_lines_do_not_decode(tmp_path, damage):
+	p = str(tmp_path / 'd.tsv.gz')
+	whole = _member('tsv.gz', b'# a note\n')
+	_touch(p, whole[:12] if damage == 'cut' else whole[:10] + b'\xff' * 9)
+	before = _bytes(p)
+	TSVZ.appendTabularFile(p, ['x', 'NEW'])
+	assert _bytes(p).startswith(before) and gzip.decompress(_bytes(p)[len(before):]) == b'x\tNEW\n'
+
+
+def test_a_row_is_padded_as_its_encoding_has_it(tmp_path):
+	p, q = str(tmp_path / 'b.tsv'), str(tmp_path / 'g.psv')
+	_touch(p, 'x\t1\t2\n'.encode('utf-8-sig'))
+	TSVZ.appendTabularFile(p, ['y', '1'], encoding='utf-8-sig')  # (each line gets a BOM there, and the padding none)
+	assert _bytes(p).split(b'\n')[1] == 'y\t1\t'.encode('utf-8-sig')
+	assert TSVZ.readTabularFile(p, encoding='utf-8-sig') == {'x': ['x', '1', '2'], 'y': ['y', '1', '']}
+	key = next(chr(n) for n in range(0x4e00, 0x9fa5) if b'|' in chr(n).encode('gbk'))  # (the delimiter's byte is half of a character)
+	_touch(q, 'x|1|2\n'.encode('gbk'))
+	TSVZ.appendTabularFile(q, [key, '1'], encoding='gbk')
+	assert TSVZ.readTabularFile(q, encoding='gbk')[key] == [key, '1', '']
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('verify', [True, False])
+def test_tsvzedlite_clear_leaves_no_row_and_keeps_the_defaults(tmp_path, ext, verify):
+	p = _store_of(tmp_path, ext, b'h\tv\nx\t1\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZedLite(p, header='h\tv', verifyHeader=verify, defaults=['#_defaults_#', 'D'])
+	t['#n'] = ['#n', 'q']
+	t.clear()
+	assert _content(p) == b'h\tv\n' and not len(t) and t.defaults == ['#_defaults_#', 'P'] and t.correctColumnNum == 2
+	t['#_defaults_#'] = ['#_defaults_#', 'Q']
+	t.clear()
+	assert t.defaults == ['#_defaults_#', 'Q']
+	t.close()
+
+
+def test_tsvzedlite_a_pickle_of_an_emptied_one_column_store_that_holds_a_comment_keeps_the_one_column(tmp_path):
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'a\nb\n'))
+	t.clear()
+	t['#n'] = ['#n', 'q']
+	u = _pickled(t)
+	u['a'] = ['a']
+	assert list(u) == ['a'] and u.correctColumnNum == 1
+	u.close()
+	t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.24: a directory, a FIFO or a socket with a store's own name is refused, and not opened
+# --------------------------------------------------------------------------
+def _link_to_a_fifo(name):
+	os.mkfifo(name + '.pipe')
+	os.symlink(name + '.pipe', name)
+
+
+_NOT_A_STORE = {'directory': os.mkdir, 'fifo': lambda name: os.mkfifo(name), 'socket': _socket_at, 'link-to-a-fifo': _link_to_a_fifo}
+
+
+#: The start of a program that says on stdout when it opens the store's path, also where the command line sends sys.stdout
+#: elsewhere; an 'x' open opens nothing that is there, so it is not said.
+_WATCHED = '''
+import builtins, os, sys
+sys.path.insert(0, {here!r})
+import TSVZ
+p = sys.argv[1]
+
+def watched(real):
+	def opening(path, *args, **kwargs):
+		if path in (p, os.path.realpath(p)) and not (args and 'x' in str(args[0])):
+			os.write(1, 'opened {{}}\\n'.format(args).encode())
+		return real(path, *args, **kwargs)
+	return opening
+builtins.open, os.open = watched(builtins.open), watched(os.open)
+'''
+
+
+def _run_watched(code, p):
+	"""Run ``code`` on the store path ``p`` in a process of its own, which a hang ends (it takes a few seconds at most). Where a
+	FIFO is there a reader is held meanwhile, so a write that opens it goes through, and it must get nothing."""
+	reader = os.open(p, os.O_RDONLY | os.O_NONBLOCK) if stat.S_ISFIFO(os.stat(p).st_mode) else None
+	try:
+		done = subprocess.run([sys.executable, '-c', _WATCHED.format(here=HERE) + code, p], stdout=subprocess.PIPE,
+							  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+		if reader is not None:
+			assert os.read(reader, 100) == b''
+	finally:
+		if reader is not None:
+			os.close(reader)
+	return done
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(_NOT_A_STORE))
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz', 's.tsvz.gz'])
+def test_no_command_opens_what_is_no_file_at_the_stores_name(tmp_path, kind, name):
+	# The writes opened a FIFO before they failed, delete and clear of a .tsv one waited for good, and serve started on each
+	# of these, where every request then failed (on a FIFO, stop did not return).
+	p = str(tmp_path / name)
+	_NOT_A_STORE[kind](p)
+	before = sorted(os.listdir(str(tmp_path)))
+	commands = _COMMANDS + [['serve']]
+	done = _run_watched('for c in {!r}:\n\tprint(c[0], TSVZ._cliMain([c[0], p] + c[1:]), flush=True)\n'.format(commands), p)
+	assert done.stdout == ''.join(c[0] + ' 1\n' for c in commands)
+	why = (IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), p) if kind == 'directory' else
+		   OSError(errno.EINVAL, 'not a regular file', p))
+	assert done.stderr == 'tsvz: {}: {}\n'.format(p, why) * len(commands)
+	assert sorted(os.listdir(str(tmp_path))) == before
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(set(_NOT_A_STORE) - {'directory'}))
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz', 's.tsvz.gz'])
+def test_the_library_makes_no_store_at_a_fifo_or_a_socket(tmp_path, kind, name):
+	# A .tsv FIFO was taken for a file that another writer had just made: TSVZed, TSVZedLite and clearTabularFile() then
+	# waited on it for good. A .tsvz one was opened, and a TSVZed lost its rows with a warning.
+	p = str(tmp_path / name)
+	_NOT_A_STORE[kind](p)
+	done = _run_watched('''
+for call in (lambda: TSVZ.TSVZed(p, verbose=False), lambda: TSVZ.TSVZedLite(p), lambda: TSVZ.TSVZClient(p),
+			 lambda: TSVZ.readTabularFile(p, createIfNotExist=True), lambda: TSVZ.clearTabularFile(p),
+			 lambda: TSVZ.appendTabularFile(p, ['k', 'v'], createIfNotExist=True),
+			 lambda: TSVZ.scrubTabularFile(p, createIfNotExist=True)):
+	try:
+		call()
+		print('no error', flush=True)
+	except OSError as e:
+		print(e.strerror, flush=True)
+''', p)
+	assert (done.returncode, done.stdout) == (0, 'not a regular file\n' * 7), done.stderr
+
+
+def test_a_client_of_a_directory_is_refused(tmp_path):
+	# Without a handler it read as an empty store, and every write failed.
+	p = str(tmp_path / 's.tsvz')
+	os.mkdir(p)
+	with pytest.raises(IsADirectoryError):
+		TSVZ.TSVZClient(p)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs')
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_a_stop_answers_where_a_fifo_has_taken_the_stores_name(tmp_path, suffix):
+	# (its sync opened the FIFO, and waited on it for good. A reader is held here, so with the fault back the answer is another one)
+	p = _store_of(tmp_path, suffix)
+	s = TSVZ._ServeStore(p)
+	os.remove(p)
+	os.mkfifo(p)
+	reader = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+	try:
+		assert TSVZ._serveRespond(s, 'stop') == ['#1\t{}'.format(OSError(errno.EINVAL, 'not a regular file', p))]
+	finally:
+		s.close()
+		os.close(reader)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(_NOT_A_STORE))
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
+def test_a_numbered_part_beside_what_is_no_file_is_the_store(tmp_path, kind, name):
+	p = str(tmp_path / name)
+	_NOT_A_STORE[kind](p)
+	row = b'x\t9\n'
+	_touch(p.replace('.tsvz', '.tsvz.1'), TSVZ._compressBytes('gzip', row) if name.endswith('.gz') else row)
+	assert _run('read', p) == (0, 'x\t9\n', '')
+	assert _run('set', p, 'k', 'v')[0] == 0
+	c = TSVZ.TSVZClient(p)  # (with no handler: an engine of its own, made as a handler's is)
+	assert c['k'] == ['k', 'v'] and c['x'] == ['x', '9']
+	c.close()
+
+
+@pytest.mark.skipif(not os.path.exists('/dev/null') or os.name != 'posix', reason='needs /dev/null and links')
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
+def test_a_link_to_a_device_at_the_stores_name_takes_writes_as_before(tmp_path, name):
+	p = str(tmp_path / name)
+	os.symlink('/dev/null', p)
+	for command in (['set', p, 'k', 'v'], ['append', p, 'k', 'v'], ['delete', p, 'k']):
+		assert _run(*command)[0] == 0

@@ -1563,6 +1563,12 @@ limit; the limit MUST be at least 1 MiB.
 21.10.3 Any other failure of a request gets status 1 with a message; the handler
 keeps serving.
 
+21.10.4 Where the operation fails because the store has no part (§20.2.2), the
+message SHOULD be exactly `no such store`, and a handler MUST NOT send that
+message for any other failure: by it a client tells a store that holds no key
+from one that could not be read. Where something that is no file has the store's
+name (§17.2), the message MAY say so instead.
+
 ### 21.11 Access
 
 21.11.1 A handler SHOULD by default accept connections only from the user it runs

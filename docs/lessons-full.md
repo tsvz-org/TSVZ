@@ -1128,3 +1128,41 @@ entries go last, in the same commit as the change:
 - A strict `TSVZed` still refuses such a row, as it has since 3.39.
 - Lesson: where a rule begins to hold in more cases, what was taken in them stays taken: do what the row asks for in a form that every
   reader finds.
+
+## 2026-12-23 TSVZ 5.24: a row is as wide as its file says
+- Changed: every writer pads a row that holds a value to the count that the file's first lines say: its first keyed line's, and at
+  least that of a comment on line 1 that is the writer's own header. The append looks at them through its own locked descriptor
+  (`_appendOpen`, `_RowsAsWide`), so `tsvz set`, a client, a server, `appendTabularFile()`, a `TSVZed`, its rewrites and a `TSVZedLite`
+  do the same, whatever count each reads the file by. A wider row stays whole, and a deletion line as it was.
+- Why we had to change: a strict reader leaves a shorter row out and gives the key's old one, with only a warning. The writers that
+  read no file wrote such rows, and so did a store given `defaults=` of fewer cells than the rows. Of 20,000 random small files a
+  strict reader given nothing missed a row in 3,008 with 5.23, and in none now.
+- Original design was wrong because: the count a store reads by was also the one it padded by, and each writer had its own idea of it: a
+  header it was given, the longest row of the call, what its last read had found (kept up to date at a read, a write, a `clear()` and a
+  `copy()`: three review rounds of 5.23 ended there). The writers without a store had none.
+- What it costs: 5 to 15 µs an append. A `TSVZedLite`'s set costs 4, so it, its file's only writer, looks once until it reads the file
+  again. Of a compressed file only the first lines are decoded, not the first member: they are not checked, but a member that fails its
+  check is read by nobody.
+- Lesson: what a line must look like is a fact of the file: ask the file, where the line is written and under the lock it is written
+  under, in the one function that every write goes through. What a store reads by is another question.
+
+## 2026-12-23 TSVZ 5.24: the spec names the words for a missing store
+- Changed: spec §21.10.4: a handler answers `no such store`, exactly, where the store has no part, and never for another failure. TSVZ.py
+  and tsvz-rs send it already; a conformance check asks for it.
+- Why we had to change: since 5.23 a `TSVZClient` tells a store that holds no key from one that could not be read by these words, and the
+  spec did not say them: another implementation's handler would have made it raise for a missing store.
+- Original design was wrong because: status 1 stands for every failure, and the message was left to each tool as text for people.
+- Lesson: words that a program decides by are part of the protocol: write them in the spec when the first program does.
+
+## 2026-12-24 TSVZ 5.24: what is no file at a store's own name is refused
+- Changed: where a store's own name is a directory, a FIFO or a socket, and no numbered part goes with it, every command but `stop`,
+  `tsvz serve` included, says `Is a directory` or `not a regular file` and exits 1 without opening it (reads said `no such store`), and a
+  `TSVZClient` without a server raises. From the library, what would make a store at a FIFO or a socket raises `OSError`. A device
+  (/dev/null) is as before.
+- Why we had to change: writes opened a FIFO before they failed; `delete`, `clear`, `TSVZed`, `TSVZedLite` and
+  `clearTabularFile()` waited for good on a `.tsv` one, or, where someone read it, wrote into it; `serve` started on each of the
+  three, every request then failed, and on a FIFO `stop` did not return.
+- Original design was wrong because: a name with nothing at it and a name with something else at it had one answer, "no file
+  there", and a writer told that made one: an exclusive create that failed meant that another writer had made the file.
+- Lesson: "no file there" and "something else is there" are two answers: what makes a missing thing must ask which, before it
+  opens anything.

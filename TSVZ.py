@@ -46,7 +46,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.23'
+version = '5.24'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-24'
@@ -226,6 +226,36 @@ def _firstLineIn(f, codec):
 		return stream.readline()
 	finally:
 		stream.close()
+
+
+def _firstLines(f, codec):
+	"""The lines (bytes, with or without their newline) of the open binary file ``f`` from its start, for a caller that takes
+	only the first ones. Those of a compressed file are handed over as they decode, before their member has passed its check:
+	what an append asks of them does not wait for a first member of 100 MB. Damage ends them."""
+	f.seek(0)
+	if not codec:
+		yield from iter(f.readline, b'')  # (not from ``f`` itself: a caller that stops part way would close it)
+		return
+	decompressor, held = None, []  # (``held``: the line not yet ended, in pieces, joined once: a first row can hold a value of 10 MB)
+	for piece in iter(functools.partial(f.read, 1 << 8), b''):  # (256 bytes of a .tsv.gz are some 1 to 2 KB of text)
+		while piece:
+			if decompressor is None:
+				piece = piece.lstrip(b'\0')  # (padding between members)
+				if not piece:
+					break
+				decompressor = _newDecompressor(codec)
+			try:
+				held.append(decompressor.decompress(piece))
+			except Exception as e:
+				_streamDamage(e)  # (raises an I/O error or no memory)
+				return
+			piece, decompressor = (decompressor.unused_data, None) if decompressor.eof else (b'', decompressor)
+			if b'\n' in held[-1]:
+				*lines, line = b''.join(held).split(b'\n')
+				held = [line]
+				yield from lines
+	if any(held):
+		yield b''.join(held)
 
 
 class _MemberStream(io.RawIOBase):
@@ -1774,7 +1804,7 @@ def _writeAll(fd, data):
 
 
 def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', reporter=None, fsync=False, memberSize=None,
-				written=None):
+				wide=None, written=None):
 	"""Append ``payload`` (whole lines, each ending in b'\\n') to the open file ``f``: the one write of every append
 	to a legacy file (and of _lockedAppend's to a spec part). Returns the offset in ``f`` where the payload's first
 	line begins (for a compressed file, where what was written begins).
@@ -1792,6 +1822,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	  that would write it). An append to an empty file writes the header first, as creating the file does: a file a
 	  rewrite cut short (a full disk, a KeyboardInterrupt) or another process emptied is left empty, and rows
 	  there with no header would read with the first one taken for the header (a mismatch, the row lost).
+
+	``wide``, for a legacy file (_RowsAsWide), makes the payload's rows as wide as the file's first lines say, looked at here
+	through ``f``: under the lock the append holds, no rewrite changes them.
 
 	An empty ``payload`` only begins a file that holds nothing (_specEnsureStore), and leaves any other as it is.
 
@@ -1820,9 +1853,12 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 				size = keep
 				if reporter is not None:
 					reporter.note('truncated-tail', None, 'removed uncommitted tail {!r} before appending'.format(tail[:80]))
-	if header is not None and _holdsNothing(f, codec, size):
+	begun = header is None or not _holdsNothing(f, codec, size)
+	if not begun:
 		prefix = header() if callable(header) else header
 		prefix = prefix and prefix + b'\n'
+	if wide is not None:
+		payload = b'\n'.join(wide(payload.split(b'\n'), _firstLines(f, codec) if begun and size else [prefix]))
 	data = prefix + payload
 	if not data:
 		return size
@@ -1865,7 +1901,7 @@ def _appendStamped(f, payload, *args):
 	return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
 
 
-def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None, codec=None, memberSize=None):
+def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None, codec=None, memberSize=None, wide=None):
 	"""Append ``payload`` (whole records ending in b'\\n') to the file ``path`` (_appendStamped), compressed in
 	``codec`` when given, under its locks: ``_pathLock`` and the file lock (``_lockFile``), so that no other writer
 	that takes them writes between the look at what the file holds and the write. A missing file is created."""
@@ -1875,7 +1911,7 @@ def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None,
 			with open(path, 'a+b') as f:
 				_lockFile(f, mode=_APPEND)
 				try:
-					return _appendStamped(f, payload, codec, header, tailPolicy, reporter, fsync, memberSize)
+					return _appendStamped(f, payload, codec, header, tailPolicy, reporter, fsync, memberSize, wide)
 				finally:
 					_unlockFile(f)
 	except BaseException:
@@ -2260,26 +2296,68 @@ def _lineOneCells(line, delimiter):
 	return _trimmedCells(cell.strip() for cell in line.rstrip('\r\n').lstrip('\ufeff').split(delimiter))
 
 
-def _legacyAppendWidth(header, line, delimiter):
-	"""The column count every writer pads a row it appends under ``header`` to, for a legacy file whose line 1 is ``line``
-	(None: none yet): when line 1 holds the header or widens it (the same leading cells, _lineOneCells, then others that
-	are named), as many cells as line 1 has, its empty cells at the end too, and at least the header's: a strict reader
-	given no header counts them all and drops a narrower row. Else 0: the writer's own count stands. TSVZed, TSVZedLite,
-	the CLI and a handler, and appendTabularFile all ask here."""
-	if not header or not any(header) or line is None:
-		return 0
+def _legacyHeaderWidth(header, line, delimiter):
+	"""How many cells ``line``, a legacy line 1, has, its empty cells at the end too, when it holds ``header`` or widens it (the
+	same leading cells, _lineOneCells, then others that are named); else 0."""
 	cells = _lineOneCells(line, delimiter)
 	if len(cells) < len(header) or not _sameCells(header, cells[:len(header)]) or not all(cells[len(header):]):
 		return 0
-	return max(len(header), len(line.rstrip('\r\n').split(delimiter)))
+	return len(line.rstrip('\r\n').split(delimiter))
 
 
 def _legacyExtendsHeader(header, line, delimiter):
-	"""The cell count of ``line``, a legacy line 1, when it is ``header`` widened by a program: the same leading cells
-	(_lineOneCells), then others that are named; else 0. A store reads such a file at that count, loose: what its whole
-	read does (_legacyReadHeader) and its rewrite's look at the same lines (_snapshotForRewrite) both ask here. The count
-	is the one every writer pads to (_legacyAppendWidth)."""
-	return _legacyAppendWidth(header, line, delimiter) if len(_lineOneCells(line, delimiter)) > len(header) else 0
+	"""The cell count of ``line``, a legacy line 1, when it is ``header`` widened by a program (_legacyHeaderWidth); else 0. A store
+	reads such a file at that count, loose: what its whole read does (_legacyReadHeader) and its rewrite's look at the same lines
+	(_snapshotForRewrite) both ask here."""
+	return _legacyHeaderWidth(header, line, delimiter) if len(_lineOneCells(line, delimiter)) > len(header) else 0
+
+
+class _RowsAsWide(object):
+	"""The one rule by which every writer pads a row it adds to a legacy file: to the column count that the file's first lines say
+	(count), whatever count the writer itself reads the file by. A strict reader leaves a shorter row out, and goes on giving
+	the key's old one. ``header``: the writer's, none where it is not to be verified.
+
+	The count is remembered from the first look that found a keyed line. Only a rewrite changes that line, so each append makes
+	one of these, and looks under its lock; a TSVZedLite, the only writer of its file, keeps one until it reads the file again."""
+
+	def __init__(self, header, encoding, delimiter):
+		self.header = header
+		self.encoding = encoding or 'utf8'
+		self.delimiter = delimiter
+		self.width = 0  # the count, once a keyed line of the file has said it
+
+	def __call__(self, rows, lines):
+		"""The lines ``rows`` (bytes, without their newline) as they are to be written to a file whose first lines are ``lines``: a
+		row that holds a value padded with empty cells. A wider one is whole, and a deletion line stays as it is: a reader that
+		counts cells the spec's way (tsvz-rs) reads it as one."""
+		width, out = self.width, []
+		for row in rows:
+			text = row.decode(self.encoding, errors='replace')
+			cells = text.count(self.delimiter) + 1
+			if (cells < width or not width) and any(text.split(self.delimiter)[1:]):
+				width = width or self.count(lines, rows)
+				if cells < width:  # (the padding encoded after a character: utf-8-sig's would begin with a BOM)
+					row += ('.' + self.delimiter * (width - cells)).encode(self.encoding)[len('.'.encode(self.encoding)):]
+			out.append(row)
+		return out
+
+	def count(self, lines, rows=()):
+		"""What the file's first ``lines`` (bytes, read no further than it must) say, or where none of them is keyed the first of
+		``rows``, which go after them: the first keyed line's count, from which a strict reader given nothing counts, and at least
+		that of a comment on line 1 that is the header, from which one given it does. -1 for none."""
+		lines = iter(lines)
+		first = next(lines, b'')
+		named = _legacyHeaderWidth(self.header, first.decode(self.encoding, errors='replace'), self.delimiter) if any(self.header) else 0
+		keyed = _legacyFileWidth(itertools.chain((first,), lines), (), False, self.encoding, self.delimiter)
+		if keyed > 0:
+			self.width = max(named, keyed)
+			return self.width
+		return max(named, _legacyFileWidth(rows, (), False, self.encoding, self.delimiter)) or -1
+
+
+def _storeWide(store):
+	"""_RowsAsWide for ``store``, a TSVZed or a TSVZedLite of a legacy file."""
+	return _RowsAsWide(store.header if store.verifyHeader else (), store.encoding, store.delimiter)
 
 
 def _headerMatches(header, line, delimiter):
@@ -2382,6 +2460,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 				return True
 			except FileExistsError:
 				if os.path.exists(fileName) and not os.path.isdir(fileName):
+					_refuseNoFile(fileName)  # (raises for a FIFO or a socket: no writer's file)
 					return True  # another writer made it meanwhile (not a directory, nor a link that leads nowhere)
 			except Exception:
 				pass
@@ -2478,12 +2557,11 @@ def readTabularFile(fileName,teeLogger = None,header = '',createIfNotExist = Fal
 
 
 def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, verifyHeader, verbose, taskDic, encoding, strict,
-				delimiter, defaults, correctColumnNum, storeOffset, errors, seen=None):
+				delimiter, defaults, correctColumnNum, storeOffset, errors):
 	"""readTabularFile for a legacy file: ``(what it returns, the column count the read took)``, -1 for none.
 
 	``delimiter`` is resolved, and ``defaults`` a list (_readerDefaults) that the read works on, so it ends as the
-	defaults in effect at the end of the file: a caller who needs those (TSVZedLite) passes its own. ``seen``: a list
-	that ends as [the line 1 the read met] when a header is verified (see _legacyReadHeader)."""
+	defaults in effect at the end of the file: a caller who needs those (TSVZedLite) passes its own."""
 	if taskDic is None:
 		taskDic = {}
 	header = _formatHeader(header,verbose = verbose,teeLogger = teeLogger, delimiter = delimiter)
@@ -2498,7 +2576,7 @@ def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, ver
 		# Under the READ lock: another process's rewrite is waited out (a nested read of the file takes no second lock).
 		with _readLock(fileName), openFileAsCompressed(fileName, mode ='rb',encoding=encoding,teeLogger=teeLogger) as file:
 			start = _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter,
-									  correctColumnNum, encoding, reporter, lastLineOnly, seen=seen)
+									  correctColumnNum, encoding, reporter, lastLineOnly)
 			if start is None:
 				return taskDic, -1
 			correctColumnNum, lineNo = start
@@ -2512,7 +2590,7 @@ def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, ver
 
 
 def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter, correctColumnNum,
-					  encoding, reporter, lastLineOnly=False, widening=False, said=None, seen=None):
+					  encoding, reporter, lastLineOnly=False, widening=False, said=None):
 	"""Read and check the header line of the open legacy ``file`` when ``header`` is to be verified (readTabularFile).
 
 	Returns ``(correctColumnNum, lineNo)``, the column count and the lines read, or None when a compressed stream
@@ -2536,8 +2614,6 @@ def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, 
 	except UnicodeDecodeError:
 		line = raw.decode(encoding=encoding,errors='replace')
 		reporter.note('decode', 'line 1', 'invalid {} replaced with U+FFFD'.format(encoding))
-	if seen is not None:
-		seen[:] = [line if raw else None]
 	wider = _legacyExtendsHeader(header, line, delimiter) if widening and raw else 0
 	if wider:
 		return (wider if correctColumnNum == -1 else correctColumnNum), 1
@@ -2616,7 +2692,7 @@ def appendTSV(fileName,lineToAppend,teeLogger = None,header = '',createIfNotExis
 
 def appendTabularFile(fileName,lineToAppend,teeLogger = None,header = '',createIfNotExist = False,verifyHeader = True,verbose = False,encoding = 'utf8', strict = True, delimiter = ..., errors = 'strict'):
 	"""
-	Append a line of data to a Tabular file.
+	Append a line of data to a Tabular file. In a .tsv-family file a row shorter than the file's first is padded with empty cells.
 	Parameters:
 	- fileName (str): The path of the Tabular file.
 	- lineToAppend (str or list): The line of data to append. If it is a string, it will be split by delimiter to form a list.
@@ -2639,7 +2715,7 @@ def appendTabularFile(fileName,lineToAppend,teeLogger = None,header = '',createI
 
 def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',createIfNotExist = False,verifyHeader = True,verbose = False,encoding = 'utf8', strict = True, delimiter = ..., errors = 'strict'):
 	"""
-	Append lines of data to a Tabular file.
+	Append lines of data to a Tabular file. In a .tsv-family file a row shorter than the file's first is padded with empty cells.
 	Parameters:
 	- fileName (str): The path of the Tabular file.
 	- linesToAppend (list): The lines of data to append. If it is a list of string, then each string will be split by delimiter to form a list.
@@ -2686,12 +2762,13 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 											 strict, delimiter, errors, rows, assume=header)
 	payload, count = formatted or _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeader, verbose,
 													   encoding, strict, delimiter, errors, rows)
-	_legacyWritePayload(fileName, payload, count, teeLogger, verbose, encoding, headerLine)
+	_legacyWritePayload(fileName, payload, count, teeLogger, verbose, headerLine,
+						_RowsAsWide(header if verifyHeader else (), encoding, delimiter))
 
 
-def _legacyWritePayload(fileName, payload, count, teeLogger, verbose, encoding, header=None):
+def _legacyWritePayload(fileName, payload, count, teeLogger, verbose, header, wide):
 	"""Append the ``payload`` of ``count`` rows to the existing file (all of it, or nothing), after ``header`` (the
-	header line or a function that makes it, None for none) when the file is empty (_appendOpen)."""
+	header line or a function that makes it, None for none) when the file is empty, each as ``wide`` as the file's (_appendOpen)."""
 	if not count:
 		if verbose:
 			__teePrintOrNot(f"No lines to append to {fileName}",teeLogger=teeLogger)
@@ -2702,7 +2779,7 @@ def _legacyWritePayload(fileName, payload, count, teeLogger, verbose, encoding, 
 	# instead of gluing the new record onto it. Compressed or not, under the file's locks.
 	reporter = _Reporter(fileName, teeLogger)
 	try:
-		_lockedAppend(fileName, payload, 'newline', reporter, header=header, codec=codec)
+		_lockedAppend(fileName, payload, 'newline', reporter, header=header, codec=codec, wide=wide)
 	finally:
 		reporter.flush()
 	if verbose:
@@ -2738,45 +2815,38 @@ def _legacyRows(linesToAppend, delimiter):
 
 
 def _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeader, verbose, encoding, strict, delimiter,
-						 errors='strict', rows=None, assume=None, given=None, first=None):
+						 errors='strict', rows=None, assume=None, first=None):
 	"""Format rows as 3.39's ``appendLinesTabularFile`` writes them; return ``(payload, count)``.
 
 	``header`` is a formatted header list and ``delimiter`` a resolved
 	delimiter. Rows are sanitised and padded to the column count: the
 	header's when the file's first line matches it, else the longest row's;
 	a wider row is written whole, less its empty cells past the count (_fitRow).
+	The append pads them to what the file's first lines say (_RowsAsWide).
 	The bytes are what is written, so a ``TSVZEncodeError`` names a cell that
 	would be written. ``rows`` are the rows already made
 	by ``_legacyRows``. ``assume`` is the header list that the file's first line
 	is (or is to be) when the file is not to be read: the file is about to be
-	created, or emptied with that header left. ``given``: the header the caller was given, when ``header`` is another one
-	(the CLI's in effect, none when line 1 is a row to it): every row is padded to what line 1 says of it
-	(_legacyAppendWidth), as every writer pads. ``first``: the file's first line as text, when the caller has just read
+	created, or emptied with that header left. ``first``: the file's first line as text, when the caller has just read
 	it (``assume`` stands in for it otherwise): not read again.
 	"""
 	formatedLines = _legacyRows(linesToAppend, delimiter) if rows is None else rows
 	if not formatedLines:
 		return b'', 0
 	correctColumnNum = max([len(line) for line in formatedLines])
-	given = header if given is None else given
-	line = None
-	if (any(header) or any(given)) and verifyHeader:
+	if any(header) and verifyHeader:
 		if assume is not None:
 			line = delimiter.join(assume)
 		elif first is not None:
 			line = first
 		else:
 			line = _legacyFirstLine(fileName, encoding, teeLogger)
-	if any(header) and verifyHeader:
 		if _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
 			correctColumnNum = len(header)
 			if verbose:
 				__teePrintOrNot(f"correctColumnNum: {correctColumnNum}",teeLogger=teeLogger)
-	wide = max(correctColumnNum, _legacyAppendWidth(given, line, delimiter)) if line is not None and verifyHeader else correctColumnNum
-	# pad the lines to the correct number of columns; a wider one keeps its cells (writes never cut). A row that holds a value
-	# is as wide as line 1 counts its cells (_legacyAppendWidth); a deletion line (no value) is not: it is as 5.07 wrote it,
-	# which a reader that counts cells the spec's way (tsvz-rs) reads as the deletion it is
-	fitted = [_fitRow(row, wide if any(row[1:]) else correctColumnNum) for row in formatedLines]
+	# pad the lines to the correct number of columns; a wider one keeps its cells (writes never cut)
+	fitted = [_fitRow(row, correctColumnNum) for row in formatedLines]
 	payload = b'\n'.join([_encodeRow(line,delimiter,encoding,errors,header) for line in fitted]) + b'\n'
 	return payload, len(fitted)
 
@@ -3570,6 +3640,8 @@ def _legacyFileWidth(lines, header, consumed, encoding, delimiter):
 		return len(header)
 
 	def cellsOf(line):
+		if line.startswith(b'#') and not line.startswith(b'#_defaults_#'):  # (a comment, told without decoding it: a file can begin with many)
+			return -1
 		kind, _, cells, _ = _legacyLineKind(line.decode(encoding or 'utf8', errors='replace'), 1, False, delimiter)
 		return -1 if kind == 'skip' else cells
 	opening = cellsOf(line0)
@@ -4804,6 +4876,24 @@ def _noFile(path):
 	return not (_fileThere(path, look) or look.failed)
 
 
+def _refuseNoFile(path):
+	"""Raise where a directory, a FIFO or a socket has a store's name and no numbered part goes with it (spec §17.2: only a
+	file is a part; a link counts as what it points to): no store is there and none can be made, and an open of a FIFO can
+	wait for good or take what is written. A device (/dev/null) is left to be one; a look that fails says nothing."""
+	try:
+		mode = os.stat(path).st_mode
+	except (OSError, ValueError):
+		return
+	if stat.S_ISDIR(mode):
+		error = IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+	elif stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+		error = OSError(errno.EINVAL, 'not a regular file', path)
+	else:
+		return
+	if not (_isSpecPath(path) and _storeParts(path)[0]):
+		raise error
+
+
 def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
@@ -4864,6 +4954,7 @@ def _storeMissing(store):
 		return False
 	if look.failed:
 		raise look.failed
+	_refuseNoFile(store)
 	return True
 
 
@@ -5217,6 +5308,8 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
 			raise FileNotFoundError("File not found")
 		return False
+	if not os.path.isdir(fileName):  # (the append fails at a directory by itself, and strict=False only says so, as for a .tsv)
+		_refuseNoFile(fileName)
 	beginning = _specBeginning(fileName, fileName, header, defaults, delimiter, errors)  # (one that cannot be written makes no file)
 	try:
 		_specAppendPayload(fileName, b'', _Reporter(fileName), header=beginning)
@@ -6892,7 +6985,7 @@ class TSVZed(OrderedDict):
 				self.dirty = True
 			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, row),))
 		steps = (gate, change, map(self.appendQueue.append, (row,))) if written else (gate, change)
-		if isDefaults or newColumnNum != columns:
+		if isDefaults or (newColumnNum != columns and not key.startswith('#')):  # (another '#' key says nothing of the file's rows)
 			steps += (self._setting('correctColumnNum', newColumnNum),) + lock.shutting()
 		if not next(zip(*steps), None):
 			# Made again alone, with the store's lock held, so from strings: a cell's __str__ is the program's code, which may
@@ -6992,8 +7085,6 @@ class TSVZed(OrderedDict):
 				value = _fitRow(value, columns)  # (padded; a wider row is written whole)
 		else:
 			columns = len(value)  # taken by __setitem__ once the row is known to be writable
-		if self._appendWidth > len(value) and any(value[1:]):
-			value = _fitRow(value, self._appendWidth)  # (as wide as line 1 counts its cells: _legacyAppendWidth)
 		if defaults and len(defaults) > 1:
 			for i in range(1,len(value)):
 				if not value[i] and i < len(defaults) and defaults[i]:
@@ -7080,7 +7171,7 @@ class TSVZed(OrderedDict):
 		# The key followed by empty values: on read a row whose values are all empty deletes the key (see _processLine).
 		# Fillers MUST be empty strings ('') -- using the delimiter character here would be sanitized to '<sep>' and read
 		# back as a non-empty value, resurrecting the deleted key.
-		return [key] + [''] * (self.correctColumnNum - 1)  # (not padded to _appendWidth: only a row with a value is)
+		return [key] + [''] * (self.correctColumnNum - 1)
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz (design §5.2): write the given cells, keep the padded row in memory."""
@@ -7582,7 +7673,6 @@ memoryOnly:{self.memoryOnly}
 	_damaged = False
 	_readWhole = False  # setDefaults() gave memory defaults the file may not hold: its next change is read whole
 	_widthOpen = False  # the last whole read took no column count from the file: its first keyed line will set it
-	_appendWidth = 0  # what a row it appends is padded to, from line 1 as the last whole read or write left it (_legacyAppendWidth)
 	# A read under the file lock met damage another writer left (a compressed file: every read of it stops there, L5).
 	# Rows appended after it would be lost to the next read, so the next commit makes the file again from memory.
 	_remake = False
@@ -7792,11 +7882,13 @@ memoryOnly:{self.memoryOnly}
 			raw, queuedLines = self._remadeLines(f), ()
 		else:
 			queuedLines = queued
+		wide, new = _storeWide(self), []
 		for row in queuedLines:  # as the commit would append them: the compaction sees the file as it will be
 			if isinstance(row, _DropKey):
-				dropAt[row[0]] = len(raw)
+				dropAt[row[0]] = len(raw) + len(new)
 			elif row and (row[0] == DEFAULTS_INDICATOR_KEY or not str(row[0]).startswith('#')):
-				raw.append(_encodeRow(_sanitize(row,delimiter=delimiter),delimiter,encoding,errors,self.header))
+				new.append(_encodeRow(_sanitize(row,delimiter=delimiter),delimiter,encoding,errors,self.header))
+		raw += wide(new, raw)
 		header = list(self.header) if self.header and any(self.header) else []
 		consumed = bool(header) and self.verifyHeader
 		defaults = list(self._givenDefaults)
@@ -7858,6 +7950,8 @@ memoryOnly:{self.memoryOnly}
 		readAgain = bool(dropAt) and self.correctColumnNum == 1 and diffWidth > 1
 		tail = [_encodeRow(_sanitize([key] + [''] * (diffWidth - 1),delimiter=delimiter),delimiter,encoding,errors,self.header)
 				for key in gone]
+		# (what the rows and the defaults that memory adds are padded to: a file made again can begin with the first of these rows)
+		rowWidth = max(diffWidth, wide.count(kept, [_encodeRow('-' * len(row), delimiter, encoding) for row in values[:1]]))
 		# The store's defaults, when the lines do not end with them (plan Q2, answer c): one line padded to the
 		# column count (a strict reader takes no other width), with a reset in front when one line cannot say them
 		# (a cell the file's defaults set that the store's leave empty: an empty cell takes the one before it).
@@ -7871,7 +7965,7 @@ memoryOnly:{self.memoryOnly}
 		lines = []
 		if any(want[1:]):
 			if goal != own:
-				lines = [_encodeRow(_sanitize(_fitRow(want, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
+				lines = [_encodeRow(_sanitize(_fitRow(want, rowWidth),delimiter=delimiter),delimiter,encoding,errors,
 									what='defaults')]
 				# (from none and from the store's defaults: a strict reader takes a narrower defaults line only under
 				# defaults with values, so the file's lines can read differently from the two)
@@ -7892,14 +7986,14 @@ memoryOnly:{self.memoryOnly}
 				if remade:
 					kept.append(reset)  # (the store's reader starts from its own defaults; the file's line is the tail)
 				else:
-					again = _encodeRow(_sanitize(_fitRow(end, diffWidth),delimiter=delimiter),delimiter,encoding,errors,
+					again = _encodeRow(_sanitize(_fitRow(end, rowWidth),delimiter=delimiter),delimiter,encoding,errors,
 									   what='defaults')
 					if endOf(itertools.chain(kept, (reset, again))) == end:
 						kept.append(reset)
 						tail.insert(0, again)
 		# (a narrower row padded: it reads the same at this column count, and a strict reader with no defaults in
 		# effect, as between a reset and the defaults, would drop it; a lone key stays one, for a reader at one column)
-		values = [_fitRow(row, diffWidth) if len(row) < diffWidth and any(row[1:]) else row for row in values]
+		values = [_fitRow(row, rowWidth) if len(row) < rowWidth and any(row[1:]) else row for row in values]
 		rows = _RewriteRows(kept, values, delimiter, encoding, errors, self.header, tail=tail)
 		# (memory reads the file again when its lines were widened to the header, or a file made again begins with a
 		# header wider than the rows memory holds: they are padded in the file, so memory follows)
@@ -8001,9 +8095,6 @@ memoryOnly:{self.memoryOnly}
 				self.dirty = self.deSynced = False
 				# (in one C call: a Ctrl-C caught here, after close(), leaves all of them queued, or none)
 				deque(itertools.islice(iter(self.appendQueue.popleft, None), len(queued)), maxlen=0)
-				first = header if header is not None else (getattr(lines, 'first', None) or [None])[0]
-				self._appendWidth = _legacyAppendWidth(self.header, None if first is None else first.decode(
-					self.encoding or 'utf8', errors='replace'), self.delimiter) if self.verifyHeader else 0  # (the line 1 it wrote)
 				if getattr(lines, 'widened', False) or not self:
 					# (no row left: the column count is what the file now says, as a reopen takes it)
 					self._readFrom(f, True, notes=True)
@@ -8200,7 +8291,6 @@ memoryOnly:{self.memoryOnly}
 		known = _KNOWN_NOTHING
 		damaged = False
 		widened = False
-		lineOne = [None]  # (the line 1 the read met: what every row appended is padded to, _legacyAppendWidth)
 		if f is not None:
 			codec = _fileCodec(self._fileName)
 			reader = _HashingReader(f)
@@ -8221,7 +8311,7 @@ memoryOnly:{self.memoryOnly}
 					try:
 						start = _legacyReadHeader(stream, self._fileName, self.header, self.verifyHeader, self.verbose,
 												  self.teeLogger, self.strict, self.delimiter, -1, self.encoding, reporter,
-												  widening=True, said=self._mismatchSaid, seen=lineOne)
+												  widening=True, said=self._mismatchSaid)
 						if start is not None:
 							# (the rows of a file another program widened are read loose, padded, the file untouched: a strict
 							# reader would drop every row narrower than the new count, and a rewrite then delete them)
@@ -8257,7 +8347,6 @@ memoryOnly:{self.memoryOnly}
 			if loaded.dirty:
 				self.dirty = True  # a key the file holds twice
 			self._followedWidening = widened
-			self._appendWidth = _legacyAppendWidth(self.header, lineOne[0], self.delimiter) if self.verifyHeader else 0
 			self._widthOpen = width <= 0
 			if width > 0:
 				self.correctColumnNum = width  # the column count the read took (the header's, when line 1 holds it)
@@ -8801,7 +8890,7 @@ memoryOnly:{self.memoryOnly}
 					written = []
 					try:
 						_appendOpen(f, b''.join(chunks), codec, (lambda: self._headerLine(f)) if any(self.header) else None, 'newline',
-									reporter, written=written)
+									reporter, wide=_storeWide(self), written=written)
 						_fsync(f.fileno())  # a sync that fails fails the append: the rows stay queued
 					finally:
 						reporter.flush()
@@ -9220,7 +9309,6 @@ class TSVZedLite(MutableMapping):
 	--------
 	collections.abc.MutableMapping : The abstract base class that this class implements.
 	"""
-	_appendWidth = 0  # what a row it appends is padded to, from line 1 (_legacyAppendWidth)
 	_pendingDefaults = False  # the .tsvz store just read lacks the defaults given: they are still to be written to it
 	_fileName, _activePath = _keptPath, _keptPart
 
@@ -9255,6 +9343,7 @@ class TSVZedLite(MutableMapping):
 		self._givenColumns = correctColumnNum
 		self.createIfNotExist = createIfNotExist
 		self.verifyHeader = verifyHeader
+		self._wide = _storeWide(self)
 		self.verbose = verbose
 		if not self._spec and _isCompressedFile(fileName):  # (L3)
 			_warnOnce(self, 'compressed', fileName, 'compressed file: TSVZedLite keeps rows in memory and appends new compressed members')
@@ -9511,32 +9600,27 @@ class TSVZedLite(MutableMapping):
 		# (the read works on ``defaults``: a row is read at its offset with the defaults the file ends with; it
 		# starts from the store's own, as a fresh open does, not from those the last read left)
 		defaults = list(self._constructorDefaults)
-		lineOne = [None]  # (the line 1 the read met: what every row appended is padded to, _legacyAppendWidth)
 		width = _legacyRead(self._fileName, None, self.header, self.createIfNotExist, False, self.verifyHeader, self.verbose,
 							index, self.encoding if self.encoding else None, self.strict, self.delimiter, defaults,
-							-1, not _isCompressedFile(self._fileName), self.errors, lineOne)[1]
+							-1, not _isCompressedFile(self._fileName), self.errors)[1]
 		if hold:
 			self._hold(self._fileName)
 		self.defaults = defaults
-		self._takeCount(width)
-		self._appendWidth = _legacyAppendWidth(self.header, lineOne[0], self.delimiter) if self.verifyHeader else 0
-		return index
-
-	def _takeCount(self, width):
-		"""Take the column count ``width`` that a read of a loose file took; one that the program gave stays. -1
-		for a file that holds no row: then the header's, which goes first (but for a comment that is not verified: no reader counts
-		it), or where it was one column that (a lone key stays a row), or none: the first row set says it. 5.22 took any but one
-		column from the first row got or set: a shorter row set first went in short, and a wider one got first hid the others."""
+		# (the file's count. Where the read met no row: that of the header given, as a TSVZed takes it, but for a comment that is not
+		# verified, which no reader counts; else one column stays one, where a lone key is a row; else the first row set says it. One
+		# that the program gave stays)
 		if width <= 0 and any(self.header) and (self.verifyHeader or not self.header[0].startswith('#')):
 			width = len(self.header)
 		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
 			self.correctColumnNum = width
+		return index
 
 	def _hold(self, path):
 		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
 		it), less what was read ahead, as the file may have been written anew in place; else that one is closed once the
 		other is open (another program's mv or editor, another part begun). None for a compressed file, whose rows are in
-		memory."""
+		memory. What a row set in it is padded to is asked of it anew."""
+		self._wide = _storeWide(self)
 		held = self.fileObj
 		if _isCompressedFile(path):
 			self.fileObj = None
@@ -9547,17 +9631,6 @@ class TSVZedLite(MutableMapping):
 			return
 		if held is not None:
 			held.close()
-
-	def _lineOneWidth(self):
-		"""_legacyAppendWidth of the file's line 1 as it is now, read (a clear's: load takes it from its own read): 0 without
-		a header to verify, or a line 1 to read."""
-		if not (any(self.header) and self.verifyHeader):
-			return 0
-		try:
-			line = _legacyFirstLine(self._fileName, self.encoding or 'utf8', None) if os.path.isfile(self._fileName) else ''
-		except Exception:  # (damage there: the read reported it)
-			return 0
-		return _legacyAppendWidth(self.header, line or None, self.delimiter)
 
 	def positions(self):
 		return self.indexes.values()
@@ -9586,10 +9659,10 @@ class TSVZedLite(MutableMapping):
 		# Written over the file and cut under its lock, as TSVZed's rewrites are (the file object stays the file's).
 		clearTabularFile(self._fileName, header=self.header, verbose=self.verbose,
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
-		self.indexes.clear()  # (no offset is right any more)
-		self._hold(self._fileName)
-		self._takeCount(-1)  # (line 1 is the header given now, or there is none)
-		self._appendWidth = self._lineOneWidth()
+		defaults = self.defaults
+		self._anew()
+		self.indexes.clear()  # (a header that is not verified reads as a row)
+		self.defaults = defaults  # (those in effect stay)
 		return self
 
 	def switchFile(self,newFileName,createIfNotExist = ...,verifyHeader = ...):
@@ -9630,9 +9703,9 @@ class TSVZedLite(MutableMapping):
 				codec = _fileCodec(self._fileName)
 				_requireCodec(codec)
 				with open(self._fileName, 'a+b') as f:
-					_appendOpen(f, encoded + b'\n', codec, header, 'newline', reporter)
+					_appendOpen(f, encoded + b'\n', codec, header, 'newline', reporter, wide=self._wide)
 				return list(data)
-			write_at = _appendOpen(self.fileObj, encoded + b'\n', None, header, 'newline', reporter)
+			write_at = _appendOpen(self.fileObj, encoded + b'\n', None, header, 'newline', reporter, wide=self._wide)
 		finally:
 			reporter.flush()
 		if self.verbose:
@@ -9678,7 +9751,7 @@ class TSVZedLite(MutableMapping):
 			return
 		if self.verbose:
 			eprint(f"Writing tombstone line for {key}")
-		self.__writeValues([key])  # (not padded to _appendWidth: only a row with a value is)
+		self.__writeValues([key])
 
 	def __readValuesAtPos(self,pos,key = ...):
 		if self._spec:
@@ -9690,7 +9763,7 @@ class TSVZedLite(MutableMapping):
 						line=line,
 						taskDic=held,
 						correctColumnNum=self.correctColumnNum,
-						strict=self.strict and self._givenColumns != -1,  # (else the read that took the row judged it, by the same count)
+						strict=False,  # (the read that listed the row judged it)
 						delimiter=self.delimiter,
 						defaults=self.defaults,
 					)
@@ -9756,8 +9829,6 @@ class TSVZedLite(MutableMapping):
 			newColumnNum = None
 		else:
 			newColumnNum = len(value)  # taken once the row is known to be writable
-		if self._appendWidth > len(value) and any(value[1:]):
-			value = _fitRow(value, self._appendWidth)  # (as wide as line 1 counts its cells: _legacyAppendWidth)
 		if self.defaults and len(self.defaults) > 1:
 			for i in range(1,len(value)):
 				if not value[i] and i < len(self.defaults) and self.defaults[i]:
@@ -9775,10 +9846,10 @@ class TSVZedLite(MutableMapping):
 			# What is written is what is checked: the row as cut to the column count and filled with the defaults,
 			# and before the index or the column count change.
 			_checkRow(value, self.delimiter, self.encoding, self.errors, self.header, what='defaults' if key == DEFAULTS_INDICATOR_KEY else 'row')
-		if newColumnNum is not None and (key == DEFAULTS_INDICATOR_KEY or not key.startswith('#')):  # (another '#' key is memory's alone)
-			self.correctColumnNum = newColumnNum
 		if key == DEFAULTS_INDICATOR_KEY:
 			self.defaults = value
+			if newColumnNum is not None:
+				self.correctColumnNum = newColumnNum
 			if self.verbose:
 				eprint(f"Defaults set to {value}")
 			return
@@ -9790,7 +9861,9 @@ class TSVZedLite(MutableMapping):
 		if self.verbose:
 			eprint(f"Writing {key}: {value}")
 		self.indexes[key] = self.__writeValues(value)
-		
+		if newColumnNum is not None:
+			self.correctColumnNum = newColumnNum
+
 	def __delitem__(self,key):
 		key = self._nameKey(key)
 		if self._spec:
@@ -9909,7 +9982,8 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
 			 self.verbose, self.encoding, self.delimiter, self._constructorDefaults, self.strict, 
-			 1 if self.correctColumnNum == 1 and not self.indexes else self._givenColumns,  # (an emptied file does not say it: a lone key is a row)
+			 # (an emptied file does not say that it was of one column, where a lone key is a row; a '#' key is memory's alone)
+			 1 if self.correctColumnNum == 1 and all(key.startswith('#') for key in self.indexes) else self._givenColumns,
 			 ..., ..., self.errors),
 			None,
 			None,
@@ -9932,7 +10006,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.fileObj,
 			self.errors,
 		)
-		new.correctColumnNum, new._appendWidth = self.correctColumnNum, self._appendWidth  # (what this one's read of the file took)
+		new.correctColumnNum = self.correctColumnNum  # (what this one's read of the file took)
 		if not self._spec:  # (a .tsvz copy has read the file's)
 			new.defaults = self.defaults
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
@@ -10206,6 +10280,7 @@ class _ServeStore(object):
 		self.writer = _ServeWriter(self)
 
 	def _create(self):
+		_refuseNoFile(self.path)  # (a handler, and a client's own engine, would go on and fail at every request)
 		if self.spec:
 			with contextlib.suppress(OSError):  # (a look that failed: the read or write that follows says so)
 				_specEnsureStore(self.path, True, self.given, self.createDefaults, False, self.teeLogger, self.delimiter)
@@ -10576,7 +10651,7 @@ class _ServeStore(object):
 		# Rows for a file that holds nothing yet are fitted to the header it is about to begin with.
 		assume = self.header if any(self.header) and first is None and _fileHoldsNothing(self.path) else None
 		return _legacyFormatPayload(self.path, [cells for cells, marker in rows], log, self.header, True, self.verbose,
-									'utf8', self.strict, self.delimiter, assume=assume, given=self.given, first=first)[0]
+									'utf8', self.strict, self.delimiter, assume=assume, first=first)[0]
 
 	def _tombstone(self, key):
 		"""Rows that delete ``key``: written with stripping off when it would strip ``key`` (spec §9.6)."""
@@ -10830,7 +10905,8 @@ class _ServeStore(object):
 				if any(self.given):
 					header = functools.partial(_encodeRow, _sanitize(self.given, delimiter=self.delimiter),
 											   self.delimiter, 'utf8', 'strict', what='header')
-				done = _lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header, codec=codec)
+				done = _lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header, codec=codec,
+									 wide=_RowsAsWide(self.given, 'utf8', self.delimiter))
 			if done:
 				self.mine = done[2] if done[1] == self.mine else None
 		finally:
@@ -10838,6 +10914,7 @@ class _ServeStore(object):
 
 	def _fsync(self):
 		path = _storeParts(self.path)[1] if self.spec else self.path
+		_refuseNoFile(path)  # (a FIFO that has taken the file's name: the open would wait on it for good, and so would a stop)
 		if os.path.exists(path):
 			with open(path, 'ab') as f:
 				os.fsync(f.fileno())
@@ -10855,7 +10932,7 @@ _SERVE_ARITY = {
 	'parts': (0, 0), 'stop': (0, 0), 'get': (1, None), 'set': (1, None), 'append': (1, None),
 	'delete': (1, None), 'has': (1, 1), 'pop': (1, 1), 'popitem': (0, 1), 'setdefault': (2, None),
 }
-#: The one status 1 that does not fail a TSVZClient's read: a missing store has no key. In tsvz-rs's words too (its NO_STORE).
+#: The one status 1 that does not fail a TSVZClient's read: a missing store has no key (spec §21.10.4).
 _SERVE_MISSING = 'no such store'
 _SERVE_UNREADABLE = 'could not read every part of the store'
 #: What pop, popitem and setdefault return instead of acting on a store they could not read whole.
