@@ -1203,10 +1203,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   answered is gone; two `pop`s can be given the same row; and where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of
   one column) while another waits to append, a gap of NUL characters can stay in the file, which readers skip. Commands on two hosts can wait
   a minute and more for each other. 5.21 the same, with far more rows given twice (891 of 3,000; 5.22 none there, 2 of 3,000 in another run).
-  On NFS, from one host, no row was lost or given twice.
-- The way out: let one program write, or keep the store on a local disk or on NFS. `tsvz serve` does not help there (the entry above).
+  On NFS, from one host, no row was given twice. Commands there now and then waited for more than a minute (5.21 too), and 3 rows of 3,000 were
+  lost where such a `pop` was killed. Two hosts were not tried.
+- The way out: let one program write, or keep the store on a local disk or on NFS. `tsvz serve` helps only where commands reach it (the entry
+  above).
 - Why: each step would have to ask the server for the file's size and bytes again. A line that does so before an append was tried: a file of
-  one column then lost more sets, not fewer. The mount options `cache=none` and `actimeo=0` each ended a part of it only.
+  one column then lost more sets, not fewer. The mount options `cache=none` and `actimeo=0`, tried with tsvz-rs, each ended a part of it only.
 - Revisit when: someone shares a store on such a mount.
 - Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB mounts". Asked for: no.
 
