@@ -477,16 +477,18 @@ damaged file, as asked, and warns.
 ## Upgrading to 5.24 from 5.23
 
 The file formats are unchanged. **A row with fewer cells than the first row (header, `#_defaults_#` line) of a `.tsv`-family file is
-padded with empty cells to that line's count, by every writer.** Given no header, `tsvz set`, `append` and `setdefault`, `tsvz serve`, a
-`TSVZClient` and `appendTabularFile()` wrote it as it was; strict readers (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`)
-then left it out and gave the key's old row without a word. Restart a running `tsvz serve`: an older one goes on writing such rows. Those
-in the file already stay as they are: set them again, or read them with `strict=False`.
+padded with empty cells to that line's count, by every writer** (but a strict `TSVZed`, and a strict `TSVZedLite` given `correctColumnNum=`:
+they refuse it, as before). Given no header, `tsvz set`, `append` and `setdefault`, `tsvz serve`, a `TSVZClient` and `appendTabularFile()`
+wrote it as it was; strict readers (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) then left it out and gave the key's old
+row without a word. Restart a running `tsvz serve`: an older one goes on writing such rows. Those in the file already stay as they are: set
+them again (with `tsvz set`, a `TSVZClient` or a `TSVZedLite`: a `TSVZed` writes nothing for a row it holds), or read them with
+`strict=False`.
 
-- A line has its empty cells in the file too (`x<TAB>NEW<TAB>`), for a program that reads it without TSVZ. A wider row stays whole, and
-  a deletion line as it was.
+- The empty cells are written into the file (`x<TAB>NEW<TAB>`), so a program that reads it without TSVZ sees them too. A wider row stays
+  whole, and a deletion line as it was.
 - Each append looks at the file's first lines, for 5 to 15 µs more (an `appendTabularFile()` takes about 30, a client's set 70), about
-  50 where 200 comment lines come first, and 25 to 40 in a `.gz` or `.xz` file, however big (0.4 ms in a `.zst`, 2 to 16 ms in a `.bz2`,
-  whose blocks decode whole). A `TSVZedLite` looks once and remembers. A `.tsvz` store is as before.
+  50 where 200 comment lines come first, and 25 to 40 in a `.gz` or `.xz` file, however many rows it has (0.4 ms in a `.zst`, 2 to 16 ms in a
+  `.bz2`, whose blocks decode whole). A `TSVZedLite` looks once and remembers. A `.tsvz` store is as before.
 - A comment on line 1 (`#id<TAB>v<TAB>w`) says a count only to a writer that is given it as its header (`--x-header`, `header=`).
 
 What else changes:
@@ -494,9 +496,6 @@ What else changes:
 - **A `TSVZed` or `TSVZedLite` given `defaults=`, or a comment as its header, of fewer cells than the file's rows** writes its rows, and a
   rewrite's, as wide as the file's too. In memory they have the cells that the store reads.
 - **A `#` key set first in a `TSVZed` whose file holds no row** no longer gives the store its column count.
-- **`TSVZed.clear()` on a `.tsv`-family file keeps the defaults in effect**, set as `t['#_defaults_#'] = ...` or found in the file, as in a
-  `.tsvz` store: the emptied file holds a `#_defaults_#` line for them. They stayed only when set a moment before, by chance. Defaults
-  given as `defaults=` or by `setDefaults()` stay without a line, as before. To clear them too, `del t['#_defaults_#']` first.
 - **`TSVZedLite(correctColumnNum=)` finds every row that it lists:** `in` was False, and a get raised `KeyError`, for one narrower than that
   count in a plain file.
 

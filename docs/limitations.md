@@ -953,9 +953,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   411 ms; 5.5: 12 us). In a file of one column the delete is a whole rewrite (see "A one-column delete rewrites the whole
   file").
 - Why: the width is a fact of the file and another writer can change it, so the delete asks the file; a cached width
-  would be a second answer to the same question. (A set remembers the count it pads to, 5.24: a wrong one costs empty cells, where a
-  delete would take a row for a deletion or the other way round.) The reader the delete uses takes a compressed member whole; the look
-  of an append, which decodes the first lines alone (5.24), could take its place.
+  would be a second answer to the same question. (A set remembers the count it pads to, 5.24, as a `TSVZedLite` is its file's only
+  writer; by a stale count a delete would take a row for a deletion or the other way round.) The reader the delete uses takes a
+  compressed member whole; the look of an append, which decodes the first lines alone (5.24), could take its place.
 - Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
 
 ### No deterministic test of the read gate
@@ -1304,3 +1304,18 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
+
+### TSVZed.clear() on a .tsv file keeps the defaults set just before it only by chance
+- Kind: deferred
+- What the operator sees: a `TSVZed` of a `.tsv`-family file, `t['#_defaults_#'] = [...]`, then `t.clear()`. The defaults stay in effect, with
+  their line in the file, only where the writer thread had not written that line yet: in 47 of 200 runs with nothing between the two, in
+  none from 20 ms on. Else they go with the rows, as those found in the file do: a row set after the clear has empty cells there. 5.22 and
+  5.23 the same.
+- The way out: set the defaults after the `clear()`, or give them as `defaults=` or with `setDefaults()`: those stay.
+- Why: tried in 5.24 and taken out. A line for them in the emptied file sets the column count of a file with no header, and kept in memory
+  alone they fill the empty cells of another program's rows, which a rewrite then writes into the file. The other ways to clear such a file
+  (`tsvz clear`, `clearTabularFile()`, a `TSVZClient`) leave the header alone, and `clear_file()` and a `TSVZedLite` keep the defaults in
+  memory. In a `.tsvz` store every way keeps them in the file.
+- Plan (5.25): one rule for every way to clear a `.tsv`-family file, its line as wide as the store's rows.
+- Revisit when: 5.25.
+- Noted: 2026-12-23, a deferral, not asked.

@@ -1136,7 +1136,7 @@ entries go last, in the same commit as the change:
   do the same, whatever count each reads the file by. A wider row stays whole, and a deletion line as it was.
 - Why we had to change: a strict reader leaves a shorter row out and gives the key's old one, without a word. The writers that
   read no file wrote such rows, and so did a store given `defaults=` of fewer cells than the rows. Of 20,000 random small files a
-  strict reader given nothing missed a row in 3,017 with 5.23, and in none now.
+  strict reader given nothing missed a row in 3,008 with 5.23, and in none now.
 - Original design was wrong because: the count a store reads by was also the one it padded by, and each writer had its own idea of it: a
   header it was given, the longest row of the call, what its last read had found (kept up to date at a read, a write, a `clear()` and a
   `copy()`: three review rounds of 5.23 ended there). The writers without a store had none.
@@ -1145,15 +1145,6 @@ entries go last, in the same commit as the change:
   check is read by nobody.
 - Lesson: what a line must look like is a fact of the file: ask the file, where the line is written and under the lock it is written
   under, in the one function that every write goes through. What a store reads by is another question.
-
-## 2026-12-23 TSVZ 5.24: a clear keeps the defaults
-- Changed: `TSVZed.clear()` on a `.tsv`-family file keeps the defaults in effect (set as `t['#_defaults_#'] = ...`, or found in the file):
-  the emptied file holds a line for them after the header. Those the program gave (`defaults=`, `setDefaults()`) need no line. A `.tsvz`
-  store and a `TSVZedLite` kept them already; `clearTabularFile()` and `tsvz clear` go on leaving the header alone.
-- Why we had to change: the clear kept the defaults lines that were still queued and dropped those already written, and the read after it
-  took the program's own: whether defaults set just before a clear stayed hung on a hundredth of a second.
-- Original design was wrong because: what was to stay (the defaults) was named by where it happened to be (the queue).
-- Lesson: keep a thing by what it is, from where it is always found (memory), never by the queue it may still be in.
 
 ## 2026-12-23 TSVZ 5.24: the spec names the words for a missing store
 - Changed: spec §21.10.4: a handler answers `no such store`, exactly, where the store has no part, and never for another failure. TSVZ.py
