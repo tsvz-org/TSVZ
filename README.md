@@ -325,7 +325,9 @@ exits 1 with the message.
 A set, `del`, `pop`, `popitem` or `move_to_end` of a `TSVZed` is one step: a Ctrl-C leaves
 it made or not made, and a signal handler that uses the store finds memory and what is
 to be written agreeing, in the same order (5.20; on a `.tsvz` file `move_to_end` reorders
-memory only). But a `move_to_end(key, last=False)` under a timer whose handler writes
+memory only). Where two threads, or a thread and a signal handler, change one row's list and
+each sets it after its change, both changes are kept (5.27).
+But a `move_to_end(key, last=False)` under a timer whose handler writes
 faster than the move can raise `RecursionError`
 ([known](docs/limitations.md#a-move-to-the-beginning-under-a-handler-that-keeps-setting-rows-can-raise-recursionerror)).
 The one step rests on the interpreter's global lock: a Python running without its global lock
@@ -476,6 +478,18 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.27 from 5.26
+
+The file formats are unchanged.
+
+- **Two threads, or a thread and a signal handler, that change one row's list in a `TSVZed` no longer lose a change:** one does
+  `row = t['a']`, `row[1] = 'x'`, `t['a'] = row`, the other the same with `row[2]`. Once each has set the list after its change, memory and the
+  file have both. Up to 5.26 a set could write an older copy of the list over the other's change, in memory and in the file, without a word,
+  where the two came at the same moment.
+- **Two different lists still need a lock of your own**, as the last set has the whole row: a copy (`list(t['a'])`), or the list that you
+  still hold after a set in which the store changed a cell and so took a new list (a number that became text, spaces at a cell's end, an empty
+  cell that got a default).
 
 ## Upgrading to 5.26 from 5.25
 

@@ -1263,3 +1263,25 @@ entries go last, in the same commit as the change:
   is promised.
 - Lesson: "nothing changed" is no answer to be had from an object that the caller holds too: where the value given is the very object that
   it would be compared with, take it as changed.
+
+## 2026-12-24 TSVZ 5.27: a set looks at the program's list in the step that changes memory
+- Changed: `t[key] = row`, `row` a list, changes memory and queues its line only while the list still holds the cells that the row was made
+  from. Where another thread or a signal handler has changed it since, the set is made again from the list as it is then. So where
+  several change one list and each sets it after its change, memory and the file have every change.
+- Why we had to change: a set makes its row from the list, looks at memory, and then changes memory and queues the line in one step. What
+  another set of the same list did in between was undone: the older copy went over it in memory and in the file, or in the file alone. Two
+  threads that set one row 20,000 times each without a pause ended without one's last value in 58 to 92% of the rounds, and a
+  signal aimed at a set lost the handler's change in 4 to 91% (Python 3.14, 3.11, 3.6). 5.25 did the same.
+- Original design was wrong because: 5.20 made the change of memory and the line one step, and took what they are made from for settled, as
+  it had been read. The store's lock and gate guard the store's own state. The list is the program's, which other threads change without them.
+- What ends it: a try takes microseconds, and only a change that lands inside it asks for one more. A cell is asked for its text
+  twice at most however often the set is made again, so a slow `__str__` does not hold it up beside a thread that goes on
+  changing another cell, nor does one that changes the list itself.
+- Looked at and not taken: a second look once the line is queued, and a set more where the list differs. Memory and the file hold the older
+  row until then, and a program that reads it there and sets it makes it last. Writing the cells into the program's own list, so that
+  there is only ever one: `row[1] = 5; t['a'] = row` would turn the program's 5 into '5'.
+- What it does not end: two lists. A set that changes a cell (a number, spaces at its end, a default filled in) gives memory a new list, as
+  before, so threads that put numbers in lose changes as in 5.26 unless they have a lock of their own.
+- Price: about 0.15 µs a set on Python 3.14 (0.95 µs before in memory alone, 1.42 with its line queued; `.tsvz` 1.85 and 2.05).
+- Lesson: a step that is all or nothing is only as good as what it was made from: whatever another can change without your lock is looked at
+  inside the step, not before it.

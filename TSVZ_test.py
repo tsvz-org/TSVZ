@@ -21163,7 +21163,7 @@ def test_the_methods_that_change_memory_hold_no_cell_variables():
 	# A nested function that uses a method's names makes them cell variables of the whole method, read through a cell at
 	# every use, which cost 7 to 9% of a set in a prototype of 5.15.
 	for name in ('__setitem__', '__delitem__', '_take', 'pop', 'popitem', 'move_to_end', '_move', '_alone', 'setDefaults',
-				 '_specSetItem', '_specSetRow', '_specSetMarker', '_specDelItem'):
+				 '_specSetItem', '_specSetMarker', '_specDelItem'):
 		assert getattr(TSVZ.TSVZed, name).__code__.co_cellvars == (), name  # (5.14's move_to_end had its key, before 3.12)
 
 
@@ -31744,3 +31744,146 @@ def test_the_stores_own_defaults_changed_in_place_and_given_again_reach_the_file
 	monkeypatch.undo()
 	t.close()
 	assert _bytes(p) == b'id\tv\n#_defaults_#\tP\n#_defaults_#\t\n#_defaults_#\tx\n'
+
+
+# --------------------------------------------------------------------------
+# 5.27: a set beside a thread or a signal handler that changes the same list
+# --------------------------------------------------------------------------
+def _others_change(monkeypatch, where, other, times=1):
+	"""``other(n)`` runs inside a set, ``times`` times (n = 1, 2, ...), once in each try of it: ``where`` 'shaped', once the row is
+	made from the list; 'set', right before the one call that changes memory and queues the line; 'alone', before the
+	section of a set made again. Returns the list that grows with each."""
+	came, owner, inside = [], threading.current_thread(), []
+
+	def after(real, comes_first=False):
+		def call(*args):
+			def come():
+				if threading.current_thread() is owner and not inside and len(came) < times:
+					came.append(1)
+					inside.append(1)
+					other(len(came))
+					inside.pop()
+			if comes_first:
+				come()
+			got = real(*args)
+			if not comes_first:
+				come()
+			return got
+		return call
+	if where == 'shaped':
+		monkeypatch.setattr(TSVZ.TSVZed, '_shapeRow', after(TSVZ.TSVZed._shapeRow))
+		monkeypatch.setattr(TSVZ, '_setCells', after(TSVZ._setCells))
+	elif where == 'set':
+		monkeypatch.setattr(TSVZ, 'zip', after(zip, True), raising=False)
+	else:
+		monkeypatch.setattr(TSVZ.TSVZed, '_alone', after(TSVZ.TSVZed._alone, True))
+	return came
+
+
+def _in_a_thread(call):
+	return lambda n: _ends(lambda: call(n))
+
+
+@pytest.mark.parametrize('cell', ['x', 5], ids=['text', 'a number'])
+@pytest.mark.parametrize('whose', ['the store gave', 'of the program'])
+@pytest.mark.parametrize('who', ['thread', 'handler'])
+@pytest.mark.parametrize('where', ['shaped', 'set'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'memory'])
+def test_a_set_keeps_what_a_thread_or_a_handler_changes_in_the_same_list_and_sets_meanwhile(tmp_path, monkeypatch, ext, where, who, whose, cell):
+	# The set had made its row from the list as it was, and put that older copy over the one the other had set since: the change was
+	# gone from memory and the file ('shaped'), or from the file alone ('set'), without a word, until the row was set again.
+	p = str(tmp_path / ('s.' + ('tsv' if ext == 'memory' else ext)))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t.memoryOnly = ext == 'memory'
+	t['a'] = ['a', '1', '2']
+	row = t['a'] if whose == 'the store gave' else ['a', '1', '2']
+
+	def other(n):  # (a signal handler runs in the thread it came to)
+		row[2] = 'y'
+		t['a'] = row
+	came = _others_change(monkeypatch, where, _in_a_thread(other) if who == 'thread' else other)
+	row[1] = cell
+	t['a'] = row
+	monkeypatch.undo()
+	assert came
+	assert t['a'] == ['a', str(cell), 'y']
+	assert cell == 5 or whose != 'the store gave' or t['a'] is row
+	t.close()
+	if ext != 'memory':
+		assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', str(cell), 'y']}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_made_again_alone_keeps_what_a_thread_sets_while_it_waits_for_the_store(tmp_path, monkeypatch, ext):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	row = t['a']
+
+	def other(n):
+		row[2] = 'y'
+		t['a'] = row
+	came = _others_change(monkeypatch, 'alone', _in_a_thread(other))
+	sections = _a_section_after_every_gate(monkeypatch, most=1)
+	t._memLock.gate = None  # (the set takes a gate of its own, and is made again)
+	row[1] = 'x'
+	t['a'] = row
+	monkeypatch.undo()
+	assert came and sections
+	assert t['a'] is row and row == ['a', 'x', 'y']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', 'y']}
+
+
+@pytest.mark.parametrize('value', [['a'], [], ['a', '', '']], ids=['the key alone', 'no cell', 'empty cells'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_list_that_a_thread_had_emptied_and_fills_and_sets_meanwhile_does_not_delete_the_row(tmp_path, monkeypatch, ext, value):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	row = t['a']
+	row[:] = value
+
+	def other(n):
+		row[:] = ['a', 'x', 'y']
+		t['a'] = row
+	came = _others_change(monkeypatch, 'shaped', _in_a_thread(other))
+	t['a'] = row
+	monkeypatch.undo()
+	assert came and t['a'] == ['a', 'x', 'y']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', 'y']}
+
+
+@pytest.mark.parametrize('how', ['a handler sets it', 'a thread changes it', 'the text of a cell changes it'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_of_a_list_that_goes_on_changing_ends_and_asks_a_cell_for_its_text_twice_at_most(tmp_path, monkeypatch, ext, how):
+	# Each try looks at the list again. Were a slow cell asked again in each, a thread that changes another cell meanwhile would keep the
+	# set from its end for as long as it goes on; and so would a cell whose text changes the list, for good.
+	p, asked = str(tmp_path / ('s.' + ext)), []
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['b'] = ['b', '', 'z']  # (its gate is open from here on: a set makes none first)
+
+	class Cell(object):
+		def __str__(self):
+			asked.append(1)
+			if how == 'the text of a cell changes it':
+				row[2] = str(len(asked))
+			return 'x'
+	row = ['a', Cell(), '0']
+
+	def other(n):
+		row[2] = str(n)
+		if how == 'a handler sets it':
+			t['a'] = ['a', 'z', str(n)]
+	times = 0 if how == 'the text of a cell changes it' else 20
+	came = _others_change(monkeypatch, 'set', other if how == 'a handler sets it' else _in_a_thread(other), times)
+	if how == 'the text of a cell changes it':
+		_ends(lambda: t.__setitem__('a', row))
+	else:
+		t['a'] = row
+	monkeypatch.undo()
+	assert len(came) == times and len(asked) == 2
+	assert t['a'] == ['a', 'x', row[2]]
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'b': ['b', '', 'z'], 'a': ['a', 'x', row[2]]}
