@@ -28738,43 +28738,34 @@ def test_a_pop_whose_write_fails_half_way_leaves_the_row(tmp_path, monkeypatch, 
 	c.close()
 
 
-@pytest.mark.parametrize('op', ['pop', 'delete'])
-@pytest.mark.parametrize('at', [1, 2], ids=['before-the-lock', 'under-it'])
-@pytest.mark.parametrize('name', ['one.tsv', 'one.tsv.gz'])
-def test_a_pop_or_a_delete_of_a_lone_key_whose_look_at_the_file_fails_changes_nothing(tmp_path, monkeypatch, name, at, op):
-	# The column count was taken for unknown, and the deletion written as a line, which is a row there: the pop gave the row and left it
-	# for the next one, and a delete of a key that was not there made it (5.21 too).
+@pytest.mark.parametrize('by', ['pop', 'delete', 'command'])
+@pytest.mark.parametrize('looks', [1, 9], ids=['one-fails', 'all-fail'])
+@pytest.mark.parametrize('name', ['one.tsv', 'one.tsv.gz', 'two.tsv'])
+def test_a_pop_or_a_delete_whose_look_at_the_column_count_fails_makes_no_row(tmp_path, monkeypatch, name, looks, by):
+	# The count was taken for unknown, and the deletion written as a line, which is a row at one column: the pop gave the row and left it
+	# for the next one, and a delete of a key that was not there made it (5.21 too). Where the first look alone fails (on Windows any
+	# does while another program appends), the one through the locked file says the count.
 	p = str(tmp_path / name)
-	_touch(p, _member(name, b'a\nb\n'))
+	_touch(p, _member(name, b'a\tA\nb\tB\n' if name == 'two.tsv' else b'a\nb\n'))
 	c = TSVZ.TSVZClient(p)
-	before, real, left = _bytes(p), TSVZ._legacyFileWidth, [at]
+	before, real, left = _bytes(p), TSVZ._legacyFileWidth, [looks]
 
-	def looks(*args):
+	def fails(*args):
 		left[0] -= 1
-		if not left[0]:
+		if left[0] >= 0:
 			raise _NO_DESCRIPTOR
 		return real(*args)
 	with monkeypatch.context() as m:
-		m.setattr(TSVZ, '_legacyFileWidth', looks)
-		with pytest.raises(OSError, match='Too many open files'):
-			c.pop('b') if op == 'pop' else c.__delitem__('b')
-	assert _bytes(p) == before and c.pop('b') == ['b'] and c.keys() == ['a']
-	c.close()
-
-
-@pytest.mark.parametrize('op', ['pop', 'delete'])
-def test_a_pop_or_a_delete_at_two_columns_needs_no_look_at_the_column_count(tmp_path, monkeypatch, op):
-	# (on Windows a look fails while another program appends: the deletion is a line there whatever the look says)
-	p = str(tmp_path / 'two.tsv')
-	_touch(p, b'a\tA\nb\tB\n')
-	c = TSVZ.TSVZClient(p)
-
-	def fails(*args):
-		raise PermissionError(errno.EACCES, 'Permission denied')
-	with monkeypatch.context() as m:
 		m.setattr(TSVZ, '_legacyFileWidth', fails)
-		assert c.pop('b') == ['b', 'B'] if op == 'pop' else c.__delitem__('b') is None
-	assert _bytes(p) == b'a\tA\nb\tB\nb\n' and c.keys() == ['a']
+		if by == 'command':
+			status, _, said = _run('delete', p, 'b')
+			assert (status, said) == (0, '') if looks == 1 else status == 1 and 'Too many open files' in said
+		else:
+			with contextlib.suppress() if looks == 1 else pytest.raises(OSError, match='Too many open files'):
+				c.pop('b') if by == 'pop' else c.__delitem__('b')
+	assert left[0] < looks
+	assert c.keys() == ['a'] if looks == 1 else _bytes(p) == before and c.pop('b')[0] == 'b'
+	assert c.keys() == ['a'] == list(TSVZ.readTabularFile(p, verbose=False))
 	c.close()
 
 
@@ -29966,11 +29957,14 @@ def test_tsvzedlite_reload_raises_where_its_file_is_gone_and_may_not_be_made(tmp
 
 
 @pytest.mark.parametrize('door', ['open', 'switchFile'])
+@pytest.mark.parametrize('place', ['absent', 'a-directory'])
 @pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
-def test_tsvzedlite_of_a_file_that_is_not_there_and_cannot_be_made_raises_whatever_strict_is(tmp_path, suffix, door):
+def test_tsvzedlite_of_a_file_that_is_not_there_and_cannot_be_made_raises_whatever_strict_is(tmp_path, suffix, place, door):
 	# (a disk not mounted yet: a store opened empty takes a program's first values, which go over the stored ones once the disk is there)
 	p = str(tmp_path / 'absent' / ('s.' + suffix))
-	with pytest.raises(FileNotFoundError):
+	if place == 'a-directory':
+		os.makedirs(p)
+	with pytest.raises(FileNotFoundError if place == 'absent' else (IsADirectoryError, PermissionError)):
 		if door == 'open':
 			TSVZ.TSVZedLite(p, strict=False)
 		else:

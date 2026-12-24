@@ -1211,8 +1211,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `TSVZed` rewrites its `.tsv`-family file (`mapToFile()`, `hardMapToFile()`, a scrub of its own) on a disk that
   gives an I/O error as the file is read: what memory holds is written over the file. A row that a `strict=True` store leaves out for
-  its width is gone then, and so is a row that another program appended and the store had not read yet, with the warning that it
-  overwrites external changes. 5.21 and before the same.
+  its width is gone then. So is, under `mapToFile()` or `hardMapToFile()`, a row that another program appended and the store had not read
+  yet, with the warning that it overwrites external changes; a scrub of its own writes nothing then. 5.21 and before the same.
 - The way out: before a rewrite on a disk that gives errors, copy the file to another one; what the copy holds can be added later.
 - Why: a rewrite that raised there would leave a program on a failing disk no way to save the rows it holds.
 - Revisit when: someone loses such a line.
@@ -1235,9 +1235,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A TSVZClient's read that fails reads as a missing key
 - Kind: deferred
 - What the operator sees: a `TSVZClient`, through `tsvz serve` or without it, asks for a key while the store's file cannot be read (an I/O
-  error, no file descriptor free, no permission). It prints a warning and answers as if the store were empty: `k in c` is False, `c.get(k)` None,
-  `len(c)` 0. A program that then sets a first value for `k` writes it over the stored one where the write works. `TSVZed`,
-  `TSVZedLite` and `readTabularFile()` raise there from 5.22 on. 5.21 the same.
+  error, no file descriptor free, no permission). It prints a warning, and for every key `k in c` is False and `c.get(k)` None; `len(c)` and
+  `c.keys()` give what could be read, nothing where the file cannot be opened. A program that then sets a first value for `k` writes it over
+  the stored one where the write works. `TSVZed`, `TSVZedLite` and `readTabularFile()` raise there from 5.22 on. 5.21 the same.
 - The way out: claim a key with `c.setdefault(k, first)`, which raises `OSError` then and writes nothing, and so do `pop()` and `popitem()`.
 - Why: the client answers with what could be read, as `tsvz read` does; a store that is missing, or damaged where its read stops, gives the same
   status, and those are to go on as they do.
@@ -1247,8 +1247,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A directory named like a part takes a .tsvz store's writes
 - Kind: deferred
-- What the operator sees: a directory `s.tsvz.d` beside `s.tsvz` (or any other name of hexadecimal digits: `d` is part 13). The store reads
-  well, and every set, delete and pop fails with `Is a directory`. 5.21 the same.
+- What the operator sees: a directory `s.tsvz.d` beside `s.tsvz` (or any other name of hexadecimal digits: `d` is part 13). `tsvz read`
+  prints the rows, warns of an unreadable part and exits 1; a `TSVZClient`'s `get()` and `in` find no key; a `TSVZedLite` does not open. Every
+  write fails: a set or a delete with `Is a directory`, a pop with `could not read every part of the store`. 5.21 the same.
 - The way out: give the directory another name.
 - Why: a store's parts are found by their names alone, in tsvz-rs too.
 - Plan (5.23, and tsvz-rs with it): only a file is a part.

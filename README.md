@@ -487,9 +487,9 @@ running can take a row that another was given. A program may need a change where
 - opens, reads or appends to a store in a directory it may not enter, or at a link loop: that raises `PermissionError`, or
   the loop's `OSError`. With `strict=False` the store was taken for a missing one; with `strict=True` the error was
   `FileNotFoundError`, and an `except` for that no longer catches it;
-- calls `TSVZedLite.reload()` on a file that may have been removed, with `createIfNotExist` and `strict` off (it raises
-  `FileNotFoundError` now, but for a compressed `.tsv`-family file), or on a store of several parts whose directory cannot be listed
-  (it raises that `OSError`);
+- calls `TSVZedLite.reload()` with `strict` off on a file that may have been removed and is not made again (`createIfNotExist` off,
+  its directory gone or not writable): it raises `FileNotFoundError` now, but for a compressed `.tsv`-family file. On a store of several
+  parts whose directory cannot be listed it raises that `OSError`;
 - calls `TSVZedLite.load()` to add the file's rows to those it holds: it is the same as `reload()` now, and a key the file does
   not hold goes.
 
@@ -511,8 +511,9 @@ What changes:
   workers on a big store through `tsvz serve`, and let the programs that add rows go through it too. A file of one column is
   rewritten for each row taken and read whole for the next, with a server too, as in 5.21: about one row a second from 3 MB of
   short keys. Keep a queue in two columns.
-- **A `pop` or a delete in a file of one column fails where the file cannot be read at that moment** (no file descriptor free, an
-  I/O error), and changes nothing. It wrote the key as a line, which is a row there: the pop gave its row and left it for the next.
+- **With `tsvz`, a `TSVZClient` or a `TSVZedLite`, a `pop` or a delete in a `.tsv`-family file fails where the file cannot be read at
+  that moment** (an I/O error, no file descriptor free), and changes nothing. 5.21 wrote a deletion line all the same, which is a row in
+  a file of one column: the pop gave its row and left it for the next. A `TSVZed` tries its queued delete again, as before.
 - **A `.tsvz` store that cannot be read raises.** The error is the system's own `OSError` and names the file (no permission,
   an I/O error, no file descriptor free), or `ImportError` for a part in a codec this Python lacks (`.zst` before 3.14). Such
   a store opened and read as empty, or with part of its rows, and a warning; a program that sets what it finds missing then

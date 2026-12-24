@@ -3613,19 +3613,15 @@ def _legacyLinesIn(f, fileName):
 
 
 def _legacyWidthNow(fileName, header, verifyHeader, encoding, delimiter):
-	"""_legacyFileWidth of the legacy file as it is now, under the READ lock; None when it could not be read that far
-	(missing, not a file, damage). A look that failed says nothing of the width, and raises: a deletion written as a line
-	would be a row in a file of one column."""
+	"""_legacyFileWidth of the legacy file as it is now, under the READ lock; -1 too where it could not be read that far. That says
+	nothing of the width (on Windows a read fails while another program appends): _legacyDropKeys then looks through the locked file."""
 	try:
 		if _fileHoldsNothing(fileName):
 			return -1
 		with _readLock(fileName), openFileAsCompressed(fileName, mode='rb', encoding=encoding) as f:
 			return _legacyFileWidth(map(_legacyRawLine, f), header, bool(any(header) and verifyHeader), encoding, delimiter)
-	except _MISSING:
-		return None
-	except Exception as e:
-		_streamDamage(e)  # (raises an I/O error, no descriptor or no memory)
-		return None
+	except Exception:
+		return -1
 
 
 def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, xHeader=False):
@@ -3667,7 +3663,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 									and not _isHeaderLine(header, seen[0].decode(encoding or 'utf8', errors='replace'), delimiter))
 				raw = seen + list(lines) if width == 1 or lineOneIsRow and width == -1 else None
 		except Exception as e:
-			_streamDamage(e)  # (raises an I/O error, as _legacyWidthNow does)
+			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
 			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete is written as a deletion line, which deletes '
 				  'nothing if the file is of one column'.format(fileName, e))
 			done.append(False)
@@ -9307,7 +9303,7 @@ class TSVZedLite(MutableMapping):
 		try:
 			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
 									self.strict, None, self.delimiter, self.errors) and hold:
-				os.stat(self._fileName)  # (not there and not made: it raises, as the open of a plain one does; _hold opens no compressed one)
+				open(self._fileName, 'r+b').close()  # (not there and not made, or a directory: it raises, as for a plain one; _hold opens no compressed one)
 			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 							 strict=self.strict, defaults=self._constructorDefaults,
 							 correctColumnNum=self._givenColumns, storeOffset=True, taskDic=target,
@@ -10585,13 +10581,7 @@ class _ServeStore(object):
 		keys = named(rows)
 		first = self._lineOneNow()
 		self._legacyHeader(first, log)  # (says a mismatch, and a strict store raises; whether line 1 is a row: _legacyDropKeys)
-		try:
-			width = _legacyWidthNow(self.path, self.given, True, 'utf8', self.delimiter)
-		except OSError:
-			if self.width < 2:  # (as last read. At two columns or more the deletion is a line, and needs no look)
-				raise
-			width = None
-		if not keys or width is None or width > 1:
+		if not keys or _legacyWidthNow(self.path, self.given, True, 'utf8', self.delimiter) > 1:
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
 

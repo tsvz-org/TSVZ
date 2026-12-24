@@ -990,8 +990,9 @@ entries go last, in the same commit as the change:
   `ImportError` (spec §16.5). In a directory that may not be entered, every one of them, and `appendTabularFile()`, raises
   `PermissionError`, for a `.tsv` file too, and at a link loop its `OSError` (with `strict=True`: `FileNotFoundError` before). The rows read before the error are in the
   `taskDic` the caller gave. `tsvz` and a handler print or send what they could read, with status 1, as before; but a delete or a pop of
-  theirs in a `.tsv` file fails where the look at its column count does: taken for unknown, the count made the deletion a line, which
-  is a row in a file of one column.
+  theirs in a `.tsv` file fails where its column count cannot be read: taken for unknown, it made the deletion a line, which is a row in
+  a file of one column. A look by name that fails is not that yet (on Windows any does while another program appends): the count is
+  looked at again through the file they lock.
 - Why we had to change: `readTabularFile()` gave `{}`, with a line on stderr, for a `.tsvz` store the user may not read; with
   `strict=False`, in a directory the user may not enter, it gave `{}` and `appendTabularFile()` dropped its row, both without a
   word. A program that sets what it finds missing then writes its first values over the store's. A `TSVZed` read the store again a
@@ -1064,7 +1065,7 @@ entries go last, in the same commit as the change:
   part) is read whole, first without the lock and, where it changes so again, under it (with `lockf`, and on Windows, without it until
   it held still: there it may not be opened again under the lock).
 - The locked step runs on the store's writer thread, as the appends of a set and of a delete do (a delete in a file of one column, a
-  rewrite, still runs in the caller's thread, where a handler's set hangs as in 5.21). Run in the caller's thread it hung a program
+  rewrite, still runs in the caller's thread, where a signal handler that sets a row can hang, as in 5.21). Run in the caller's thread it hung a program
   whose signal handler set a row: the handler waited for the writer thread, that one for the lock, and the lock for the pop that the
   handler had interrupted; and every other program that appends waited with it.
 - Lesson: decide under the lock you write under. Look again there and decide again; do not try until nothing moved.
