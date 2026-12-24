@@ -1803,10 +1803,19 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
+#: Seconds between two looks at a .tsvz part that ends within a line (_specAppendTo). A copy under way (`cp new.tsvz s.tsvz`) has written more by
+#: then: looks 10 ms apart took none of 600 for an end that a program left behind, 1 ms apart 10 of 200 (measured with tsvz-rs).
+_HOLD_STILL = 0.01
+
+
+class _EndsInLine(Exception):
+	"""A .tsvz part ends within a line, not where the last look found it to: args[0] is that end (_appendOpen). Nothing was written."""
+
+
 def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', reporter=None, fsync=False, memberSize=None,
 				wide=None, written=None):
 	"""Append ``payload`` (whole lines, each ending in b'\\n') to the open file ``f``: the one write of every append
-	to a legacy file (and of _lockedAppend's to a spec part). Returns the offset in ``f`` where the payload's first
+	to a legacy file (and of _specAppendTo's to a spec part). Returns the offset in ``f`` where the payload's first
 	line begins (for a compressed file, where what was written begins).
 
 	``f`` is binary, readable and seekable, opened at its raw level ('a+b' or 'r+b', never through a codec) and
@@ -1814,8 +1823,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	legacy file, owned alone. What is written depends on what the file holds:
 
 	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
-	  legacy reader it is a record) or cut off ('truncate': spec, those bytes were never committed, spec §4.3), noted on
-	  ``reporter``; a compressed file's last line is not looked at;
+	  legacy reader it is a record) or, in a spec part, cut off, as those bytes were never committed (spec §4.3), noted on
+	  ``reporter``; a compressed file's last line is not looked at. It is cut off only where ``tailPolicy`` is that same end, the file's
+	  size and where its last whole line ends, from a look before this one: else _EndsInLine is raised, and nothing changed;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
 	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for
 	  nothing, or a function that makes it, called only then (a header that cannot be encoded refuses only an append
@@ -1847,6 +1857,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 					reporter.note('missing-newline', None, 'last line had no trailing newline; added one before appending')
 			else:
 				keep = _lastNewlineEnd(f, size)
+				if tailPolicy != (size, keep):
+					raise _EndsInLine((size, keep))
 				f.seek(keep)
 				tail = f.read(size - keep)
 				f.truncate(keep)
@@ -5407,28 +5419,34 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4), and return what _appendStamped does,
 	which also takes a function for ``payload``.
 
-	Uncompressed: an uncommitted tail is truncated first. Compressed: the
+	Uncompressed: an uncommitted tail is truncated first, once it is the same at two looks _HOLD_STILL apart, both locks let go of
+	between them: one look cannot tell what a killed writer left from a copy under way (`cp` over the store), whose next piece
+	would go behind the cut. No count of looks: another one follows only a change that another program made. Compressed: the
 	payload becomes new members of at most ``memberSize`` bytes (spec §16.7);
 	the part is not read or checked for damage, since readers handle a damaged
 	member (spec §16.6).
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
-	lock = _pathLock(path)
-	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-		with lock:
-			_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
-			_lockFile(f, mode=_APPEND)
-			try:
-				return _appendStamped(f, payload, _parsePartName(path).codec, header, 'truncate', reporter, fsync, memberSize)
-			finally:
+	lock, end = _pathLock(path), None  # (end: where the last look found the part to end within a line)
+	while True:
+		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
+			with lock:
+				_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
+				_lockFile(f, mode=_APPEND)
 				try:
-					_seekRawStart(f)
-				except OSError:
-					pass  # a failed write is already propagating; the lock must still be released
-				_unlockFile(f)
-	except BaseException:
-		lock.letGo()
-		raise
+					return _appendStamped(f, payload, _parsePartName(path).codec, header, end, reporter, fsync, memberSize)
+				finally:
+					try:
+						_seekRawStart(f)
+					except OSError:
+						pass  # a failed write is already propagating; the lock must still be released
+					_unlockFile(f)
+		except _EndsInLine as e:
+			end = e.args[0]
+		except BaseException:
+			lock.letGo()
+			raise
+		time.sleep(_HOLD_STILL)
 
 
 def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, header=None):
@@ -9554,7 +9572,7 @@ class TSVZedLite(MutableMapping):
 		second way too. The part's path is the one ``reporter`` was made with: each look at _activePath is one at the
 		working directory, for a relative name."""
 		try:
-			own = open(reporter.path, 'r+b')
+			own = _openToAppend(reporter.path)  # (opened r+b, it wrote over what a program that takes no lock had just put at the end)
 		except OSError:
 			own = None
 		if own is not None:

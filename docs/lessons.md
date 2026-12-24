@@ -78,3 +78,4 @@ of it returns), ask the user.
 - **2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect**: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes without a word.
 - **2026-12-24 TSVZ 5.25: setDefaults() replaces the defaults that a line of the file sets**: where a value can come from two places, setting it changes the one that is in effect, or the next read brings the old one back.
 - **2026-12-24 TSVZ 5.25: a Lite counts its defaults where its file holds no row**: what a store takes for a fact before its file says it must be what a reader given the same arguments will take, or the first session writes what the next one reads otherwise.
+- **2026-12-24 TSVZ 5.25: an append looks twice at an unfinished line**: a lock says nothing of a program that takes none: before you cut off what looks left behind, look twice with some time between, and do it in the look that finds it unchanged.

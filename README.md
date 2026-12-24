@@ -499,6 +499,15 @@ given as `defaults=` or with `setDefaults()` stay in memory alone, as before.
 
 What else changes:
 
+- **A write no longer cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a `.tsvz` store that is not compressed (none of some
+  1,000 tried; with 5.24 most). Every writer did, `tsvz set`, a server and a `TSVZed` among them: it took the half line at the copy's
+  end for one that a killed program had left. Now it waits until the file ends where a line does, or has not changed for 10 ms. Restart a
+  running `tsvz serve`, and compare a store that you have copied over while programs wrote to it with its source. A copy that comes slower,
+  as over a network, can still lose lines, and a write made before a copy is done can still be gone: put a new file in place with `mv`
+  ([how](docs/limitations.md#a-write-in-the-middle-of-a-cp-over-a-store-can-cut-a-line-out-of-the-copy)).
+- **Beside a program that appends to a `.tsvz` store directly, with no lock and no pause,** in blocks that end within a line, a write waits
+  too (0.2 s in the median, 0.8 s at most, in one run), and a server's reads, its stop and a `close()` with it. It broke that program's lines
+  before.
 - **A `TSVZedLite` given no header takes the column count of a file with no row from its `defaults=`,** as a `TSVZed` does: on a new file,
   `defaults=['#_defaults_#', '', 'D']` and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D` (5.24: `a<TAB>1`).
 - **A delete in a compressed `.tsv`-family file reads its first lines alone,** as an append does since 5.24, and so no longer warns of damage
@@ -2538,7 +2547,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S5 | Automatic rewrites are ignored with a warning; `rewrite_on_load` effectively defaults to `False`; `move_to_end` only reorders memory. |
 | S6 | Rows are never trimmed or dropped for their width; `strict` no longer drops rows; `appendLinesTabularFile` does not pad. |
 | S7 | The header is written as a `#` comment; a new file without a header is empty. |
-| S8 | An unterminated tail is ignored on read and truncated on append. |
+| S8 | An unterminated tail is ignored on read and truncated on append (from 5.25 on once it is the same 10 ms later). |
 | S9 | `clear` keeps the active markers; scrub keeps the header comment and drops other comments, custom markers and checksums. |
 | S10 | Files named `x.tsvz.<hex>` beside `x.tsvz` are read as parts of the store. |
 | S11 | `lastLineOnly` reads forward (slower on large files). |

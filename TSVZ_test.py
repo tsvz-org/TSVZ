@@ -745,23 +745,23 @@ def test_locked_append_newline_policy(tmp_path, capsys):
 	assert _tsvz_warnings(capsys) == ['TSVZ warning: %s: last line had no trailing newline; added one before appending' % p]
 
 
-def test_locked_append_truncate_policy(tmp_path, capsys):
+def test_spec_append_cuts_an_uncommitted_tail(tmp_path, capsys):
 	p = str(tmp_path / 'a.tsvz')
 	_touch(p, b'a\t1\nbo')
 	reporter = TSVZ._Reporter(p)
-	TSVZ._lockedAppend(p, b'c\t3\n', 'truncate', reporter)
+	TSVZ._specAppendPayload(p, b'c\t3\n', reporter)
 	reporter.flush()
 	assert open(p, 'rb').read() == b'a\t1\nc\t3\n'
 	assert _tsvz_warnings(capsys) == ["TSVZ warning: %s: removed uncommitted tail b'bo' before appending" % p]
 
 
-def test_locked_append_whole_file_uncommitted_and_missing_file(tmp_path):
+def test_spec_append_whole_file_uncommitted_and_missing_file(tmp_path):
 	p = str(tmp_path / 'a.tsvz')
 	_touch(p, b'no newline at all')
-	TSVZ._lockedAppend(p, b'c\t3\n', 'truncate', TSVZ._Reporter(p))
+	TSVZ._specAppendPayload(p, b'c\t3\n', TSVZ._Reporter(p))
 	assert open(p, 'rb').read() == b'c\t3\n'
 	q = str(tmp_path / 'new.tsvz')
-	TSVZ._lockedAppend(q, b'd\t4\n', 'truncate', TSVZ._Reporter(q))
+	TSVZ._specAppendPayload(q, b'd\t4\n', TSVZ._Reporter(q))
 	assert open(q, 'rb').read() == b'd\t4\n'
 
 
@@ -1544,14 +1544,14 @@ def test_a_forked_child_does_not_wait_for_a_path_lock_its_parent_held(tmp_path, 
 	holder = subprocess.Popen([sys.executable, '-c', hold, p], stdout=subprocess.PIPE)
 	try:
 		assert holder.stdout.readline().strip() == b'held'
-		writer = threading.Thread(target=TSVZ._lockedAppend, args=(p, b'b\t2\n', 'truncate', TSVZ._Reporter(p)))
+		writer = threading.Thread(target=TSVZ._specAppendPayload, args=(p, b'b\t2\n', TSVZ._Reporter(p)))
 		writer.start()
 		time.sleep(0.2)  # waiting for the lock, holding the path's in-process lock
 		pid = os.fork()
 		if pid == 0:
 			try:
 				signal.alarm(8)
-				TSVZ._lockedAppend(p, b'c\t3\n', 'truncate', TSVZ._Reporter(p))
+				TSVZ._specAppendPayload(p, b'c\t3\n', TSVZ._Reporter(p))
 				os._exit(0)
 			except BaseException:
 				os._exit(1)
@@ -19652,6 +19652,7 @@ CLIENT_OPS = {
 	'oneshot-clear': lambda c, p, d: T.clearTabularFile(p, verbose=False),
 	'lite-set': lambda c, p, d: c.__setitem__('x', ['x', '1']),  # (a TSVZedLite: its file stays open between calls)
 	'lite-del': lambda c, p, d: c.__delitem__('a'),  # (an appended deletion in a .tsvz file)
+	'oneshot-torn': lambda c, p, d: T.appendTabularFile(p, ['x', '1'], verbose=False),  # (behind an unfinished line: it looks twice)
 }
 
 
@@ -19662,6 +19663,9 @@ def clientCase(d, n):
 	p = os.path.join(d, 'f.' + KIND)
 	for k in 'abc':
 		T.appendTabularFile(p, [k, '1'], verbose=False, createIfNotExist=True)
+	if OP == 'oneshot-torn':
+		with open(p, 'ab') as f:
+			f.write(b'half')
 	if OP == 'oneshot-create':
 		p = os.path.join(d, 'new.' + KIND)  # (made by the append)
 	lite = OP.startswith('lite')
@@ -19989,6 +19993,7 @@ _INTERRUPT_SWEPT = ([(kind, op, 1, 0) for kind in ('tsv', 'tsvz') for op in (
 		# its .tsvz rows sweep the append's lock, its .tsv rows a clean Ctrl-C (lite-set) and the legacy delete's lock (lite-del))
 		'client-set', 'client-del', 'client-get', 'client-pop', 'oneshot-append', 'oneshot-create', 'oneshot-scrub', 'oneshot-clear',
 		'lite-set', 'lite-del')]
+	+ [('tsvz', 'oneshot-torn', 1, 0)]
 	+ [('tsv', 'closed-rewrite', start, start + 1299 if start < 7801 else 0) for start in range(1, 9100, 1300)])
 
 
@@ -31400,3 +31405,155 @@ def test_set_defaults_after_close_is_written_by_the_next_commit(tmp_path, capsys
 	assert 'not written' in capsys.readouterr().err
 	t.commitAppendToFile()
 	assert _bytes(p) == b'h\tv\nx\t1\n#_defaults_#\tP\n#_defaults_#\t\n#_defaults_#\tZ\n'
+
+
+# --------------------------------------------------------------------------
+# 5.25: an append behind an end that is within a line (a copy under way, `cp new.tsvz s.tsvz`)
+# --------------------------------------------------------------------------
+def _in_each_wait(monkeypatch, p, *steps):
+	"""What another program does while an append waits to look again at the end of the part ``p``: ``steps``, one a wait (none after the
+	last). Both locks of the part are free then. Returns the list of the waits."""
+	waits, sleep = [], time.sleep
+
+	def waiting(seconds):
+		if seconds != TSVZ._HOLD_STILL:
+			return sleep(seconds)
+		assert not TSVZ._pathLock(p)._is_owned()
+		with open(p, 'r+b') as f:
+			taken = threading.Thread(target=TSVZ._lockFile, args=(f, ), kwargs={'mode': TSVZ._REWRITE}, daemon=True)
+			taken.start()
+			taken.join(20)
+			assert not taken.is_alive(), 'the append waits with the file locked'
+			TSVZ._unlockFile(f)
+		waits.append(seconds)
+		if len(waits) <= len(steps):
+			steps[len(waits) - 1]()
+	monkeypatch.setattr(TSVZ.time, 'sleep', waiting)
+	return waits
+
+
+def _spec_lite(p):
+	with TSVZ.TSVZedLite(p, verbose=False) as t:
+		t['k'] = ['k', 'v']
+
+
+def _spec_client(p):
+	with TSVZ.TSVZClient(p) as c:
+		c['k'] = ['k', 'v']
+
+
+def _spec_zed(p):
+	t = _stopped(p, header='')
+	t['k'] = ['k', 'v']
+	t.commitAppendToFile()
+	t.close()
+
+
+_SPEC_WRITERS = {
+	'command': lambda p: _run('set', p, 'k', 'v'),
+	'appendTabularFile': lambda p: TSVZ.appendTabularFile(p, ['k', 'v']),
+	'TSVZed': _spec_zed,
+	'TSVZedLite': _spec_lite,
+	'client': _spec_client}
+
+
+@pytest.mark.parametrize('writer', sorted(_SPEC_WRITERS))
+def test_an_append_in_the_middle_of_a_copy_over_a_store_cuts_no_line_of_it(tmp_path, monkeypatch, capsys, writer):
+	# (the half line at the copy's end was taken for one that a killed writer had left, and cut off: the copy went on behind the gap)
+	p = str(tmp_path / 's.tsvz')
+	copy = b''.join(b'r%d\t%s\n' % (i, b'x' * 30) for i in range(9))
+	_touch(p, copy[:100])
+	waits = _in_each_wait(monkeypatch, p, lambda: _append_external(p, copy[100:200]), lambda: _append_external(p, copy[200:]))
+	_SPEC_WRITERS[writer](p)
+	monkeypatch.undo()
+	assert _bytes(p) == copy + b'k\tv\n' and len(waits) == 2
+	assert 'removed uncommitted tail' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('steps, waits, left', [
+	([], 1, b'a\t1\n'),  # (what a killed program left: one wait, then it goes, as before)
+	([lambda p: _append_external(p, b'x')], 2, b'a\t1\n'),
+	([lambda p: _touch(p, b'ab\t1\nbb')], 2, b'ab\t1\n'),  # (as long, but the last whole line ends elsewhere)
+	([lambda p: _touch(p, b'a\t'), lambda p: _touch(p, b'')], 2, b''),
+	([lambda p: _touch(p, b'a\t1\nb\t2\n')], 1, b'a\t1\nb\t2\n')], ids=['left', 'longer', 'as-long', 'cut-short', 'whole'])
+def test_an_append_cuts_an_unfinished_line_that_is_the_same_at_two_looks(tmp_path, monkeypatch, steps, waits, left):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\nb\t2')
+	waited = _in_each_wait(monkeypatch, p, *[functools.partial(step, p) for step in steps])
+	TSVZ.appendTabularFile(p, ['k', 'v'])
+	monkeypatch.undo()
+	assert len(waited) == waits and _bytes(p) == left + b'k\tv\n'
+
+
+@pytest.mark.parametrize('writer', sorted(_SPEC_WRITERS))
+def test_an_append_writes_over_nothing_that_came_since_its_look(tmp_path, monkeypatch, writer):
+	# (a TSVZedLite wrote at the end that it had seen: over what a copy had written there meanwhile)
+	p, real, came = str(tmp_path / 's.tsvz'), TSVZ._writeAll, []
+	_touch(p, b'a\t1\n')
+
+	def after_another(fd, data):
+		if not came:
+			came.append(1)
+			_append_external(p, b'theirs\t2\n')
+		real(fd, data)
+	monkeypatch.setattr(TSVZ, '_writeAll', after_another)
+	_SPEC_WRITERS[writer](p)
+	assert came and _bytes(p) == b'a\t1\ntheirs\t2\nk\tv\n'
+
+
+def test_an_append_waits_for_no_line_of_a_loose_file_nor_of_nothing_to_write(tmp_path, monkeypatch):
+	# (a loose file's last line is a row, and is ended, not cut; and to open a store writes nothing to one that is there)
+	loose, strict = str(tmp_path / 's.tsv'), str(tmp_path / 's.tsvz')
+	for p in (loose, strict):
+		_touch(p, b'a\t1\nb\t2')
+	waits = _in_each_wait(monkeypatch, strict)
+	TSVZ.appendTabularFile(loose, ['k', 'v'])
+	_stopped(strict, header='').close()
+	assert not waits and _bytes(loose) == b'a\t1\nb\t2\nk\tv\n' and _bytes(strict) == b'a\t1\nb\t2'
+
+
+def test_a_pop_in_the_middle_of_a_copy_gives_the_row_of_the_copy(tmp_path, monkeypatch):
+	# (what it decides from is looked at again under the lock that it writes under)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'k\told\nx\t')
+	_in_each_wait(monkeypatch, p, lambda: _touch(p, b'k\tnew\nx\t1\n'))
+	with TSVZ.TSVZClient(p) as c:
+		assert c.pop('k') == ['k', 'new']
+	monkeypatch.undo()
+	assert TSVZ.readTabularFile(p) == {'x': ['x', '1']}
+
+
+def test_a_ctrl_c_while_an_append_waits_for_a_copy_leaves_the_file_and_no_lock(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\nb\t2')
+
+	def interrupt():
+		raise KeyboardInterrupt
+	_in_each_wait(monkeypatch, p, interrupt)
+	with pytest.raises(KeyboardInterrupt):
+		TSVZ.appendTabularFile(p, ['k', 'v'])
+	assert _bytes(p) == b'a\t1\nb\t2' and not TSVZ._pathLock(p)._is_owned()
+	TSVZ.appendTabularFile(p, ['k', 'v'])
+	assert _bytes(p) == b'a\t1\nk\tv\n'
+
+
+def test_a_writer_thread_that_waits_for_a_copy_without_an_end_gives_up_once_the_exit_lets_go_of_the_store(tmp_path, monkeypatch):
+	p, sleep, waits = str(tmp_path / 's.tsvz'), time.sleep, []
+	_touch(p, b'a\t1\n')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=0.001)
+
+	def waiting(seconds):
+		if threading.current_thread() is t.appendThread:
+			_append_external(p, b'x')  # (more of a copy, never the end of a line)
+			waits.append(seconds)
+		sleep(seconds)
+	_append_external(p, b'x')
+	monkeypatch.setattr(TSVZ.time, 'sleep', waiting)
+	t['k'] = ['k', 'v']
+	assert _wait_for(lambda: len(waits) > 3, 20) and t._writing and len(t.appendQueue) == 1  # (for as long as another program goes on)
+	t._letGo = True  # (what a second Ctrl-C at the exit does)
+	assert _wait_for(lambda: not t._writing, 20) and len(t.appendQueue) == 1
+	monkeypatch.undo()
+	t.commitAppendToFile()  # (in this thread now: the end stands still, and goes)
+	t.close()
+	assert _bytes(p) == b'a\t1\nk\tv\n'

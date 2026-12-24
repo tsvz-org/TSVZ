@@ -1216,3 +1216,21 @@ entries go last, in the same commit as the change:
   back defaults deleted since.
 - Lesson: what a store takes for a fact before its file says it must be what a reader given the same arguments will take, or the first
   session writes what the next one reads otherwise.
+
+## 2026-12-24 TSVZ 5.25: an append looks twice at an unfinished line
+- Changed: where a `.tsvz` part that is not compressed ends within a line, an append lets go of both its locks, looks again after 10 ms,
+  and cuts that line only where the file's size and the end of its last whole line are the same then. There is no count of looks.
+- Why we had to change: `cp new.tsvz s.tsvz` over a store that programs write to. A write in the middle of the copy took the half line at
+  its end for one that a killed writer had left and cut it off; the copy went on behind the gap, and rows of the new file were missing: 157
+  of 200 copies of 5 MB and 14 of 20 of 50 MB, with one write each, and none now. tsvz-rs 0.2.9 had found it, and has the same rule.
+- Original design was wrong because: the lock was taken to keep every other writer out, so what stood at the end was a dead one's. It keeps
+  out only those that take it, and one look at a file cannot tell what a dead writer left from what a live one is writing.
+- What does not do: to look, and then to look again in the append itself: the copy goes on between the two. The look that decides is the
+  one that cuts. To look again at once: the write then lands in the middle of the copy, which goes over it (tsvz-rs's measurement).
+- What ends the loop: past the second look another one follows only a change that another program made. A program that never ends a line
+  holds the append for as long as it goes on, as one that kept the lock would; what is written is asked for anew at each look, so a pop
+  decides again, and a store that the exit has let go of writes nothing.
+- Found beside it: a `TSVZedLite` appended at the end that it had seen, through a descriptor opened `r+b`, and so over what the copy had
+  written there meanwhile (2 of 60 copies). It appends through one that the system keeps at the end (`O_APPEND`) now, as the others do.
+- Lesson: a lock says nothing of a program that takes none: before you cut off what looks left behind, look twice with some time between,
+  and do it in the look that finds it unchanged.
