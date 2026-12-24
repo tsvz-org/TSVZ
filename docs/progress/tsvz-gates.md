@@ -1,5 +1,9 @@
 # TSVZ: tests that failed before a release, and why; full gates
 
+### TSVZ 5.24, runs before its upload (2026-12-24)
+- The whole suite at first runs on the code that is released (a31a7a5; after it texts only), no failure: Python 3.14 5,526 passed, 3.11 5,386, 3.6 5,386; the Mac on 3.11 5,320 and on 3.9.6 5,311.
+- By hand on the Mac, 5.23 beside it: `tsvz set F.tsv a 1` in a file of three columns is read by a strict reader (5.23: the old row); `delete` and `clear` on a FIFO exit 1 at once (5.23 hung until killed).
+
 ### TSVZ 5.23, runs before its upload (2026-12-24)
 - The whole suite at first runs on the code that is released (ba23880; after it texts only), no failure: Python 3.14 5,279 passed, 3.11 5,141, 3.6 5,141; the Mac on 3.11 5,075 and on 3.9.6 5,066.
 - One warning in the Mac's run on 3.11 (`PytestUnraisableExceptionWarning` in a passed test of a Ctrl-C inside a `pop`): the test raises its Ctrl-C at a line of a named function wherever that runs, and here it was a store left by an earlier test, being cleaned up at that moment. No fault of the code; the test is to collect such stores first (5.25).
