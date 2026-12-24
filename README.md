@@ -490,6 +490,11 @@ under `k`. Catch the error and ask again: the next request looks at the files an
 
 What changes:
 
+- **A directory whose name looks like a part's no longer stops a `.tsvz` store.** With a directory `s.tsvz.d` beside `s.tsvz` (`d` is a
+  hexadecimal number) every write failed, `tsvz read` exited 1, and a `TSVZedLite` did not open; with a FIFO of such a name a read
+  hung. Only a file is a part now ([spec §17.2](tsvz-spec-v1.md#17-multi-part-files)), or a link to one. A link that leads nowhere
+  is still a part that cannot be read, as its rows may be on a disk that is not mounted. Upgrade tsvz-rs too, to 0.2.8: 0.2.7 takes such a
+  directory for a part, and a `tsvz set` of its own writes its row into the FIFO, where it is lost.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
 - **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
   store's last. That one was left out until it changed.

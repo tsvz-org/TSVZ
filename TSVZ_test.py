@@ -2919,7 +2919,7 @@ def test_store_parts_fragment_and_missing(tmp_path, capsys):
 def test_spec_unreadable_part_is_skipped(tmp_path, capsys):
 	base = str(tmp_path / 'm.tsvz')
 	_touch(base, b'a\t1\n')
-	os.mkdir(base + '.1')  # a directory named like a part cannot be read
+	os.symlink(base + '.gone', base + '.1')  # a part whose link leads nowhere cannot be read
 	parts, _ = TSVZ._storeParts(base)
 	data, _, _ = _replay(parts)
 	assert dict(data) == {'a': ['a', '1']}
@@ -5097,7 +5097,7 @@ def test_cli_unreadable_part_fails(tmp_path, monkeypatch):
 	"""I2: read, get and verify exit 1 when a part cannot be read; the other parts' rows are still printed."""
 	m = str(tmp_path / 'm.tsvz')
 	_touch(m, b'a\t1\n')
-	os.mkdir(m + '.1')  # a numbered part that cannot be opened, even by root
+	os.symlink(m + '.gone', m + '.1')  # a numbered part that cannot be opened, even by root
 	for argv, rows in ((['read', m], 'a\t1\n'), (['get', m, 'a'], 'a\t1\n'), (['verify', m], '')):
 		status, out, err = _run('-q', *argv)
 		assert (status, out) == (1, rows) and 'could not read' in err, argv
@@ -5414,7 +5414,7 @@ def test_engine_clear_scrub_verify_and_parts(tmp_path, engines):
 def test_engine_reports_an_unreadable_part(tmp_path, engines):
 	m = str(tmp_path / 'u.tsvz')
 	_touch(m, b'a\t1\n')
-	os.mkdir(m + '.1')
+	os.symlink(m + '.gone', m + '.1')
 	store = engines(m)
 	assert store.unreadable and store.read(None) == [['a', '1']]
 
@@ -29849,7 +29849,7 @@ def test_spec_a_store_whose_last_part_can_be_read_is_read(tmp_path, monkeypatch,
 	else:
 		_looks_fail(monkeypatch, str(tmp_path), 'list', denied)
 	assert TSVZ.readTabularFile(p, verbose=False) == want
-	assert ('skipped unreadable part' in capsys.readouterr().err) == (case != 'listing')
+	assert ('skipped unreadable part' in capsys.readouterr().err) == (case == 'older part')
 	t = TSVZ.TSVZed(p, append_check_delay=60)
 	assert dict(t) == want
 	t.close()
@@ -30260,3 +30260,67 @@ def test_a_client_reads_a_part_again_once_the_error_is_over(tmp_path, monkeypatc
 	del switch[:]
 	assert c['a'] == ['a', 'A'] and c['b'] == ['b', 'B'] and c['n'] == ['n', 'N'] and len(c) == 3
 	c.close()
+
+
+def _socket_at(name):
+	import socket
+	s = socket.socket(socket.AF_UNIX)
+	try:
+		s.bind(name)
+	except OSError as e:  # (a temporary directory whose path is too long for one)
+		pytest.skip('no socket here: {}'.format(e))
+	finally:
+		s.close()
+
+
+#: What is no file, and makes one at a name.
+_NO_FILES = {'directory': os.mkdir, 'link-to-a-directory': lambda name: os.symlink(os.path.dirname(name), name),
+			 'fifo': lambda name: os.mkfifo(name), 'socket': _socket_at, 'device': lambda name: os.symlink('/dev/null', name)}
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
+@pytest.mark.parametrize('kind', sorted(_NO_FILES))
+@pytest.mark.parametrize('name', ['s.tsvz.d', 's.tsvz.1.gz'])
+def test_what_is_no_file_is_no_part(tmp_path, kind, name):
+	# Every write went to it ("Is a directory"); it was a part that cannot be read, and a read of a FIFO never ended.
+	p = _store_of(tmp_path, 'tsvz')
+	_NO_FILES[kind](str(tmp_path / name))
+	assert TSVZ._storeParts(p) == ([p], p)
+	done = _cli('read', p, timeout=120)
+	assert (done.returncode, done.stdout, done.stderr) == (0, 'a\tA\nb\tB\nc\tC\n', '')
+	assert _cli('set', p, 'd', 'D', timeout=120).returncode == 0 and _cli('pop', p, 'a', timeout=120).stdout == 'a\tA\n'
+	assert _bytes(p) == b'a\tA\nb\tB\nc\tC\nd\tD\na\n'
+	for t in (TSVZ.TSVZedLite(p), TSVZ.TSVZed(p), TSVZ.TSVZClient(p)):
+		assert t['d'] == ['d', 'D'] and list(t) == ['b', 'c', 'd']
+		t.close()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='links')
+def test_a_link_to_a_file_is_a_part_and_one_to_nothing_a_part_that_cannot_be_read(tmp_path):
+	p, away = _store_of(tmp_path, 'tsvz'), str(tmp_path / 'away')
+	part = str(tmp_path / 's.tsvz.1')
+	os.symlink(away, part)
+	assert TSVZ._storeParts(p) == ([p, part], part)
+	done = _cli('read', p)  # (rows may be missing: a disk that is not mounted, say. The other part's are printed)
+	assert done.returncode == 1 and 'could not read every part' in done.stderr
+	_touch(away, b'd\tD\n')
+	done = _cli('read', p)
+	assert (done.returncode, done.stdout, done.stderr) == (0, 'a\tA\nb\tB\nc\tC\nd\tD\n', '')
+	assert _cli('set', p, 'e', 'E').returncode == 0 and _bytes(away) == b'd\tD\ne\tE\n'
+
+
+@pytest.mark.parametrize('error', [PermissionError(errno.EACCES, 'Permission denied'), FileNotFoundError(errno.ENOENT, 'No such file or directory'),
+								   OSError(errno.ELOOP, 'Too many levels of symbolic links')], ids=['denied', 'gone', 'loop'])
+def test_a_part_that_cannot_be_looked_at_is_a_part(tmp_path, monkeypatch, error):
+	# (one removed between the listing and the look is read as one that is not there to open, as before)
+	p = _store_of(tmp_path, 'tsvz')
+	part = p + '.1'
+	_touch(part, b'd\tD\n')
+	looking = os.stat
+
+	def looked(name, *args, **kwargs):
+		if name == part:
+			raise error
+		return looking(name, *args, **kwargs)
+	monkeypatch.setattr(os, 'stat', looked)
+	assert TSVZ._storeParts(p) == ([p, part], part)

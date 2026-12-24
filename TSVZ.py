@@ -4809,7 +4809,8 @@ def _storeParts(path, reporter=None):
 
 	``parts`` lists existing parts in replay order: the unnumbered file (part
 	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
-	parts are excluded. ``active`` is the part appends go to: the highest
+	parts are excluded, and so is what is no file (a directory, a FIFO), a
+	symbolic link counting as what it points to. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
 	read alone (with a warning). Where the directory cannot be listed, the
 	named file is taken alone, as the whole store; only where this process had
@@ -4840,6 +4841,11 @@ def _storeParts(path, reporter=None):
 			if reporter is not None:
 				reporter.note('part0-ambiguous', None, 'ignored {} beside {}: only the named file is part 0'.format(entry, own))
 			continue
+		try:
+			if not stat.S_ISREG(os.stat(os.path.join(directory, entry)).st_mode):
+				continue
+		except OSError:
+			pass  # (a look that fails does not say that it is no file: it is a part, and the read says that it cannot be read)
 		numbered.append((part.ordinal, entry))
 	numbered.sort()
 	if reporter is not None:

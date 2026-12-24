@@ -1087,3 +1087,15 @@ entries go last, in the same commit as the change:
   that change: a 5.21 build that read the store at every request for it was taken back then.
 - Lesson: an answer that a program acts on ("not there") is given only where the store was asked and answered; a look that failed is
   said as an error, and asked again next time.
+
+## 2026-12-23 TSVZ 5.23: only a file is a part
+- Changed: a name with a part's form (`s.tsvz.d`) is a part only where a regular file is there, or a symbolic link to one: spec
+  §17.2 says so, and TSVZ.py, tsvz-rs (0.2.8) and the conformance runner look. A look that fails leaves it a part.
+- Why we had to change: a directory `s.tsvz.d` beside `s.tsvz` was the store's last part. Every write went to it and failed, a read
+  exited 1, and a `TSVZedLite` did not open. A read of a FIFO of such a name hung, and tsvz-rs wrote rows into it.
+- Original design was wrong because: any hexadecimal number is an ordinal, and so are names that people give (`d`, `bad`, `2026`);
+  the name alone was taken for proof that a part is there.
+- A link that leads nowhere, or a loop, stays a part that cannot be read. Left out, a store with a part on a disk that is not
+  mounted would read as whole, without that part's rows, and without a word.
+- What it costs: about 2 µs a numbered part at each look at the list; nothing for a store of one file.
+- Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.

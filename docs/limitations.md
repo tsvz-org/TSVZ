@@ -1281,17 +1281,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
 
-### A directory named like a part takes a .tsvz store's writes
-- Kind: deferred
-- What the operator sees: a directory `s.tsvz.d` beside `s.tsvz` (or any other name of hexadecimal digits: `d` is part 13). `tsvz read`
-  prints the rows, warns of an unreadable part and exits 1; a `TSVZClient`'s `get()` and `in` find no key; a `TSVZedLite` does not open. Every
-  write fails: a set or a delete with `Is a directory`, a pop with `could not read every part of the store`. 5.21 the same.
-- The way out: give the directory another name.
-- Why: a store's parts are found by their names alone, in tsvz-rs too.
-- Plan (5.23, and tsvz-rs with it): only a file is a part.
-- Revisit when: 5.23.
-- Noted: 2026-12-23, a deferral, not asked.
-
 ### A TSVZedLite set before any read writes a short row to a .tsv file
 - Kind: deferred
 - What the operator sees: a `TSVZedLite`, `strict` or not, opened on a `.tsv` or `.tsv.gz` file without a header or a column count, sets a
