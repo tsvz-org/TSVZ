@@ -46,7 +46,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.25'
+version = '5.26'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-24'
@@ -6517,8 +6517,8 @@ class TSVZed(OrderedDict):
 	version : str
 		Version of the TSVZed implementation.
 	dirty : bool
-		True once a key is restated with another row or a live key is deleted, in the file or by this store, and
-		after some failed writes. A new row does not set it.
+		True once a key is restated with another row or a live key is deleted, in the file or by this store, once this store writes a
+		row of its own list again (5.26, see Notes), and after some failed writes. A new row does not set it.
 		rewrite_interval writes only then. mapToFile(), hardMapToFile(), rewrite(force=True), rewrite_on_load and
 		rewrite_on_exit always write (the last two not over damage no row went after: see _rewrite); nothing else
 		rewrites the file, except to make a damaged or removed file again from memory and to compact a one-column file
@@ -6577,6 +6577,8 @@ class TSVZed(OrderedDict):
 		Close the TSVZed object, stopping background threads and syncing data.
 	Notes
 	-----
+	- Setting a row writes a line, unless memory holds an equal one. The list that ``t[key]`` gave the program is always written, as the
+	  program may have changed it in place (5.26); a copy of it made after such a change is not.
 	- The class uses a background thread to handle asynchronous file operations.
 	- File locking is implemented for both POSIX and Windows systems.
 	- Keys starting with '#' are treated as comments and not persisted to file.
@@ -6720,7 +6722,7 @@ class TSVZed(OrderedDict):
 		self._constructed = True
 
 	def setDefaults(self,defaults):
-		defaults = _normalizeDefaults(defaults, self.delimiter)
+		given, defaults = defaults, _normalizeDefaults(defaults, self.delimiter)
 		_checkRow(defaults, self.delimiter, self.encoding, self.errors, what='defaults')
 		if self._spec and self._constructed:
 			# Spec rows are written sparse and read back under the file's
@@ -6737,14 +6739,15 @@ class TSVZed(OrderedDict):
 		# (at one column no line could; and a program that may only read the file would keep lines that never land, and read it whole at every
 		# change of it meanwhile)
 		lined = not (own or columns <= 1 or self.memoryOnly) and os.access(self._fileName, os.W_OK)
-		if lined and _trimmedCells(defaults) != _trimmedCells(self.defaults):
-			# A line of the file sets those in effect, and would outlast these: a reset and a line for these go after it.
+		if lined and (given is self.defaults or _trimmedCells(defaults) != _trimmedCells(self.defaults)):
+			# A line of the file sets those in effect, and would outlast these: a reset and a line for these go after it. (The store's own
+			# list equals itself also where the program changed it in place, as in __setitem__.)
 			rows = [[DEFAULTS_INDICATOR_KEY] + [''] * (columns - 1)] + ([_fitRow(defaults, columns)] if any(defaults[1:]) else [])
 		if not next(zip(gate, self._setting('_givenDefaults', defaults if own else list(defaults)),  # (the defaults a whole read starts from)
 						# with no line for them memory's defaults differ from the file's: another process's change is read whole
 						self._setting('_readWhole', self._readWhole or not lined), self._setting('defaults', defaults),
 						map(self.appendQueue.extend, (iter(rows),)), *lock.shutting()), None):
-			return self._alone(TSVZed.setDefaults, defaults)
+			return self._alone(TSVZed.setDefaults, given if given is self.defaults else defaults)
 		if rows and self._idle:
 			self._rouse()
 
@@ -6957,13 +6960,19 @@ class TSVZed(OrderedDict):
 		if not self.memoryOnly and _mayRaise(self.errors):  # (as _checkRow, a call less for every set)
 			_encodeRow(cells, self.delimiter, self.encoding, self.errors, self.header, what)
 
-	def __setitem__(self,key,value):
+	def __setitem__(self,key,value,given=None):
+		"""``t[key] = value``: a row equal to the one memory holds is not written again, but for that very list, which ``t[key]`` gave
+		the program: it equals itself also where the program changed it in place, and only a write tells the file (5.26). Memory goes on
+		holding that list, so a later change in it is still one of memory's; the line queued is a copy, and says what was set.
+		``given``: the program's own value in a set made again (_alone), where ``value`` is a copy of it."""
 		if self._spec:
 			return self._specSetItem(key, value)
 		key = str(key).rstrip()
 		if not key:
 			self.__teePrintOrNot('Key cannot be empty','error')
 			return
+		if given is None:
+			given = value
 		isDefaults = key == DEFAULTS_INDICATOR_KEY
 		written = (isDefaults or not key.startswith('#')) and not self.memoryOnly  # (another '#' key is memory only)
 		lock = self._memLock
@@ -6995,14 +7004,16 @@ class TSVZed(OrderedDict):
 		if isDefaults:
 			change = self._setting('defaults', row)
 		else:
-			held = dict.get(self, key, _NO_ROW)
+			held, kept = dict.get(self, key, _NO_ROW), row
 			if held is not _NO_ROW:
 				if held == row:
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} already exists with the same value")
-					return
+					if held is not given:
+						if self.verbose:
+							self.__teePrintOrNot(f"Key {key} already exists with the same value")
+						return
+					kept = held
 				self.dirty = True
-			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, row),))
+			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, kept),))
 		steps = (gate, change, map(self.appendQueue.append, (row,))) if written else (gate, change)
 		if isDefaults or (newColumnNum != columns and not key.startswith('#')):  # (another '#' key says nothing of the file's rows)
 			steps += (self._setting('correctColumnNum', newColumnNum),) + lock.shutting()
@@ -7011,7 +7022,7 @@ class TSVZed(OrderedDict):
 			# wait for a thread that waits for that lock. (An iterator given as the value has been read: its cells as shaped)
 			if isinstance(value, (list, tuple)):
 				value = [str(s) if s else '' for s in value]
-			return self._alone(TSVZed.__setitem__, key, value if isinstance(value, (list, str)) else row)
+			return self._alone(TSVZed.__setitem__, key, value if isinstance(value, (list, str)) else row, given)
 		if self._idle:
 			self._rouse()
 		self.lastUpdateTime = get_time_ns()
@@ -7205,10 +7216,10 @@ class TSVZed(OrderedDict):
 			del self[key]
 			return
 		self._checkWritable(cells)
-		self._specSetRow(key, cells)
+		self._specSetRow(key, cells, value)
 
-	def _specSetRow(self, key, cells):
-		"""The set of a .tsvz row, once ``cells`` are known to be writable."""
+	def _specSetRow(self, key, cells, given):
+		"""The set of a .tsvz row, once ``cells`` are known to be writable. ``given``: the program's value (__setitem__)."""
 		lock = self._memLock
 		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
 		columns = self.correctColumnNum
@@ -7222,7 +7233,9 @@ class TSVZed(OrderedDict):
 		held = dict.get(self, key, _NO_ROW)
 		if held is not _NO_ROW:
 			if held == row:
-				return
+				if held is not given:
+					return
+				row = held  # (memory goes on holding the program's list: __setitem__)
 			self.dirty = True
 		steps = gate, itertools.starmap(OrderedDict.__setitem__, ((self, key, row),)), map(self.appendQueue.append, (record,))
 		if self.memoryOnly:
@@ -7230,7 +7243,7 @@ class TSVZed(OrderedDict):
 		if width != columns:
 			steps += (self._setting('correctColumnNum', width),) + lock.shutting()
 		if not next(zip(*steps), None):
-			return self._alone(TSVZed._specSetRow, key, cells)
+			return self._alone(TSVZed._specSetRow, key, cells, given)
 		if self._idle:
 			self._rouse()
 		self.lastUpdateTime = get_time_ns()

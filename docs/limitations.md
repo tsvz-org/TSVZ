@@ -810,6 +810,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1046, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must keep rows changed in
   place".
 
+### A row set again unchanged adds a line, and a copy made after a change adds none
+- Kind: deferred
+- What the operator sees: a `TSVZed` cannot tell whether a program changed a list that the store gave it. (1) From 5.26 on a set of such a
+  list always writes: `t.update(dict(t))` on 1,000 rows adds 1,000 lines at each run. `tsvz scrub` takes them out, in a `.tsv`-family file
+  `t.rewrite(force=True)` too; where the file holds nothing else to compact, `t.dirty` is false after an open, so call it without asking
+  `t.dirty`. (2) A copy made after the change equals the row in memory: `row = t['a']`, `row[1] = 'x'`, `t['a'] = list(row)` writes nothing and
+  says nothing, in every version so far.
+- The way out: set only the rows that you changed, and set the row itself (`t['a'] = row`), or copy it before the change (`row = list(t['a'])`).
+- Why: the program and memory hold one list. A row that marks its own change would end both, and would let the store save a row changed in
+  place and not set. But `t['a']` would then give a class of our own (`type(row) is list` is false), so it needs a design.
+- Revisit when: 5.27, with that design.
+- Noted: 2026-12-24, found by the build and the review of 5.26; a deferral, not asked.
+
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds
 - Kind: known limitation
 - What the operator sees: `setDefaults()` with another cell count than the file's rows (two cells or more set the
