@@ -7040,7 +7040,8 @@ class TSVZed(OrderedDict):
 		"""The set of ``given``, the program's value, whose one call gave None: made again in a section of this thread's own (_alone)
 		until the list is as it was looked at. From text, made before the section: a cell's __str__ is the program's code, which may
 		wait for a thread that waits for the store's lock. A cell that is still in the list is not asked again, so that a slow one does
-		not keep the set behind a thread that goes on changing the list, nor one whose __str__ changes it."""
+		not keep the set behind a thread that goes on changing the list, nor one whose __str__ changes it. (What can: a row so wide that a
+		try takes longer than the 5 ms after which the interpreter lets another thread run, some 100,000 cells: 30,000 ended.)"""
 		seen, texts = (), ()
 		while True:
 			known, now = dict(zip(map(id, seen), texts)), given[:]  # (id: ``seen`` still holds the cells)
