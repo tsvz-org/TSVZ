@@ -477,30 +477,29 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.25 from 5.24
 
-The file formats are unchanged. **`TSVZed.clear()` of a `.tsv`-family file keeps the defaults in effect again,** whether set as
-`t['#_defaults_#'] = ...` or found in the file, as up to 5.6 (in memory alone then) and as a `.tsvz` store does: the emptied file holds
-its header and a `#_defaults_#` line as wide as the rows were. 5.7 to 5.24 dropped them, unless they had been set a moment before: a row
-set after the clear had empty cells there, or the values given as `defaults=` in place of those set since. To clear them too,
-`del t['#_defaults_#']` first.
+The file formats are unchanged. **`TSVZed.clear()` of a `.tsv`-family file keeps the defaults in effect again,** as up to 5.6 and as a
+`.tsvz` store does: the emptied file holds its header and a `#_defaults_#` line as wide as that (with no header, as the rows were). 5.7 to
+5.24 dropped the defaults set as `t['#_defaults_#'] = ...` or found in the file, unless they had been set a moment before, and a row set
+after the clear had empty cells there. To clear them too, `del t['#_defaults_#']` first.
 
-- Defaults given as `defaults=` or with `setDefaults()` stay without a line, as before, and come back where they were only deleted by key.
-  `clear_file()` of a store that holds no row does the same as `clear()`.
-- In a file with no header that line says the column count: a shorter row set after the clear is padded and filled (a strict store refuses
+- Defaults given as `defaults=` or with `setDefaults()` stay without a line, as before. A store that reads at one column, also under a
+  header of one cell, keeps no others. `clear_file()` of a store that holds no row does the same as `clear()`.
+- In a file with no header the line says the column count: a shorter row set after the clear is padded and filled (a strict store refuses
   it), as up to 5.6, and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, `del t['#_defaults_#']`
   before it.
-- `tsvz clear`, `clearTabularFile()` and a `TSVZClient`'s `clear()` leave the header they are given and nothing else, as before
-  ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps the `#_defaults_#` line).
+- Of a `.tsv`-family file, `tsvz clear`, `clearTabularFile()` and a `TSVZClient`'s `clear()` leave the header they are given and nothing
+  else, as before ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps the `#_defaults_#` line). A `TSVZedLite`'s keeps the
+  defaults in memory alone, as before.
 
 What else changes:
 
-- **A `TSVZedLite` counts its defaults where its file holds no row,** as a `TSVZed` does. On a new file, `defaults=['#_defaults_#', '', 'D']`
-  and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D`; 5.24 wrote `a<TAB>1`, and a Lite opened on that file again read the `D` there and wrote
-  rows of three cells. After its `clear()` it counts, and a `reload()` keeps, the defaults in effect: in memory alone, as a Lite writes no
-  line for them.
-- **A delete in a compressed `.tsv`-family file no longer decodes the file's first member whole** (a `TSVZedLite`'s, a `TSVZClient`'s,
-  `tsvz delete`, a `pop`): it reads the first lines, as an append does since 5.24. With 200,000 rows in one `.gz` member a delete took
-  4 to 6 ms, and takes 0.1 to 0.4 ms now. A file of one column is rewritten for each delete, as before.
-- **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and closes.** Its next look waited for good, and so did `close()`.
+- **A `TSVZedLite` given no header takes the column count of a file with no row from its `defaults=`,** as a `TSVZed` does: on a new file,
+  `defaults=['#_defaults_#', '', 'D']` and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D` (5.24: `a<TAB>1`).
+- **A delete in a compressed `.tsv`-family file reads its first lines alone,** as an append does since 5.24, and so no longer warns of damage
+  after them (a read does). With 200,000 rows in one `.gz` member it takes 0.1 to 0.4 ms (5.24: 4 to 6). Where `tsvz` or its server is
+  given a header, line 1 is still checked first, which decodes that member. A file of one column is rewritten for each delete, as before.
+- **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and `close()` returns.** Its next look waited for good, and so did
+  `close()`.
 
 ## Upgrading to 5.24 from 5.23
 
@@ -572,7 +571,7 @@ What changes:
     row, no longer widen a row. Where `defaults=`, or a comment given as the header, has fewer cells than the file's rows, a strict reader
     that is not given it can miss a row set there (until 5.24): give `defaults=` a cell for every column, an empty one too.
   - After a `clear()`, or a reload of an emptied file, without a header the first row set gives the count anew (one column stays one), as
-    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it. (From 5.25 on the defaults in effect, if any, give it first.)
+    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it. (From 5.25 on `defaults=` and `setDefaults()` give it first.)
   - A `copy()` or a pickle of it reads its file, and one that it is switched to, with the column count and the defaults that the program
     gave, no longer with those found in the file or set as `t['#_defaults_#'] = ...`.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
@@ -1830,10 +1829,10 @@ The file formats are unchanged.
   only what follows is read, as before. A store's own whole write that leaves it with no row
   (`clear()`, or a rewrite of a store whose rows were all deleted) is followed the same way,
   and the store then takes the column count and the rows a reopen would from the file it
-  wrote, so a row set after the clear is shaped at that count (the defaults in effect went
-  with the rows, until 5.25). This costs a few reads of the file. One visible change: under
-  `verifyHeader=False`, the header line a clear writes is then held as a row, as a newly opened
-  store holds it, so `len(t)` is 1 after `clear()` where 5.6 gave 0.
+  wrote, so a row set after the clear is shaped at that count. This costs a few reads of the
+  file. One visible change: under `verifyHeader=False`, the header line a clear writes is then
+  held as a row, as a newly opened store holds it, so `len(t)` is 1 after `clear()` where 5.6
+  gave 0.
 
 - **"Header mismatch" is said once for a line 1, across all of a store's reads.** A `TSVZed`
   whose line 1 is not its header used to say it at every whole read of the file (46 times for

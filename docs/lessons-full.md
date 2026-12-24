@@ -1169,8 +1169,9 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect
 - Changed: `TSVZed.clear()` of a `.tsv`-family file, and `clear_file()` of one that holds no row, leave the header and a `#_defaults_#`
-  line for the defaults in effect, cut or padded to the column count that the store reads at. None is written for the program's own
-  defaults (`defaults=`, `setDefaults()`), at one column, or where the encoding cannot write it.
+  line for the defaults in effect, cut or padded to the column count that the emptied file reads at (its header's, else the rows'), after a
+  reset where the program's own defaults (`defaults=`, `setDefaults()`) fill a cell that these leave empty. None is written for the
+  program's own, at one column, or where the encoding cannot write it.
 - Why we had to change: up to 5.6 the defaults stayed in memory after a clear, so a row set then was filled. From 5.7 they went (200 of
   200 rows filled with 5.6, 36 with 5.24 right after they were set, none 20 ms later), and defaults changed by key fell back to those
   given as `defaults=`.
@@ -1185,14 +1186,15 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-24 TSVZ 5.25: a Lite counts its defaults where its file holds no row
 - Changed: `TSVZedLite` on a `.tsv`-family file with no row takes its column count from the header given, else from its defaults (two cells
-  or more), else one column stays one, else the first row set says it. A `clear()` makes the defaults in effect the store's own, so they
-  count then too, and a `reload()` keeps them.
+  or more), else one column stays one, else the first row set says it.
 - Why we had to change: the first row set said the count, so a program that began a file with `defaults=` wider than its rows wrote them
   short, without the default, until it was started again: then it read the default there and wrote full rows. Of 3,000 random programs
-  of the usual shape, a reader given the same arguments found another row than the store held in 119 with 5.24, and in none now.
+  of the usual shape, a reader given the same arguments found another row than the store held in 114 with 5.24, and in none now.
 - Original design was wrong because: each store worked the count out by itself. A reader takes that of its defaults before it looks at a
   line, a `TSVZed` too, and the Lite took it only where there was a line to read.
 - Not taken: one function for both stores. A `TSVZed` also counts the rows it has queued, and a Lite a header that it does not verify: a
-  strict `TSVZed` that did so would refuse rows that it takes.
+  strict `TSVZed` that did so would refuse rows that it takes. Tried and taken out: a `clear()` that made the defaults in effect the
+  program's own, for the count: `switchFile()` then read the next file with them, wrote a `.tsvz` one their marker, and a `reload()` brought
+  back defaults deleted since.
 - Lesson: what a store takes for a fact before its file says it must be what a reader given the same arguments will take, or the first
   session writes what the next one reads otherwise.

@@ -30810,7 +30810,7 @@ def test_the_look_at_the_first_lines_is_made_under_the_appends_lock_and_through_
 			yield line
 	monkeypatch.setattr(TSVZ, '_firstLines', looked)
 	_write_through(writer, p, ['x', 'NEW'])
-	assert looks == [True]
+	assert looks == ([False, True] if 'setdefault' in writer else [True])  # (the delete before it looks too, 5.25: for the count alone)
 
 
 def test_an_append_looks_at_the_first_lines_only_for_a_row_of_a_tsv_file_that_holds_a_value(tmp_path, monkeypatch):
@@ -30824,8 +30824,9 @@ def test_an_append_looks_at_the_first_lines_only_for_a_row_of_a_tsv_file_that_ho
 	for writer in _WRITERS:
 		_write_through(writer, q, ['x', 'NEW'])
 	TSVZ.appendTabularFile(p, ['a'])
-	assert _run('delete', p, 'b')[0] == 0
+	TSVZ.appendTabularFile(p, ['b', ''])  # (not a delete: from 5.25 on that looks itself, for the count)
 	_touch(str(tmp_path / 'e.tsv'))  # (nor at one of no byte: a link to /dev/zero is one, whose first line never ends)
+	assert TSVZ._legacyWidthNow(str(tmp_path / 'e.tsv'), [''], True, 'utf8', '\t') == -1  # (a delete's look)
 	TSVZ.appendTabularFile(str(tmp_path / 'e.tsv'), ['x', 'NEW'])
 	assert not looks and list(TSVZ.readTabularFile(p)) == ['c'] and TSVZ.readTabularFile(q)['x'] == ['x', 'NEW']
 
@@ -31124,16 +31125,20 @@ def test_a_clear_keeps_the_defaults_with_a_line_as_wide_as_the_rows(tmp_path, ex
 	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__setitem__(K, [K, 'P']), b'#_defaults_#\tP\tE\n', ['a', 'P', '1']),
 	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: None, b'', ['a', 'D', '1']),
 	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.setDefaults([K, 'P']), b'', ['a', 'P', '1']),
-	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__delitem__(K), b'', ['a', 'D', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__delitem__(K), b'#_defaults_#\t\t\n', ['a', '', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: (t.__delitem__(K), t.__setitem__(K, [K, '', 'Q'])),
+		b'#_defaults_#\t\t\n#_defaults_#\t\tQ\n', ['a', '', '1']),
 	(b'x\t1\t2\n#_defaults_#\tP\n', None, lambda t: t.__delitem__(K), b'', ['a', '', '1']),
 	(b'x\t1\t2\n#_defaults_#\tP\t\tZ\n', None, lambda t: None, b'#_defaults_#\tP\t\n', ['a', 'P', '1']),
 	(b'x\t1\n#_defaults_#\t\tZ\n', None, lambda t: None, b'', ['a', '', '1']),
-	(b'x\t1\t2\n#_defaults_#\t\tF\n', [K, 'G'], lambda t: None, b'#_defaults_#\tG\n', ['a', 'G', '1'])],
-	ids=['changed', 'given', 'setDefaults', 'deleted', 'deleted-from-the-file', 'longer-than-the-rows', 'past-the-rows', 'given-narrower'])
+	(b'x\t1\t2\n#_defaults_#\t\tF\n', [K, 'G'], lambda t: None, b'', ['a', 'G', '1'])],
+	ids=['changed', 'given', 'setDefaults', 'deleted', 'deleted-then-set', 'deleted-from-the-file', 'longer-than-the-rows', 'past-the-rows',
+		 'given-narrower'])
 @pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
 def test_which_defaults_a_clear_writes_a_line_for(tmp_path, text, given, change, line, after, written):
-	# (none for the program's own, which every read of this store starts from, and none that says nothing. A cell past the count that the
-	# store reads at goes: with it, the table was wider after the clear, and a reader told no defaults filled a cell that this store has not)
+	# (none for the program's own, which every read of this store starts from: where they were deleted a reset says so, or they came back.
+	# A cell past the count that the store reads at goes: with it, the table was wider after the clear, and a reader told no defaults filled
+	# a cell that this store has not)
 	p = _store_of(tmp_path, 'tsv', text)
 	t = _stopped(p, header='', defaults=given)
 	change(t)
@@ -31147,6 +31152,21 @@ def test_which_defaults_a_clear_writes_a_line_for(tmp_path, text, given, change,
 	t.commitAppendToFile()
 	t.close()
 	assert [TSVZ._trimmedCells(row) for row in TSVZ.readTabularFile(p).values()] == [TSVZ._trimmedCells(row) for row in t.values()]
+
+
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+def test_a_clear_keeps_the_default_of_a_column_that_only_the_header_has_yet(tmp_path, written):
+	# (the rows were read at two columns, and the emptied file reads at the header's three: a line cut to two left the default out)
+	p = _store_of(tmp_path, 'tsv', b'id\tv\nx\t1\n')
+	t = _stopped(p, header='id\tv\tw')
+	t[K] = [K, '', 'P']
+	if written:
+		t.commitAppendToFile()
+	t.clear()
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+	t.close()
+	assert t['a'] == ['a', '1', 'P'] and _bytes(p) == b'id\tv\tw\n#_defaults_#\t\tP\na\t1\tP\n'
 
 
 def test_a_clear_in_a_one_column_store_writes_no_defaults_line(tmp_path):
@@ -31215,32 +31235,41 @@ def test_tsvzedlite_counts_its_defaults_where_a_file_holds_no_row(tmp_path, ext,
 	assert files[0] == files[1]
 
 
-@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
-@pytest.mark.parametrize('how', ['found', 'set', 'given'])
-def test_tsvzedlite_counts_its_defaults_after_a_clear(tmp_path, ext, how):
-	# (it keeps them in memory alone. The first row set after the clear said the count: one of two cells went in without the default)
-	p = _store_of(tmp_path, ext, b'x\t1\t2\n' + (b'#_defaults_#\t\tP\n' if how == 'found' else b''))
-	t = TSVZ.TSVZedLite(p, defaults=[K, '', 'P'] if how == 'given' else None)
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+@pytest.mark.parametrize('how', ['found', 'set'])
+@pytest.mark.parametrize('way', ['switchFile', 'copy', 'reload', 'pickle', 'cleared-again'])
+def test_the_defaults_a_tsvzedlite_keeps_over_its_clear_go_into_no_other_read(tmp_path, ext, how, way):
+	# (taken for the program's own, those of one file filled the rows of the next that the store was switched to, and a .tsvz one got their
+	# marker; and defaults deleted since came back with a reload)
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'x\t1\t2\n' + (b'#_defaults_#\t\tP\n' if how == 'found' else b'')))
 	if how == 'set':
 		t[K] = [K, '', 'P']
 	t.clear()
-	assert _content(p) == b'\n' and t.correctColumnNum == 3
-	t['a'] = ['a', '1']
-	assert t['a'] == ['a', '1', 'P'] and _content(p) == b'\na\t1\tP\n'
-	t.reload()  # (as a read of its own, it began with the defaults the program gave alone)
-	u = _pickled(t)
-	for lite in (t, u):
-		assert lite.defaults == [K, '', 'P'] and lite['a'] == ['a', '1', 'P']
-		lite.close()
+	t['a'] = ['a', '1', '']
+	assert t['a'] == ['a', '1', 'P'] and t.defaults == [K, '', 'P']  # (in memory alone, until another read)
+	if way == 'cleared-again':
+		del t[K]
+		t.clear()
+		t.reload()
+		t['a'] = ['a', '1', '']
+	other = str(tmp_path / ('other.' + ext))
+	_touch(other, _member(ext, b'a\t1\t\n'))
+	u = t.copy() if way == 'copy' else _pickled(t) if way == 'pickle' else t
+	if way in ('switchFile', 'copy'):
+		u.switchFile(other)
+	u.reload()
+	assert u.defaults == [K] and u['a'] == ['a', '1', 'P' if way in ('reload', 'pickle') else '']
+	assert _content(other) == b'a\t1\t\n'
+	t.close()
+	u.close()
 
 
-def test_tsvzedlite_a_clear_at_one_column_keeps_the_column_and_the_defaults(tmp_path):
-	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'x\ny\n'))
-	t[K] = [K, 'P']
+def test_tsvzedlite_a_clear_leaves_the_next_row_as_wide_as_it_is_set(tmp_path):
+	# (a defaults line longer than the rows made the table wider, with a cell that no row before the clear had)
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'x\t1\n#_defaults_#\t\tZ\n'))
 	t.clear()
-	t['a'] = ['a']  # (counted, those defaults would make this a deletion)
-	t['b'] = ['b', '', '1']
-	assert t['a'] == ['a'] and t['b'] == ['b', 'P', '1'] and t.correctColumnNum == 1
+	t['a'] = ['a', '5']
+	assert t['a'] == ['a', '5'] and _bytes(t._fileName) == b'\na\t5\n'
 	t.close()
 
 
