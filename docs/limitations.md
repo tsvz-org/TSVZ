@@ -1303,35 +1303,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
 
-### Without a header, tsvz set, a TSVZClient and appendTabularFile() write a row shorter than a .tsv file's others as it is
-- Kind: deferred
-- What the operator sees: `tsvz set F x NEW` (`append`, a `TSVZClient`'s set, `appendTabularFile()`) on a `.tsv`-family file of three
-  columns, given no header, writes `x<TAB>NEW`. A strict reader (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) leaves the
-  row out and gives the key's old one; `tsvz read` and a `TSVZed` find it. 5.21 the same.
-- The way out: give every cell (`tsvz set F x NEW ''`), or the header that the file's first line is (`--x-header`, to the command or
-  to the `tsvz serve` that answers; `appendTabularFile(header=)`): the row is then padded to it. A `TSVZClient` takes no header of its
-  own. A `TSVZedLite`, and a `TSVZed` that is not `strict`, pad by themselves.
-- Why: these append without reading the file, so they know no column count, and a look at its first lines slows every append: 11 µs more
-  for an `appendTabularFile()` (28 to 39 µs), 14 for a client's set (74 to 88) and 23 through a server (116 to 138), about 100 µs where
-  200 comment lines come first, and in a compressed file the decoding of its first member.
-- Plan (5.24): the look at the first lines, under the append's lock (some fifteen lines for a file that is not compressed, tried); what a
-  compressed file does is settled in that version too.
-- Revisit when: 5.24.
-- Noted: 2026-12-23, a deferral, not asked.
-
-### A store given defaults= of fewer cells than its .tsv file's rows writes a row without its last empty cells
-- Kind: deferred
-- What the operator sees: `TSVZedLite(p, defaults=['#_defaults_#', 'D'])`, without a header, on a file of three columns takes the defaults' two
-  cells for its column count, as every reader given them does. `t['x'] = ['x', 'NEW', '']` is then written as `x<TAB>NEW`: a reader given the
-  defaults finds it, a strict one that is not (`readTabularFile(p)`) leaves it out and gives the key's old row. A `TSVZed` does the same,
-  before 5.23 too; a `TSVZedLite` did so after a get only. A comment given as the header (`#h<TAB>v`) over rows of more cells
-  does the same, in a `TSVZedLite` from 5.23 on.
-- The way out: give `defaults=` a cell for every column, an empty one too (`['#_defaults_#', 'D', '']`).
-- Why: the count that a store reads by is also the one it pads by.
-- Plan (5.24): what a row is padded to is what the file's first lines say, in every writer (the entry above), whatever the store reads by.
-- Revisit when: 5.24.
-- Noted: 2026-12-23, a deferral, not asked.
-
 ### A # key set first in a TSVZed whose .tsv file holds no row sets the column count
 - Kind: deferred
 - What the operator sees: on a `TSVZed` of a `.tsv`-family file with no row and no header, `t['#n'] = ['#n', 'q']` set first gives the store two

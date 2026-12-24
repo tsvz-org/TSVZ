@@ -474,6 +474,26 @@ empty; the keys it sets or deletes then take its values, and the keys it left ou
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
 
+## Upgrading to 5.24 from 5.23
+
+The file formats are unchanged. **A row with fewer cells than the first row (header, `#_defaults_#` line) of a `.tsv`-family file is
+padded with empty cells to that line's count, by every writer.** Given no header, `tsvz set`, `append` and `setdefault`, `tsvz serve`, a
+`TSVZClient` and `appendTabularFile()` wrote it as it was; strict readers (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`)
+then left it out and gave the key's old row without a word. Restart a running `tsvz serve`: an older one goes on writing such rows. Those
+in the file already stay as they are: set them again, or read them with `strict=False`.
+
+- A line has its empty cells in the file too (`x<TAB>NEW<TAB>`), for a program that reads it without TSVZ. A wider row stays whole, and
+  a deletion line as it was.
+- Each append looks at the file's first lines, for 5 to 15 µs more (an `appendTabularFile()` takes about 30, a client's set 70), about
+  50 where 200 comment lines come first, and 25 to 40 in a `.gz` or `.xz` file, however big (0.4 ms in a `.zst`, 2 to 16 ms in a `.bz2`,
+  whose blocks decode whole). A `TSVZedLite` looks once and remembers. A `.tsvz` store is as before.
+- A comment on line 1 (`#id<TAB>v<TAB>w`) says a count only to a writer that is given it as its header (`--x-header`, `header=`).
+
+What else changes:
+
+- **A `TSVZed` or `TSVZedLite` given `defaults=`, or a comment as its header, of fewer cells than the file's rows** writes its rows, and a
+  rewrite's, as wide as the file's too. In memory they have the cells that the store reads.
+
 ## Upgrading to 5.23 from 5.22
 
 The file formats are unchanged. **A program that reads through a `TSVZClient` must now catch `OSError` if it is to go on while the store
@@ -510,8 +530,7 @@ What changes:
     to the defaults, where 5.22 could delete the key. Use `del t[k]` there.
   - Empty cells past the count are left out of a row it sets or reads, and defaults set after the open, or met after the file's first
     row, no longer widen a row. Where `defaults=`, or a comment given as the header, has fewer cells than the file's rows, a strict reader
-    that is not given it can miss a row set there: give `defaults=` a cell for every column, an empty one too
-    ([deferred](docs/limitations.md#a-store-given-defaults-of-fewer-cells-than-its-tsv-files-rows-writes-a-row-without-its-last-empty-cells)).
+    that is not given it can miss a row set there (until 5.24): give `defaults=` a cell for every column, an empty one too.
   - After a `clear()`, or a reload of an emptied file, without a header the first row set gives the count anew (one column stays one), as
     in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it.
   - A `copy()` or a pickle of it reads its file, and one that it is switched to, with the column count and the defaults that the program
@@ -1986,8 +2005,7 @@ writes.
   `id\tv\n#_defaults_#\tNA\nk\t<LF>` loads `[k, NA]`.
 - **Writes never cut a row.** `TSVZed[k] = row` and `TSVZedLite[k] = row` pad a shorter row.
   `appendTabularFile`, `appendLinesTabularFile`, `tsvz set`/`append` and the handler pad it
-  to the header they are given, and without one write it as it is
-  ([deferred](docs/limitations.md#without-a-header-tsvz-set-a-tsvzclient-and-appendtabularfile-write-a-row-shorter-than-a-tsv-files-others-as-it-is)).
+  to the header they are given, and without one write it as it is (until 5.24).
   All keep a wider row (dropping only empty cells past the count), so every
   cell written is checked against the encoding.
 - **Strict reads and stores take a wider row whole.** A strict read (`readTabularFile`'s
@@ -2455,7 +2473,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L19 | A scrub never changes line 1, except that a header you pass with `verifyHeader=False` is added; a `TSVZed` rewrite of a healthy file never changes it, unless a delete in a one-column file takes line 1 out or (5.6) line 1 is the start of a wider header the program gives; 3.39 put an empty line in front of a header line, and a reader given the header then read the header as a row. |
 | L20 | A row wider than the column count is read whole (only its empty cells past the count go); 3.39 cut it. |
 | L21 | `TSVZed` reads a one-column file's lone keys as rows, as `readTabularFile` does (3.39 showed none); a delete there takes the key's lines out at the next commit, not as a line; from 5.6 so do `tsvz delete`, `pop`, `popitem`, a handler and `TSVZedLite`, at once. |
-| L22 | Writes never cut a row: a wider row is written whole; 3.39 cut it to the column count. A strict read takes a wider row whole and drops only a narrower one; a strict store refuses only a narrower row, and a strict `TSVZedLite` only where the program gave it `correctColumnNum=` (5.23: else it pads the row). |
+| L22 | Writes never cut a row: a wider row is written whole; 3.39 cut it to the column count. Every writer pads a shorter one to the count that the file's first lines say (5.24). A strict read takes a wider row whole and drops only a narrower one; a strict store refuses only a narrower row, and a strict `TSVZedLite` only where the program gave it `correctColumnNum=` (5.23: else it pads the row). |
 | L23 | A scrub, and a `TSVZed` rewrite of a healthy file, drop lines and keep the lines they keep byte for byte, in place (a key's last line may move up into its first line's place; a dead key's line readers take their column count from is kept emptied); 3.39 wrote the rows it read. |
 | L24 | A `TSVZed`'s whole reload starts from the defaults the program gave, not those its last read ended with. |
 | L25 | A `TSVZed` rewrite writes its defaults line after the rows: a compacting rewrite after the file's lines and before the rows memory adds, only when the file does not already end with those defaults; a rewrite from memory after every row. 3.39 wrote it after the header. |

@@ -1128,3 +1128,20 @@ entries go last, in the same commit as the change:
 - A strict `TSVZed` still refuses such a row, as it has since 3.39.
 - Lesson: where a rule begins to hold in more cases, what was taken in them stays taken: do what the row asks for in a form that every
   reader finds.
+
+## 2026-12-23 TSVZ 5.24: a row is as wide as its file says
+- Changed: every writer pads a row that holds a value to the count that the file's first lines say: its first keyed line's, and at
+  least that of a comment on line 1 that is the writer's own header. The append looks at them through its own locked descriptor
+  (`_appendOpen`, `_RowsAsWide`), so `tsvz set`, a client, a server, `appendTabularFile()`, a `TSVZed`, its rewrites and a `TSVZedLite`
+  do the same, whatever count each reads the file by. A wider row stays whole, and a deletion line as it was.
+- Why we had to change: a strict reader leaves a shorter row out and gives the key's old one, without a word. The writers that
+  read no file wrote such rows, and so did a store given `defaults=` of fewer cells than the rows. Of 20,000 random small files a
+  strict reader given nothing missed a row in 3,017 with 5.23, and in none now.
+- Original design was wrong because: the count a store reads by was also the one it padded by, and each writer had its own idea of it: a
+  header it was given, the longest row of the call, what its last read had found (kept up to date at a read, a write, a `clear()` and a
+  `copy()`: three review rounds of 5.23 ended there). The writers without a store had none.
+- What it costs: 5 to 15 µs an append. A `TSVZedLite`'s set costs 4, so it, its file's only writer, looks once until it reads the file
+  again. Of a compressed file only the first lines are decoded, not the first member: they are not checked, but a member that fails its
+  check is read by nobody.
+- Lesson: what a line must look like is a fact of the file: ask the file, where the line is written and under the lock it is written
+  under, in the one function that every write goes through. What a store reads by is another question.
