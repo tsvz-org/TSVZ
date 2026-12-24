@@ -9736,7 +9736,7 @@ class TSVZedLite(MutableMapping):
 						line=line,
 						taskDic=held,
 						correctColumnNum=self.correctColumnNum,
-						strict=self.strict and self._givenColumns != -1,  # (else the read that took the row judged it, by the same count)
+						strict=False,  # (the read that listed the row judged it)
 						delimiter=self.delimiter,
 						defaults=self.defaults,
 					)

@@ -30443,7 +30443,8 @@ def test_tsvzedlite_a_count_the_program_gave_still_refuses_a_shorter_row(tmp_pat
 		t.close()
 	assert _bytes(p) == b'x\t1\t2\ny\t1\n'
 	with TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'y\t1\n'), correctColumnNum=3) as t:
-		assert 'y' not in t  # (nor does it find one in a plain file: docs/limitations.md, "lists narrower rows")
+		# (a get judged a plain file's row again, by that count: listed, and not found, 3.39 to 5.23)
+		assert len(t) == 1 and 'y' in t and dict(t) == {'y': ['y', '1', '']}
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])

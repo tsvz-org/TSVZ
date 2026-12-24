@@ -1302,15 +1302,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
-
-### A TSVZedLite given correctColumnNum= lists narrower rows of a plain .tsv file that it does not find
-- Kind: deferred
-- What the operator sees: `TSVZedLite(p, correctColumnNum=3)` on a plain `.tsv` file that holds `y<TAB>1`: `len(t)` and `list(t)` count `y`, but
-  `'y' in t` is False and `dict(t)` raises `KeyError`. With `strict=False`, in a compressed file, and in a `TSVZed` the row is found. 5.22
-  the same.
-- The way out: leave `correctColumnNum=` out, or give `strict=False`.
-- Why: the read that lists the rows judges them by the file's own count, and a get judges a plain file's row again by the one given.
-- Plan (5.24): a get judges no row again (one argument, tried: the row is found). Handing the count given to the read instead was tried
-  too: a store given two columns then no longer lists a one-column file's keys.
-- Revisit when: 5.24.
-- Noted: 2026-12-23, a deferral, not asked.
