@@ -1276,7 +1276,7 @@ entries go last, in the same commit as the change:
   it had been read. The store's lock and gate guard the store's own state. The list is the program's, which other threads change without them.
 - What ends it: a try takes microseconds, and only a change that lands inside it asks for one more. A cell is asked for its text
   twice at most however often the set is made again, so a slow `__str__` does not hold it up beside a thread that goes on
-  changing another cell, nor does one that changes the list itself. Only a row so wide that a try takes longer than the 5 ms after which
+  changing another cell, nor does one that changes the list itself. A row so wide that a try takes longer than the 5 ms after which
   the interpreter lets another thread run waits for as long as that thread goes on changing it: 100,000 cells did, 30,000 took up to
   0.24 s; and so does a set that prints (`verbose=True`, a row that the store corrects) to a logger that takes 2 ms a message, beside a
   thread that changes the list each millisecond (3.5 s in a test, 7 ms in 5.26). (A set that also ends there would make its text with the
