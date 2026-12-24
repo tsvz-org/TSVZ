@@ -1206,7 +1206,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   replaces the link). Stop a program that has the store open in a `TSVZedLite` before the `mv`: it goes on with the old file until its
   `reload()`, and what it sets there is lost. A server, a client and a command find the new file by themselves at the next request, a
   `TSVZed` at its next look at the file (with `monitor_external_changes=False` what it sets goes there too, but it reads the new rows only at
-  a `reload()`). Or stop every program that writes for as long as the copy takes.
+  a `reload()`). In a store of several parts the `mv` replaces `s.tsvz` alone: the numbered parts still apply over it, and a running `TSVZed`
+  reads it only at a `reload()`, or once another program changes the newest part or the list of parts. Or stop every program that writes for
+  as long as the copy takes.
 - Why: the copy takes no lock. An append waits where the file ends within a line, and cuts that line (spec §4.3) only where the end is the
   same 10 ms later; it cannot tell a copy that has written nothing yet, or whole lines by chance, from a store that is as it should be.
 - Revisit when: someone loses rows this way.

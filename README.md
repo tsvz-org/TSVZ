@@ -483,11 +483,11 @@ The file formats are unchanged. **Restart a running `tsvz serve`.**
   `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz` keeps the store's owner and mode (where the store is a link,
   name the file it leads to; [more](docs/limitations.md#a-write-in-the-middle-of-a-cp-over-a-store-can-cut-a-line-out-of-the-copy)).
   **Stop a program that has the store open in a `TSVZedLite` before the `mv`:** it goes on with the old file until its `reload()`, and what it
-  sets there is lost. A `TSVZed`, a `TSVZClient`, `tsvz serve` and commands find the new file by themselves.
+  sets there is lost. A `TSVZed`, a `TSVZClient`, `tsvz serve` and commands find the new file by themselves. If you have
+  copied over a store while programs wrote to it, compare it with its source.
 - **Why not `cp` alone:** a write in the middle of `cp new.tsvz s.tsvz` took the half line at the copy's end for one that a killed program
   had left, and cut it out of the copy. It now waits until the file ends where a line does, or has not changed for 10 ms: a local `cp` hardly
-  ever loses a line now, but one that stands still for longer (as over a network) still can, and the write itself can still be gone. If you
-  have copied over a store while programs wrote to it, compare it with its source.
+  ever loses a line now, but one that stands still for longer (as over a network) still can, and the write itself can still be gone.
 
 **Two calls of a `TSVZed` change for a `.tsv`-family file that has a `#_defaults_#` line** (an empty one too), written by
 `t['#_defaults_#'] = ...`, another program, or a rewrite such as `mapToFile()`. Without one they do as before: defaults given as `defaults=`
