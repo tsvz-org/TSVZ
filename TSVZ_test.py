@@ -31679,14 +31679,53 @@ def test_a_set_writes_a_line_for_the_row_that_the_store_gave_and_none_for_anothe
 	t['a'] = ['a', '1']
 	for value in (['a', '1'], ('a', '1'), ['1'], 'a\t1', list(t['a'])):
 		t['a'] = value
-	assert lines() == [b'a\t1']
+	assert lines() == [b'a\t1'] and not t.dirty
 	t['a'] = t['a']  # (the store cannot tell whether the program changed it)
-	assert lines() == [b'a\t1', b'a\t1']
+	assert lines() == [b'a\t1', b'a\t1'] and t.dirty
 	t['a'] = list(_changed(t['a']))  # (README: a copy made after the change is like memory's row, and is not written)
 	assert lines() == [b'a\t1', b'a\t1'] and t['a'] == ['a', 'x']
 	t['a'] = t['a']
 	assert lines() == [b'a\t1', b'a\t1', b'a\tx']
 	t.close()
+
+
+@pytest.mark.parametrize('alone', [False, True], ids=['at once', 'made again alone'])
+@pytest.mark.parametrize('ext, key, memoryOnly', [('tsv', 'a', False), ('tsvz', 'a', False), ('tsv', '#a', False), ('tsv', 'a', True)],
+						 ids=['tsv', 'tsvz', 'a note', 'memory only'])
+def test_memory_goes_on_holding_the_list_that_the_program_changed_and_set(tmp_path, monkeypatch, ext, key, memoryOnly, alone):
+	t = TSVZ.TSVZed(str(tmp_path / ('s.' + ext)), header='id\tv', verbose=False, append_check_delay=60)
+	t.memoryOnly = memoryOnly
+	t[key] = [key, '1']
+	row = t[key]
+	if alone:
+		_a_section_after_every_gate(monkeypatch)
+		t._memLock.gate = None
+	_ends(lambda: t.__setitem__(key, _changed(row)))
+	monkeypatch.undo()
+	assert t[key] is row
+	t.update(dict(t))
+	assert t[key] is row and row == [key, 'x']
+	t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+def test_a_row_changed_again_after_its_set_is_written_as_it_was_set_and_then_as_it_is(tmp_path, ext):
+	# (a copy in memory in the place of the program's list, and mapToFile() wrote the row without what was changed after the set)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	t.commitAppendToFile()
+	row = t['a']
+	t['a'] = _changed(row)
+	row[2] = 'y'
+	t.commitAppendToFile()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', '2']}
+	if ext == 'tsvz':
+		t['a'] = row
+	else:
+		t.mapToFile()
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', 'y']}
 
 
 @pytest.mark.parametrize('alone', [False, True], ids=['at once', 'made again alone'])

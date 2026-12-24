@@ -6962,7 +6962,8 @@ class TSVZed(OrderedDict):
 
 	def __setitem__(self,key,value,given=None):
 		"""``t[key] = value``: a row equal to the one memory holds is not written again, but for that very list, which ``t[key]`` gave
-		the program: it equals itself also where the program changed it in place, and only a write tells the file (5.26).
+		the program: it equals itself also where the program changed it in place, and only a write tells the file (5.26). Memory goes on
+		holding that list, so a later change in it is still one of memory's; the line queued is a copy, and says what was set.
 		``given``: the program's own value in a set made again (_alone), where ``value`` is a copy of it."""
 		if self._spec:
 			return self._specSetItem(key, value)
@@ -7003,14 +7004,16 @@ class TSVZed(OrderedDict):
 		if isDefaults:
 			change = self._setting('defaults', row)
 		else:
-			held = dict.get(self, key, _NO_ROW)
+			held, kept = dict.get(self, key, _NO_ROW), row
 			if held is not _NO_ROW:
-				if held is not given and held == row:
-					if self.verbose:
-						self.__teePrintOrNot(f"Key {key} already exists with the same value")
-					return
+				if held == row:
+					if held is not given:
+						if self.verbose:
+							self.__teePrintOrNot(f"Key {key} already exists with the same value")
+						return
+					kept = held
 				self.dirty = True
-			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, row),))
+			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, kept),))
 		steps = (gate, change, map(self.appendQueue.append, (row,))) if written else (gate, change)
 		if isDefaults or (newColumnNum != columns and not key.startswith('#')):  # (another '#' key says nothing of the file's rows)
 			steps += (self._setting('correctColumnNum', newColumnNum),) + lock.shutting()
@@ -7229,8 +7232,10 @@ class TSVZed(OrderedDict):
 		width = _specPadRow(row, self._specState, columns if columns > 0 else -1)
 		held = dict.get(self, key, _NO_ROW)
 		if held is not _NO_ROW:
-			if held is not given and held == row:
-				return
+			if held == row:
+				if held is not given:
+					return
+				row = held  # (memory goes on holding the program's list: __setitem__)
 			self.dirty = True
 		steps = gate, itertools.starmap(OrderedDict.__setitem__, ((self, key, row),)), map(self.appendQueue.append, (record,))
 		if self.memoryOnly:
