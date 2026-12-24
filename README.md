@@ -495,6 +495,10 @@ What changes:
   hung. Only a file is a part now ([spec §17.2](tsvz-spec-v1.md#17-multi-part-files)), or a link to one. A link that leads nowhere
   is still a part that cannot be read, as its rows may be on a disk that is not mounted. Upgrade tsvz-rs too, to 0.2.8: 0.2.7 takes such a
   directory for a part, and a `tsvz set` of its own writes its row into the FIFO, where it is lost.
+- **`TSVZedLite` knows a `.tsv`-family file's column count from its open on**, as `TSVZed` does. It took the count of the first row got or
+  set. A row shorter than the file's that was set before any get went in short, and strict readers (`readTabularFile()` by default) then
+  left it out and gave the key's old row; and once a wider row was got or set, a `TSVZedLite` with `strict` on no longer found the others.
+  Empty cells past the count are left out of a row it reads, as every reader leaves them out.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
 - **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
   store's last. That one was left out until it changed.

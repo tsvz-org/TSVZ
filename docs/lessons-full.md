@@ -1099,3 +1099,15 @@ entries go last, in the same commit as the change:
   mounted would read as whole, without that part's rows, and without a word.
 - What it costs: about 2 µs a numbered part at each look at the list; nothing for a store of one file.
 - Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
+
+## 2026-12-23 TSVZ 5.23: a Lite takes its column count from its read
+- Changed: `TSVZedLite` on a `.tsv`-family file takes the column count its read of the file took (the header's, else the first keyed
+  line's), as `TSVZed` does since 5.5, at the open and at each `reload()` and `switchFile()`. A file that holds no row has none, but
+  under a header, or where it was of one column. A row it reads is judged by `strict` only once, by that read. `copy()` and a
+  pickle carry the count the program gave, not the one found.
+- Why we had to change: a row shorter than the file's, set before any get, went in as it was. Strict readers (`readTabularFile()`
+  by default) left it out and gave the key's old row: a stand-in with random small files found another row than was set in 1,233
+  of 10,660 of them. And a wider row got or set first hid the others from a strict Lite: `in` was False for them.
+- Original design was wrong because: 3.39's Lite reads no row at its open, only offsets, so it took the count from the first row
+  it met. The read had found the count all along, and 5.6 kept it for one column alone.
+- Lesson: a fact of the file is taken from the read of the whole file, never from the first row touched.

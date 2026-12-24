@@ -643,6 +643,12 @@ def test_legacy_read_corpus_matches_339(tmp_path):
 			_touch(new_path, content)
 			old_obs = _legacy_read_observations(TSVZ_old, old_path, d, os.path.dirname(old_path), False)
 			new_obs = _legacy_read_observations(TSVZ, new_path, d, os.path.dirname(new_path), False)
+			if (name, suffix) == ('nul', '.nsv'):
+				# (5.23: a Lite reads at the header's count, as every reader does: a row's empty cell past it goes. 3.39's took the first
+				# row's own count)
+				((kind, rows), printed) = old_obs[-1]
+				assert [row[3:] for row in rows.values()] == [['']] * 2
+				old_obs[-1] = ((kind, {k: row[:3] for k, row in rows.items()}), printed)
 			cut = []
 			# ('nul\0v\0w\0' is four cells, one empty, at three columns: wider, so 5.5's strict read takes it too)
 			assert _as_339(new_obs, old_obs, d, cut, allow={'wide', 'nul'}) == old_obs, (name, suffix)
@@ -17199,7 +17205,7 @@ def test_tsvzedlite_switchFile_takes_the_new_files_column_count(tmp_path):
 	t = TSVZ.TSVZedLite(one, strict=False)
 	assert t.correctColumnNum == 1
 	t.switchFile(two)
-	assert t.correctColumnNum == -1
+	assert t.correctColumnNum == 2
 	t.switchFile(one)
 	assert t.correctColumnNum == 1
 	del t['a']
@@ -17767,7 +17773,7 @@ def test_tsvzedlite_reload_takes_the_count_a_fresh_open_does(tmp_path):
 	assert t.correctColumnNum == 1
 	_touch(p, b'a\t1\nb\t2\n')
 	t.reload()
-	assert t.correctColumnNum == -1 and t['a'] == ['a', '1']
+	assert t.correctColumnNum == 2 and t['a'] == ['a', '1']
 	other = str(tmp_path / 'p.tsv')
 	_touch(other, b'x\ny\n')
 	t.switchFile(other)
@@ -30324,3 +30330,100 @@ def test_a_part_that_cannot_be_looked_at_is_a_part(tmp_path, monkeypatch, error)
 		return looking(name, *args, **kwargs)
 	monkeypatch.setattr(os, 'stat', looked)
 	assert TSVZ._storeParts(p) == ([p, part], part)
+
+
+def _pickled(t):
+	import pickle
+	return pickle.loads(pickle.dumps(t))
+
+
+_WIDE = b'id\tv\tw\nx\t1\t2\ny\t3\t4\n'
+
+
+@pytest.mark.parametrize('text, header, count', [
+	(_WIDE, '', 3), (_WIDE, 'id\tv\tw', 3), (b'# note\n\nx\t1\t2\ny\t3\n', '', 3), (b'x\t1\ny\t3\t4\n', '', 2), (b'id\tv\tw\n', '', 3),
+	(b'id\tv\tw\n', 'id\tv\tw', 3), (b'#_defaults_#\tP\tQ\nx\t1\n', '', 3), (b'x\ny\n', '', 1), (b'x\ny\t1\n', '', 1), (b'', '', -1),
+	(b'# note\n', '', -1)], ids=['plain', 'header', 'comment-first', 'narrow-first', 'header-alone', 'header-alone-given', 'defaults-first',
+								'one-column', 'one-column-then-two', 'empty', 'comment-alone'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_tsvzedlite_knows_the_files_column_count_from_its_open(tmp_path, ext, text, header, count):
+	p = _store_of(tmp_path, ext, text)
+	with TSVZ.TSVZedLite(p, header=header) as t, TSVZ.TSVZed(p, header=header) as whole:
+		assert t.correctColumnNum == count == whole.correctColumnNum
+		copied, pickled = t.copy(), _pickled(t)
+		assert copied.correctColumnNum == pickled.correctColumnNum == count and copied._givenColumns == pickled._givenColumns == -1
+		pickled.close()
+		_touch(p, _member(ext, b'k\t1\t2\t3\n') if ext == 'tsv.gz' else b'k\t1\t2\t3\n')
+		t.verifyHeader = False
+		t.reload()
+		assert t.correctColumnNum == 4
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_tsvzedlite_a_wider_row_read_or_set_first_hides_no_other(tmp_path, ext):
+	# The count was taken from it, and a strict Lite then found every other row too short: KeyError, `in` False (3.39 to 5.22).
+	for act in (lambda t: t['z'], lambda t: t.__setitem__('n', ['n', '1', '2', '3'])):
+		t = TSVZ.TSVZedLite(_store_of(tmp_path, ext, b'id\tv\tw\nz\t7\t8\t9\nx\t1\t2\n'))
+		act(t)
+		assert 'x' in t and t['x'] == ['x', '1', '2'] and t['z'] == ['z', '7', '8', '9']
+		t.close()
+
+
+def test_tsvzedlite_a_comment_set_first_says_nothing_of_the_column_count(tmp_path):
+	p = _store_of(tmp_path, 'tsv', b'x\t1\t2\n')
+	t = TSVZ.TSVZedLite(p)
+	t['#n'] = ['#n', 'q']
+	assert t.correctColumnNum == 3 and t['x'] == ['x', '1', '2']
+	t.close()
+
+
+def test_tsvzedlite_a_count_the_program_gave_still_refuses_a_shorter_row(tmp_path, capsys):
+	p = _store_of(tmp_path, 'tsv', b'x\t1\t2\ny\t1\n')
+	for make in (lambda t: t, TSVZ.TSVZedLite.copy, _pickled):
+		t = TSVZ.TSVZedLite(p, correctColumnNum=3)
+		u = make(t)
+		capsys.readouterr()
+		u['x'] = ['x', 'NEW']
+		assert 'Refuse adding key' in capsys.readouterr().err
+		assert u.correctColumnNum == 3 and u['x'] == ['x', '1', '2']
+		u.close()
+		t.close()
+	assert _bytes(p) == b'x\t1\t2\ny\t1\n'
+	with TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'y\t1\n'), correctColumnNum=3) as t:
+		assert 'y' not in t  # (nor does it read one: the count is the program's, not the file's)
+
+
+def test_tsvzedlite_reads_a_row_that_defaults_made_wide_after_they_are_reset(tmp_path):
+	# (the read that took the row had the defaults; the reset came later in the file)
+	with TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'#_defaults_#\tP\tQ\nx\t1\n#_defaults_#\ny\t1\t2\n')) as t:
+		assert list(t) == ['x', 'y'] and t['y'] == ['y', '1', '2'] and t['x'][:2] == ['x', '1']
+
+
+def test_tsvzedlite_follows_a_one_column_file_that_becomes_two(tmp_path):
+	p = _store_of(tmp_path, 'tsv', b'a\nb\n')
+	t = TSVZ.TSVZedLite(p)
+	assert t.correctColumnNum == 1
+	_touch(p, b'a\t1\t2\nb\t3\t4\n')
+	t.reload()
+	t['a'] = ['a', 'N', 'M']
+	del t['b']
+	assert t.correctColumnNum == 3 and list(t) == ['a']
+	t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('text, header, count', [(b'a\t1\t2\n', '', -1), (b'a\nb\n', '', 1), (b'id\tv\tw\na\t1\t2\n', 'id\tv\tw', 3)],
+						 ids=['no-header', 'one-column', 'header'])
+def test_tsvzedlite_takes_no_column_count_from_a_file_that_holds_no_row(tmp_path, ext, text, header, count):
+	# (the first row set says it, as every reader then takes it; but under a header, and where a lone key is to stay a row)
+	p = _store_of(tmp_path, ext, text)
+	t = TSVZ.TSVZedLite(p, header=header)
+	t.clear()
+	assert t.correctColumnNum == count
+	_store_of(tmp_path, ext, text)
+	t.reload()
+	assert t.correctColumnNum == max(count, len(text.split(b'\n')[0].split(b'\t')))
+	_touch(p)  # (another program emptied it)
+	t.reload()
+	assert t.correctColumnNum == count and not len(t)
+	t.close()

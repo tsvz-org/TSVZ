@@ -9516,12 +9516,19 @@ class TSVZedLite(MutableMapping):
 		if hold:
 			self._hold(self._fileName)
 		self.defaults = defaults
-		if self._givenColumns == -1 and width > 0:
-			# (as an open of this file: a one-column file is known from here on, and emptied it stays one column; any
-			# other count is read from the rows, not kept from a one-column file this was before a delete or a reload)
-			self.correctColumnNum = 1 if width == 1 else -1
+		self._takeCount(width)
 		self._appendWidth = _legacyAppendWidth(self.header, lineOne[0], self.delimiter) if self.verifyHeader else 0
 		return index
+
+	def _takeCount(self, width):
+		"""Take the column count ``width`` that a read of a loose file took, as a TSVZed does; one that the program gave stays. -1
+		for a file that holds no row: then the header's, which goes first, or where it was one column that (a lone key stays a
+		row), or none: the first row set says it. 5.22 took any but one column from the first row got or set: a shorter row set
+		first went in short, and a wider one got first hid the others."""
+		if width <= 0 and any(self.header):
+			width = len(self.header)
+		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
+			self.correctColumnNum = width
 
 	def _hold(self, path):
 		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
@@ -9570,7 +9577,7 @@ class TSVZedLite(MutableMapping):
 				raise OSError('{} was not cleared: the clear was refused (see the warning above)'.format(self._fileName))
 			self._anew()
 			if self.correctColumnNum == -1:
-				self.correctColumnNum = columns  # (an emptied file gives none: the store's stays, as a .tsv one's does)
+				self.correctColumnNum = columns  # (an emptied file gives none: the store's stays)
 			return self
 		if self.verbose:
 			eprint(f"Clearing {self._fileName}")
@@ -9579,6 +9586,8 @@ class TSVZedLite(MutableMapping):
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
 		self.indexes.clear()  # (no offset is right any more)
 		self._hold(self._fileName)
+		if not any(self.header):
+			self._takeCount(-1)  # (else the clear kept a line 1, and the count with it)
 		self._appendWidth = self._lineOneWidth()  # (the line 1 the clear kept)
 		return self
 
@@ -9680,7 +9689,7 @@ class TSVZedLite(MutableMapping):
 						line=line,
 						taskDic=held,
 						correctColumnNum=self.correctColumnNum,
-						strict=self.strict,
+						strict=self.strict and self._givenColumns != -1,  # (else the read that took the row judged it, by the same count)
 						delimiter=self.delimiter,
 						defaults=self.defaults,
 					)
@@ -9899,7 +9908,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
 			 self.verbose, self.encoding, self.delimiter, self.defaults, self.strict, 
-			 self.correctColumnNum, ..., ..., self.errors),
+			 self._givenColumns, ..., ..., self.errors),
 			None,
 			None,
 			None
@@ -9916,11 +9925,12 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.delimiter,
 			self.defaults,
 			self.strict,
-			self.correctColumnNum,
+			self._givenColumns,
 			self.indexes,
 			self.fileObj,
 			self.errors,
 		)
+		new.correctColumnNum, new._appendWidth = self.correctColumnNum, self._appendWidth  # (what this one's read of the file took)
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
