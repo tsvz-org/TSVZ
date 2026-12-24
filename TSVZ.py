@@ -7346,17 +7346,25 @@ class TSVZed(OrderedDict):
 	def _clearFile(self, dropRows):
 		"""clear_file() for a legacy file; ``dropRows`` (clear()) also empties memory and drops the queued rows, once the
 		file is open and locked (when it cannot be, nothing changed), under _memLock: no set is half done, and no row
-		set before it is kept or appended after the emptied file. Queued defaults lines are kept: the defaults stay."""
+		set before it is kept or appended after the emptied file. The defaults in effect stay, as they do in a .tsvz store: the
+		file then holds a line for them, unless they are the program's own (setDefaults(), ``defaults=``), which every read of this
+		store starts from."""
 		header = self._headerLine(None, clearing=True)
 
 		def emptied():
+			rows = []
 			if dropRows:
 				with self._memLock:
 					OrderedDict.clear(self)
-					kept = [row for row in _listed(self.appendQueue) if row and row[0] == DEFAULTS_INDICATOR_KEY]
 					self.appendQueue.clear()
-					self.appendQueue.extend(kept)
-			return header, [], ()
+					own, now = _trimmedCells(self._givenDefaults), _trimmedCells(self.defaults)
+				if now != own:  # (5.24: until then they stayed only while their line was still queued)
+					if any(own[1:]):
+						rows.append([DEFAULTS_INDICATOR_KEY, ''])  # (a reset: an empty cell takes the one before it)
+					if any(now[1:]):
+						rows.append(now)
+			lines = [_encodeRow(_sanitize(row,delimiter=self.delimiter),self.delimiter,self.encoding,self.errors,what='defaults') for row in rows]
+			return header, _storeWide(self)(lines, [header or b'']), ()
 
 		try:
 			if not self._writeFile(sync=None, snapshot=emptied):

@@ -1145,3 +1145,12 @@ entries go last, in the same commit as the change:
   check is read by nobody.
 - Lesson: what a line must look like is a fact of the file: ask the file, where the line is written and under the lock it is written
   under, in the one function that every write goes through. What a store reads by is another question.
+
+## 2026-12-23 TSVZ 5.24: a clear keeps the defaults
+- Changed: `TSVZed.clear()` on a `.tsv`-family file keeps the defaults in effect (set as `t['#_defaults_#'] = ...`, or found in the file):
+  the emptied file holds a line for them after the header. Those the program gave (`defaults=`, `setDefaults()`) need no line. A `.tsvz`
+  store and a `TSVZedLite` kept them already; `clearTabularFile()` and `tsvz clear` go on leaving the header alone.
+- Why we had to change: the clear kept the defaults lines that were still queued and dropped those already written, and the read after it
+  took the program's own: whether defaults set just before a clear stayed hung on a hundredth of a second.
+- Original design was wrong because: what was to stay (the defaults) was named by where it happened to be (the queue).
+- Lesson: keep a thing by what it is, from where it is always found (memory), never by the queue it may still be in.

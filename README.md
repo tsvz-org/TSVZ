@@ -494,6 +494,9 @@ What else changes:
 - **A `TSVZed` or `TSVZedLite` given `defaults=`, or a comment as its header, of fewer cells than the file's rows** writes its rows, and a
   rewrite's, as wide as the file's too. In memory they have the cells that the store reads.
 - **A `#` key set first in a `TSVZed` whose file holds no row** no longer gives the store its column count.
+- **`TSVZed.clear()` on a `.tsv`-family file keeps the defaults in effect**, set as `t['#_defaults_#'] = ...` or found in the file, as in a
+  `.tsvz` store: the emptied file holds a `#_defaults_#` line for them. They stayed only when set a moment before, by chance. Defaults
+  given as `defaults=` or by `setDefaults()` stay without a line, as before. To clear them too, `del t['#_defaults_#']` first.
 - **`TSVZedLite(correctColumnNum=)` finds every row that it lists:** `in` was False, and a get raised `KeyError`, for one narrower than that
   count in a plain file.
 

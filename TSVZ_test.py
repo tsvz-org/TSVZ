@@ -30822,3 +30822,43 @@ def test_tsvzedlite_clear_leaves_no_row_and_keeps_the_defaults(tmp_path, ext, ve
 	t.clear()
 	assert t.defaults == ['#_defaults_#', 'Q']
 	t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+@pytest.mark.parametrize('given, change, line', [
+	(None, lambda t: t.__setitem__('#_defaults_#', ['#_defaults_#', 'P']), b'#_defaults_#\tP\t\n'),
+	(['#_defaults_#', 'D', 'E'], lambda t: t.__setitem__('#_defaults_#', ['#_defaults_#', 'P']), b'#_defaults_#\t\n#_defaults_#\tP\tE\n'),
+	(['#_defaults_#', 'D', 'E'], lambda t: t.__delitem__('#_defaults_#'), b'#_defaults_#\t\n'),
+	(['#_defaults_#', 'D', 'E'], lambda t: t.setDefaults(['#_defaults_#', 'P']), b''),
+	(['#_defaults_#', 'D', 'E'], lambda t: None, b'')], ids=['set', 'set-over-given', 'deleted', 'setDefaults', 'given'])
+def test_a_clear_keeps_the_defaults_whether_or_not_their_line_was_written(tmp_path, ext, written, given, change, line):
+	# (5.23 kept them where the writer thread had not yet written their line, a hundredth of a second after they were set, and else went
+	# on with those the program had given)
+	p = _store_of(tmp_path, ext, b'h\tv\tw\nx\t1\t2\n')
+	t = TSVZ.TSVZed(p, header='h\tv\tw', defaults=given, append_check_delay=60)
+	change(t)
+	if written:
+		t.commitAppendToFile()
+	now = list(t.defaults)
+	t['y'] = ['y', '3', '4']
+	t.clear()
+	assert not len(t) and not t.appendQueue and _content(p) == b'h\tv\tw\n' + line
+	assert TSVZ._trimmedCells(t.defaults) == TSVZ._trimmedCells(now)
+	t['z'] = ['z', '', '5']
+	held = dict(t)
+	t.close()
+	with TSVZ.TSVZed(p, header='h\tv\tw', defaults=t._givenDefaults) as again:
+		assert dict(again) == held and TSVZ._trimmedCells(again.defaults) == TSVZ._trimmedCells(now)
+
+
+def test_a_clear_keeps_the_defaults_the_file_held(tmp_path):
+	# (as in a .tsvz store. A file with no header: the first line says the count)
+	p = _store_of(tmp_path, 'tsv', b'x\t1\t2\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZed(p, append_check_delay=60)
+	assert t.defaults == ['#_defaults_#', 'P', '']
+	t.clear()
+	t['a'] = ['a', '', '1']
+	assert t['a'] == ['a', 'P', '1']
+	t.close()
+	assert _bytes(p) == b'\n#_defaults_#\tP\na\tP\t1\n'
