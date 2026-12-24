@@ -267,9 +267,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.21)
-	assert TSVZ.version == '5.21'
-	assert TSVZ.__version__ == '5.21'
+	# (the scripts report the full form; pip and PyPI show it as 5.22)
+	assert TSVZ.version == '5.22'
+	assert TSVZ.__version__ == '5.22'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -28381,7 +28381,8 @@ def test_a_write_through_a_handler_to_a_removed_tsv_file_makes_it_as_the_command
 # --------------------------------------------------------------------------
 # 5.22: pop, popitem and setdefault are one step on the files too (spec §20.2.5)
 # --------------------------------------------------------------------------
-_ONE_STEP = {'tsv': b'a\tA\nb\tB\nc\tC\n', 'tsvz': b'a\tA\nb\tB\nc\tC\n', 'tsv.gz': b'a\tA\nb\tB\nc\tC\n', 'tsvz.gz': b'a\tA\nb\tB\nc\tC\n',
+#: File name -> what it holds.
+_ONE_STEP = {'s.tsv': b'a\tA\nb\tB\nc\tC\n', 's.tsvz': b'a\tA\nb\tB\nc\tC\n', 's.tsv.gz': b'a\tA\nb\tB\nc\tC\n', 's.tsvz.gz': b'a\tA\nb\tB\nc\tC\n',
 			 'one.tsv': b'a\nb\nc\n'}  # (one column: a pop takes the line out)
 
 
@@ -28734,6 +28735,46 @@ def test_a_pop_whose_write_fails_half_way_leaves_the_row(tmp_path, monkeypatch, 
 			c.popitem()
 	assert wrote == [1, 2] and _bytes(p) == before
 	assert c.popitem()[0] == 'c' and c.keys() == ['a', 'b']
+	c.close()
+
+
+@pytest.mark.parametrize('op', ['pop', 'delete'])
+@pytest.mark.parametrize('at', [1, 2], ids=['before-the-lock', 'under-it'])
+@pytest.mark.parametrize('name', ['one.tsv', 'one.tsv.gz'])
+def test_a_pop_or_a_delete_of_a_lone_key_whose_look_at_the_file_fails_changes_nothing(tmp_path, monkeypatch, name, at, op):
+	# The column count was taken for unknown, and the deletion written as a line, which is a row there: the pop gave the row and left it
+	# for the next one, and a delete of a key that was not there made it (5.21 too).
+	p = str(tmp_path / name)
+	_touch(p, _member(name, b'a\nb\n'))
+	c = TSVZ.TSVZClient(p)
+	before, real, left = _bytes(p), TSVZ._legacyFileWidth, [at]
+
+	def looks(*args):
+		left[0] -= 1
+		if not left[0]:
+			raise _NO_DESCRIPTOR
+		return real(*args)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_legacyFileWidth', looks)
+		with pytest.raises(OSError, match='Too many open files'):
+			c.pop('b') if op == 'pop' else c.__delitem__('b')
+	assert _bytes(p) == before and c.pop('b') == ['b'] and c.keys() == ['a']
+	c.close()
+
+
+@pytest.mark.parametrize('op', ['pop', 'delete'])
+def test_a_pop_or_a_delete_at_two_columns_needs_no_look_at_the_column_count(tmp_path, monkeypatch, op):
+	# (on Windows a look fails while another program appends: the deletion is a line there whatever the look says)
+	p = str(tmp_path / 'two.tsv')
+	_touch(p, b'a\tA\nb\tB\n')
+	c = TSVZ.TSVZClient(p)
+
+	def fails(*args):
+		raise PermissionError(errno.EACCES, 'Permission denied')
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_legacyFileWidth', fails)
+		assert c.pop('b') == ['b', 'B'] if op == 'pop' else c.__delitem__('b') is None
+	assert _bytes(p) == b'a\tA\nb\tB\nb\n' and c.keys() == ['a']
 	c.close()
 
 
@@ -29908,7 +29949,7 @@ def test_tsvzedlite_goes_on_with_its_file_where_the_one_put_there_is_refused(tmp
 	t.close()
 
 
-@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
 def test_tsvzedlite_reload_raises_where_its_file_is_gone_and_may_not_be_made(tmp_path, suffix):
 	# (as an open does. With strict=False it returned, and each later set went into the removed file: 5.21.)
 	p = _store_of(tmp_path, suffix)
@@ -29917,11 +29958,23 @@ def test_tsvzedlite_reload_raises_where_its_file_is_gone_and_may_not_be_made(tmp
 	with pytest.raises(FileNotFoundError):
 		t.reload()
 	assert not os.path.exists(p) and len(t) == 3
-	_touch(p, b'n\tN\n')  # (made again by another program)
+	_store_of(tmp_path, suffix, b'n\tN\n')  # (made again by another program)
 	t.reload()
 	t['m'] = ['m', 'mine']
 	t.close()
-	assert _bytes(p) == b'n\tN\nm\tmine\n'
+	assert list(TSVZ.readTabularFile(p, verbose=False).values()) == [['n', 'N'], ['m', 'mine']]
+
+
+@pytest.mark.parametrize('door', ['open', 'switchFile'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_tsvzedlite_of_a_file_that_is_not_there_and_cannot_be_made_raises_whatever_strict_is(tmp_path, suffix, door):
+	# (a disk not mounted yet: a store opened empty takes a program's first values, which go over the stored ones once the disk is there)
+	p = str(tmp_path / 'absent' / ('s.' + suffix))
+	with pytest.raises(FileNotFoundError):
+		if door == 'open':
+			TSVZ.TSVZedLite(p, strict=False)
+		else:
+			TSVZ.TSVZedLite(_store_of(tmp_path, suffix), strict=False).switchFile(p)
 
 
 @pytest.mark.parametrize('first, second', [('', '.1.gz'), ('.gz', '.1'), ('', '.1'), ('.gz', '.1.gz')])

@@ -938,8 +938,10 @@ and append locks below and the gate described after them:
      continues from what it read earlier, that the part was not rewritten in
      between: that it still begins with all the bytes read, or with bytes of the same
      digest. Its identity, its size and the bytes last read do not tell an append from
-     a rewrite in place that was appended to since. Where only the handle's own
-     appends, made under the append lock, changed the part, there is nothing to check;
+     a rewrite in place that was appended to since. Where the handle can tell, by the
+     part's change time as well as its identity and size just before and after each
+     append, that only its own appends, made under the append lock, changed the part,
+     there is nothing to check;
    - the **append lock** — held exclusively for the duration of one batch append
      (§18.2), so appends from different handles never interleave.
 
@@ -1239,7 +1241,8 @@ has nothing to check and `parts` lists the file itself.
 20.2.5 `pop`, `popitem` and `setdefault` read and then write, and so can `delete`
 (§20.2.7). A tool that performs a `pop`, `popitem` or `setdefault` on the files
 SHOULD make it one step: under the append lock (§18.6) it looks at the store again,
-follows what was appended since it read it, and only then decides and writes. Of the
+takes in what changed since it read it (what was appended, or, where a part changed
+in another way, the whole store), and only then decides and writes. Of the
 programs that do so, no two are given the same row by `pop` or `popitem`, and no two
 set the same key by `setdefault`, unless a new part is begun in that moment (§17.7).
 A `delete` that reads need not be atomic with respect to other writers. Through a

@@ -3614,13 +3614,17 @@ def _legacyLinesIn(f, fileName):
 
 def _legacyWidthNow(fileName, header, verifyHeader, encoding, delimiter):
 	"""_legacyFileWidth of the legacy file as it is now, under the READ lock; None when it could not be read that far
-	(missing, not a file, damage)."""
+	(missing, not a file, damage). A look that failed says nothing of the width, and raises: a deletion written as a line
+	would be a row in a file of one column."""
 	try:
 		if _fileHoldsNothing(fileName):
 			return -1
 		with _readLock(fileName), openFileAsCompressed(fileName, mode='rb', encoding=encoding) as f:
 			return _legacyFileWidth(map(_legacyRawLine, f), header, bool(any(header) and verifyHeader), encoding, delimiter)
-	except Exception:
+	except _MISSING:
+		return None
+	except Exception as e:
+		_streamDamage(e)  # (raises an I/O error, no descriptor or no memory)
 		return None
 
 
@@ -3628,7 +3632,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	"""Delete ``keys`` from the legacy file where no line can: a file of one column, where a lone key is a row (and of
 	no column count yet, where it would make one). True when that is done: their lines are out of the file
 	(_legacyDropLines, which keeps the one column), or there were none. False when the file is of two columns or more
-	(_legacyFileWidth), or could not be read (a deletion line says it there; damage is reported): nothing is written.
+	(_legacyFileWidth), or is damaged (a deletion line says it there; the damage is reported): nothing is written.
 	``header`` is formatted and ``delimiter`` resolved. Only those lines go: this compacts nothing, and copies the others
 	as bytes.
 
@@ -3640,7 +3644,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	Read through the file's REWRITE lock and written under it, as ``TSVZed`` writes, so another process's write
 	(an append beside it) cannot fall between the read and the write: no retry, and none is lost. ``keys`` may be a function
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
-	returned. OSError when the write fails."""
+	returned. OSError when the read or the write fails."""
 	consumed = bool(any(header) and verifyHeader)
 	done = []
 
@@ -3663,6 +3667,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 									and not _isHeaderLine(header, seen[0].decode(encoding or 'utf8', errors='replace'), delimiter))
 				raw = seen + list(lines) if width == 1 or lineOneIsRow and width == -1 else None
 		except Exception as e:
+			_streamDamage(e)  # (raises an I/O error, as _legacyWidthNow does)
 			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete is written as a deletion line, which deletes '
 				  'nothing if the file is of one column'.format(fileName, e))
 			done.append(False)
@@ -9115,8 +9120,8 @@ class TSVZedLite(MutableMapping):
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
-	- Does not support external file change monitoring (reload() reads the file anew; where that fails it raises, and
-	  nothing changes).
+	- Does not support external file change monitoring (reload() reads the file anew; where it cannot be read or
+	  opened that raises, and nothing changes).
 	- Does not support in-place updates; updates are append-only (a delete in a one-column file takes the key's lines
 	  out instead, a whole rewrite each, and reads the file again).
 	- Does not support logging via teeLogger.
@@ -9300,8 +9305,9 @@ class TSVZedLite(MutableMapping):
 		"""_read() for .tsvz: load key -> offset (active, uncompressed part) or key -> row (elsewhere) into ``target``."""
 		reporter = _Reporter(self._fileName)
 		try:
-			_specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
-							 self.strict, None, self.delimiter, self.errors)
+			if not _specEnsureStore(self._fileName, self.createIfNotExist, self.header, self._constructorDefaults,
+									self.strict, None, self.delimiter, self.errors) and hold:
+				os.stat(self._fileName)  # (not there and not made: it raises, as the open of a plain one does; _hold opens no compressed one)
 			load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 							 strict=self.strict, defaults=self._constructorDefaults,
 							 correctColumnNum=self._givenColumns, storeOffset=True, taskDic=target,
@@ -10579,7 +10585,12 @@ class _ServeStore(object):
 		keys = named(rows)
 		first = self._lineOneNow()
 		self._legacyHeader(first, log)  # (says a mismatch, and a strict store raises; whether line 1 is a row: _legacyDropKeys)
-		width = _legacyWidthNow(self.path, self.given, True, 'utf8', self.delimiter)
+		try:
+			width = _legacyWidthNow(self.path, self.given, True, 'utf8', self.delimiter)
+		except OSError:
+			if self.width < 2:  # (as last read. At two columns or more the deletion is a line, and needs no look)
+				raise
+			width = None
 		if not keys or width is None or width > 1:
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
@@ -11686,7 +11697,8 @@ class TSVZClient(MutableMapping):
 	does not share the loaded store. ``pop``, ``popitem`` and ``setdefault`` are
 	one step either way (5.22): no two ``pop``s or ``popitem``s of clients, handlers
 	or ``tsvz`` commands are given the same row, and no two ``setdefault``s both set
-	a key. A read, a set or a delete whose handler went away
+	a key, unless a new part of a ``.tsvz`` store is begun in that moment. A read, a
+	set or a delete whose handler went away
 	before it answered is made again once that one is gone; a ``pop``,
 	``popitem``, ``setdefault``, ``clear`` or an ``update()`` with a marker in it (in
 	a ``.tsvz`` store, also the delete of a key that ends in whitespace) raises
