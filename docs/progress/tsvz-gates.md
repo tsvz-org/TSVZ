@@ -2,6 +2,7 @@
 
 ### TSVZ 5.23, runs before its upload (2026-12-24)
 - The whole suite at first runs on the code that is released (ba23880; after it texts only), no failure: Python 3.14 5,279 passed, 3.11 5,141, 3.6 5,141; the Mac on 3.11 5,075 and on 3.9.6 5,066.
+- One warning in the Mac's run on 3.11 (`PytestUnraisableExceptionWarning` in a passed test of a Ctrl-C inside a `pop`): the test raises its Ctrl-C at a line of a named function wherever that runs, and here it was a store left by an earlier test, being cleaned up at that moment. No fault of the code; the test is to collect such stores first (5.25).
 
 ### TSVZ 5.22: a test that failed once before its release, and why (written 2026-12-23)
 - **`test_a_client_that_goes_on_with_the_files_keeps_the_handler_s_delimiter`** failed once on Python 3.14, in the whole suite at 530c0e6 (1,230 others of that part passed; the same part passed on 3.11). Cause: a limit of the wall clock in the test, not the code. Its helper starts `tsvz serve` and gave it 10 s until the pointer file was there; the server was still starting and had said nothing. A start takes about 0.2 s of CPU, and the machine's load average was over 500 on 32 cores. Shown: 800 starts on the same image, 4 and 64 at once, none hung, the slowest 2.3 s; with a fiftieth of a CPU all of 6 starts came, each in 10.9 to 11.5 s, past the limit. The helper, and nine other waits in the tests for something that must come, have 120 s now (0851625), which costs nothing, as each ends when the thing is there.
