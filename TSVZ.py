@@ -9524,10 +9524,10 @@ class TSVZedLite(MutableMapping):
 
 	def _takeCount(self, width):
 		"""Take the column count ``width`` that a read of a loose file took, as a TSVZed does; one that the program gave stays. -1
-		for a file that holds no row: then the header's, which goes first, or where it was one column that (a lone key stays a
-		row), or none: the first row set says it. 5.22 took any but one column from the first row got or set: a shorter row set
-		first went in short, and a wider one got first hid the others."""
-		if width <= 0 and any(self.header):
+		for a file that holds no row: then the header's, which goes first (but for a comment that is not verified: no reader counts
+		it), or where it was one column that (a lone key stays a row), or none: the first row set says it. 5.22 took any but one
+		column from the first row got or set: a shorter row set first went in short, and a wider one got first hid the others."""
+		if width <= 0 and any(self.header) and (self.verifyHeader or not self.header[0].startswith('#')):
 			width = len(self.header)
 		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
 			self.correctColumnNum = width
@@ -9588,9 +9588,8 @@ class TSVZedLite(MutableMapping):
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
 		self.indexes.clear()  # (no offset is right any more)
 		self._hold(self._fileName)
-		if not any(self.header):
-			self._takeCount(-1)  # (else the clear kept a line 1, and the count with it)
-		self._appendWidth = self._lineOneWidth()  # (the line 1 the clear kept)
+		self._takeCount(-1)  # (line 1 is the header given now, or there is none)
+		self._appendWidth = self._lineOneWidth()
 		return self
 
 	def switchFile(self,newFileName,createIfNotExist = ...,verifyHeader = ...):
@@ -9776,7 +9775,7 @@ class TSVZedLite(MutableMapping):
 			# What is written is what is checked: the row as cut to the column count and filled with the defaults,
 			# and before the index or the column count change.
 			_checkRow(value, self.delimiter, self.encoding, self.errors, self.header, what='defaults' if key == DEFAULTS_INDICATOR_KEY else 'row')
-		if newColumnNum is not None:
+		if newColumnNum is not None and (key == DEFAULTS_INDICATOR_KEY or not key.startswith('#')):  # (another '#' key is memory's alone)
 			self.correctColumnNum = newColumnNum
 		if key == DEFAULTS_INDICATOR_KEY:
 			self.defaults = value
@@ -9910,7 +9909,8 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
 			 self.verbose, self.encoding, self.delimiter, self._constructorDefaults, self.strict, 
-			 self._givenColumns, ..., ..., self.errors),
+			 1 if self.correctColumnNum == 1 and not self.indexes else self._givenColumns,  # (an emptied file does not say it: a lone key is a row)
+			 ..., ..., self.errors),
 			None,
 			None,
 			None

@@ -842,9 +842,11 @@ once promoted (§19.9). Renamed by `#_rotate_# rename`, it becomes
      is an infix, placed before any compression suffix.
    - `.<compression>` (optional) is the outermost suffix (§16.2).
 
-   Only a file is a part: a directory, or anything else that is not a regular
-   file, belongs to no store, whatever its name. A symbolic link counts as what it
-   points to; one whose target cannot be looked at is a part that cannot be read.
+   Only a file is a part. A directory, or anything else that is not a regular file,
+   **MUST NOT** be taken for one, whatever its name. A symbolic link counts as what
+   it points to. A numbered name that cannot be looked at, such as a link that leads
+   nowhere, is a part that cannot be read; an unnumbered link that leads nowhere is
+   no part.
 
    A formal grammar appears in Appendix A.
 

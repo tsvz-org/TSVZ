@@ -30152,7 +30152,7 @@ def test_tsvzedlite_switchfile_reads_the_new_file_by_the_arguments_given(tmp_pat
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
 def test_a_client_made_while_its_store_cannot_be_looked_at_reads_it_once_it_can(tmp_path, monkeypatch, suffix):
-	# (a client with no handler asks its files at each request: its making reads nothing, and raises nothing)
+	# (a client with no handler asks its files at each request: its making raises nothing for a store that it cannot read)
 	p = _store_of(tmp_path, suffix)
 	failing = _looks_fail(monkeypatch, str(tmp_path), 'stat open write', PermissionError(errno.EACCES, 'Permission denied'))
 	c = TSVZ.TSVZClient(p)
@@ -30174,6 +30174,19 @@ def test_a_pop_ends_where_the_line_put_in_the_rows_place_is_of_a_key_that_ends_i
 	assert (done.returncode, done.stdout) == (0, 'x\n')
 	assert _bytes(p) == b'x\x00\nb\t1\nx\x00\n'
 	assert list(TSVZ.readTabularFile(p, strict=False)) == ['x\x00', 'b']
+
+
+@pytest.mark.parametrize('door', ['command', 'Lite'])
+def test_a_delete_beside_a_key_that_ends_in_a_nul_takes_the_row(tmp_path, door):
+	# (the same line: the delete said that it was done, and x stayed, 5.22)
+	p = str(tmp_path / 'q.tsv')
+	_touch(p, b'x\nb\t1\nx\x00\n')
+	if door == 'command':
+		assert _cli('delete', p, 'x', timeout=120).returncode == 0
+	else:
+		with TSVZ.TSVZedLite(p) as t:
+			del t['x']
+	assert _bytes(p) == b'x\x00\nb\t1\nx\x00\n'
 
 
 def test_a_delete_that_writes_nothing_does_not_say_that_it_is_written(tmp_path):
@@ -30382,6 +30395,42 @@ def test_tsvzedlite_a_comment_set_first_says_nothing_of_the_column_count(tmp_pat
 	t.close()
 
 
+@pytest.mark.parametrize('how', ['cleared', 'new'])
+def test_tsvzedlite_a_comment_set_first_in_a_file_with_no_row_gives_no_column_count(tmp_path, how):
+	# (the comment is memory's alone. Its two cells were taken for the file's count: b went in short, and strict readers left it out)
+	p = str(tmp_path / 'n.tsv') if how == 'new' else _store_of(tmp_path, 'tsv', _WIDE)
+	t = TSVZ.TSVZedLite(p)
+	if how == 'cleared':
+		t.clear()
+	t['#n'] = ['#n', 'q']
+	t['a'] = ['a', '1', '2']
+	t['b'] = ['b', '1']
+	assert TSVZ.readTabularFile(p) == {'a': ['a', '1', '2'], 'b': ['b', '1', '']}
+	t.close()
+
+
+@pytest.mark.parametrize('verify', [True, False])
+def test_tsvzedlite_a_clear_that_writes_the_header_takes_its_column_count(tmp_path, verify):
+	# (the old rows' count stayed, two: k went in as two cells under a header of three, and strict readers left it out)
+	p = _store_of(tmp_path, 'tsv', b'a\t1\n')
+	t = TSVZ.TSVZedLite(p, header='id\tv\tw', verifyHeader=verify, strict=False)
+	t.clear()
+	t['k'] = ['k', 'x', '']
+	t['m'] = ['m', '1']
+	assert t.correctColumnNum == 3 and _bytes(p) == b'id\tv\tw\nk\tx\t\nm\t1\t\n'
+	t.close()
+
+
+def test_tsvzedlite_a_comment_for_a_header_that_is_not_verified_gives_no_column_count(tmp_path):
+	# (its one cell was taken for the count of a file with no row: b went in short of a, and strict readers left it out)
+	p = str(tmp_path / 'n.tsv')
+	t = TSVZ.TSVZedLite(p, header='# note', verifyHeader=False)
+	t['a'] = ['a', '1', '2']
+	t['b'] = ['b', '1']
+	assert TSVZ.readTabularFile(p) == {'a': ['a', '1', '2'], 'b': ['b', '1', '']}
+	t.close()
+
+
 def test_tsvzedlite_a_count_the_program_gave_still_refuses_a_shorter_row(tmp_path, capsys):
 	p = _store_of(tmp_path, 'tsv', b'x\t1\t2\ny\t1\n')
 	for make in (lambda t: t, TSVZ.TSVZedLite.copy, _pickled):
@@ -30424,7 +30473,9 @@ def test_tsvzedlite_takes_no_column_count_from_a_file_that_holds_no_row(tmp_path
 	p = _store_of(tmp_path, ext, text)
 	t = TSVZ.TSVZedLite(p, header=header)
 	t.clear()
-	assert t.correctColumnNum == count
+	u = _pickled(t)  # (an emptied file does not say that it was of one column: a lone key set there would be a delete)
+	assert t.correctColumnNum == u.correctColumnNum == count
+	u.close()
 	_store_of(tmp_path, ext, text)
 	t.reload()
 	assert t.correctColumnNum == max(count, len(text.split(b'\n')[0].split(b'\t')))
@@ -30468,7 +30519,7 @@ def test_tsvzedlite_a_row_shorter_than_the_files_is_written_as_wide(tmp_path, ca
 @pytest.mark.parametrize('how', ['cleared', 'emptied', 'new'])
 @pytest.mark.parametrize('first', [['a', '1'], ['a', '1', '2'], ['a', '1', '2', '3']], ids=['narrower', 'as-wide', 'wider'])
 def test_tsvzedlite_rows_set_in_an_emptied_file_are_read_whatever_their_order(tmp_path, ext, strict, how, first):
-	p = str(tmp_path / 'n.tsv') if how == 'new' else _store_of(tmp_path, ext, _WIDE)
+	p = str(tmp_path / ('n.' + ext)) if how == 'new' else _store_of(tmp_path, ext, _WIDE)
 	t = TSVZ.TSVZedLite(p, strict=strict)
 	if how == 'cleared':
 		t.clear()

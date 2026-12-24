@@ -1184,13 +1184,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), beside a
   running `tsvz serve` every command warns `ignoring the pointer file: ... cannot be read (Permission denied); using the files
   directly` and does its work on the files (5.20: it failed), and `tsvz stop` fails with the same reason. And a command or a
-  program that reads the files while another process appends to them can fail with `Permission denied`, or warn and read them incompletely.
+  program that reads the files while another process appends to them can fail with `Permission denied`, or warn and read them incompletely;
+  a `TSVZClient`'s read raises `OSError` then (before 5.23 it found no key). On Windows such a read can fail too.
   After a `scrub` there, commands can exit 1 (`the last part kept changing`) until a tsvz-rs server that has the store open ends.
-- The way out: stop the server with SIGTERM; run a read that failed again. Where one host alone uses the share, through one
+- The way out: stop the server with SIGTERM; run a read that failed again, after a moment. Where one host alone uses the share, through one
   mount, mount it with `nobrl`: the locks then stay in that mount, and the server is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler holds on its
   pointer file, and the append's (§18.6), which covers byte 1, which every read reads. A handler that locks a byte nobody reads was
-  built for 5.21 and taken out: commands reached it, and its own reads could then fail while another program appended.
+  built for 5.21 and taken out: commands reached it, and its own reads could then fail while another program appended. That a client looks
+  once more by itself was tried for 5.23: at once, it met the same append (in a stand-in whose appends hold the file for 1 ms, 21% of the
+  reads raised with it and 22% without), and a pause would need the time that an append takes on such a mount, which is not measured.
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
 - Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a server), 2026-12-23, not the user's
   words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
@@ -1273,10 +1276,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
   `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. 5.21
-  the same. A `TSVZClient`'s reads, `pop` and `setdefault` raise there (its `get` and `in` found no key at all before 5.23). Where the last
-  part, or a store of one, cannot be read, the first three raise too, from 5.22 on.
+  the same. Where the last part, or a store of one, cannot be read, these three raise, from 5.22 on. A `TSVZClient`'s `pop` and `setdefault`
+  raise in both cases, and from 5.23 on so do its reads (before, `get` and `in` found no key at all there, and `c[key]`, `keys()` and
+  `items()` gave the other parts' rows).
 - The way out: mend the part, then `reload()`.
-- Why: the other parts' rows stay usable. No program known to us begins a second part.
+- Why: the other parts' rows stay usable (but not through a `TSVZClient`: a mapping cannot say that rows are missing). No program known to
+  us begins a second part.
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
@@ -1287,10 +1292,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   columns, given no header, writes `x<TAB>NEW`. A strict reader (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) leaves the
   row out and gives the key's old one; `tsvz read` and a `TSVZed` find it. 5.21 the same.
 - The way out: give every cell (`tsvz set F x NEW ''`), or the header that the file's first line is (`--x-header`, `header=`): the
-  row is then padded to it. A `TSVZed` or a `TSVZedLite` pads by itself.
+  row is then padded to it. A `TSVZedLite`, and a `TSVZed` that is not `strict`, pad by themselves.
 - Why: these append without reading the file, so they know no column count, and a look at its first lines slows every append: 11 µs more
   for an `appendTabularFile()` (28 to 39 µs), 14 for a client's set (74 to 88) and 23 through a server (116 to 138), about 100 µs where
   200 comment lines come first, and in a compressed file the decoding of its first member.
-- Plan: the look under the append's lock, for files that are not compressed (some fifteen lines, tried), if a right row is worth that.
-- Revisit when: 5.24 is planned.
+- Plan (5.24): the look at the first lines, under the append's lock (some fifteen lines for a file that is not compressed, tried); what a
+  compressed file does is settled in that version too.
+- Revisit when: 5.24.
 - Noted: 2026-12-23, a deferral, not asked.
