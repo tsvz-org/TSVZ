@@ -1196,6 +1196,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
   on a Windows share mounted by an older Linux".
 
+### On an SMB mount of a Linux client, programs that write a store at once can lose a row or be given one twice
+- Kind: known limitation
+- What the operator sees: such a client goes on for a second with the size it has of a file, under a lock too (measured on RHEL 8's 4.18 and
+  Samba 4.19). Where several programs write one store there, on one host or on two, a row can be written over another's, so that a set that was
+  answered is gone; two `pop`s can be given the same row; and where one host makes a file shorter (a `scrub`, a `clear`, a `pop` in a file of
+  one column) while another waits to append, a gap of NUL characters can stay in the file, which readers skip. Commands on two hosts can wait
+  a minute and more for each other. 5.21 the same, with far more rows given twice (891 of 3,000; 5.22: 1 at most). None of it was seen on NFS.
+- The way out: let one program write, or keep the store on a local disk or on NFS. `tsvz serve` does not help there (the entry above).
+- Why: each step would have to ask the server for the file's size and bytes again. A line that does so before an append was tried: a file of
+  one column then lost more sets, not fewer. The mount options `cache=none` and `actimeo=0` each ended a part of it only.
+- Revisit when: someone shares a store on such a mount.
+- Approved: chief's decision C1181, 2026-12-23, not the user's words. To undo, the user says: "make stores safe on SMB mounts". Asked for: no.
+
 ### A write under way as tsvz serve stops fails for a user who may use its socket but not write the files
 - Kind: known limitation
 - What the operator sees: a store served with `--x-group`, and a user of that group who may not write the store's files. Their
