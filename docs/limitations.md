@@ -1337,3 +1337,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Plan (5.25): one rule for every way to clear a `.tsv`-family file, its line as wide as the store's rows.
 - Revisit when: 5.25.
 - Noted: 2026-12-23, a deferral, not asked.
+
+### A TSVZedLite of a file with no row does not count its defaults= as a TSVZed does
+- Kind: deferred
+- What the operator sees: on a `.tsv`-family file that holds no row, `TSVZedLite(p, defaults=['#_defaults_#', '', 'D'])` and `t['a'] = ['a', '1']` write
+  `a<TAB>1`, where a `TSVZed` writes `a<TAB>1<TAB>D`. 5.23 the same.
+- The way out: give the header, or every cell of the first row.
+- Why: each store works out the count of such a file by itself, and only the `TSVZed` counts the defaults that the program gave.
+- Plan (5.25): one function for both.
+- Revisit when: 5.25.
+- Noted: 2026-12-24, found by the final review of 5.24; a deferral, not asked.
