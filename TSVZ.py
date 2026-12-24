@@ -9172,9 +9172,10 @@ class TSVZedLite(MutableMapping):
 	defaults : str, list, or None, optional
 		Default values for columns. Can be a delimited string, list, or None (default: None).
 	strict : bool, optional
-		If True, enforces strict column count validation and raises errors on mismatches (default: True).
+		If True (the default), a header that the file's line 1 is not raises, and a read leaves out a row narrower than the
+		column count. A narrower row that is set is padded with empty cells (5.23), or refused where correctColumnNum is given.
 	correctColumnNum : int, optional
-		Expected number of columns. -1 means auto-detect (default: -1).
+		Number of columns that rows are to have. -1 (the default): the file's own.
 	indexes : dict, optional
 		Pre-existing index dictionary mapping keys to file positions (default: ...).
 	fileObj : file object, optional
@@ -9746,7 +9747,7 @@ class TSVZedLite(MutableMapping):
 			if len(value) > self.correctColumnNum:
 				value = _fitRow(value, self.correctColumnNum)  # (its empty cells past the column count go)
 			if len(value) != self.correctColumnNum:
-				if self.strict and len(value) < self.correctColumnNum:  # (5.5: a wider row is kept whole)
+				if self.strict and len(value) < self._givenColumns:  # (the program's own count: the file's own, 5.23, pads. 5.5: a wider row is kept whole)
 					eprint(f"Error: Value {value} does not have the correct number of columns: {self.correctColumnNum}. Refuse adding key...")
 					return
 				elif self.verbose:

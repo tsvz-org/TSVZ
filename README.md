@@ -498,7 +498,8 @@ What changes:
 - **`TSVZedLite` knows a `.tsv`-family file's column count from its open on**, as `TSVZed` does. It took the count of the first row got or
   set. A row shorter than the file's that was set before any get went in short, and strict readers (`readTabularFile()` by default) then
   left it out and gave the key's old row; and once a wider row was got or set, a `TSVZedLite` with `strict` on no longer found the others.
-  Empty cells past the count are left out of a row it reads, as every reader leaves them out.
+  A shorter row is padded with empty cells now, with `strict` on too, which refused it after a get: to have it refused, give the
+  store `correctColumnNum=`. Empty cells past the count are left out of a row it reads, as every reader leaves them out.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
 - **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
   store's last. That one was left out until it changed.
@@ -2434,7 +2435,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L19 | A scrub never changes line 1, except that a header you pass with `verifyHeader=False` is added; a `TSVZed` rewrite of a healthy file never changes it, unless a delete in a one-column file takes line 1 out or (5.6) line 1 is the start of a wider header the program gives; 3.39 put an empty line in front of a header line, and a reader given the header then read the header as a row. |
 | L20 | A row wider than the column count is read whole (only its empty cells past the count go); 3.39 cut it. |
 | L21 | `TSVZed` reads a one-column file's lone keys as rows, as `readTabularFile` does (3.39 showed none); a delete there takes the key's lines out at the next commit, not as a line; from 5.6 so do `tsvz delete`, `pop`, `popitem`, a handler and `TSVZedLite`, at once. |
-| L22 | Writes never cut a row: a wider row is written whole; 3.39 cut it to the column count. A strict read takes a wider row whole and drops only a narrower one; a strict store refuses only a narrower row. |
+| L22 | Writes never cut a row: a wider row is written whole; 3.39 cut it to the column count. A strict read takes a wider row whole and drops only a narrower one; a strict store refuses only a narrower row, and a strict `TSVZedLite` only where the program gave it `correctColumnNum=` (5.23: else it pads the row). |
 | L23 | A scrub, and a `TSVZed` rewrite of a healthy file, drop lines and keep the lines they keep byte for byte, in place (a key's last line may move up into its first line's place; a dead key's line readers take their column count from is kept emptied); 3.39 wrote the rows it read. |
 | L24 | A `TSVZed`'s whole reload starts from the defaults the program gave, not those its last read ended with. |
 | L25 | A `TSVZed` rewrite writes its defaults line after the rows: a compacting rewrite after the file's lines and before the rows memory adds, only when the file does not already end with those defaults; a rewrite from memory after every row. 3.39 wrote it after the header. |

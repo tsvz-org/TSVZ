@@ -30427,3 +30427,52 @@ def test_tsvzedlite_takes_no_column_count_from_a_file_that_holds_no_row(tmp_path
 	t.reload()
 	assert t.correctColumnNum == count and not len(t)
 	t.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('strict', [True, False])
+@pytest.mark.parametrize('header', ['', 'id\tv\tw'])
+@pytest.mark.parametrize('first', ['nothing', 'get', 'reload', 'switchFile', 'copy', 'pickle'])
+def test_tsvzedlite_a_row_shorter_than_the_files_is_written_as_wide(tmp_path, capsys, ext, strict, header, first):
+	# Set before any get it went in short, and strict readers left it out and gave the key's old row (3.39 to 5.22); after one a
+	# strict Lite refused it.
+	p = _store_of(tmp_path, ext, _WIDE)
+	t = keep = TSVZ.TSVZedLite(p, header=header, strict=strict)
+	if first == 'get':
+		assert t['y'] == ['y', '3', '4']
+	elif first == 'reload':
+		t.reload()
+	elif first == 'switchFile':
+		t.switchFile(p)
+	elif first == 'copy':
+		t = t.copy()
+	elif first == 'pickle':
+		t = _pickled(t)
+	t['x'] = ['x', 'NEW']
+	t['n'] = ['n', '5', '6']
+	assert t['x'] == ['x', 'NEW', ''] and t['y'] == ['y', '3', '4'] and t['n'] == ['n', '5', '6']
+	t.close()
+	keep.close()
+	got = TSVZ.readTabularFile(p, header='id\tv\tw')
+	assert got['x'] == ['x', 'NEW', ''] and got['n'] == ['n', '5', '6'], got
+	assert 'Refuse' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('strict', [True, False])
+@pytest.mark.parametrize('how', ['cleared', 'emptied', 'new'])
+@pytest.mark.parametrize('first', [['a', '1'], ['a', '1', '2'], ['a', '1', '2', '3']], ids=['narrower', 'as-wide', 'wider'])
+def test_tsvzedlite_rows_set_in_an_emptied_file_are_read_whatever_their_order(tmp_path, ext, strict, how, first):
+	p = str(tmp_path / 'n.tsv') if how == 'new' else _store_of(tmp_path, ext, _WIDE)
+	t = TSVZ.TSVZedLite(p, strict=strict)
+	if how == 'cleared':
+		t.clear()
+	elif how == 'emptied':
+		_touch(p)
+		t.reload()
+	rows = {'a': first, 'b': ['b', '1', '2'], 'c': ['c', '1'], 'd': ['d', '1', '2', '3']}
+	for key, row in rows.items():
+		t[key] = row
+	want = {key: row + [''] * (len(first) - len(row)) for key, row in rows.items()}
+	assert _rows_of(t) == want and TSVZ.readTabularFile(p) == want
+	t.close()

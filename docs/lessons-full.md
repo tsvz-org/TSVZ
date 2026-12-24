@@ -1111,3 +1111,13 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: 3.39's Lite reads no row at its open, only offsets, so it took the count from the first row
   it met. The read had found the count all along, and 5.6 kept it for one column alone.
 - Lesson: a fact of the file is taken from the read of the whole file, never from the first row touched.
+
+## 2026-12-23 TSVZ 5.23: a strict Lite pads a row shorter than the file's
+- Changed: a strict `TSVZedLite` on a `.tsv`-family file that is given a row shorter than the file's column count pads it with
+  empty cells and writes it. It refuses it, with a message, only where the program gave the count (`correctColumnNum=`).
+- Why we had to change: 5.22 wrote such a row short before the first get and refused it after one. Now that the count is known from
+  the open, refusing it would lose every such row of a program that only writes, and a refusal is a message, no error.
+- Original design was wrong because: whether the row was taken hung on what the program had read before it.
+- A strict `TSVZed` still refuses such a row, as it has since 3.39.
+- Lesson: where a rule begins to hold in more cases, what was taken in them stays taken: do what the row asks for in a form that every
+  reader finds.
