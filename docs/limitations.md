@@ -813,7 +813,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### setDefaults() to another cell count changes how the file reads, not the rows memory holds
 - Kind: known limitation
 - What the operator sees: `setDefaults()` with another cell count than the file's rows (two cells or more set the
-  column count a reader takes) leaves memory's rows as they are, and the file unchanged at the commit. A rewrite
+  column count a reader takes) leaves memory's rows as they are, and the file unchanged at the commit (from
+  5.25 on, where a line of the file sets defaults, it gets lines for the new ones). A rewrite
   then keeps those rows and adds the defaults line. At two columns a lone key is a deletion, so a store opened with
   such defaults, or given them by `setDefaults()` and then `reload()`, does not hold a one-column file's lone keys
   (`a\nb\n` reads `{}`; a plain open reads the rows). A rewrite of that store (`mapToFile()`, `hardMapToFile()`,
@@ -1191,10 +1192,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: deferred
 - What the operator sees: `cp new.tsvz s.tsvz`, a copy that writes into the file (not `mv`), while a program or `tsvz serve` writes to the
   store.
-  (1) A write made before the copy is done can be gone, though it was answered, as is all that was written before the copy began: of 200
-  writes sent through a server in the middle of a copy of 5 MB 16 were, at 50 MB 11 of 20 (5.24: 169 and 20).
+  (1) A write made before the copy is done can be gone, though it was answered: of 200 writes sent through a server in the middle of a copy
+  of 5 MB 16 were, at 50 MB 11 of 20 (5.24: 169 and 20).
   (2) A write can cut a line out of a copy that stands still for more than 10 ms part way. A local `cp` hardly ever does (none in these
-  runs, where 5.24 damaged 157 and 14; with tsvz-rs, which has the same rule, 1 of some 2,400). One from a network or a slow disk does:
+  runs, where 5.24 damaged 157 and 14; with tsvz-rs 0.2.9, which has the same rule, 1 of some 2,400). One from a network or a slow disk does:
   at 10 MB a second in blocks of 256 KiB each write damaged the copy, as with 5.24. In one of 32 KiB every 3 ms none was damaged (5.24: 29 of
   30), but every write was gone (5.24: 3).
   A compressed store loses the write, not a line of the copy; a `.tsv`-family file loses nothing of the copy this way.

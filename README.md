@@ -438,7 +438,7 @@ read ([docs/limitations.md](docs/limitations.md)).
 It knows the size and SHA-256 of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
 those bytes, nothing this store set is still waiting to be written, and
-`setDefaults()` has not given it defaults since that no line of the file sets, only what follows is read and
+`setDefaults()` has not changed its defaults in memory alone since, only what follows is read and
 applied to memory, as a read of the file applies it: memory keeps an order set by
 `move_to_end`. Any other change reloads the file, changing memory
 in place, so a live key is never missing meanwhile. Either way memory keeps its `#` keys,
@@ -477,44 +477,43 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.25 from 5.24
 
-The file formats are unchanged. Two things change for the defaults of a `TSVZed` of a `.tsv`-family file **where a `#_defaults_#` line of the
-file sets them** (written by `t['#_defaults_#'] = ...`, another program, or a rewrite such as `mapToFile()`). Where the file has none, those
-given as `defaults=` or with `setDefaults()` stay in memory alone, as before.
+The file formats are unchanged. **Restart a running `tsvz serve`.**
 
-- **`clear()` keeps them,** as up to 5.6 and as a `.tsvz` store's does: the emptied file holds its header and a `#_defaults_#` line as wide as
-  that (with no header, as the rows were). 5.7 to 5.24 dropped them, unless they had been set a moment before: a row set after the clear
-  had empty cells there, or the values that the program had given in place of those. Look at such files. To clear the defaults too,
-  `del t['#_defaults_#']` first: the values given then stay off as well.
-- **`setDefaults()` replaces them in the file:** it writes an empty `#_defaults_#` line, then one for the new defaults, which are then in
-  effect for every program, and when this one next opens the file. It changed memory alone: a cell that they leave empty was still filled
-  for every reader, and after another program's append, or a `reload()`, the store went back to the old ones.
-- A store that reads at one column, also under a header of one cell, writes no such line: a clear keeps no defaults there but those the
-  program gave. `clear_file()` of a store that holds no row does the same as `clear()`.
-- In a file with no header the line says the column count: a shorter row set after the clear is padded and filled (a strict store refuses
-  it), as up to 5.6, and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, `del t['#_defaults_#']`
-  before it.
-- Of a `.tsv`-family file, `tsvz clear`, `clearTabularFile()` and a `TSVZClient`'s `clear()` leave the header they are given and nothing
-  else, as before ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps the `#_defaults_#` line). A `TSVZedLite`'s keeps the
-  defaults in memory alone, as before.
+- **Put a new file in the place of a `.tsvz` store that programs write to with `mv`, not with `cp` alone:**
+  `cp -p s.tsvz s.tsvz.new && cp new.tsvz s.tsvz.new && mv s.tsvz.new s.tsvz` keeps the store's owner and mode
+  ([more](docs/limitations.md#a-write-in-the-middle-of-a-cp-over-a-store-can-cut-a-line-out-of-the-copy)). A write in the middle of
+  `cp new.tsvz s.tsvz` took the half line at the copy's end for one that a killed program had left, and cut it out of the copy. It now waits
+  until the file ends where a line does, or has not changed for 10 ms: a local `cp` hardly ever loses a line now, but one that stands still
+  for longer (as over a network) still can, and the write itself can still be gone. If you have copied over a store while programs wrote to
+  it, compare it with its source.
+
+**Two calls of a `TSVZed` change for a `.tsv`-family file that has a `#_defaults_#` line** (an empty one too), written by
+`t['#_defaults_#'] = ...`, another program, or a rewrite such as `mapToFile()`. Without one they do as before: defaults given as `defaults=`
+or with `setDefaults()` stay in memory alone.
+
+- **`setDefaults()` writes the new defaults to the file:** an empty `#_defaults_#` line, then theirs, which every reader takes for the rows
+  after it, and the store when it next opens the file. Do not call it for defaults meant for your program alone. The same defaults again
+  write nothing; each change adds up to two lines, which a rewrite keeps. (It changed memory alone: readers went on with the old ones, and so
+  did the store after another program's append or a `reload()`. It still does so where the program may not write the file.)
+- **`clear()` keeps the defaults** in the emptied file, as up to 5.6 and as a `.tsvz` store does, and so does `clear_file()` of a store that
+  holds no row. To drop them, `del t['#_defaults_#']` first. 5.7 to 5.24 dropped them, unless they had just been set: look at rows set after
+  such a clear, which have empty cells there, or the values that the program had given.
+- In a file with no header the line that a clear leaves says the column count: a shorter row set later is padded and filled (a strict store
+  refuses it), and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, drop the defaults before it.
+- A store that reads at one column writes no such line, so there a clear still drops those that the program did not give. `tsvz clear`,
+  `clearTabularFile()`, a `TSVZClient`'s `clear()` and a `TSVZedLite`'s leave no line in the file, as before
+  ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps it).
 
 What else changes:
 
-- **A write no longer cuts lines out of a local `cp new.tsvz s.tsvz` under way** over a `.tsvz` store that is not compressed (none of some
-  1,000 tried; with 5.24 most). Every writer did, `tsvz set`, a server and a `TSVZed` among them: it took the half line at the copy's
-  end for one that a killed program had left. Now it waits until the file ends where a line does, or has not changed for 10 ms. Restart a
-  running `tsvz serve`, and compare a store that you have copied over while programs wrote to it with its source. A copy that comes slower,
-  as over a network, can still lose lines, and a write made before a copy is done can still be gone: put a new file in place with `mv`
-  ([how](docs/limitations.md#a-write-in-the-middle-of-a-cp-over-a-store-can-cut-a-line-out-of-the-copy)).
-- **Beside a program that appends to a `.tsvz` store directly, with no lock and no pause,** in blocks that end within a line, a write waits
-  too (0.2 s in the median, 0.8 s at most, in one run), and a server's reads, its stop and a `close()` with it. It broke that program's lines
-  before.
+- **Beside a program that appends to a `.tsvz` store directly, with no lock and no pause,** in blocks that end within a line, a write can
+  wait for as long as that goes on (in one run 0.2 s in the median and 0.8 s at most), and a server's reads, its stop and a `close()` with
+  it. 5.24 did not wait, and broke that program's lines.
 - **A `TSVZedLite` given no header takes the column count of a file with no row from its `defaults=`,** as a `TSVZed` does: on a new file,
   `defaults=['#_defaults_#', '', 'D']` and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D` (5.24: `a<TAB>1`).
-- **A delete in a compressed `.tsv`-family file reads its first lines alone,** as an append does since 5.24, and so no longer warns of damage
-  after them (a read does). With 200,000 rows in one `.gz` member it takes 0.1 to 0.4 ms (5.24: 4 to 6). Where `tsvz` or its server is
-  given a header, line 1 is still checked first, which decodes that member. A file of one column is rewritten for each delete, as before.
-- **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and `close()` returns.** Its next look waited for good, and so did
-  `close()`.
+- **A delete in a compressed `.tsv`-family file reads its first lines alone,** and so no longer warns of damage after them (a read does).
+  With 200,000 rows in one `.gz` member, and no header given to `tsvz` or its server, it takes 0.1 to 0.4 ms (5.24: 4 to 6).
+- **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and `close()` returns** (it waited for good).
 
 ## Upgrading to 5.24 from 5.23
 

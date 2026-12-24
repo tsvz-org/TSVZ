@@ -1888,6 +1888,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 			except Exception:
 				pass  # the error raised says the append failed
 			raise
+		# (where it went: in append mode behind what a program that takes no lock put there since that look. /dev/null has no end)
+		start = max(start, os.lseek(fd, 0, os.SEEK_CUR) - len(data))
 		if written is not None:
 			written.append(data)
 		if fsync:
@@ -5417,7 +5419,7 @@ def _specBackupPart(path, reporter):
 
 def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4), and return what _appendStamped does,
-	which also takes a function for ``payload``.
+	which also takes a function for ``payload`` (called at each look, so more than once: what it gives must follow from that look alone).
 
 	Uncompressed: an uncommitted tail is truncated first, once it is the same at two looks _HOLD_STILL apart, both locks let go of
 	between them: one look cannot tell what a killed writer left from a copy under way (`cp` over the store), whose next piece
@@ -6564,7 +6566,7 @@ class TSVZed(OrderedDict):
 		call is written by commitAppendToFile(), not by a second close() or the program's exit, which say so once.
 	setDefaults(defaults)
 		Set the default values of the columns. In a .tsv-family file they stay in memory, as those given as defaults= do, unless a line of
-		the file sets defaults: then the file gets lines for these in its place (5.25). A .tsvz file always gets one.
+		the file sets defaults and the program may write it: then it gets lines for these in its place (5.25). A .tsvz file always gets one.
 	getListView()
 		Get a list representation of the data with headers.
 	getResourceUsage(return_dict=False)
@@ -6732,7 +6734,9 @@ class TSVZed(OrderedDict):
 		lock = self._memLock
 		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
 		own, columns, rows = self.defaults is self._givenDefaults, self.correctColumnNum, []
-		lined = not (own or columns <= 1 or self.memoryOnly)  # (at one column no line could)
+		# (at one column no line could; and a program that may only read the file would keep lines that never land, and read it whole at every
+		# change of it meanwhile)
+		lined = not (own or columns <= 1 or self.memoryOnly) and os.access(self._fileName, os.W_OK)
 		if lined and _trimmedCells(defaults) != _trimmedCells(self.defaults):
 			# A line of the file sets those in effect, and would outlast these: a reset and a line for these go after it.
 			rows = [[DEFAULTS_INDICATOR_KEY] + [''] * (columns - 1)] + ([_fitRow(defaults, columns)] if any(defaults[1:]) else [])
@@ -10815,9 +10819,8 @@ class _ServeStore(object):
 				rows = None  # (nobody waits for the answer any more: the row stays)
 			return rows
 
-		def payload(f):
-			before = rows
-			return asNow(f) and (text if rows == before else self._payload(rows, log, None if self.spec else first))
+		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
+			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
 		def append():
 			self._append(payload, durable)
@@ -10840,7 +10843,7 @@ class _ServeStore(object):
 					if rows and drops:
 						rows, first = self._dropKeys(rows, log, asNow)
 					if rows:
-						text, durable = self._payload(rows, log, first), self._durable(sync)
+						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)
 					fresh = True
 			except BaseException:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)

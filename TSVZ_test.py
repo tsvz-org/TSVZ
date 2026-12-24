@@ -11037,8 +11037,8 @@ def test_tsvzed_legacy_compressed_append_read_while_it_is_written_loses_no_row(t
 
 
 def test_tsvzed_legacy_another_process_row_takes_the_defaults_in_effect_where_it_stands(tmp_path):
-	# What another process appended was filled with this store's defaults, not with the file's where the row stands. (Up to 5.24 the store
-	# also went back to the file's then: setDefaults() had written no line, and they were lost.)
+	# A row that another process appended before the lines that setDefaults() writes takes the defaults in effect where it stands (OLD; it
+	# once took this store's), and the store's own stay. (Up to 5.24 it went back to the file's then: setDefaults() had written no line.)
 	p = str(tmp_path / 'defaults.tsv')
 	_touch(p, b'key\tval\tx\n#_defaults_#\tOLD\tOLDX\na\t1\t2\n')
 	t = _stopped(p, header='key\tval\tx')
@@ -31396,6 +31396,23 @@ def test_the_lines_that_set_defaults_writes(tmp_path, text, new, lines, strict):
 	assert _bytes(p) == text + lines
 
 
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root writes a file of mode 444')
+def test_set_defaults_of_a_file_that_the_program_may_only_read_stay_in_memory(tmp_path, capsys):
+	# (lines for them were queued for good: an error, "not written" at the close, and the file read whole at every change of it: with
+	# 100,000 rows and ten changes a second 4.0 s of CPU in 4.5, where 5.24 took 0.7)
+	text = b'h\tv\nx\t1\n#_defaults_#\tP\n'
+	p = _store_of(tmp_path, 'tsv', text)
+	os.chmod(p, 0o444)
+	t = _stopped(p, header='h\tv')
+	t.setDefaults([K, 'Z'])
+	assert t.defaults == [K, 'Z'] and not t.appendQueue
+	os.chmod(p, 0o644)
+	t.setDefaults([K, 'Y'])
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == text + b'#_defaults_#\t\n#_defaults_#\tY\n' and 'not written' not in capsys.readouterr().err
+
+
 def test_set_defaults_after_close_is_written_by_the_next_commit(tmp_path, capsys):
 	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\tP\n')
 	t = TSVZ.TSVZed(p, header='h\tv')
@@ -31501,6 +31518,24 @@ def test_an_append_writes_over_nothing_that_came_since_its_look(tmp_path, monkey
 	assert came and _bytes(p) == b'a\t1\ntheirs\t2\nk\tv\n'
 
 
+@pytest.mark.parametrize('strict', [True, False], ids=['strict', 'loose'])
+def test_a_lite_reads_its_row_back_where_the_append_put_it(tmp_path, monkeypatch, strict):
+	# (it noted the end that it had seen before the write: there stood another program's row, which it gave, or a KeyError)
+	p, real, came = str(tmp_path / 's.tsvz'), TSVZ._writeAll, []
+	_touch(p, b'a\t1\n')
+
+	def after_another(fd, data):
+		if not came:
+			came.append(1)
+			_append_external(p, b'theirs\t2\n')
+		real(fd, data)
+	with TSVZ.TSVZedLite(p, strict=strict) as t:
+		monkeypatch.setattr(TSVZ, '_writeAll', after_another)
+		t['k'] = ['k', 'v']
+		t['l'] = ['l', 'w']
+		assert came and [t[key] for key in 'akl'] == [['a', '1'], ['k', 'v'], ['l', 'w']]
+
+
 def test_an_append_waits_for_no_line_of_a_loose_file_nor_of_nothing_to_write(tmp_path, monkeypatch):
 	# (a loose file's last line is a row, and is ended, not cut; and to open a store writes nothing to one that is there)
 	loose, strict = str(tmp_path / 's.tsv'), str(tmp_path / 's.tsvz')
@@ -31521,6 +31556,19 @@ def test_a_pop_in_the_middle_of_a_copy_gives_the_row_of_the_copy(tmp_path, monke
 		assert c.pop('k') == ['k', 'new']
 	monkeypatch.undo()
 	assert TSVZ.readTabularFile(p) == {'x': ['x', '1']}
+
+
+@pytest.mark.parametrize('last', [True, False], ids=['last', 'first'])
+def test_a_popitem_behind_an_unfinished_line_deletes_the_row_that_it_gives(tmp_path, last):
+	# (it decides at each look: at the second it wrote the deletion made before the first, of another row, which nobody was given)
+	p = str(tmp_path / 's.tsvz')
+	keys = ['k%02d' % i for i in range(40)]
+	_touch(p, b''.join(b'%s\tv\n' % key.encode() for key in keys))
+	with TSVZ.TSVZClient(p) as c:
+		assert len(c) == 40
+		_append_external(p, b'z\tv\ny\t' if last else b'k00\ny\t')  # (another program's change since the client's look, and its unfinished line)
+		assert c.popitem(last=last) == (('z', ['z', 'v']) if last else ('k01', ['k01', 'v']))
+	assert list(TSVZ.readTabularFile(p)) == (keys if last else keys[2:])
 
 
 def test_a_ctrl_c_while_an_append_waits_for_a_copy_leaves_the_file_and_no_lock(tmp_path, monkeypatch):
