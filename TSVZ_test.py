@@ -30668,6 +30668,23 @@ def test_a_store_that_reads_by_fewer_columns_pads_to_the_files(tmp_path, ext, cl
 	t.close()
 
 
+@pytest.mark.parametrize('cls', [0, 1], ids=['TSVZed', 'TSVZedLite'])
+@pytest.mark.parametrize('text', [None, b'', b'# note\n'], ids=['new', 'empty', 'comment-alone'])
+def test_a_comment_set_first_in_a_store_with_no_row_gives_no_column_count(tmp_path, cls, text):
+	# (memory alone holds it: its two cells were a TSVZed's count, and b went in short of a, 5.23)
+	p = str(tmp_path / 'n.tsv')
+	if text is not None:
+		_touch(p, text)
+	t = _stores(p)[cls]()
+	t['#n'] = ['#n', 'q']
+	assert t.correctColumnNum == -1
+	t['a'] = ['a', '1', '2']
+	t['b'] = ['b', '1']
+	assert t.correctColumnNum == 3 and t['b'] == ['b', '1', ''] and t['#n'] == ['#n', 'q']
+	t.close()
+	assert TSVZ.readTabularFile(p) == {'a': ['a', '1', '2'], 'b': ['b', '1', '']}
+
+
 def test_a_file_made_again_from_memory_is_as_wide_as_its_first_row(tmp_path):
 	# (under a comment of one cell for a header the store reads one column, which says nothing of what its rows are to have)
 	p = str(tmp_path / 'r.tsv')

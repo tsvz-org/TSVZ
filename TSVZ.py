@@ -6961,7 +6961,7 @@ class TSVZed(OrderedDict):
 				self.dirty = True
 			change = itertools.starmap(OrderedDict.__setitem__, ((self, key, row),))
 		steps = (gate, change, map(self.appendQueue.append, (row,))) if written else (gate, change)
-		if isDefaults or newColumnNum != columns:
+		if isDefaults or (newColumnNum != columns and not key.startswith('#')):  # (another '#' key says nothing of the file's rows)
 			steps += (self._setting('correctColumnNum', newColumnNum),) + lock.shutting()
 		if not next(zip(*steps), None):
 			# Made again alone, with the store's lock held, so from strings: a cell's __str__ is the program's code, which may

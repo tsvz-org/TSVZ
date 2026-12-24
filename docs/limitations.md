@@ -1303,16 +1303,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
 
-### A # key set first in a TSVZed whose .tsv file holds no row sets the column count
-- Kind: deferred
-- What the operator sees: on a `TSVZed` of a `.tsv`-family file with no row and no header, `t['#n'] = ['#n', 'q']` set first gives the store two
-  columns, from a key that memory alone holds. A later row of two cells is then written as given, and where a row before it in the file is
-  wider, strict readers leave it out. 5.22 the same.
-- The way out: set a row of the file's full width first, or give the header.
-- Why: 5.23 mended this in `TSVZedLite` only.
-- Revisit when: 5.24.
-- Noted: 2026-12-23, a deferral, not asked.
-
 ### A TSVZedLite given correctColumnNum= lists narrower rows of a plain .tsv file that it does not find
 - Kind: deferred
 - What the operator sees: `TSVZedLite(p, correctColumnNum=3)` on a plain `.tsv` file that holds `y<TAB>1`: `len(t)` and `list(t)` count `y`, but

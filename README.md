@@ -493,6 +493,7 @@ What else changes:
 
 - **A `TSVZed` or `TSVZedLite` given `defaults=`, or a comment as its header, of fewer cells than the file's rows** writes its rows, and a
   rewrite's, as wide as the file's too. In memory they have the cells that the store reads.
+- **A `#` key set first in a `TSVZed` whose file holds no row** no longer gives the store its column count.
 
 ## Upgrading to 5.23 from 5.22
 
