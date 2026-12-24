@@ -1858,7 +1858,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		prefix = header() if callable(header) else header
 		prefix = prefix and prefix + b'\n'
 	if wide is not None:
-		payload = b'\n'.join(wide(payload.split(b'\n'), _firstLines(f, codec) if begun else [prefix]))
+		payload = b'\n'.join(wide(payload.split(b'\n'), _firstLines(f, codec) if begun and size else [prefix]))
 	data = prefix + payload
 	if not data:
 		return size
@@ -2568,9 +2568,9 @@ def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, ver
 	if not _verifyFileExistence(fileName,createIfNotExist = createIfNotExist,teeLogger = teeLogger,header = header,encoding = encoding,strict = strict,delimiter=delimiter,errors = errors):
 		return taskDic, -1
 	if _isCompressedFile(fileName) and _fileHoldsNothing(fileName):
-		# No byte, or only empty streams: an empty store with this header, as an empty uncompressed file is (below), not a
-		# damaged stream (BZ2File and LZMAFile fail on a file with no byte).
-		return ((-1 if storeOffset else []) if lastLineOnly else taskDic), len(header) if any(header) and verifyHeader else -1
+		# No byte, or only empty streams: an empty store, as an empty uncompressed file is (below), not a damaged
+		# stream (BZ2File and LZMAFile fail on a file with no byte).
+		return ((-1 if storeOffset else []) if lastLineOnly else taskDic), -1
 	reporter = _Reporter(fileName, teeLogger)
 	try:
 		# Under the READ lock: another process's rewrite is waited out (a nested read of the file takes no second lock).
@@ -9606,8 +9606,11 @@ class TSVZedLite(MutableMapping):
 		if hold:
 			self._hold(self._fileName)
 		self.defaults = defaults
-		# (one the program gave stays, and so does one column where the file holds no row now: a lone key set there is one. Else
-		# the first row set says the count of such a file)
+		# (the file's count. Where the read met no row: that of the header given, as a TSVZed takes it, but for a comment that is not
+		# verified, which no reader counts; else one column stays one, where a lone key is a row; else the first row set says it. One
+		# that the program gave stays)
+		if width <= 0 and any(self.header) and (self.verifyHeader or not self.header[0].startswith('#')):
+			width = len(self.header)
 		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
 			self.correctColumnNum = width
 		return index
@@ -9858,8 +9861,8 @@ class TSVZedLite(MutableMapping):
 		if self.verbose:
 			eprint(f"Writing {key}: {value}")
 		self.indexes[key] = self.__writeValues(value)
-		if newColumnNum is not None:  # (the read found no row: the count that the file's first lines say, but for the one cell of a title)
-			self.correctColumnNum = self._wide.width if self._wide.width > 1 else newColumnNum
+		if newColumnNum is not None:
+			self.correctColumnNum = newColumnNum
 
 	def __delitem__(self,key):
 		key = self._nameKey(key)
@@ -10911,6 +10914,7 @@ class _ServeStore(object):
 
 	def _fsync(self):
 		path = _storeParts(self.path)[1] if self.spec else self.path
+		_refuseNoFile(path)  # (a FIFO that has taken the file's name: the open would wait on it for good, and so would a stop)
 		if os.path.exists(path):
 			with open(path, 'ab') as f:
 				os.fsync(f.fileno())

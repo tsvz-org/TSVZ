@@ -480,16 +480,19 @@ The file formats are unchanged. **A row with fewer cells than the first row (hea
 padded with empty cells to that line's count, by every writer** (but a strict `TSVZed`, and a strict `TSVZedLite` given `correctColumnNum=`:
 they refuse it, as before). Given no header, `tsvz set`, `append` and `setdefault`, `tsvz serve`, a `TSVZClient` and `appendTabularFile()`
 wrote it as it was; strict readers (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) then left it out and gave the key's old
-row without a word. Restart a running `tsvz serve`: an older one goes on writing such rows. Those in the file already stay as they are: set
-them again (with `tsvz set`, a `TSVZClient` or a `TSVZedLite`: a `TSVZed` writes nothing for a row it holds), or read them with
-`strict=False`.
+row, with only a warning (`dropped a line whose column count is not 3 (strict mode)`). Restart a running `tsvz serve`: an older one goes on
+writing such rows. Those in the file already stay as they are: set them again (with `tsvz set`, a `TSVZClient` or a `TSVZedLite`: a
+`TSVZed` writes nothing for a row it holds), or read them with `strict=False`.
 
 - The empty cells are written into the file (`x<TAB>NEW<TAB>`), so a program that reads it without TSVZ sees them too. A wider row stays
   whole, and a deletion line as it was.
-- Each append looks at the file's first lines, for 5 to 15 µs more (an `appendTabularFile()` takes about 30, a client's set 70), about
-  50 where 200 comment lines come first, and 25 to 40 in a `.gz` or `.xz` file, however many rows it has (0.4 ms in a `.zst`, 2 to 16 ms in a
-  `.bz2`, whose blocks decode whole). A `TSVZedLite` looks once and remembers. A `.tsvz` store is as before.
-- A comment on line 1 (`#id<TAB>v<TAB>w`) says a count only to a writer that is given it as its header (`--x-header`, `header=`).
+- Each append reads the file's lines down to its first row, however many come after it. That takes 5 to 15 µs more in a plain file (an
+  `appendTabularFile()` takes about 30 in all, a client's set 70), some 50 more where 200 comment lines come first or the first row holds
+  100 KB, 15 to 40 more in a `.gz` or `.xz` file, 0.4 ms in a `.zst` and 2 to 16 ms in a `.bz2` (its blocks decode whole). A `TSVZedLite`
+  looks once and remembers. A `.tsvz` store is as before.
+- A comment on line 1 (`#id<TAB>v<TAB>w`) says a count only to a writer that is given it as its header (`--x-header`, `header=`), and a strict
+  reader of 3.39 to 5.4 that is given one of fewer cells than the first row leaves the padded rows out
+  ([known](docs/limitations.md#a-strict-reader-given-a-comment-header-can-miss-a-row-where-the-files-first-row-has-another-width)).
 
 What else changes:
 
@@ -498,8 +501,8 @@ What else changes:
 - **A `#` key set first in a `TSVZed` whose file holds no row** no longer gives the store its column count.
 - **`TSVZedLite(correctColumnNum=)` finds every row that it lists:** `in` was False, and a get raised `KeyError`, for one narrower than that
   count in a plain file.
-- **A directory, FIFO or socket that has a store's own name is refused** (with no numbered part beside it): every command, `tsvz serve` too,
-  exits 1 with `Is a directory` or `not a regular file` (reads said `no such store`), a `TSVZClient` without a server raises `OSError`, and
+- **A directory, FIFO or socket that has a store's own name is refused** (with no numbered part beside it): commands, `tsvz serve` too,
+  exit 1 with `Is a directory` or `not a regular file` (reads said `no such store`), a `TSVZClient` without a server raises `OSError`, and
   so does whatever would make a store at a FIFO or socket (`TSVZed`, `TSVZedLite`, `clearTabularFile()`, ...); 5.23 could wait on a FIFO for
   good, and served a store whose every request failed.
 

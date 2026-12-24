@@ -1981,10 +1981,30 @@ def check_missing_store_message(cx):
 		os.remove(store)
 		client = handler.client()
 		try:
-			for request in (['read'], ['get', 'k'], ['has', 'k'], ['len'], ['keys'], ['pop', 'k'], ['popitem']):
+			for request in (['read'], ['get', 'k'], ['has', 'k'], ['len'], ['keys'], ['pop', 'k'], ['popitem'], ['scrub'], ['verify'], ['parts']):
 				response = client.request(request)
 				if (response.status, response.message) != (1, 'no such store'):
 					problems.append('%s answered #%d %s, expected #1 "no such store"' % (request[0], response.status, show(response.message)))
+		finally:
+			client.close()
+	finally:
+		problems.extend(handler.stop())
+	return problems
+
+
+@procedural('21.10.4-an-unreadable-store-is-not-called-missing', 'handler', ['21.10.4', '17.2'], 'MUST',
+	'A read of a store whose one part is a link that leads nowhere is not answered with "no such store".', requires=['handler'])
+def check_unreadable_store_message(cx):
+	store, handler = _serving(cx)
+	problems = []
+	try:
+		os.symlink(store + '.gone', store + '.1')
+		os.remove(store)
+		client = handler.client()
+		try:
+			response = client.request(['read'])
+			if response.status == 0 or response.message == 'no such store':
+				problems.append('read answered #%d %s for a store that cannot be read' % (response.status, show(response.message)))
 		finally:
 			client.close()
 	finally:

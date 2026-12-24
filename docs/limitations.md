@@ -953,8 +953,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   411 ms; 5.5: 12 us). In a file of one column the delete is a whole rewrite (see "A one-column delete rewrites the whole
   file").
 - Why: the width is a fact of the file and another writer can change it, so the delete asks the file; a cached width
-  would be a second answer to the same question. (A set remembers the count it pads to, 5.24, as a `TSVZedLite` is its file's only
-  writer; by a stale count a delete would take a row for a deletion or the other way round.) The reader the delete uses takes a
+  would be a second answer to the same question. (A set does remember the count it pads to, 5.24, as a `TSVZedLite` is its file's
+  only writer. By a stale one a delete would do worse: take a row for a deletion or the other way round.) The reader the delete uses takes a
   compressed member whole; the look of an append, which decodes the first lines alone (5.24), could take its place.
 - Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
 
@@ -1304,6 +1304,24 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
+
+### A strict reader given a comment header can miss a row where the file's first row has another width
+- Kind: known limitation
+- What the operator sees: a `.tsv`-family file whose header is a comment on line 1. From 5.24 on a row is padded to the file's first row,
+  and to that comment only by a writer that is given it (`--x-header`, `header=`). A strict reader that is given it then leaves a row out,
+  and gives the key's old one, in two cases:
+  1. The comment has more cells than the first row, or there is no row yet, and the writer was not given it: under
+     `#id<TAB>v<TAB>w`, `tsvz set F g 1` writes two cells. 5.23 the same.
+  2. The first row has more cells than the comment, and the reader is 3.39 to 5.4, which takes only rows of exactly the header's cells:
+     under `#id<TAB>v` and a first row of three cells (one more, or a tab at its end), `tsvz set F g 1` writes `g<TAB>1<TAB>`. It reads
+     what 5.23 wrote, two cells, which every strict reader given no header leaves out.
+- The way out: 1: give the writer the header too, or write one full row first. 2: upgrade that reader to 5.5 or later, give it
+  `strict=False`, or give the comment a cell for every column.
+- Why: 1: a comment on line 1 is often an ordinary note (`# made by hand<TAB>2026`), and a count guessed from it would put empty cells at the
+  end of every row. 2: no width suits both that old reader and a strict one that is given no header.
+- Revisit when: someone keeps comment headers and writes without naming them, or reads such a file with 5.4 or earlier.
+- Approved: 1: chief's decision C1201, 2026-12-24, not the user's words. To undo, the user says: "take a comment on line 1 for the header".
+  2: not decided yet. Asked for: no.
 
 ### TSVZed.clear() on a .tsv file keeps the defaults set just before it only by chance
 - Kind: deferred

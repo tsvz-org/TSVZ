@@ -1134,7 +1134,7 @@ entries go last, in the same commit as the change:
   least that of a comment on line 1 that is the writer's own header. The append looks at them through its own locked descriptor
   (`_appendOpen`, `_RowsAsWide`), so `tsvz set`, a client, a server, `appendTabularFile()`, a `TSVZed`, its rewrites and a `TSVZedLite`
   do the same, whatever count each reads the file by. A wider row stays whole, and a deletion line as it was.
-- Why we had to change: a strict reader leaves a shorter row out and gives the key's old one, without a word. The writers that
+- Why we had to change: a strict reader leaves a shorter row out and gives the key's old one, with only a warning. The writers that
   read no file wrote such rows, and so did a store given `defaults=` of fewer cells than the rows. Of 20,000 random small files a
   strict reader given nothing missed a row in 3,008 with 5.23, and in none now.
 - Original design was wrong because: the count a store reads by was also the one it padded by, and each writer had its own idea of it: a
@@ -1155,8 +1155,8 @@ entries go last, in the same commit as the change:
 - Lesson: words that a program decides by are part of the protocol: write them in the spec when the first program does.
 
 ## 2026-12-24 TSVZ 5.24: what is no file at a store's own name is refused
-- Changed: where a store's own name is a directory, a FIFO or a socket, and no numbered part goes with it, every command, `tsvz
-  serve` included, says `Is a directory` or `not a regular file` and exits 1 without opening it (reads said `no such store`), and a
+- Changed: where a store's own name is a directory, a FIFO or a socket, and no numbered part goes with it, every command but `stop`,
+  `tsvz serve` included, says `Is a directory` or `not a regular file` and exits 1 without opening it (reads said `no such store`), and a
   `TSVZClient` without a server raises. From the library, what would make a store at a FIFO or a socket raises `OSError`. A device
   (/dev/null) is as before.
 - Why we had to change: writes opened a FIFO before they failed; `delete`, `clear`, `TSVZed`, `TSVZedLite` and
