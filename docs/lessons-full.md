@@ -1263,3 +1263,48 @@ entries go last, in the same commit as the change:
   is promised.
 - Lesson: "nothing changed" is no answer to be had from an object that the caller holds too: where the value given is the very object that
   it would be compared with, take it as changed.
+
+## 2026-12-24 TSVZ 5.27: a set looks at the program's list in the step that changes memory
+- Changed: `t[key] = row`, `row` a list, changes memory and queues its line only while the list still holds the cells that the row was made
+  from. Where another thread or a signal handler has changed it since, the set is made again from the list as it is then. So where
+  several change one list and each sets it after its change, memory and the file have every change.
+- Why we had to change: a set makes its row from the list, looks at memory, and then changes memory and queues the line in one step. What
+  another set of the same list did in between was undone: the older copy went over it in memory and in the file, or in the file alone. Two
+  threads that set one row 20,000 times each without a pause ended without one's last value in 58 to 92% of the rounds, and a
+  signal aimed at a set lost the handler's change in 4 to 91% (Python 3.14, 3.11, 3.6). 5.25 did the same.
+- Original design was wrong because: 5.20 made the change of memory and the line one step, and took what they are made from for settled, as
+  it had been read. The store's lock and gate guard the store's own state. The list is the program's, which other threads change without them.
+- What ends it: a try takes microseconds, and only a change that lands inside it asks for one more. A cell is asked for its text
+  twice at most however often the set is made again, so a slow `__str__` does not hold it up beside a thread that goes on
+  changing another cell, nor does one that changes the list itself. A row so wide that a try takes longer than the 5 ms after which
+  the interpreter lets another thread run waits for as long as that thread goes on changing it: 100,000 cells did, 30,000 took up to
+  0.24 s; and so does a set that prints (`verbose=True`, a row that the store corrects) to a logger that takes 2 ms a message, beside a
+  thread that changes the list each millisecond (3.5 s in a test, 7 ms in 5.26). (A set that also ends there would make its text with the
+  lock held, and tell a handler's set from a thread's change.)
+- Looked at and not taken: a second look once the line is queued, and a set more where the list differs. Memory and the file hold the older
+  row until then, and a program that reads it there and sets it makes it last. Writing the cells into the program's own list, so that
+  there is only ever one: `row[1] = 5; t['a'] = row` would turn the program's 5 into '5'.
+- What it does not end: two lists. A set that changes a cell (a number, spaces at its end, a default filled in) gives memory a new list, as
+  before, so threads that put numbers in lose changes as in 5.26 unless they have a lock of their own.
+- Price: about 0.15 µs a set on Python 3.14 (0.95 µs before in memory alone, 1.42 with its line queued; `.tsvz` 1.85 and 2.05), up to
+  0.5 in a second measurement; both on a loaded host.
+- Lesson: a step that is all or nothing is only as good as what it was made from: whatever another can change without your lock is looked at
+  inside the step, not before it.
+
+## 2026-12-24 TSVZ 5.27: dirty sees an equal row, and a read alone gives no reason to write
+- Changed: a `TSVZed` that reads a second line for a key in a `.tsv`-family file is `dirty`, also where the two rows are equal; not where
+  the file is damaged. What only a read found makes no store write but for `rewrite_interval`: one that set nothing leaves a damaged file
+  as it is, and with `monitor_external_changes=False` its `rewrite(force=True)` keeps the rows that others added. `dirty` is a property of
+  two halves now, what this store did and what it read. A later whole read of the file sets the second half anew.
+- Why we had to change: from 5.26 on a set of a row that the store gave writes a line, changed or not, so files grow by equal lines. The
+  read passed over an equal row, `dirty` stayed False after an open, and `if t.dirty: t.rewrite(force=True)` and `rewrite_interval`
+  never compacted such a file.
+- Original design was wrong because: one flag answered three questions: does the file hold more than memory needs, does memory
+  hold something that the file lacks, and did a row go in after damage. A read can only say the first. A store that opened a damaged
+  `.tsv.gz` in which a key stood twice with different rows took it for the third, and made the file again within moments, though the
+  program had set nothing: the rows behind the damage were gone (5.26 and before). With equal rows counted, more files would have met that.
+- What stays: `dirty` says that a key stands twice, not that a rewrite makes the file smaller. A rewrite keeps two lines of a key whose
+  cell counts differ, and line 1 of a file with no header, as readers given other arguments need them, so such a file is dirty at each
+  open (with two different rows it was before).
+- Lesson: before a flag is set in one more case, list who reads it and which question each asks of it. Where the questions differ, the new
+  case is a second flag.

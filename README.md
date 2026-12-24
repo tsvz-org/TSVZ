@@ -17,6 +17,7 @@ pip install -e .          # editable, from this directory
 
 - With pip 9, the pip of EL7 and EL8 (`pip3 --version`), upgrading from 5.5 (5.05) or earlier and `pip3 uninstall TSVZ` of those releases stop with `configparser.DuplicateOptionError: ... option 'tsvz' in section 'console_scripts' already exists`, and nothing changes: the installed release keeps working. Run `pip3 install -U pip` once, then upgrade or uninstall.
 - With `--user` the same happens, except that `pip3 install --user -U TSVZ` with no version does not stop: it installs the new release, which works, and leaves the old release's metadata behind. `pip3 list` then shows the old release after `pip3 uninstall TSVZ`, and the next uninstall stops with that error. To avoid this, run `pip3 install --user -U pip` once first. If it has already happened, run that, run `pip3 uninstall TSVZ` until it says TSVZ is not installed, and install again.
+- On a Mac, `pip install -U tsvz` or `pip uninstall tsvz` can stop at the first run with `No such file or directory: .../bin/tsvz`: `tsvz` and `TSVZ` are one file there, and pip looks for it twice. The commands are gone until the same command is run again. `uv` upgrades at the first run.
 - With pip 10 or later, in a venv whose path has a space or is too long for the kernel's `#!` line, the `TSVZ` spelling does not start (the error varies: "bad interpreter", `import: command not found`), because pip gives a script file a plain `#!` line: use `tsvz`. With pip 9 no spelling starts in such a venv, as in 5.5. uv and system or `--user` installs are not affected.
 
 ## Two file dialects, one API
@@ -325,7 +326,9 @@ exits 1 with the message.
 A set, `del`, `pop`, `popitem` or `move_to_end` of a `TSVZed` is one step: a Ctrl-C leaves
 it made or not made, and a signal handler that uses the store finds memory and what is
 to be written agreeing, in the same order (5.20; on a `.tsvz` file `move_to_end` reorders
-memory only). But a `move_to_end(key, last=False)` under a timer whose handler writes
+memory only). Where two threads, or a thread and a signal handler, change one row's list and
+each sets it after its change, both changes are kept (5.27).
+But a `move_to_end(key, last=False)` under a timer whose handler writes
 faster than the move can raise `RecursionError`
 ([known](docs/limitations.md#a-move-to-the-beginning-under-a-handler-that-keeps-setting-rows-can-raise-recursionerror)).
 The one step rests on the interpreter's global lock: a Python running without its global lock
@@ -476,6 +479,24 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.27 from 5.26
+
+The file formats are unchanged.
+
+- **Two threads, or a thread and a signal handler, that change one row's list in a `TSVZed` no longer lose a change:** one does
+  `row = t['a']`, `row[1] = 'x'`, `t['a'] = row`, the other the same with `row[2]`. Once each has set the list after its change, memory and the
+  file have both. Up to 5.26 a set could write an older copy of the list over the other's change, in memory and in the file, without a word,
+  where the two came at the same moment.
+- **Where the two change different lists, you still need a lock of your own:** the last set writes its whole row. Your list is not the store's if
+  it is a copy (`list(t['a'])`) or one that you made yourself (the store keeps a copy), and no longer is after a set in which the store changed
+  a cell (a number became text, spaces at a cell's end went, an empty or missing cell was filled), or once the store has read the row from the
+  file again (another program's change, `reload()`): `t['a']` gives a new list from then on.
+- **`t.dirty` is true after you open a `.tsv`-family file that holds the same row twice**, as it was for two different rows of a key. So
+  `if t.dirty: t.rewrite(force=True)` after an open, and `rewrite_interval`, compact a file that sets of unchanged rows made grow.
+- **A `TSVZed` that a program only reads leaves a damaged compressed file as it is.** Up to 5.26, where a key stood twice (two different rows, or a
+  row and its deletion) before the damage, the store made the file again within moments of the open, and the rows behind the damage were gone. `t.dirty` is
+  false there now; `t.rewrite(force=True)` still makes the file again.
 
 ## Upgrading to 5.26 from 5.25
 

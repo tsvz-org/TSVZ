@@ -267,9 +267,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.26)
-	assert TSVZ.version == '5.26'
-	assert TSVZ.__version__ == '5.26'
+	# (the scripts report the full form; pip and PyPI show it as 5.27)
+	assert TSVZ.version == '5.27'
+	assert TSVZ.__version__ == '5.27'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -21163,7 +21163,7 @@ def test_the_methods_that_change_memory_hold_no_cell_variables():
 	# A nested function that uses a method's names makes them cell variables of the whole method, read through a cell at
 	# every use, which cost 7 to 9% of a set in a prototype of 5.15.
 	for name in ('__setitem__', '__delitem__', '_take', 'pop', 'popitem', 'move_to_end', '_move', '_alone', 'setDefaults',
-				 '_specSetItem', '_specSetRow', '_specSetMarker', '_specDelItem'):
+				 '_specSetItem', '_specSetMarker', '_specDelItem'):
 		assert getattr(TSVZ.TSVZed, name).__code__.co_cellvars == (), name  # (5.14's move_to_end had its key, before 3.12)
 
 
@@ -31744,3 +31744,304 @@ def test_the_stores_own_defaults_changed_in_place_and_given_again_reach_the_file
 	monkeypatch.undo()
 	t.close()
 	assert _bytes(p) == b'id\tv\n#_defaults_#\tP\n#_defaults_#\t\n#_defaults_#\tx\n'
+
+
+# --------------------------------------------------------------------------
+# 5.27: a set beside a thread or a signal handler that changes the same list
+# --------------------------------------------------------------------------
+def _others_change(monkeypatch, where, other, times=1):
+	"""``other(n)`` runs inside a set, ``times`` times (n = 1, 2, ...), once in each try of it: ``where`` 'shaped', once the row is
+	made from the list; 'set', right before the one call that changes memory and queues the line; 'alone', before the
+	section of a set made again. Returns the list that grows with each."""
+	came, owner, inside = [], threading.current_thread(), []
+
+	def after(real, comes_first=False):
+		def call(*args):
+			def come():
+				if threading.current_thread() is owner and not inside and len(came) < times:
+					came.append(1)
+					inside.append(1)
+					other(len(came))
+					inside.pop()
+			if comes_first:
+				come()
+			got = real(*args)
+			if not comes_first:
+				come()
+			return got
+		return call
+	if where == 'shaped':
+		monkeypatch.setattr(TSVZ.TSVZed, '_shapeRow', after(TSVZ.TSVZed._shapeRow))
+		monkeypatch.setattr(TSVZ, '_setCells', after(TSVZ._setCells))
+	elif where == 'set':
+		monkeypatch.setattr(TSVZ, 'zip', after(zip, True), raising=False)
+	else:
+		monkeypatch.setattr(TSVZ.TSVZed, '_alone', after(TSVZ.TSVZed._alone, True))
+	return came
+
+
+def _in_a_thread(call):
+	return lambda n: _ends(lambda: call(n))
+
+
+@pytest.mark.parametrize('cell', ['x', 5], ids=['text', 'a number'])
+@pytest.mark.parametrize('whose', ['the store gave', 'of the program'])
+@pytest.mark.parametrize('who', ['thread', 'handler'])
+@pytest.mark.parametrize('where', ['shaped', 'set'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'memory'])
+def test_a_set_keeps_what_a_thread_or_a_handler_changes_in_the_same_list_and_sets_meanwhile(tmp_path, monkeypatch, ext, where, who, whose, cell):
+	# The set had made its row from the list as it was, and put that older copy over the one the other had set since: the change was
+	# gone from memory and the file ('shaped'), or from the file alone ('set'), without a word, until the row was set again.
+	p = str(tmp_path / ('s.' + ('tsv' if ext == 'memory' else ext)))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t.memoryOnly = ext == 'memory'
+	t['a'] = ['a', '1', '2']
+	row = t['a'] if whose == 'the store gave' else ['a', '1', '2']
+
+	def other(n):  # (a signal handler runs in the thread it came to)
+		row[2] = 'y'
+		t['a'] = row
+	came = _others_change(monkeypatch, where, _in_a_thread(other) if who == 'thread' else other)
+	row[1] = cell
+	t['a'] = row
+	monkeypatch.undo()
+	assert came
+	assert t['a'] == ['a', str(cell), 'y']
+	assert cell == 5 or whose != 'the store gave' or t['a'] is row
+	t.close()
+	if ext != 'memory':
+		assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', str(cell), 'y']}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_made_again_alone_keeps_what_a_thread_sets_while_it_waits_for_the_store(tmp_path, monkeypatch, ext):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	row = t['a']
+
+	def other(n):
+		row[2] = 'y'
+		t['a'] = row
+	came = _others_change(monkeypatch, 'alone', _in_a_thread(other))
+	sections = _a_section_after_every_gate(monkeypatch, most=1)
+	t._memLock.gate = None  # (the set takes a gate of its own, and is made again)
+	row[1] = 'x'
+	t['a'] = row
+	monkeypatch.undo()
+	assert came and sections
+	assert t['a'] is row and row == ['a', 'x', 'y']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', 'y']}
+
+
+@pytest.mark.parametrize('value', [['a'], [], ['a', '', '']], ids=['the key alone', 'no cell', 'empty cells'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_list_that_a_thread_had_emptied_and_fills_and_sets_meanwhile_does_not_delete_the_row(tmp_path, monkeypatch, ext, value):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	row = t['a']
+	row[:] = value
+
+	def other(n):
+		row[:] = ['a', 'x', 'y']
+		t['a'] = row
+	came = _others_change(monkeypatch, 'shaped', _in_a_thread(other))
+	t['a'] = row
+	monkeypatch.undo()
+	assert came and t['a'] == ['a', 'x', 'y']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': ['a', 'x', 'y']}
+
+
+@pytest.mark.parametrize('ext, value', [('tsv', ['a']), ('tsv', []), ('tsv', ['a', '', '']), ('tsvz', ['a']), ('tsvz', [])])
+def test_a_list_that_a_thread_empties_and_sets_during_a_set_deletes_the_row(tmp_path, monkeypatch, ext, value):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1', '2']
+	row = t['a']
+	row[1] = 'x'
+
+	def other(n):
+		row[:] = value
+		t['a'] = row
+	came = _others_change(monkeypatch, 'shaped', _in_a_thread(other))
+	t['a'] = row
+	monkeypatch.undo()
+	assert came and 'a' not in t
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {}
+
+
+@pytest.mark.parametrize('value,row', [('a\tx\ty', ['a', 'x', 'y']), (['a', float('nan'), 'y'], ['a', 'nan', 'y'])],
+						 ids=['a text', 'a cell that is not equal to itself'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_made_again_alone_takes_its_value_as_the_first_try_does(tmp_path, monkeypatch, ext, value, row):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	sections = _a_section_after_every_gate(monkeypatch, most=1)
+	t._memLock.gate = None  # (the set takes a gate of its own, and is made again)
+	_ends(lambda: t.__setitem__('a', value))
+	monkeypatch.undo()
+	assert sections and t['a'] == row
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'a': row}
+
+
+@pytest.mark.parametrize('how', ['a handler sets it', 'a thread changes it', 'the text of a cell changes it'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_of_a_list_that_goes_on_changing_ends_and_asks_a_cell_for_its_text_twice_at_most(tmp_path, monkeypatch, ext, how):
+	# Each try looks at the list again. Were a slow cell asked again in each, a thread that changes another cell meanwhile would keep the
+	# set from its end for as long as it goes on; and so would a cell whose text changes the list, for good.
+	p, asked = str(tmp_path / ('s.' + ext)), []
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	t['b'] = ['b', '', 'z']  # (its gate is open from here on: a set makes none first)
+
+	class Cell(object):
+		def __str__(self):
+			asked.append(1)
+			if how == 'the text of a cell changes it':
+				row[2] = str(len(asked))
+			return 'x'
+	row = ['a', Cell(), '0']
+
+	def other(n):
+		row[2] = str(n)
+		if how == 'a handler sets it':
+			t['a'] = ['a', 'z', str(n)]
+	times = 0 if how == 'the text of a cell changes it' else 20
+	came = _others_change(monkeypatch, 'set', other if how == 'a handler sets it' else _in_a_thread(other), times)
+	if how == 'the text of a cell changes it':
+		_ends(lambda: t.__setitem__('a', row))
+	else:
+		t['a'] = row
+	monkeypatch.undo()
+	assert len(came) == times and len(asked) == 2
+	assert t['a'] == ['a', 'x', row[2]]
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False) == {'b': ['b', '', 'z'], 'a': ['a', 'x', row[2]]}
+
+
+# --------------------------------------------------------------------------
+# 5.27: dirty after an open, where the file holds the same row twice
+# --------------------------------------------------------------------------
+#: What a file holds after its header: (the rows, whether a store that read it is dirty)
+_READ_TWICE = {
+	'each key once': (b'a\t1\nb\t2\n', False),
+	'an equal row again': (b'a\t1\nb\t2\na\t1\n', True),
+	'another row for a key': (b'a\t1\nb\t2\na\t3\n', True),
+	'a deletion of a key': (b'a\t1\nb\t2\na\t\n', True),
+	'a deletion of no key': (b'a\t1\nb\t2\nc\t\n', False),
+	'a comment': (b'a\t1\n# note\nb\t2\n', False),
+}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('case', sorted(_READ_TWICE))
+def test_a_store_is_dirty_after_it_read_a_key_twice_equal_rows_too(tmp_path, case, ext):
+	# An equal row did not count, and from 5.26 on a set of a row that the store gave writes one: ``if t.dirty: t.rewrite(force=True)``
+	# and rewrite_interval never compacted a file that only such sets made grow.
+	p, (rows, dirty) = str(tmp_path / ('s.' + ext)), _READ_TWICE[case]
+	pack = gzip.compress if ext.endswith('gz') else bytes
+	content = pack(b'id\tv\n' + rows)
+	_touch(p, content)
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as t:
+		assert t.dirty is dirty
+		rowsHeld = dict(t)
+	assert _bytes(p) == content  # (it says so, and no more: nobody asked for a rewrite)
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as t:
+		if t.dirty:
+			assert t.rewrite(force=True)
+		assert not t.dirty and dict(t) == rowsHeld
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False) as t:
+		assert not t.dirty and dict(t) == rowsHeld
+
+
+def test_rewrite_interval_compacts_a_file_that_equal_rows_made_grow(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\na\t1\na\t1\n')
+	os.utime(p, (time.time() - 100, time.time() - 100))
+	TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_interval=1000).close()  # (not due yet)
+	assert _bytes(p) == b'id\tv\na\t1\nb\t2\na\t1\na\t1\n'
+	TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_interval=50).close()
+	assert _bytes(p) == b'id\tv\na\t1\nb\t2\n'
+
+
+def _legacyTick(t):
+	"""What the writer thread of the stopped legacy store ``t`` does at a tick."""
+	t.checkExternalChanges()
+	t._rewrite(background=True)
+
+
+@pytest.mark.parametrize('later', [False, True], ids=['damaged before the open', 'damaged while it is open'])
+@pytest.mark.parametrize('again', [b'a\t1\n', b'a\t3\n'], ids=['equal', 'another'])
+def test_a_store_that_only_reads_leaves_a_damaged_file_with_a_key_twice_as_it_is(tmp_path, again, later):
+	# (a rewrite drops what lies behind the damage. A key that the file held with two rows made one, though the store had set nothing)
+	p = str(tmp_path / 's.tsv.gz')
+	whole = gzip.compress(b'id\tv\na\t1\nb\t2\n' + again)
+	bad = gzip.compress(b'c\t1\n')
+	damaged = whole + bad[:-8] + b'\1\2\3\4' + bad[-4:] + gzip.compress(b'd\t1\n')  # (its check is wrong: every read stops there)
+	_touch(p, whole if later else damaged)
+	t = _stopped(p, header='id\tv', verbose=False)
+	assert t.dirty is later
+	if later:
+		_touch(p, damaged)
+		_legacyTick(t)
+	assert t._remake and not t.dirty
+	_legacyTick(t)
+	t.close()
+	assert _bytes(p) == damaged
+
+
+@pytest.mark.parametrize('line', [b'a\t1\n', b'a\t9\n', b'a\t\n'], ids=['an equal row', 'another row', 'a deletion'])
+def test_what_another_program_appends_behind_the_damage_gives_rewrite_interval_no_reason_to_write(tmp_path, line):
+	# (what the damage hides goes with a rewrite: a store that has changed nothing makes none, whatever comes after it)
+	p = str(tmp_path / 's.tsv.gz')
+	bad = gzip.compress(b'c\t1\n')
+	_touch(p, gzip.compress(b'id\tv\na\t1\nb\t2\n') + bad[:-8] + b'\1\2\3\4' + bad[-4:] + gzip.compress(b'd\t1\n'))
+	t = _stopped(p, header='id\tv', verbose=False, rewrite_interval=50)
+	_append_external(p, gzip.compress(line))
+	held = _bytes(p)
+	os.utime(p, (time.time() - 100, time.time() - 100))
+	_legacyTick(t)
+	assert t.get('a') == {b'a\t1\n': ['a', '1'], b'a\t9\n': ['a', '9']}.get(line)  # (the tail was read)
+	assert t._remake and not t.dirty
+	os.utime(p, (time.time() - 100, time.time() - 100))
+	_legacyTick(t)
+	t.close()
+	assert _bytes(p) == held
+
+
+@pytest.mark.parametrize('again', [b'a\t1\n', b'a\t3\n'], ids=['equal', 'another'])
+def test_a_store_that_does_not_follow_others_keeps_their_rows_when_it_compacts_a_file_it_only_read(tmp_path, again):
+	# (monitor_external_changes=False is for writing over what others did to the rows that the program changed itself: 5.6)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\n' + again)
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60, monitor_external_changes=False)
+	_append_external(p, b'c\t9\n')
+	assert t.dirty and t.rewrite(force=True)
+	t.close()
+	assert _bytes(p) == b'id\tv\n' + (b'a\t1\n' if again == b'a\t1\n' else b'a\t3\n') + b'b\t2\nc\t9\n'
+
+
+def test_dirty_follows_what_another_program_does_to_the_file(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\n')
+	t = _stopped(p, header='id\tv', verbose=False)
+	assert not t.dirty
+	_append_external(p, b'c\t3\n')
+	_legacyTick(t)
+	assert not t.dirty and 'c' in t
+	_append_external(p, b'a\t1\n')
+	_legacyTick(t)
+	assert t.dirty
+	_touch(p, b'id\tv\na\t1\nb\t2\nc\t3\n')  # (compacted there)
+	_legacyTick(t)
+	assert not t.dirty
+	t['a'] = ['a', '5']
+	t.commitAppendToFile()
+	_touch(p, b'id\tv\nb\t2\nc\t3\na\t5\n')
+	_legacyTick(t)
+	assert t.dirty  # (what the store did itself stays noted until it rewrites the file)
+	t.close()
