@@ -1280,3 +1280,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
+
+### Without a header, tsvz set, a TSVZClient and appendTabularFile() write a row shorter than a .tsv file's others as it is
+- Kind: deferred
+- What the operator sees: `tsvz set F x NEW` (`append`, a `TSVZClient`'s set, `appendTabularFile()`) on a `.tsv`-family file of three
+  columns, given no header, writes `x<TAB>NEW`. A strict reader (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) leaves the
+  row out and gives the key's old one; `tsvz read` and a `TSVZed` find it. 5.21 the same.
+- The way out: give every cell (`tsvz set F x NEW ''`), or the header that the file's first line is (`--x-header`, `header=`): the
+  row is then padded to it. A `TSVZed` or a `TSVZedLite` pads by itself.
+- Why: these append without reading the file, so they know no column count, and a look at its first lines slows every append: 11 µs more
+  for an `appendTabularFile()` (28 to 39 µs), 14 for a client's set (74 to 88) and 23 through a server (116 to 138), about 100 µs where
+  200 comment lines come first, and in a compressed file the decoding of its first member.
+- Plan: the look under the append's lock, for files that are not compressed (some fifteen lines, tried), if a right row is worth that.
+- Revisit when: 5.24 is planned.
+- Noted: 2026-12-23, a deferral, not asked.

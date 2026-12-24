@@ -1971,7 +1971,9 @@ writes.
   `id\tv\n#_defaults_#\tNA\nk\t<LF>` loads `[k, NA]`.
 - **Writes never cut a row.** `TSVZed[k] = row`, `TSVZedLite[k] = row`,
   `appendTabularFile`, `appendLinesTabularFile`, `tsvz set`/`append` and the handler pad a
-  shorter row and keep a wider one (dropping only empty cells past the count), so every
+  shorter row (from `appendTabularFile` on, to the header they are given:
+  [deferred](docs/limitations.md#without-a-header-tsvz-set-a-tsvzclient-and-appendtabularfile-write-a-row-shorter-than-a-tsv-files-others-as-it-is))
+  and keep a wider one (dropping only empty cells past the count), so every
   cell written is checked against the encoding.
 - **Strict reads and stores take a wider row whole.** A strict read (`readTabularFile`'s
   default, `TSVZedLite`, a strict `TSVZed`, `--x-strict`) drops only a line narrower than
