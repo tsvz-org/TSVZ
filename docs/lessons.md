@@ -76,3 +76,4 @@ of it returns), ask the user.
 - **2026-12-23 TSVZ 5.24: the spec names the words for a missing store**: words that a program decides by are part of the protocol: write them in the spec when the first program does.
 - **2026-12-24 TSVZ 5.24: what is no file at a store's own name is refused**: "no file there" and "something else is there" are two answers: what makes a missing thing must ask which, before it opens anything.
 - **2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect**: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes without a word.
+- **2026-12-24 TSVZ 5.25: a Lite counts its defaults where its file holds no row**: what a store takes for a fact before its file says it must be what a reader given the same arguments will take, or the first session writes what the next one reads otherwise.

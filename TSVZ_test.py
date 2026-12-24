@@ -31144,6 +31144,60 @@ def test_a_clear_file_of_a_store_with_no_row_keeps_the_defaults_too(tmp_path, wr
 	assert _bytes(p) == b'h\tv\tw\ny\t2\tP\n'
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('text', [None, b'', b'\n', b'# note\n'], ids=['new', 'empty', 'blank-line', 'comment'])
+@pytest.mark.parametrize('kwargs, row', [
+	(dict(defaults=[K, '', 'D']), ['a', '1', 'D']), (dict(defaults=[K, 'D']), ['a', '1']),
+	(dict(defaults=[K, '', '', 'D'], header='id\tv\tw'), ['a', '1', '']),
+	(dict(defaults=[K, '', 'D'], header='# id', verifyHeader=False), ['a', '1', 'D'])], ids=['wider', 'as-wide', 'header', 'comment-not-verified'])
+def test_tsvzedlite_counts_its_defaults_where_a_file_holds_no_row(tmp_path, ext, text, kwargs, row):
+	# (the first row set said the count: it went in without the default, and a Lite opened again read it with it and wrote wider rows)
+	files = []
+	for cls in (TSVZ.TSVZed, TSVZ.TSVZedLite):
+		p = str(tmp_path / (cls.__name__ + '.' + ext))
+		if text is not None:
+			_touch(p, _member(ext, text) if text else b'')
+		t = cls(p, strict=False, **kwargs)
+		t['a'] = ['a', '1']
+		assert t['a'] == row and t.correctColumnNum == len(row)
+		t.close()
+		files.append(_content(p))
+		if kwargs.get('header') != 'id\tv\tw':
+			with cls(p, strict=False, **kwargs) as again:
+				again['b'] = ['b', '2']
+				assert again['a'] == row and again['b'] == ['b', '2'] + row[2:]
+	assert files[0] == files[1]
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('how', ['found', 'set', 'given'])
+def test_tsvzedlite_counts_its_defaults_after_a_clear(tmp_path, ext, how):
+	# (it keeps them in memory alone. The first row set after the clear said the count: one of two cells went in without the default)
+	p = _store_of(tmp_path, ext, b'x\t1\t2\n' + (b'#_defaults_#\t\tP\n' if how == 'found' else b''))
+	t = TSVZ.TSVZedLite(p, defaults=[K, '', 'P'] if how == 'given' else None)
+	if how == 'set':
+		t[K] = [K, '', 'P']
+	t.clear()
+	assert _content(p) == b'\n' and t.correctColumnNum == 3
+	t['a'] = ['a', '1']
+	assert t['a'] == ['a', '1', 'P'] and _content(p) == b'\na\t1\tP\n'
+	t.reload()  # (as a read of its own, it began with the defaults the program gave alone)
+	u = _pickled(t)
+	for lite in (t, u):
+		assert lite.defaults == [K, '', 'P'] and lite['a'] == ['a', '1', 'P']
+		lite.close()
+
+
+def test_tsvzedlite_a_clear_at_one_column_keeps_the_column_and_the_defaults(tmp_path):
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'x\ny\n'))
+	t[K] = [K, 'P']
+	t.clear()
+	t['a'] = ['a']  # (counted, those defaults would make this a deletion)
+	t['b'] = ['b', '', '1']
+	assert t['a'] == ['a'] and t['b'] == ['b', 'P', '1'] and t.correctColumnNum == 1
+	t.close()
+
+
 def test_a_clear_after_close_leaves_nothing_to_write(tmp_path, capsys):
 	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\tP\n')
 	t = TSVZ.TSVZed(p, header='h\tv')

@@ -1182,3 +1182,17 @@ entries go last, in the same commit as the change:
   the count (a reader told no defaults fills cells that this store has not).
 - Lesson: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes
   without a word.
+
+## 2026-12-24 TSVZ 5.25: a Lite counts its defaults where its file holds no row
+- Changed: `TSVZedLite` on a `.tsv`-family file with no row takes its column count from the header given, else from its defaults (two cells
+  or more), else one column stays one, else the first row set says it. A `clear()` makes the defaults in effect the store's own, so they
+  count then too, and a `reload()` keeps them.
+- Why we had to change: the first row set said the count, so a program that began a file with `defaults=` wider than its rows wrote them
+  short, without the default, until it was started again: then it read the default there and wrote full rows. Of 3,000 random programs
+  of the usual shape, a reader given the same arguments found another row than the store held in 119 with 5.24, and in none now.
+- Original design was wrong because: each store worked the count out by itself. A reader takes that of its defaults before it looks at a
+  line, a `TSVZed` too, and the Lite took it only where there was a line to read.
+- Not taken: one function for both stores. A `TSVZed` also counts the rows it has queued, and a Lite a header that it does not verify: a
+  strict `TSVZed` that did so would refuse rows that it takes.
+- Lesson: what a store takes for a fact before its file says it must be what a reader given the same arguments will take, or the first
+  session writes what the next one reads otherwise.

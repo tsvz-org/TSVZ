@@ -9616,10 +9616,12 @@ class TSVZedLite(MutableMapping):
 			self._hold(self._fileName)
 		self.defaults = defaults
 		# (the file's count. Where the read met no row: that of the header given, as a TSVZed takes it, but for a comment that is not
-		# verified, which no reader counts; else one column stays one, where a lone key is a row; else the first row set says it. One
-		# that the program gave stays)
+		# verified, which no reader counts; else that of the defaults the next read starts from; else one column stays one, where a lone
+		# key is a row; else the first row set says it. One that the program gave stays)
 		if width <= 0 and any(self.header) and (self.verifyHeader or not self.header[0].startswith('#')):
 			width = len(self.header)
+		elif width <= 0 and len(self._constructorDefaults) > 1:
+			width = len(self._constructorDefaults)
 		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
 			self.correctColumnNum = width
 		return index
@@ -9668,10 +9670,12 @@ class TSVZedLite(MutableMapping):
 		# Written over the file and cut under its lock, as TSVZed's rewrites are (the file object stays the file's).
 		clearTabularFile(self._fileName, header=self.header, verbose=self.verbose,
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
-		defaults = self.defaults
+		defaults = self.defaults  # (those in effect stay, in memory alone: a Lite writes no line for them)
+		if self.correctColumnNum != 1 and any(defaults[1:]):
+			self._constructorDefaults = list(defaults)  # (they count, _read. At one column they would make a lone key a deletion)
 		self._anew()
 		self.indexes.clear()  # (a header that is not verified reads as a row)
-		self.defaults = defaults  # (those in effect stay)
+		self.defaults = defaults
 		return self
 
 	def switchFile(self,newFileName,createIfNotExist = ...,verifyHeader = ...):

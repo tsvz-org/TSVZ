@@ -491,6 +491,13 @@ first.
 - `tsvz clear`, `clearTabularFile()` and a `TSVZClient`'s `clear()` leave the header they are given and nothing else, as before
   ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps the `#_defaults_#` line).
 
+What else changes:
+
+- **A `TSVZedLite` counts its defaults where its file holds no row,** as a `TSVZed` does. On a new file, `defaults=['#_defaults_#', '', 'D']`
+  and `t['a'] = ['a', '1']` write `a<TAB>1<TAB>D`; 5.24 wrote `a<TAB>1`, and a Lite opened on that file again read the `D` there and wrote
+  rows of three cells. After its `clear()` it counts, and a `reload()` keeps, the defaults in effect: in memory alone, as a Lite writes no
+  line for them.
+
 ## Upgrading to 5.24 from 5.23
 
 The file formats are unchanged. **A row with fewer cells than the first row (header, `#_defaults_#` line) of a `.tsv`-family file is
@@ -561,7 +568,7 @@ What changes:
     row, no longer widen a row. Where `defaults=`, or a comment given as the header, has fewer cells than the file's rows, a strict reader
     that is not given it can miss a row set there (until 5.24): give `defaults=` a cell for every column, an empty one too.
   - After a `clear()`, or a reload of an emptied file, without a header the first row set gives the count anew (one column stays one), as
-    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it.
+    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it. (From 5.25 on the defaults in effect, if any, give it first.)
   - A `copy()` or a pickle of it reads its file, and one that it is switched to, with the column count and the defaults that the program
     gave, no longer with those found in the file or set as `t['#_defaults_#'] = ...`.
 - **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
