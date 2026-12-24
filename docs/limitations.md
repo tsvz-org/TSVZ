@@ -1315,8 +1315,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   2. The first row has more cells than the comment, and the reader is 3.39 to 5.4, which takes only rows of exactly the header's cells:
      under `#id<TAB>v` and a first row of three cells (one more, or a tab at its end), `tsvz set F g 1` writes `g<TAB>1<TAB>`. It reads
      what 5.23 wrote, two cells, which every strict reader given no header leaves out.
-- The way out: 1: give the writer the header too, or write one full row first. 2: upgrade that reader to 5.5 or later, give it
-  `strict=False`, or give the comment a cell for every column.
+- The way out: 1: give the writer the header too, or, where the file has no row yet, write one full row first. 2: upgrade that reader to
+  5.5 or later, give it `strict=False`, or give the comment a cell for every column.
 - Why: 1: a comment on line 1 is often an ordinary note (`# made by hand<TAB>2026`), and a count guessed from it would put empty cells at the
   end of every row. 2: no width suits both that old reader and a strict one that is given no header.
 - Revisit when: someone keeps comment headers and writes without naming them, or reads such a file with 5.4 or earlier.
