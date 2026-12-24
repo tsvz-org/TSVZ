@@ -1154,3 +1154,11 @@ entries go last, in the same commit as the change:
   took the program's own: whether defaults set just before a clear stayed hung on a hundredth of a second.
 - Original design was wrong because: what was to stay (the defaults) was named by where it happened to be (the queue).
 - Lesson: keep a thing by what it is, from where it is always found (memory), never by the queue it may still be in.
+
+## 2026-12-23 TSVZ 5.24: the spec names the words for a missing store
+- Changed: spec §21.10.4: a handler answers `no such store`, exactly, where the store has no part, and never for another failure. TSVZ.py
+  and tsvz-rs send it already; a conformance check asks for it.
+- Why we had to change: since 5.23 a `TSVZClient` tells a store that holds no key from one that could not be read by these words, and the
+  spec did not say them: another implementation's handler would have made it raise for a missing store.
+- Original design was wrong because: status 1 stands for every failure, and the message was left to each tool as text for people.
+- Lesson: words that a program decides by are part of the protocol: write them in the spec when the first program does.

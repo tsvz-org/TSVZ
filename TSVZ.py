@@ -10911,7 +10911,7 @@ _SERVE_ARITY = {
 	'parts': (0, 0), 'stop': (0, 0), 'get': (1, None), 'set': (1, None), 'append': (1, None),
 	'delete': (1, None), 'has': (1, 1), 'pop': (1, 1), 'popitem': (0, 1), 'setdefault': (2, None),
 }
-#: The one status 1 that does not fail a TSVZClient's read: a missing store has no key. In tsvz-rs's words too (its NO_STORE).
+#: The one status 1 that does not fail a TSVZClient's read: a missing store has no key (spec §21.10.4).
 _SERVE_MISSING = 'no such store'
 _SERVE_UNREADABLE = 'could not read every part of the store'
 #: What pop, popitem and setdefault return instead of acting on a store they could not read whole.

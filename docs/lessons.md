@@ -74,3 +74,4 @@ of it returns), ask the user.
 - **2026-12-23 TSVZ 5.23: a strict Lite pads a row shorter than the file's**: where a rule begins to hold in more cases, what was taken in them stays taken, in a form that every reader finds; a refusal that is only a message loses the row.
 - **2026-12-23 TSVZ 5.24: a row is as wide as its file says**: what a line must look like is a fact of the file: ask the file, where the line is written and under the lock it is written under, in the one function that every write goes through; the count a store reads by is another question.
 - **2026-12-23 TSVZ 5.24: a clear keeps the defaults**: keep a thing by what it is, from where it is always found (memory), never by the queue it may still be in.
+- **2026-12-23 TSVZ 5.24: the spec names the words for a missing store**: words that a program decides by are part of the protocol: write them in the spec when the first program does.
