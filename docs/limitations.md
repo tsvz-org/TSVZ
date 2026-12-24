@@ -953,7 +953,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   411 ms; 5.5: 12 us). In a file of one column the delete is a whole rewrite (see "A one-column delete rewrites the whole
   file").
 - Why: the width is a fact of the file and another writer can change it, so the delete asks the file; a cached width
-  would be a second answer to the same question. A member of a compressed file cannot be read in part by this reader.
+  would be a second answer to the same question. (A set remembers the count it pads to, 5.24: a wrong one costs empty cells, where a
+  delete would take a row for a deletion or the other way round.) The reader the delete uses takes a compressed member whole; the look
+  of an append, which decodes the first lines alone (5.24), could take its place.
 - Revisit when: a store deletes in a hot loop on a big compressed file, or on a plain file where 30 us is too much.
 
 ### No deterministic test of the read gate
