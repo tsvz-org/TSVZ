@@ -54,8 +54,10 @@ print(t['alice'])                       # ['alice', 'Alice', '11']
 t.close()
 ```
 
-To change a row, set it (`t['a'] = [...]`), or, in a `.tsv`-family store, call `mapToFile()`
-after changing it in place.
+To change a row, set it: `t['a'] = [...]`, or `row = t['a']`, `row[1] = 'x'`, `t['a'] = row`.
+A `TSVZed` writes the list that it gave you each time you set it, and another list only where it
+differs from the row in memory: a copy made after the change (`t['a'] = list(row)`) does not, and
+is not written. In a `.tsv`-family store `mapToFile()` also writes the rows changed in place.
 
 ```bash
 tsvz set people.tsvz carol Carol 5        # add or update a row (append is the same)
@@ -475,6 +477,22 @@ empty; the keys it sets or deletes then take its values, and the keys it left ou
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
 
+## Upgrading to 5.26 from 5.25
+
+The file formats are unchanged.
+
+- **A `TSVZed` saves a row that you change in place and set again:** `row = t['a']`, `row[1] = 'x'`, `t['a'] = row`. Up to 5.25, in 3.39 too,
+  that set wrote nothing, without a word: it compared the row with the one in memory, which is that very list. The program saw its change;
+  the file, other programs and the program's own next start had the old row, unless a rewrite (`mapToFile()`, `rewrite_on_exit=True`) wrote
+  it later. If a program of yours changes rows so, look at those rows. (`tsvz set`, a `TSVZClient` and a `TSVZedLite` always wrote them.)
+  The same holds for the defaults of a file that has a line for them: `d = t.defaults`, `d[1] = 'x'`, `t.setDefaults(d)`.
+- **Set only the rows that you changed:** the store cannot tell whether you changed a list that it gave you, so a set of one now always
+  writes a line. A program that sets every row again (`t.update(dict(t))`, `for k in t: t[k] = t[k]`) adds a line for each, where it wrote
+  only the changed ones, and so writes over another program's change of such a row that it has not seen yet. `tsvz scrub` takes the
+  lines out, and in a `.tsv`-family file `mapToFile()`.
+- **Set the row itself, not a copy that you made after the change:** `t['a'] = list(row)` or `'\t'.join(row)` equals the row in memory, and
+  still writes nothing. A copy made before the change (`row = list(t['a'])`) is written, as always.
+
 ## Upgrading to 5.25 from 5.24
 
 The file formats are unchanged. **Restart a running `tsvz serve`.**
@@ -527,7 +545,7 @@ they refuse it, as before). Given no header, `tsvz set`, `append` and `setdefaul
 wrote it as it was; strict readers (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) then left it out and gave the key's old
 row, with only a warning (`dropped a line whose column count is not 3 (strict mode)`). Restart a running `tsvz serve`: an older one goes on
 writing such rows. Those in the file already stay as they are: set them again (with `tsvz set`, a `TSVZClient` or a `TSVZedLite`: a
-`TSVZed` writes nothing for a row it holds), or read them with `strict=False`.
+`TSVZed` up to 5.25 writes nothing for a row it holds), or read them with `strict=False`.
 
 - The empty cells are written into the file (`x<TAB>NEW<TAB>`), so a program that reads it without TSVZ sees them too. A wider row stays
   whole, and a deletion line as it was.

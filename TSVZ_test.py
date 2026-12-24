@@ -31605,3 +31605,100 @@ def test_a_writer_thread_that_waits_for_a_copy_without_an_end_gives_up_once_the_
 	t.commitAppendToFile()  # (in this thread now: the end stands still, and goes)
 	t.close()
 	assert _bytes(p) == b'a\t1\nk\tv\n'
+
+
+# --------------------------------------------------------------------------
+# 5.26: a row that the program changed in place and set again is written
+# --------------------------------------------------------------------------
+def _changed(row):
+	row[1] = 'x'
+	return row
+
+
+def _update_from_a_dict_of_the_store(t, key):
+	rows = dict(t)
+	_changed(rows[key])
+	t.update(rows)
+
+
+#: The ways a program changes the row of ``key`` in the list that the store gave it, and sets that list.
+_SETS_THE_ROW_ITSELF = {
+	'item': lambda t, key: t.__setitem__(key, _changed(t[key])),
+	'get': lambda t, key: t.__setitem__(key, _changed(t.get(key))),
+	'setdefault': lambda t, key: t.__setitem__(key, _changed(t.setdefault(key, [key, '', '']))),
+	'items': lambda t, key: [t.__setitem__(k, _changed(row)) for k, row in t.items()],
+	'update': lambda t, key: t.update({key: _changed(t[key])}),
+	'update-from-dict': _update_from_a_dict_of_the_store,
+}
+
+
+@pytest.mark.parametrize('kwargs', [{}, {'strict': True}, {'defaults': ['#_defaults_#', '', 'D']}], ids=['loose', 'strict', 'defaults'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+@pytest.mark.parametrize('how', sorted(_SETS_THE_ROW_ITSELF))
+def test_a_row_changed_in_place_and_set_again_reaches_the_file(tmp_path, how, ext, kwargs):
+	# The set compared the row with memory's, which is that very list, changed already, and wrote nothing, without a word: up to
+	# 5.25 only a rewrite brought the change to a .tsv file, and nothing to a .tsvz one.
+	p, header = str(tmp_path / ('s.' + ext)), 'id\tv\tw'
+	content = (b'#' if ext == 'tsvz' else b'') + b'id\tv\tw\na\t1\t2\n'
+	_touch(p, gzip.compress(content) if ext.endswith('gz') else content)
+	t = TSVZ.TSVZed(p, header=header, verbose=False, append_check_delay=60, **kwargs)
+	t['b'] = ['b', '1', '2']  # (a row that the store read, and one that it was given)
+	t.commitAppendToFile()
+	for key in 'ab':
+		_SETS_THE_ROW_ITSELF[how](t, key)
+	want = {key: [key, 'x', '2'] for key in 'ab'}
+	assert dict(t) == want
+	t.close()
+	assert TSVZ.readTabularFile(p, header=header, verbose=False) == want
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_of_a_row_changed_in_place_that_is_made_again_alone_writes_it(tmp_path, monkeypatch, ext):
+	# (it is made again from a copy of the row, which equals memory's: the program's own list says that it may be changed)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1']
+	t.commitAppendToFile()
+	came = _a_section_after_every_gate(monkeypatch)
+	t._memLock.gate = None  # (the change takes a gate of its own)
+	_ends(lambda: t.__setitem__('a', _changed(t['a'])))
+	assert came
+	monkeypatch.undo()
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', 'x']}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_writes_a_line_for_the_row_that_the_store_gave_and_none_for_another_list_like_it(tmp_path, ext):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+
+	def lines():
+		t.commitAppendToFile()
+		return _bytes(p).split(b'\n')[1:-1]
+	t['a'] = ['a', '1']
+	for value in (['a', '1'], ('a', '1'), ['1'], 'a\t1', list(t['a'])):
+		t['a'] = value
+	assert lines() == [b'a\t1']
+	t['a'] = t['a']  # (the store cannot tell whether the program changed it)
+	assert lines() == [b'a\t1', b'a\t1']
+	t['a'] = list(_changed(t['a']))  # (README: a copy made after the change is like memory's row, and is not written)
+	assert lines() == [b'a\t1', b'a\t1'] and t['a'] == ['a', 'x']
+	t['a'] = t['a']
+	assert lines() == [b'a\t1', b'a\t1', b'a\tx']
+	t.close()
+
+
+@pytest.mark.parametrize('alone', [False, True], ids=['at once', 'made again alone'])
+def test_the_stores_own_defaults_changed_in_place_and_given_again_reach_the_file(tmp_path, monkeypatch, alone):
+	# (setDefaults() compared them with those in effect, which are that very list, and wrote no line in the place of the file's)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	if alone:
+		_a_section_after_every_gate(monkeypatch)
+		t._memLock.gate = None
+	_ends(lambda: t.setDefaults(_changed(t.defaults)))
+	monkeypatch.undo()
+	t.close()
+	assert _bytes(p) == b'id\tv\n#_defaults_#\tP\n#_defaults_#\t\n#_defaults_#\tx\n'
