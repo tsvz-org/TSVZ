@@ -236,8 +236,9 @@ status stay the same.
   Workers that take rows with `tsvz` or a `TSVZClient` from 5.22 on, or with tsvz-rs
   from 0.2.7 on, are never given the same row, through a server, on the files, or
   both at once; nor do two `setdefault`s both set a key. Not covered: a `TSVZed`'s
-  or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, and a file system that
-  does not pass locks on to other hosts.
+  or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, a file system that
+  does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
+  row can still be given twice and an append be lost.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`
@@ -561,8 +562,9 @@ What changes:
   and tsvz-rs from 0.2.7 on, no two `pop`s or `popitem`s are given the same row, and no two `setdefault`s both set a key, with a
   server, without one, or both at once. With 5.21, four workers that took rows from the files as fast as they could were given 3,931 of
   4,500 twice. Not covered: a
-  `TSVZed`'s or `TSVZedLite`'s own `pop`, `popitem` and `setdefault` (use a `TSVZClient`), older versions, and a file system
-  that does not pass locks on to other hosts. A program killed or cut by a Ctrl-C at the wrong moment still loses the row it
+  `TSVZed`'s or `TSVZedLite`'s own `pop`, `popitem` and `setdefault` (use a `TSVZClient`), older versions, a file system
+  that does not pass locks on to other hosts, and an SMB mount of a Linux client (there rows are given twice far less often than with
+  5.21, not never, and an append can be lost). A program killed or cut by a Ctrl-C at the wrong moment still loses the row it
   was taking. Through a server, another client's request waits while a pop is written: four clients that set beside four that pop
   make about a quarter fewer sets. On the files, each row that one worker takes makes the next compare the file, one worker at a
   time (above). A file of one column is rewritten for each row taken and read whole for the next, with a server too, as in 5.21: about
