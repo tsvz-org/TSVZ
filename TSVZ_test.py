@@ -31041,3 +31041,114 @@ def test_a_link_to_a_device_at_the_stores_name_takes_writes_as_before(tmp_path, 
 	os.symlink('/dev/null', p)
 	for command in (['set', p, 'k', 'v'], ['append', p, 'k', 'v'], ['delete', p, 'k']):
 		assert _run(*command)[0] == 0
+
+
+# --------------------------------------------------------------------------
+# 5.25: a clear takes the rows and leaves the defaults in effect
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('header', ['', 'h\tv\tw'], ids=['no-header', 'header'])
+@pytest.mark.parametrize('how', ['queued', 'written', 'found'])
+def test_a_clear_keeps_the_defaults_with_a_line_as_wide_as_the_rows(tmp_path, ext, header, how):
+	# (up to 5.6 they stayed in memory; from 5.7 on they went, but where the writer thread had not yet written their line, a hundredth
+	# of a second after they were set)
+	begin = (header + '\n').encode()
+	p = _store_of(tmp_path, ext, begin.lstrip(b'\n') + b'x\t1\t2\n' + (b'#_defaults_#\tP\n' if how == 'found' else b''))
+	t = _stopped(p, header=header)
+	if how != 'found':
+		t[K] = [K, 'P']
+	if how == 'written':
+		t.commitAppendToFile()
+	t['q'] = ['q', '3', '4']
+	t.clear()
+	assert not len(t) and not t.appendQueue and t.correctColumnNum == 3
+	assert _content(p) == begin + b'#_defaults_#\tP\t\n'  # (a line of two cells had readers up to 5.4 cut the rows after it, with no header)
+	t['a'] = ['a', '', '1']
+	t['b'] = ['b', '2']
+	assert dict(t) == {'a': ['a', 'P', '1'], 'b': ['b', '2', '']}
+	t.commitAppendToFile()
+	t.close()
+	for reader in (TSVZ, TSVZ_old):
+		assert reader.readTabularFile(p, header=header) == {'a': ['a', 'P', '1'], 'b': ['b', '2', '']}
+	with TSVZ.TSVZed(p, header=header) as again:
+		assert dict(again) == dict(t) and again.defaults == [K, 'P', '']
+
+
+@pytest.mark.parametrize('text, given, change, line, after', [
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__setitem__(K, [K, 'P']), b'#_defaults_#\tP\tE\n', ['a', 'P', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: None, b'', ['a', 'D', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.setDefaults([K, 'P']), b'', ['a', 'P', '1']),
+	(b'x\t1\t2\n', [K, 'D', 'E'], lambda t: t.__delitem__(K), b'', ['a', 'D', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\n', None, lambda t: t.__delitem__(K), b'', ['a', '', '1']),
+	(b'x\t1\t2\n#_defaults_#\tP\t\tZ\n', None, lambda t: None, b'#_defaults_#\tP\t\n', ['a', 'P', '1']),
+	(b'x\t1\n#_defaults_#\t\tZ\n', None, lambda t: None, b'', ['a', '', '1']),
+	(b'x\t1\t2\n#_defaults_#\t\tF\n', [K, 'G'], lambda t: None, b'#_defaults_#\tG\n', ['a', 'G', '1'])],
+	ids=['changed', 'given', 'setDefaults', 'deleted', 'deleted-from-the-file', 'longer-than-the-rows', 'past-the-rows', 'given-narrower'])
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+def test_which_defaults_a_clear_writes_a_line_for(tmp_path, text, given, change, line, after, written):
+	# (none for the program's own, which every read of this store starts from, and none that says nothing. A cell past the count that the
+	# store reads at goes: with it, the table was wider after the clear, and a reader told no defaults filled a cell that this store has not)
+	p = _store_of(tmp_path, 'tsv', text)
+	t = _stopped(p, header='', defaults=given)
+	change(t)
+	if written:
+		t.commitAppendToFile()
+	t.clear()
+	assert _bytes(p) == b'\n' + line and not t.appendQueue
+	t['b'] = ['b', '5']
+	t['a'] = ['a', '', '1']
+	assert t['a'] == after
+	t.commitAppendToFile()
+	t.close()
+	assert [TSVZ._trimmedCells(row) for row in TSVZ.readTabularFile(p).values()] == [TSVZ._trimmedCells(row) for row in t.values()]
+
+
+def test_a_clear_in_a_one_column_store_writes_no_defaults_line(tmp_path):
+	# (it would have the next lone key read as a deletion)
+	p = _store_of(tmp_path, 'tsv', b'x\ny\n')
+	t = _stopped(p, header='')
+	t[K] = [K, 'P']
+	t.clear()
+	t['a'] = ['a']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == b'\na\n' and TSVZ.readTabularFile(p) == {'a': ['a']}
+
+
+def test_a_clear_drops_a_defaults_line_that_its_encoding_cannot_write(tmp_path):
+	# (read under encoding='ascii' as U+FFFD. The clear is the way out of such text: it must not fail on it)
+	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\t\xff\n')
+	t = _stopped(p, header='h\tv', encoding='ascii')
+	assert t.defaults == [K, '\ufffd']
+	t.clear()
+	assert _bytes(p) == b'h\tv\n' and not len(t) and t.defaults == [K]
+	t.close()
+
+
+@pytest.mark.parametrize('written', [True, False], ids=['written', 'queued'])
+def test_a_clear_file_of_a_store_with_no_row_keeps_the_defaults_too(tmp_path, written):
+	p = _store_of(tmp_path, 'tsv', b'h\tv\tw\n')
+	t = _stopped(p, header='h\tv\tw')
+	t[K] = [K, '', 'P']
+	if written:
+		t.commitAppendToFile()
+	t.clear_file()
+	assert _bytes(p) == b'h\tv\tw\n#_defaults_#\t\tP\n' and t.defaults == [K, '', 'P'] and not t.appendQueue
+	t['x'] = ['x', '1']
+	t.commitAppendToFile()
+	t['y'] = ['y', '2']
+	t.clear_file()  # (with rows, memory keeps all it has, and what is queued goes after the header)
+	assert _bytes(p) == b'h\tv\tw\n' and dict(t) == {'x': ['x', '1', 'P'], 'y': ['y', '2', 'P']} and t.defaults == [K, '', 'P']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == b'h\tv\tw\ny\t2\tP\n'
+
+
+def test_a_clear_after_close_leaves_nothing_to_write(tmp_path, capsys):
+	p = _store_of(tmp_path, 'tsv', b'h\tv\nx\t1\n#_defaults_#\tP\n')
+	t = TSVZ.TSVZed(p, header='h\tv')
+	t.close()
+	t.clear()
+	assert _bytes(p) == b'h\tv\n#_defaults_#\tP\n' and not t.appendQueue and t.defaults == [K, 'P']
+	t.close()
+	assert 'not written' not in capsys.readouterr().err

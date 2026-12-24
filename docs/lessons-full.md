@@ -1166,3 +1166,19 @@ entries go last, in the same commit as the change:
   there", and a writer told that made one: an exclusive create that failed meant that another writer had made the file.
 - Lesson: "no file there" and "something else is there" are two answers: what makes a missing thing must ask which, before it
   opens anything.
+
+## 2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect
+- Changed: `TSVZed.clear()` of a `.tsv`-family file, and `clear_file()` of one that holds no row, leave the header and a `#_defaults_#`
+  line for the defaults in effect, cut or padded to the column count that the store reads at. None is written for the program's own
+  defaults (`defaults=`, `setDefaults()`), at one column, or where the encoding cannot write it.
+- Why we had to change: up to 5.6 the defaults stayed in memory after a clear, so a row set then was filled. From 5.7 they went (200 of
+  200 rows filled with 5.6, 36 with 5.24 right after they were set, none 20 ms later), and defaults changed by key fell back to those
+  given as `defaults=`.
+- Original design was wrong because: 5.7 had a store with no row read its file again after its own write, for the column count. The
+  defaults in memory were not in that file, and the read dropped them; what kept them now and then was a line still queued. A test
+  that sets the defaults and clears at once saw only that.
+- Tried and not taken: keeping them in memory alone (another program's rows then read filled in this store only, and a set of the same
+  row wrote nothing); a line as short as the last value (readers up to 5.4 cut the rows after it, 5.24's first build); a line longer than
+  the count (a reader told no defaults fills cells that this store has not).
+- Lesson: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes
+  without a word.

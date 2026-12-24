@@ -1323,21 +1323,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 1: chief's decision C1201, 2026-12-24, not the user's words. To undo, the user says: "take a comment on line 1 for the header".
   2: chief's decision C1205, 2026-12-24, not the user's words. To undo, the user says: "pad rows to the comment's width". Asked for: no.
 
-### TSVZed.clear() on a .tsv file keeps the defaults set just before it only by chance
-- Kind: deferred
-- What the operator sees: a `TSVZed` of a `.tsv`-family file, `t['#_defaults_#'] = [...]`, then `t.clear()`. The defaults stay in effect, with
-  their line in the file, only where the writer thread had not written that line yet: in 47 of 200 runs with nothing between the two, in
-  none from 20 ms on. Else they go with the rows, as those found in the file do: a row set after the clear has empty cells there. 5.22 and
-  5.23 the same.
-- The way out: set the defaults after the `clear()`, or give them as `defaults=` or with `setDefaults()`: those stay.
-- Why: tried in 5.24 and taken out. A line for them in the emptied file sets the column count of a file with no header, and kept in memory
-  alone they fill the empty cells of another program's rows, which a rewrite then writes into the file. The other ways to clear such a file
-  (`tsvz clear`, `clearTabularFile()`, a `TSVZClient`) leave the header alone, and `clear_file()` and a `TSVZedLite` keep the defaults in
-  memory. In a `.tsvz` store every way keeps them in the file.
-- Plan (5.25): one rule for every way to clear a `.tsv`-family file, its line as wide as the store's rows.
-- Revisit when: 5.25.
-- Noted: 2026-12-23, a deferral, not asked.
-
 ### A TSVZedLite of a file with no row does not count its defaults= as a TSVZed does
 - Kind: deferred
 - What the operator sees: on a `.tsv`-family file that holds no row, `TSVZedLite(p, defaults=['#_defaults_#', '', 'D'])` and `t['a'] = ['a', '1']` write

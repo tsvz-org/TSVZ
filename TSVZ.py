@@ -6550,9 +6550,9 @@ class TSVZed(OrderedDict):
 	hardMapToFile()
 		The same.
 	clear()
-		Clear all data from memory and optionally the file.
+		Take every row out of memory and the file. The header and the defaults in effect stay.
 	clear_file()
-		Clear the file, keeping only the header.
+		Take every row out of the file alone: memory stays as it is. With no row in memory, the same as clear().
 	commitAppendToFile()
 		Write all queued append operations to the file.
 	stopAppendThread()
@@ -7368,19 +7368,28 @@ class TSVZed(OrderedDict):
 		return self._call(self._clearFile, False)
 
 	def _clearFile(self, dropRows):
-		"""clear_file() for a legacy file; ``dropRows`` (clear()) also empties memory and drops the queued rows, once the
-		file is open and locked (when it cannot be, nothing changed), under _memLock: no set is half done, and no row
-		set before it is kept or appended after the emptied file. Queued defaults lines are kept: the defaults stay."""
+		"""clear_file() for a legacy file; ``dropRows`` (clear()), or where memory holds no row, also empties memory and drops
+		what is queued, once the file is open and locked (when it cannot be, nothing changed), under _memLock: no set is half
+		done, and no row set before it is kept or appended after the emptied file. The defaults in effect stay, as a .tsvz store's
+		do: the file gets a line for them, as wide as its rows were, unless they are the program's own, which every read of this
+		store starts from."""
 		header = self._headerLine(None, clearing=True)
 
 		def emptied():
-			if dropRows:
-				with self._memLock:
+			lines = []
+			with self._memLock:
+				if dropRows or not self:
 					OrderedDict.clear(self)
-					kept = [row for row in _listed(self.appendQueue) if row and row[0] == DEFAULTS_INDICATOR_KEY]
 					self.appendQueue.clear()
-					self.appendQueue.extend(kept)
-			return header, [], ()
+					count = self.correctColumnNum
+					now = _fitRow(self.defaults[:count], count)
+					# (at one column no row has a cell to fill, and the line would make a lone key a deletion)
+					if count > 1 and any(now[1:]) and _trimmedCells(self.defaults) != _trimmedCells(self._givenDefaults):
+						try:
+							lines.append(_encodeRow(_sanitize(now,delimiter=self.delimiter),self.delimiter,self.encoding,self.errors,what='defaults'))
+						except TSVZEncodeError:
+							pass  # (read under an encoding that cannot write them back: they go with the rows)
+			return header, lines, ()
 
 		try:
 			if not self._writeFile(sync=None, snapshot=emptied):

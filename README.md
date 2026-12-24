@@ -268,6 +268,7 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 `setDefaults`, but for a key that ends in a line break (in a `.tsv` or `.tsvz` file, also a tab): its set
 always right-strips it, and in a `.tsv`-family file its lookups and `pop` do too, also where
 the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
+Its `clear` of a `.tsv`-family file is `tsvz clear`'s: it leaves the header its server was given, if any, and no defaults.
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
 warns once and works on the files in-process, finishing its writes when the
@@ -473,6 +474,22 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.25 from 5.24
+
+The file formats are unchanged. **`TSVZed.clear()` of a `.tsv`-family file keeps the defaults in effect again,** whether set as
+`t['#_defaults_#'] = ...` or found in the file, as up to 5.6 and as a `.tsvz` store does: the emptied file holds its header and a
+`#_defaults_#` line as wide as the rows were. 5.7 to 5.24 dropped them, unless they had been set a moment before: a row set after the
+clear had empty cells there, or the values given as `defaults=` in place of those set since. To clear them too, `del t['#_defaults_#']`
+first.
+
+- Defaults given as `defaults=` or with `setDefaults()` stay without a line, as before. `clear_file()` of a store that holds no row does the
+  same as `clear()`.
+- In a file with no header that line says the column count: a shorter row set after the clear is padded and filled (a strict store refuses
+  it), as up to 5.6, and readers up to 5.4 cut a longer one to it. If the table gets other columns after a clear, `del t['#_defaults_#']`
+  before it.
+- `tsvz clear`, `clearTabularFile()` and a `TSVZClient`'s `clear()` leave the header they are given and nothing else, as before
+  ([tsvz-rs](https://github.com/tsvz-org/tsvz-rs)'s `tsvz clear` keeps the `#_defaults_#` line).
 
 ## Upgrading to 5.24 from 5.23
 
@@ -1802,8 +1819,8 @@ The file formats are unchanged.
   only what follows is read, as before. A store's own whole write that leaves it with no row
   (`clear()`, or a rewrite of a store whose rows were all deleted) is followed the same way,
   and the store then takes the column count and the rows a reopen would from the file it
-  wrote, so a row set after the clear is shaped at that count. This costs a few reads of the
-  file. One visible change: under `verifyHeader=False`, the header line a clear writes is then
+  wrote, so a row set after the clear is shaped at that count (the defaults in effect went
+  with the rows, until 5.25). This costs a few reads of the file. One visible change: under `verifyHeader=False`, the header line a clear writes is then
   held as a row, as a newly opened store holds it, so `len(t)` is 1 after `clear()` where 5.6
   gave 0.
 

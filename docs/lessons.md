@@ -75,3 +75,4 @@ of it returns), ask the user.
 - **2026-12-23 TSVZ 5.24: a row is as wide as its file says**: what a line must look like is a fact of the file: ask the file, where the line is written and under the lock it is written under, in the one function that every write goes through; the count a store reads by is another question.
 - **2026-12-23 TSVZ 5.24: the spec names the words for a missing store**: words that a program decides by are part of the protocol: write them in the spec when the first program does.
 - **2026-12-24 TSVZ 5.24: what is no file at a store's own name is refused**: "no file there" and "something else is there" are two answers: what makes a missing thing must ask which, before it opens anything.
+- **2026-12-24 TSVZ 5.25: a TSVZed's clear() keeps the defaults in effect**: before memory is read anew from the file, ask what it holds that the file does not say: write that first, or it goes without a word.
