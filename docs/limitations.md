@@ -1307,10 +1307,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A strict TSVZedLite set before any read writes a short row to a .tsv file
 - Kind: deferred
-- What the operator sees: a `TSVZedLite` with `strict` on, opened on a `.tsv` file without a column count of its own, sets a row that is shorter
-  than the file's before it has read one. The row is written as given; strict readers then leave it out and give the key's old row. 5.21 the
-  same.
-- The way out: read any row first, open it with the header, or set rows of the file's full width.
+- What the operator sees: a `TSVZedLite` with `strict` on, opened on a `.tsv` or `.tsv.gz` file without a header or a column count, sets a
+  row that is shorter than the file's before it has read one (in a compressed file also after). The row is written as given; strict readers
+  then leave it out and give the key's old row. 5.21 the same.
+- The way out: set rows of the file's full width, or open it with the header where the file's first line is that header (a shorter row is then
+  padded). With `correctColumnNum=` the file's count, a shorter row is refused with a message.
 - Why: it learns the file's width from the first row it reads, not when it opens the file.
 - Revisit when: 5.23.
 - Noted: 2026-12-23, a deferral, not asked.
