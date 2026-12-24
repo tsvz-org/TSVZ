@@ -9963,7 +9963,8 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
 			 self.verbose, self.encoding, self.delimiter, self._constructorDefaults, self.strict, 
-			 1 if self.correctColumnNum == 1 and not self.indexes else self._givenColumns,  # (an emptied file does not say it: a lone key is a row)
+			 # (an emptied file does not say that it was of one column, where a lone key is a row; a '#' key is memory's alone)
+			 1 if self.correctColumnNum == 1 and all(key.startswith('#') for key in self.indexes) else self._givenColumns,
 			 ..., ..., self.errors),
 			None,
 			None,

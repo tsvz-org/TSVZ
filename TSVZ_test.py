@@ -30862,3 +30862,14 @@ def test_a_clear_keeps_the_defaults_the_file_held(tmp_path):
 	assert t['a'] == ['a', 'P', '1']
 	t.close()
 	assert _bytes(p) == b'\n#_defaults_#\tP\na\tP\t1\n'
+
+
+def test_tsvzedlite_a_pickle_of_an_emptied_one_column_store_that_holds_a_comment_keeps_the_one_column(tmp_path):
+	t = TSVZ.TSVZedLite(_store_of(tmp_path, 'tsv', b'a\nb\n'))
+	t.clear()
+	t['#n'] = ['#n', 'q']
+	u = _pickled(t)
+	u['a'] = ['a']
+	assert list(u) == ['a'] and u.correctColumnNum == 1
+	u.close()
+	t.close()
