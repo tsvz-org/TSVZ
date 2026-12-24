@@ -498,6 +498,10 @@ What else changes:
 - **A `#` key set first in a `TSVZed` whose file holds no row** no longer gives the store its column count.
 - **`TSVZedLite(correctColumnNum=)` finds every row that it lists:** `in` was False, and a get raised `KeyError`, for one narrower than that
   count in a plain file.
+- **A directory, FIFO or socket that has a store's own name is refused** (with no numbered part beside it): every command, `tsvz serve` too,
+  exits 1 with `Is a directory` or `not a regular file` (reads said `no such store`), a `TSVZClient` without a server raises `OSError`, and
+  so does whatever would make a store at a FIFO or socket (`TSVZed`, `TSVZedLite`, `clearTabularFile()`, ...); 5.23 could wait on a FIFO for
+  good, and served a store whose every request failed.
 
 ## Upgrading to 5.23 from 5.22
 
