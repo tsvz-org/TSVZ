@@ -1069,3 +1069,62 @@ entries go last, in the same commit as the change:
   whose signal handler set a row: the handler waited for the writer thread, that one for the lock, and the lock for the pop that the
   handler had interrupted; and every other program that appends waited with it.
 - Lesson: decide under the lock you write under. Look again there and decide again; do not try until nothing moved.
+
+## 2026-12-23 TSVZ 5.23: a read that failed is not a missing key
+- Changed: every read of a `TSVZClient` (`in`, `get`, `[]`, `len`, `keys`, `values`, `items`, iteration, `setdefault(key)`) raises
+  `OSError` where the store could not be read: whenever the server, or its own engine, answers status 1 with anything but
+  `no such store`. The protocol is as it was (both tools' servers send that status and those words already), and so are `tsvz read` and
+  `tsvz get`, which print what could be read and exit 1. The error names the store, a write's too. The engine reads a store again
+  at the next request after any error that may pass while nothing of the files shows it, of an older part too (tsvz-rs's rule).
+- Why we had to change: with no file descriptor free, an I/O error or no permission, `k in c` was False and `c.get(k)` None, with a
+  line on stderr, and a program that then set a first value wrote it over the stored row. 5.22 had just ended the same in
+  `TSVZed`, `TSVZedLite` and `readTabularFile()`.
+- Original design was wrong because: the client took the command's contract (print what can be read, and say so in the exit status)
+  and dropped the status: a mapping has no place for one but an exception.
+- A missing store goes on holding no key: there the store was asked and answered. Damage that is read around goes on answering, as
+  every reader does; under `#_on_corruption_#` `stop` the spec (§4.10) calls the read failed, so it raises.
+- Of a part before the last, an error that ends with a change of the file, its mode's too (no permission, a part that is gone), is not
+  looked at again before that change: a 5.21 build that read the store at every request for it was taken back then. A store of one
+  part that may not be read is looked at again at every request.
+- Lesson: an answer that a program acts on ("not there") is given only where the store was asked and answered; a look that failed is
+  said as an error, and asked again next time.
+
+## 2026-12-23 TSVZ 5.23: only a file is a part
+- Changed: a name with a part's form (`s.tsvz.d`) is a part only where a regular file is there, or a symbolic link to one: spec
+  §17.2 says so, and TSVZ.py and tsvz-rs (0.2.8) look; a look that fails leaves it a part. (The conformance runner looks too.)
+- Why we had to change: a directory `s.tsvz.d` beside `s.tsvz` was the store's last part. Every write went to it and failed, a read
+  exited 1, and a `TSVZedLite` did not open. A read of a FIFO of such a name hung, and tsvz-rs wrote rows into it.
+- Original design was wrong because: any hexadecimal number is an ordinal, and so are names that people give (`d`, `bad`, `2026`);
+  the name alone was taken for proof that a part is there.
+- A numbered link that leads nowhere, or a loop, stays a part that cannot be read. Left out, a store with a part on a disk that is not
+  mounted would read as whole, without that part's rows, and without a word. (An unnumbered link whose target does not exist is
+  no part, as before: alone, the store is missing.)
+- What it costs: about 2 µs a numbered part at each look at the list; nothing for a store of one file.
+- Lesson: a name is not enough to take a thing for a store's: look at what it is, and let a look that fails keep it.
+
+## 2026-12-23 TSVZ 5.23: a Lite takes its column count from its read
+- Changed: `TSVZedLite` on a `.tsv`-family file takes the column count its read of the file took (the header's, else the first keyed
+  line's), as `TSVZed` does since 5.5, at the open and at each `reload()` and `switchFile()`. A file that holds no row has none, but
+  under a header, or where it was of one column: the first row set gives it (or a `#_defaults_#` set before it), not another `#` key. So
+  a `clear()` without a header forgets it, as `TSVZed`'s does: kept, a wider row set first left the later ones short, and the rows of a
+  program that now sets fewer columns would be padded to the old file's for good (run). A row is judged by `strict` in that read, and
+  again at a get only by a count that the program gave. A pickle carries the count and the defaults that the program gave, not those found
+  (but the one column of a store with no row): one that carried those found started its read from the defaults the file ends with, and so
+  read two columns as four. A `copy()` shares the rows, and what this store's read found, but starts its own reads from what the program
+  gave.
+- Why we had to change: a row shorter than the file's, set before any get, went in as it was. Strict readers (`readTabularFile()`
+  by default) left it out and gave the key's old row: a stand-in with random small files found another row than was set in 1,233
+  of 10,660 of them. And a wider row got or set first hid the others from a strict Lite: `in` was False for them.
+- Original design was wrong because: 3.39's Lite reads no row at its open, only offsets, so it took the count from the first row
+  it met. The read had found the count all along, and 5.6 kept it for one column alone.
+- Lesson: a fact of the file is taken from the read of the whole file, never from the first row touched.
+
+## 2026-12-23 TSVZ 5.23: a strict Lite pads a row shorter than the file's
+- Changed: a strict `TSVZedLite` on a `.tsv`-family file that is given a row shorter than the file's column count pads it with
+  empty cells and writes it. It refuses it, with a message, only where the program gave the count (`correctColumnNum=`).
+- Why we had to change: 5.22 wrote such a row short before the first get and refused it after one. Now that the count is known from
+  the open, refusing it would lose every such row of a program that only writes, and a refusal is a message, no error.
+- Original design was wrong because: whether the row was taken hung on what the program had read before it.
+- A strict `TSVZed` still refuses such a row, as it has since 3.39.
+- Lesson: where a rule begins to hold in more cases, what was taken in them stays taken: do what the row asks for in a form that every
+  reader finds.

@@ -46,10 +46,10 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.22'
+version = '5.23'
 __version__ = version
 author = 'pan@zopyr.us'
-COMMIT_DATE = '2026-12-23'
+COMMIT_DATE = '2026-12-24'
 
 DEFAULT_DELIMITER = '\t'
 DEFAULTS_INDICATOR_KEY = '#_defaults_#'
@@ -1390,13 +1390,17 @@ class _Reporter(object):
 		self._events = OrderedDict()
 		self.stop = None  # a load job (TSVZed._specReload): its reads stop once the job's waiter left (TSVZed._call)
 		self.failed = None  # the OSError that made the read say nothing of the store (failure)
+		self.passing = False  # an error that may pass while nothing of the files changes to show it (failure)
 
 	def failure(self, error, detail, last=True):
 		"""A look at a part, or at the list of the parts, failed with the OSError ``error``: the read goes on without it,
 		noted 'unreadable'. ``failed`` keeps an error that leaves nothing to follow: this process's own (_OWN_ERRORS), or
-		one of the last part, which appends go to (``last``), unless it is gone."""
+		one of the last part, which appends go to (``last``), unless it is gone. ``passing``: not one that ends with a change of
+		the file, its mode's too (tsvz-rs has the same rule)."""
 		if error.errno in _OWN_ERRORS or last and not isinstance(error, _MISSING):
 			self.failed = error
+		if not isinstance(error, _MISSING + (PermissionError,)):
+			self.passing = True
 		self.note('unreadable', None, detail)
 
 	def note(self, kind, where, detail):
@@ -1421,7 +1425,7 @@ class _Reporter(object):
 	def rewind(self, mark):
 		"""Forget the events noted since ``mark`` (for a read that is done again), and a look that failed in it."""
 		self._events = OrderedDict((kind, list(event)) for kind, event in mark)
-		self.failed = None
+		self.failed, self.passing = None, False
 
 	def incomplete(self):
 		"""True when the read did not see the whole store: a part was unreadable, a stop policy ended it, or
@@ -3545,7 +3549,7 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 			if not pick and not (both and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] == 1):
 				pick = [j for j in later if keys[j] not in named]
 		if pick:
-			stand[i] = raw[pick[0]].strip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)
+			stand[i] = raw[pick[0]].lstrip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)  # (NULs at its end are the key's)
 	return [stand.get(i, line) for i, line in enumerate(raw) if i in stand or not goes(i)]
 
 
@@ -3664,7 +3668,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 				raw = seen + list(lines) if width == 1 or lineOneIsRow and width == -1 else None
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
-			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete is written as a deletion line, which deletes '
+			_warn('TSVZ warning: {}: the file cannot be read ({}): the delete can only be a deletion line, which deletes '
 				  'nothing if the file is of one column'.format(fileName, e))
 			done.append(False)
 			return None
@@ -4805,7 +4809,8 @@ def _storeParts(path, reporter=None):
 
 	``parts`` lists existing parts in replay order: the unnumbered file (part
 	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
-	parts are excluded. ``active`` is the part appends go to: the highest
+	parts are excluded, and so is what is no file (a directory, a FIFO), a
+	symbolic link counting as what it points to. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
 	read alone (with a warning). Where the directory cannot be listed, the
 	named file is taken alone, as the whole store; only where this process had
@@ -4836,6 +4841,11 @@ def _storeParts(path, reporter=None):
 			if reporter is not None:
 				reporter.note('part0-ambiguous', None, 'ignored {} beside {}: only the named file is part 0'.format(entry, own))
 			continue
+		try:
+			if not stat.S_ISREG(os.stat(os.path.join(directory, entry)).st_mode):
+				continue
+		except OSError:
+			pass  # (a look that fails does not say that it is no file: it is a part, and the read says that it cannot be read)
 		numbered.append((part.ordinal, entry))
 	numbered.sort()
 	if reporter is not None:
@@ -9162,9 +9172,11 @@ class TSVZedLite(MutableMapping):
 	defaults : str, list, or None, optional
 		Default values for columns. Can be a delimited string, list, or None (default: None).
 	strict : bool, optional
-		If True, enforces strict column count validation and raises errors on mismatches (default: True).
+		If True (the default), a header that the file's line 1 is not raises, and a read of a .tsv-family file leaves out a
+		row narrower than the column count. A narrower row that is set there is padded with empty cells (5.23), or refused
+		where correctColumnNum is given; a .tsvz store refuses a row of another length.
 	correctColumnNum : int, optional
-		Expected number of columns. -1 means auto-detect (default: -1).
+		Number of columns that rows are to have. -1 (the default): the file's own.
 	indexes : dict, optional
 		Pre-existing index dictionary mapping keys to file positions (default: ...).
 	fileObj : file object, optional
@@ -9506,12 +9518,19 @@ class TSVZedLite(MutableMapping):
 		if hold:
 			self._hold(self._fileName)
 		self.defaults = defaults
-		if self._givenColumns == -1 and width > 0:
-			# (as an open of this file: a one-column file is known from here on, and emptied it stays one column; any
-			# other count is read from the rows, not kept from a one-column file this was before a delete or a reload)
-			self.correctColumnNum = 1 if width == 1 else -1
+		self._takeCount(width)
 		self._appendWidth = _legacyAppendWidth(self.header, lineOne[0], self.delimiter) if self.verifyHeader else 0
 		return index
+
+	def _takeCount(self, width):
+		"""Take the column count ``width`` that a read of a loose file took; one that the program gave stays. -1
+		for a file that holds no row: then the header's, which goes first (but for a comment that is not verified: no reader counts
+		it), or where it was one column that (a lone key stays a row), or none: the first row set says it. 5.22 took any but one
+		column from the first row got or set: a shorter row set first went in short, and a wider one got first hid the others."""
+		if width <= 0 and any(self.header) and (self.verifyHeader or not self.header[0].startswith('#')):
+			width = len(self.header)
+		if self._givenColumns == -1 and (width > 0 or self.correctColumnNum != 1):
+			self.correctColumnNum = width
 
 	def _hold(self, path):
 		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
@@ -9560,7 +9579,7 @@ class TSVZedLite(MutableMapping):
 				raise OSError('{} was not cleared: the clear was refused (see the warning above)'.format(self._fileName))
 			self._anew()
 			if self.correctColumnNum == -1:
-				self.correctColumnNum = columns  # (an emptied file gives none: the store's stays, as a .tsv one's does)
+				self.correctColumnNum = columns  # (an emptied file gives none: the store's stays)
 			return self
 		if self.verbose:
 			eprint(f"Clearing {self._fileName}")
@@ -9569,7 +9588,8 @@ class TSVZedLite(MutableMapping):
 						 encoding=self.encoding, delimiter=self.delimiter, errors=self.errors)
 		self.indexes.clear()  # (no offset is right any more)
 		self._hold(self._fileName)
-		self._appendWidth = self._lineOneWidth()  # (the line 1 the clear kept)
+		self._takeCount(-1)  # (line 1 is the header given now, or there is none)
+		self._appendWidth = self._lineOneWidth()
 		return self
 
 	def switchFile(self,newFileName,createIfNotExist = ...,verifyHeader = ...):
@@ -9670,7 +9690,7 @@ class TSVZedLite(MutableMapping):
 						line=line,
 						taskDic=held,
 						correctColumnNum=self.correctColumnNum,
-						strict=self.strict,
+						strict=self.strict and self._givenColumns != -1,  # (else the read that took the row judged it, by the same count)
 						delimiter=self.delimiter,
 						defaults=self.defaults,
 					)
@@ -9727,7 +9747,7 @@ class TSVZedLite(MutableMapping):
 			if len(value) > self.correctColumnNum:
 				value = _fitRow(value, self.correctColumnNum)  # (its empty cells past the column count go)
 			if len(value) != self.correctColumnNum:
-				if self.strict and len(value) < self.correctColumnNum:  # (5.5: a wider row is kept whole)
+				if self.strict and len(value) < self._givenColumns:  # (the program's own count: the file's own, 5.23, pads. 5.5: a wider row is kept whole)
 					eprint(f"Error: Value {value} does not have the correct number of columns: {self.correctColumnNum}. Refuse adding key...")
 					return
 				elif self.verbose:
@@ -9755,7 +9775,7 @@ class TSVZedLite(MutableMapping):
 			# What is written is what is checked: the row as cut to the column count and filled with the defaults,
 			# and before the index or the column count change.
 			_checkRow(value, self.delimiter, self.encoding, self.errors, self.header, what='defaults' if key == DEFAULTS_INDICATOR_KEY else 'row')
-		if newColumnNum is not None:
+		if newColumnNum is not None and (key == DEFAULTS_INDICATOR_KEY or not key.startswith('#')):  # (another '#' key is memory's alone)
 			self.correctColumnNum = newColumnNum
 		if key == DEFAULTS_INDICATOR_KEY:
 			self.defaults = value
@@ -9888,8 +9908,9 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		return (
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
-			 self.verbose, self.encoding, self.delimiter, self.defaults, self.strict, 
-			 self.correctColumnNum, ..., ..., self.errors),
+			 self.verbose, self.encoding, self.delimiter, self._constructorDefaults, self.strict, 
+			 1 if self.correctColumnNum == 1 and not self.indexes else self._givenColumns,  # (an emptied file does not say it: a lone key is a row)
+			 ..., ..., self.errors),
 			None,
 			None,
 			None
@@ -9904,13 +9925,16 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.verbose,
 			self.encoding,
 			self.delimiter,
-			self.defaults,
+			self._constructorDefaults,
 			self.strict,
-			self.correctColumnNum,
+			self._givenColumns,
 			self.indexes,
 			self.fileObj,
 			self.errors,
 		)
+		new.correctColumnNum, new._appendWidth = self.correctColumnNum, self._appendWidth  # (what this one's read of the file took)
+		if not self._spec:  # (a .tsvz copy has read the file's)
+			new.defaults = self.defaults
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
@@ -10207,7 +10231,7 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		# (a look failed that the next may not, or another thread changed directory meanwhile: what was read may be another file)
-		if reporter.failed or reporter.path != self.path:
+		if reporter.failed or reporter.passing or reporter.path != self.path:
 			self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
@@ -10831,6 +10855,8 @@ _SERVE_ARITY = {
 	'parts': (0, 0), 'stop': (0, 0), 'get': (1, None), 'set': (1, None), 'append': (1, None),
 	'delete': (1, None), 'has': (1, 1), 'pop': (1, 1), 'popitem': (0, 1), 'setdefault': (2, None),
 }
+#: The one status 1 that does not fail a TSVZClient's read: a missing store has no key. In tsvz-rs's words too (its NO_STORE).
+_SERVE_MISSING = 'no such store'
 _SERVE_UNREADABLE = 'could not read every part of the store'
 #: What pop, popitem and setdefault return instead of acting on a store they could not read whole.
 _SERVE_PARTIAL = object()
@@ -10929,7 +10955,7 @@ def _serveDispatch(store, line, bulk, log):
 			and not isBulk and '' in keys:
 		raise _ServeUsage('a KEY must not be empty')
 	if operation in _SERVE_NEED_STORE and store.missing(log):
-		return 1, [], 'no such store'  # spec §20.2.2
+		return 1, [], _SERVE_MISSING  # spec §20.2.2
 	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec and _noFile(store.path):
 		store._create()  # (removed since: made as a command makes it, with a line 1, or a key deleted would be that line, a row)
 	if operation in ('read', 'get', 'has', 'len', 'keys'):
@@ -11699,6 +11725,9 @@ class TSVZClient(MutableMapping):
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec
 	  §14.5), else ``KeyError``. ``get``, ``in``, ``len`` and iteration behave
 	  like a dict; ``keys()``, ``values()`` and ``items()`` return lists.
+	- Each of these raises ``OSError`` where the store could not be read (5.23). A missing store has
+	  no key; a damaged one has the rows that could be read, but for one whose
+	  ``#_on_corruption_#`` is ``stop``, which raises.
 	- ``c[key] = value`` right-strips ``key`` and normalises ``value`` as
 	  ``TSVZed`` does (a string is split on the delimiter, cells are
 	  right-stripped, the key goes first).
@@ -11807,8 +11836,8 @@ class TSVZClient(MutableMapping):
 			_warn(text, self.teeLogger)
 		if status == 2:
 			raise ValueError(message)
-		if status == 1 and write:
-			raise OSError(message)
+		if status == 1 and (write or message != _SERVE_MISSING):
+			raise OSError('{}: {}'.format(self._fileName, message))  # (a read's too: a key that could not be looked for is not a missing one)
 		if status == 1:
 			_warn('TSVZ warning: {}: {}'.format(self._fileName, message), self.teeLogger)
 		return lines, status, message
@@ -11863,7 +11892,7 @@ class TSVZClient(MutableMapping):
 			if status == 0 and lines:
 				return _serveDecodeLine(lines[0])[0], False
 			# (3: neither is live. A legacy ``delete`` still sends ``key`` as given: a 5.19 handler not yet restarted says 3
-			# for a<LF> alone, and deletes it. Where the handler cannot say, 1, the stripped key may be another row.)
+			# for a<LF> alone, and deletes it.)
 			if status != 3 or not self._spec:
 				return key, False
 		return stripped, False
@@ -11899,7 +11928,7 @@ class TSVZClient(MutableMapping):
 
 	def __len__(self):
 		lines = self._request(['len'])[0]
-		return int(lines[0]) if lines else 0  # (none: the file was removed, or the request failed and was warned of; keys() is empty too)
+		return int(lines[0]) if lines else 0  # (none: the store is missing; keys() is empty too)
 
 	def __iter__(self):
 		return iter(self.keys())

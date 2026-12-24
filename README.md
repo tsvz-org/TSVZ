@@ -7,7 +7,7 @@ key-value store in a delimiter-separated text file**. The first column of each
 row is the key; the file behaves like an ordered dictionary that is persisted to
 disk as you change it.
 
-**Version 5.20**, Python **3.6+**, one self-contained module (`TSVZ.py`): drop it
+Python **3.6+**, one self-contained module (`TSVZ.py`): drop it
 next to your code and `import TSVZ`, or install it.
 
 ```bash
@@ -297,9 +297,10 @@ an I/O or permission error keeps from being read, and a delimiter or encoding
 argument that conflicts with the extension. A store that cannot be read (no
 permission, an I/O error, no file descriptor free) is not one of them: opening or
 reading it with `TSVZed`, `TSVZedLite` or `readTabularFile()` raises the `OSError`, or
-`ImportError` for a codec this Python lacks. A `TSVZClient` warns, and answers as for a
-missing key: claim a key with its `setdefault()`, which raises
-([deferred](docs/limitations.md#a-tsvzclients-read-that-fails-reads-as-a-missing-key)).
+`ImportError` for a codec this Python lacks. Every read of a `TSVZClient`, `in`, `get()` and
+`len()` too, raises `OSError` there (5.23), and so it does where only a part before the last
+cannot be read, or where the store's `#_on_corruption_#` is `stop` and damage ended the read. A
+missing store raises nothing: it holds no key.
 
 Writing is stricter than reading: a key, value, header or marker that cannot be
 encoded as UTF-8, such as the lone surrogate `os.fsdecode` gives for a
@@ -472,6 +473,55 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.23 from 5.22
+
+The file formats are unchanged. **A program that reads through a `TSVZClient` must now catch `OSError` if it is to go on while the store
+cannot be read:** `in`, `get()`, `[]`, `len()`, `keys()`, `values()`, `items()`, iteration and `setdefault(key)` raise it (an I/O error,
+no permission, no file descriptor free, a `.tsvz` part in a codec this Python lacks, a `.tsvz` file that others keep rewriting), with a
+server or without one. They answered as if the key, or every key, were missing, with a warning, so `if k not in c: c[k] = first` could
+write over the row stored under `k`. Catch the error and ask again after a moment: each request looks at the files anew. **Restart a
+running `tsvz serve`:** a 5.22 one goes on leaving out a part before the last after an I/O error there has passed, and a 5.23 client then
+raises at every read.
+
+- A store that is missing, on a disk that is not mounted too, raises nothing, as before, and holds no key. A damaged one raises nothing
+  either, and the client gives its readable rows, unless its `#_on_corruption_#` is `stop` and the damage ended the read.
+- Of a store of several parts, one that cannot be read is enough: `c[key]`, `len()`, `keys()`, `values()`, `items()` and iteration gave
+  the other parts' rows. `tsvz read` and `tsvz get` still print those, and exit 1.
+- Where a writer's lock keeps readers out (Windows, an SMB mount of a Linux client before 7.0), a read can fail for the moment that
+  another program appends: a client on the files can raise there now and then, where 5.22 now and then answered that there was no such
+  key. Asked again at once, it mostly meets the same append.
+
+What changes:
+
+- **A directory whose name looks like a part's no longer stops a `.tsvz` store.** With a directory `s.tsvz.d` beside `s.tsvz` (`d` is a
+  hexadecimal number) every write failed, `tsvz read` exited 1, and a `TSVZedLite` did not open; with a FIFO of such a name a read
+  hung. Only a file is a part now ([spec §17.2](tsvz-spec-v1.md#17-multi-part-files)), or a link to one. A numbered part that is a link
+  leading nowhere is still a part that cannot be read, as its rows may be on a disk that is not mounted. Upgrade
+  [tsvz-rs](https://github.com/tsvz-org/tsvz-rs) too, to 0.2.8: older ones go on taking such a directory for a part, and 0.2.7 writes
+  rows into the FIFO, where they are lost.
+- **A `.tsvz` store of many parts is slower,** as each numbered part is looked at: at 100 parts a client's get takes 0.5 ms (0.34 in
+  5.22) and a set 0.5 ms (0.32). A store of one part is as before.
+- **`TSVZedLite` knows a `.tsv`-family file's column count from its open on** (the header's, else that of `defaults=`, else the first
+  row's), as `TSVZed` does; it took that of the first row got or set.
+  - A shorter row is padded now, with `strict` on too. 5.22 wrote it short before the first get where no header was given (strict readers,
+    `readTabularFile()` by default, then gave the key's old row), and with `strict` on refused it after one; to have it refused, give the
+    store `correctColumnNum=`. `t[k] = ''` deletes the key, after a get too, unless a default fills one of its cells: the row is then set
+    to the defaults, where 5.22 could delete the key. Use `del t[k]` there.
+  - Empty cells past the count are left out of a row it sets or reads, and defaults set after the open, or met after the file's first
+    row, no longer widen a row. Where `defaults=`, or a comment given as the header, has fewer cells than the file's rows, a strict reader
+    that is not given it can miss a row set there: give `defaults=` a cell for every column, an empty one too
+    ([deferred](docs/limitations.md#a-store-given-defaults-of-fewer-cells-than-its-tsv-files-rows-writes-a-row-without-its-last-empty-cells)).
+  - After a `clear()`, or a reload of an emptied file, without a header the first row set gives the count anew (one column stays one), as
+    in a `TSVZed`; 5.22 could pad that row to the old count, or refuse it.
+  - A `copy()` or a pickle of it reads its file, and one that it is switched to, with the column count and the defaults that the program
+    gave, no longer with those found in the file or set as `t['#_defaults_#'] = ...`.
+- **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
+- **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
+  store's last, which was left out until it changed. While such an error lasts, each request that needs the rows reads the store whole
+  (0.4 s for 3.6 MB in 200,000 rows).
+- **A `pop`, `popitem` or delete in a one-column `.tsv` file works also where the key of a later line ends in a NUL character.** The pop
+  could look at the file for ever, and the delete left the row there.
 
 ## Upgrading to 5.22 from 5.21
 
@@ -1934,9 +1984,11 @@ writes.
 - **A cell that is whitespace once unescaped (`<LF>`) is still filled with the defaults
   when a `TSVZed` loads it** (as 5.4): only the cells its right-strip empties;
   `id\tv\n#_defaults_#\tNA\nk\t<LF>` loads `[k, NA]`.
-- **Writes never cut a row.** `TSVZed[k] = row`, `TSVZedLite[k] = row`,
-  `appendTabularFile`, `appendLinesTabularFile`, `tsvz set`/`append` and the handler pad a
-  shorter row and keep a wider one (dropping only empty cells past the count), so every
+- **Writes never cut a row.** `TSVZed[k] = row` and `TSVZedLite[k] = row` pad a shorter row.
+  `appendTabularFile`, `appendLinesTabularFile`, `tsvz set`/`append` and the handler pad it
+  to the header they are given, and without one write it as it is
+  ([deferred](docs/limitations.md#without-a-header-tsvz-set-a-tsvzclient-and-appendtabularfile-write-a-row-shorter-than-a-tsv-files-others-as-it-is)).
+  All keep a wider row (dropping only empty cells past the count), so every
   cell written is checked against the encoding.
 - **Strict reads and stores take a wider row whole.** A strict read (`readTabularFile`'s
   default, `TSVZedLite`, a strict `TSVZed`, `--x-strict`) drops only a line narrower than
@@ -1944,7 +1996,8 @@ writes.
   takes a wider one whole; 3.39 to 5.4 dropped every line of another width. A strict
   `TSVZed` or `TSVZedLite` refuses only a row narrower than the column count, judged after
   its empty cells past the count are dropped (`['a', '1', '']` fits two columns), and
-  keeps a wider one.
+  keeps a wider one. (From 5.23 on a strict `TSVZedLite` pads the narrower row, unless the
+  program gave it `correctColumnNum=`.)
 - **`TSVZed.correctColumnNum` after a load is the column count the read took** (the
   header's, the defaults', or the first keyed line's), not the first row's length, which
   a wider row can now exceed.
@@ -2402,7 +2455,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L19 | A scrub never changes line 1, except that a header you pass with `verifyHeader=False` is added; a `TSVZed` rewrite of a healthy file never changes it, unless a delete in a one-column file takes line 1 out or (5.6) line 1 is the start of a wider header the program gives; 3.39 put an empty line in front of a header line, and a reader given the header then read the header as a row. |
 | L20 | A row wider than the column count is read whole (only its empty cells past the count go); 3.39 cut it. |
 | L21 | `TSVZed` reads a one-column file's lone keys as rows, as `readTabularFile` does (3.39 showed none); a delete there takes the key's lines out at the next commit, not as a line; from 5.6 so do `tsvz delete`, `pop`, `popitem`, a handler and `TSVZedLite`, at once. |
-| L22 | Writes never cut a row: a wider row is written whole; 3.39 cut it to the column count. A strict read takes a wider row whole and drops only a narrower one; a strict store refuses only a narrower row. |
+| L22 | Writes never cut a row: a wider row is written whole; 3.39 cut it to the column count. A strict read takes a wider row whole and drops only a narrower one; a strict store refuses only a narrower row, and a strict `TSVZedLite` only where the program gave it `correctColumnNum=` (5.23: else it pads the row). |
 | L23 | A scrub, and a `TSVZed` rewrite of a healthy file, drop lines and keep the lines they keep byte for byte, in place (a key's last line may move up into its first line's place; a dead key's line readers take their column count from is kept emptied); 3.39 wrote the rows it read. |
 | L24 | A `TSVZed`'s whole reload starts from the defaults the program gave, not those its last read ended with. |
 | L25 | A `TSVZed` rewrite writes its defaults line after the rows: a compacting rewrite after the file's lines and before the rows memory adds, only when the file does not already end with those defaults; a rewrite from memory after every row. 3.39 wrote it after the header. |
@@ -2466,7 +2519,7 @@ Conformance testing).
 - §20.3: a bulk input line with an empty key is skipped, with a warning.
 - §20.6: a write whose store cannot be created, and a `read`, `get` or `verify` that cannot read every part, or whose parts kept changing through three reads, exit 1 with an error that `-q` keeps.
 - §21: a served `.tsv` file with a header line shows that line as a row, as `tsvz read` does (`TSVZed` hides it when given the header).
-- §21.8: the server notices changes with `stat()`. It re-reads the part list while the store's directory changed less than 2 s ago. Where another program changed the last part's size, inode, modification time or change time, it compares all it has read of it (5.22) and goes on after that, or, where the bytes differ or an older part changed, reads the store whole. The change time catches a rewrite whose modification time was set back (`cp -p`, `rsync --inplace -a`); a rewrite in place that keeps a part's size within one clock tick is not seen until another program changes the part again.
+- §21.8: the server notices changes with `stat()`. It re-reads the part list while the store's directory changed less than 2 s ago. Where another program changed the last part's size, inode, modification time or change time, it compares all it has read of it (5.22) and goes on after that, or, where the bytes differ or an older part changed, reads the store whole, as it does at each request while an I/O error keeps a part from being read (5.23). The change time catches a rewrite whose modification time was set back (`cp -p`, `rsync --inplace -a`); a rewrite in place that keeps a part's size within one clock tick is not seen until another program changes the part again.
 - §21.9: `tsvz` commands and `TSVZClient` ask the server to answer writes once they are written (`--x-written`), so a write the server cannot make fails as it would on the files. While writes fail, every answer carries a warning.
 - §21.3: `tsvz serve` needs Unix-domain sockets. Where Python has none (Windows), it exits 1, and `tsvz` commands and `TSVZClient` work on the files.
 - §20.7: on `.tsv`-family files a `-d` longer than one character is used, as in 3.39, with a warning; a `-d` that does not decode is a usage error.

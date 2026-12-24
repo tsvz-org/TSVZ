@@ -374,7 +374,8 @@ def store_parts(store):
 		match = _PART_RE.match(name[len(prefix):])
 		if not match or match.group(2) or (match.group(3) and match.group(3).lower() not in CODECS):
 			continue
-		numbered.append((int(match.group(1), 16), name))
+		if os.path.isfile(os.path.join(directory, name)):  # (§17.2: a directory is no part)
+			numbered.append((int(match.group(1), 16), name))
 	parts = [store] if os.path.isfile(store) else []
 	return parts + [os.path.join(directory, name) for _, name in sorted(numbered)]
 

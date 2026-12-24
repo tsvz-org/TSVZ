@@ -1184,16 +1184,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: on a mount of a Linux client older than 7.0 (measured on 6.1 and 4.18; not with `nobrl`), beside a
   running `tsvz serve` every command warns `ignoring the pointer file: ... cannot be read (Permission denied); using the files
   directly` and does its work on the files (5.20: it failed), and `tsvz stop` fails with the same reason. And a command or a
-  program that reads the files while another process appends to them can fail with `Permission denied`, or warn and read them incompletely.
+  program that reads the files while another process appends to them can fail with `Permission denied`, or warn and read them incompletely;
+  a `TSVZClient`'s read raises `OSError` then (before 5.23 it found no key). On Windows, where a writer's lock keeps readers out too, such
+  a read can fail the same way (not run there).
   After a `scrub` there, commands can exit 1 (`the last part kept changing`) until a tsvz-rs server that has the store open ends.
-- The way out: stop the server with SIGTERM; run a read that failed again. Where one host alone uses the share, through one
+- The way out: stop the server with SIGTERM; run a read that failed again, after a moment. Where one host alone uses the share, through one
   mount, mount it with `nobrl`: the locks then stay in that mount, and the server is reached.
 - Why: such a client turns a lock into one that keeps others from reading the bytes it covers: the `flock` a handler holds on its
   pointer file, and the append's (§18.6), which covers byte 1, which every read reads. A handler that locks a byte nobody reads was
-  built for 5.21 and taken out: commands reached it, and its own reads could then fail while another program appended.
+  built for 5.21 and taken out: commands reached it, and its own reads could then fail while another program appended. That a client looks
+  once more by itself was tried for 5.23: at once, it met the same append (in a stand-in whose appends hold the file for 1 ms, 21% of the
+  reads raised with it and 22% without), and a pause would need the time that an append takes on such a mount, which is not measured.
 - Revisit when: someone serves a store on such a mount, or the layout of the store's locks changes, in both tools.
-- Approved: chief's decisions C1107 (a read beside an append) and C1115 (commands beside a server), 2026-12-23, not the user's
-  words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
+- Approved: chief's decisions C1107 (a read beside an append), C1115 (commands beside a server) and C1183 (a client's read raises
+  there, and on Windows), 2026-12-23, not the user's words. To undo, the user says: "move the lock so that a read on a Windows share never fails", or "make tsvz serve reachable
   on a Windows share mounted by an older Linux".
 
 ### On an SMB mount of a Linux client, programs that write a store at once can lose a row or be given one twice
@@ -1288,46 +1292,64 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A part before the last that cannot be read is left out of a .tsvz store
 - Kind: known limitation
 - What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
-  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. A
-  `TSVZClient`'s `get` and `in` find no key at all there, and its `pop` and `setdefault` raise. 5.21 the same. Where the last part, or a store
-  of one, cannot be read, the first three raise from 5.22 on.
+  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. 5.21
+  the same. Where the last part, or a store of one, cannot be read, these three raise, from 5.22 on. A `TSVZClient`'s `pop` and `setdefault`
+  raise in both cases, and from 5.23 on so do its reads (before, `get` and `in` found no key at all there, and `c[key]`, `keys()` and
+  `items()` gave the other parts' rows).
 - The way out: mend the part, then `reload()`.
-- Why: the other parts' rows stay usable. No program known to us begins a second part.
+- Why: the other parts' rows stay usable (but not through a `TSVZClient`: a mapping cannot say that rows are missing). No program known to
+  us begins a second part.
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
 
-### A TSVZClient's read that fails reads as a missing key
+### Without a header, tsvz set, a TSVZClient and appendTabularFile() write a row shorter than a .tsv file's others as it is
 - Kind: deferred
-- What the operator sees: a `TSVZClient`, through `tsvz serve` or without it, asks for a key while the store's file cannot be read (an I/O
-  error, no file descriptor free, no permission). It prints a warning, and for every key `k in c` is False and `c.get(k)` None; `len(c)` and
-  `c.keys()` give what could be read, nothing where the file cannot be opened. A program that then sets a first value for `k` writes it over
-  the stored one where the write works. `TSVZed`, `TSVZedLite` and `readTabularFile()` raise there from 5.22 on. 5.21 the same.
-- The way out: claim a key with `c.setdefault(k, first)`, which raises `OSError` then and writes nothing, and so do `pop()` and `popitem()`.
-- Why: the client answers with what could be read, as `tsvz read` does; a store that is missing, or damaged where its read stops, gives the same
-  status, and those are to go on as they do.
-- Plan (5.23): a read of the client raises `OSError` where the store could not be read, and goes on answering in those two cases.
-- Revisit when: 5.23.
+- What the operator sees: `tsvz set F x NEW` (`append`, a `TSVZClient`'s set, `appendTabularFile()`) on a `.tsv`-family file of three
+  columns, given no header, writes `x<TAB>NEW`. A strict reader (`readTabularFile()` by default, a `TSVZedLite`, `--x-strict`) leaves the
+  row out and gives the key's old one; `tsvz read` and a `TSVZed` find it. 5.21 the same.
+- The way out: give every cell (`tsvz set F x NEW ''`), or the header that the file's first line is (`--x-header`, to the command or
+  to the `tsvz serve` that answers; `appendTabularFile(header=)`): the row is then padded to it. A `TSVZClient` takes no header of its
+  own. A `TSVZedLite`, and a `TSVZed` that is not `strict`, pad by themselves.
+- Why: these append without reading the file, so they know no column count, and a look at its first lines slows every append: 11 µs more
+  for an `appendTabularFile()` (28 to 39 µs), 14 for a client's set (74 to 88) and 23 through a server (116 to 138), about 100 µs where
+  200 comment lines come first, and in a compressed file the decoding of its first member.
+- Plan (5.24): the look at the first lines, under the append's lock (some fifteen lines for a file that is not compressed, tried); what a
+  compressed file does is settled in that version too.
+- Revisit when: 5.24.
 - Noted: 2026-12-23, a deferral, not asked.
 
-### A directory named like a part takes a .tsvz store's writes
+### A store given defaults= of fewer cells than its .tsv file's rows writes a row without its last empty cells
 - Kind: deferred
-- What the operator sees: a directory `s.tsvz.d` beside `s.tsvz` (or any other name of hexadecimal digits: `d` is part 13). `tsvz read`
-  prints the rows, warns of an unreadable part and exits 1; a `TSVZClient`'s `get()` and `in` find no key; a `TSVZedLite` does not open. Every
-  write fails: a set or a delete with `Is a directory`, a pop with `could not read every part of the store`. 5.21 the same.
-- The way out: give the directory another name.
-- Why: a store's parts are found by their names alone, in tsvz-rs too.
-- Plan (5.23, and tsvz-rs with it): only a file is a part.
-- Revisit when: 5.23.
+- What the operator sees: `TSVZedLite(p, defaults=['#_defaults_#', 'D'])`, without a header, on a file of three columns takes the defaults' two
+  cells for its column count, as every reader given them does. `t['x'] = ['x', 'NEW', '']` is then written as `x<TAB>NEW`: a reader given the
+  defaults finds it, a strict one that is not (`readTabularFile(p)`) leaves it out and gives the key's old row. A `TSVZed` does the same,
+  before 5.23 too; a `TSVZedLite` did so after a get only. A comment given as the header (`#h<TAB>v`) over rows of more cells
+  does the same, in a `TSVZedLite` from 5.23 on.
+- The way out: give `defaults=` a cell for every column, an empty one too (`['#_defaults_#', 'D', '']`).
+- Why: the count that a store reads by is also the one it pads by.
+- Plan (5.24): what a row is padded to is what the file's first lines say, in every writer (the entry above), whatever the store reads by.
+- Revisit when: 5.24.
 - Noted: 2026-12-23, a deferral, not asked.
 
-### A TSVZedLite set before any read writes a short row to a .tsv file
+### A # key set first in a TSVZed whose .tsv file holds no row sets the column count
 - Kind: deferred
-- What the operator sees: a `TSVZedLite`, `strict` or not, opened on a `.tsv` or `.tsv.gz` file without a header or a column count, sets a
-  row that is shorter than the file's before it has read one (in a compressed file also after). The row is written as given; strict readers
-  then leave it out and give the key's old row. 5.21 the same.
-- The way out: set rows of the file's full width, or open it with the header where the file's first line is that header (a shorter row is then
-  padded). With `correctColumnNum=` the file's count, a strict one refuses a shorter row with a message.
-- Why: it learns the file's width from the first row it reads, not when it opens the file.
-- Revisit when: 5.23.
+- What the operator sees: on a `TSVZed` of a `.tsv`-family file with no row and no header, `t['#n'] = ['#n', 'q']` set first gives the store two
+  columns, from a key that memory alone holds. A later row of two cells is then written as given, and where a row before it in the file is
+  wider, strict readers leave it out. 5.22 the same.
+- The way out: set a row of the file's full width first, or give the header.
+- Why: 5.23 mended this in `TSVZedLite` only.
+- Revisit when: 5.24.
+- Noted: 2026-12-23, a deferral, not asked.
+
+### A TSVZedLite given correctColumnNum= lists narrower rows of a plain .tsv file that it does not find
+- Kind: deferred
+- What the operator sees: `TSVZedLite(p, correctColumnNum=3)` on a plain `.tsv` file that holds `y<TAB>1`: `len(t)` and `list(t)` count `y`, but
+  `'y' in t` is False and `dict(t)` raises `KeyError`. With `strict=False`, in a compressed file, and in a `TSVZed` the row is found. 5.22
+  the same.
+- The way out: leave `correctColumnNum=` out, or give `strict=False`.
+- Why: the read that lists the rows judges them by the file's own count, and a get judges a plain file's row again by the one given.
+- Plan (5.24): a get judges no row again (one argument, tried: the row is found). Handing the count given to the read instead was tried
+  too: a store given two columns then no longer lists a one-column file's keys.
+- Revisit when: 5.24.
 - Noted: 2026-12-23, a deferral, not asked.
