@@ -1272,27 +1272,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A part before the last that cannot be read is left out of a .tsvz store
 - Kind: known limitation
 - What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
-  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. A
-  `TSVZClient`'s `get` and `in` find no key at all there, and its `pop` and `setdefault` raise. 5.21 the same. Where the last part, or a store
-  of one, cannot be read, the first three raise from 5.22 on.
+  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. 5.21
+  the same. A `TSVZClient`'s reads, `pop` and `setdefault` raise there (its `get` and `in` found no key at all before 5.23). Where the last
+  part, or a store of one, cannot be read, the first three raise too, from 5.22 on.
 - The way out: mend the part, then `reload()`.
 - Why: the other parts' rows stay usable. No program known to us begins a second part.
 - Revisit when: a program begins a second part.
 - Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
-
-### A TSVZClient's read that fails reads as a missing key
-- Kind: deferred
-- What the operator sees: a `TSVZClient`, through `tsvz serve` or without it, asks for a key while the store's file cannot be read (an I/O
-  error, no file descriptor free, no permission). It prints a warning, and for every key `k in c` is False and `c.get(k)` None; `len(c)` and
-  `c.keys()` give what could be read, nothing where the file cannot be opened. A program that then sets a first value for `k` writes it over
-  the stored one where the write works. `TSVZed`, `TSVZedLite` and `readTabularFile()` raise there from 5.22 on. 5.21 the same.
-- The way out: claim a key with `c.setdefault(k, first)`, which raises `OSError` then and writes nothing, and so do `pop()` and `popitem()`.
-- Why: the client answers with what could be read, as `tsvz read` does; a store that is missing, or damaged where its read stops, gives the same
-  status, and those are to go on as they do.
-- Plan (5.23): a read of the client raises `OSError` where the store could not be read, and goes on answering in those two cases.
-- Revisit when: 5.23.
-- Noted: 2026-12-23, a deferral, not asked.
 
 ### A directory named like a part takes a .tsvz store's writes
 - Kind: deferred

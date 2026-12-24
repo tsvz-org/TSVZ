@@ -296,9 +296,10 @@ an I/O or permission error keeps from being read, and a delimiter or encoding
 argument that conflicts with the extension. A store that cannot be read (no
 permission, an I/O error, no file descriptor free) is not one of them: opening or
 reading it with `TSVZed`, `TSVZedLite` or `readTabularFile()` raises the `OSError`, or
-`ImportError` for a codec this Python lacks. A `TSVZClient` warns, and answers as for a
-missing key: claim a key with its `setdefault()`, which raises
-([deferred](docs/limitations.md#a-tsvzclients-read-that-fails-reads-as-a-missing-key)).
+`ImportError` for a codec this Python lacks. Every read of a `TSVZClient`, `in`, `get()` and
+`len()` too, raises `OSError` there (5.23), and so it does where only a part before the last
+cannot be read, or where the store's `#_on_corruption_#` is `stop` and damage ended the read. A
+missing store raises nothing: it holds no key.
 
 Writing is stricter than reading: a key, value, header or marker that cannot be
 encoded as UTF-8, such as the lone surrogate `os.fsdecode` gives for a
@@ -474,9 +475,24 @@ damaged file, as asked, and warns.
 
 ## Upgrading to 5.23 from 5.22
 
-The file formats are unchanged.
+The file formats are unchanged. **A program that reads through a `TSVZClient` needs a change if it is to outlast a store that cannot
+be read at that moment:** `in`, `get()`, `[]`, `len()`, `keys()`, `values()`, `items()`, iteration and `setdefault(key)` raise
+`OSError` there now (an I/O error, no permission, no file descriptor free, a codec this Python lacks), with a server or without one.
+They answered as if the key, or every key, were missing, with a warning, so `if k not in c: c[k] = first` wrote over the row stored
+under `k`. Catch the error and ask again: the next request looks at the files anew.
+
+- A store that is missing raises nothing, as before, and holds no key. Nor does a damaged one, whose readable rows it gives, unless its
+  `#_on_corruption_#` is `stop` and the damage ended the read.
+- Of a store of several parts, one that cannot be read is enough: `c[key]`, `keys()`, `values()` and `items()` gave the other parts'
+  rows. `tsvz read` and `tsvz get` still print those, and exit 1.
+- Where a writer's lock keeps readers out (Windows, an SMB mount of a Linux client before 7.0), a read can fail for the moment that
+  another program appends: a client on the files raises there now and then, where it now and then found no key.
 
 What changes:
+
+- **A `TSVZClient`'s `OSError` names the store,** for a write too: `/data/s.tsvz: could not read every part of the store`.
+- **`tsvz serve`, and a `TSVZClient` without a server, read a part again at the next request after an I/O error,** also one before the
+  store's last. That one was left out until it changed.
 
 - **A `pop` or `popitem` in a one-column `.tsv` file ends also where the key of a later line ends in a NUL character.** It could
   look at the file for ever (5.21 gave the same row again and again).
@@ -2473,7 +2489,7 @@ Conformance testing).
 - §20.3: a bulk input line with an empty key is skipped, with a warning.
 - §20.6: a write whose store cannot be created, and a `read`, `get` or `verify` that cannot read every part, or whose parts kept changing through three reads, exit 1 with an error that `-q` keeps.
 - §21: a served `.tsv` file with a header line shows that line as a row, as `tsvz read` does (`TSVZed` hides it when given the header).
-- §21.8: the server notices changes with `stat()`. It re-reads the part list while the store's directory changed less than 2 s ago. Where another program changed the last part's size, inode, modification time or change time, it compares all it has read of it (5.22) and goes on after that, or, where the bytes differ or an older part changed, reads the store whole. The change time catches a rewrite whose modification time was set back (`cp -p`, `rsync --inplace -a`); a rewrite in place that keeps a part's size within one clock tick is not seen until another program changes the part again.
+- §21.8: the server notices changes with `stat()`. It re-reads the part list while the store's directory changed less than 2 s ago. Where another program changed the last part's size, inode, modification time or change time, it compares all it has read of it (5.22) and goes on after that, or, where the bytes differ or an older part changed, reads the store whole, as it does at each request while an I/O error keeps a part from being read (5.23). The change time catches a rewrite whose modification time was set back (`cp -p`, `rsync --inplace -a`); a rewrite in place that keeps a part's size within one clock tick is not seen until another program changes the part again.
 - §21.9: `tsvz` commands and `TSVZClient` ask the server to answer writes once they are written (`--x-written`), so a write the server cannot make fails as it would on the files. While writes fail, every answer carries a warning.
 - §21.3: `tsvz serve` needs Unix-domain sockets. Where Python has none (Windows), it exits 1, and `tsvz` commands and `TSVZClient` work on the files.
 - §20.7: on `.tsv`-family files a `-d` longer than one character is used, as in 3.39, with a warning; a `-d` that does not decode is a usage error.

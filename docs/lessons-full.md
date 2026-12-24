@@ -1069,3 +1069,21 @@ entries go last, in the same commit as the change:
   whose signal handler set a row: the handler waited for the writer thread, that one for the lock, and the lock for the pop that the
   handler had interrupted; and every other program that appends waited with it.
 - Lesson: decide under the lock you write under. Look again there and decide again; do not try until nothing moved.
+
+## 2026-12-23 TSVZ 5.23: a read that failed is not a missing key
+- Changed: every read of a `TSVZClient` (`in`, `get`, `[]`, `len`, `keys`, `values`, `items`, iteration, `setdefault(key)`) raises
+  `OSError` where the store could not be read: whenever the server, or its own engine, answers status 1 with anything but
+  `no such store`. The protocol is as it was (both tools' servers send that status and those words already), and so are `tsvz read` and
+  `tsvz get`, which print what could be read and exit 1. The error names the store, a write's too. The engine reads a store again
+  at the next request after any error that may pass while nothing of the files shows it, of an older part too (tsvz-rs's rule).
+- Why we had to change: with no file descriptor free, an I/O error or no permission, `k in c` was False and `c.get(k)` None, with a
+  line on stderr, and a program that then set a first value wrote it over the stored row. 5.22 had just ended the same in
+  `TSVZed`, `TSVZedLite` and `readTabularFile()`.
+- Original design was wrong because: the client took the command's contract (print what can be read, and say so in the exit status)
+  and dropped the status: a mapping has no place for one but an exception.
+- A missing store goes on holding no key: there the store was asked and answered. Damage that is read around goes on answering, as
+  every reader does; under `#_on_corruption_#` `stop` the spec (§4.10) calls the read failed, so it raises.
+- An error that ends with a change of the file, its mode's too (no permission, a part that is gone), is not looked at again before
+  that change: a 5.21 build that read the store at every request for it was taken back then.
+- Lesson: an answer that a program acts on ("not there") is given only where the store was asked and answered; a look that failed is
+  said as an error, and asked again next time.

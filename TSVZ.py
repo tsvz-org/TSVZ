@@ -1390,13 +1390,17 @@ class _Reporter(object):
 		self._events = OrderedDict()
 		self.stop = None  # a load job (TSVZed._specReload): its reads stop once the job's waiter left (TSVZed._call)
 		self.failed = None  # the OSError that made the read say nothing of the store (failure)
+		self.passing = False  # an error that may pass while nothing of the files changes to show it (failure)
 
 	def failure(self, error, detail, last=True):
 		"""A look at a part, or at the list of the parts, failed with the OSError ``error``: the read goes on without it,
 		noted 'unreadable'. ``failed`` keeps an error that leaves nothing to follow: this process's own (_OWN_ERRORS), or
-		one of the last part, which appends go to (``last``), unless it is gone."""
+		one of the last part, which appends go to (``last``), unless it is gone. ``passing``: not one that ends with a change of
+		the file, its mode's too (tsvz-rs has the same rule)."""
 		if error.errno in _OWN_ERRORS or last and not isinstance(error, _MISSING):
 			self.failed = error
+		if not isinstance(error, _MISSING + (PermissionError,)):
+			self.passing = True
 		self.note('unreadable', None, detail)
 
 	def note(self, kind, where, detail):
@@ -1421,7 +1425,7 @@ class _Reporter(object):
 	def rewind(self, mark):
 		"""Forget the events noted since ``mark`` (for a read that is done again), and a look that failed in it."""
 		self._events = OrderedDict((kind, list(event)) for kind, event in mark)
-		self.failed = None
+		self.failed, self.passing = None, False
 
 	def incomplete(self):
 		"""True when the read did not see the whole store: a part was unreadable, a stop policy ended it, or
@@ -10207,7 +10211,7 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		# (a look failed that the next may not, or another thread changed directory meanwhile: what was read may be another file)
-		if reporter.failed or reporter.path != self.path:
+		if reporter.failed or reporter.passing or reporter.path != self.path:
 			self.parts = None  # read again at the next request
 
 	def _legacyHeader(self, line, log):
@@ -10831,6 +10835,8 @@ _SERVE_ARITY = {
 	'parts': (0, 0), 'stop': (0, 0), 'get': (1, None), 'set': (1, None), 'append': (1, None),
 	'delete': (1, None), 'has': (1, 1), 'pop': (1, 1), 'popitem': (0, 1), 'setdefault': (2, None),
 }
+#: The one status 1 that does not fail a TSVZClient's read: a missing store has no key. In tsvz-rs's words too (its NO_STORE).
+_SERVE_MISSING = 'no such store'
 _SERVE_UNREADABLE = 'could not read every part of the store'
 #: What pop, popitem and setdefault return instead of acting on a store they could not read whole.
 _SERVE_PARTIAL = object()
@@ -10929,7 +10935,7 @@ def _serveDispatch(store, line, bulk, log):
 			and not isBulk and '' in keys:
 		raise _ServeUsage('a KEY must not be empty')
 	if operation in _SERVE_NEED_STORE and store.missing(log):
-		return 1, [], 'no such store'  # spec §20.2.2
+		return 1, [], _SERVE_MISSING  # spec §20.2.2
 	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec and _noFile(store.path):
 		store._create()  # (removed since: made as a command makes it, with a line 1, or a key deleted would be that line, a row)
 	if operation in ('read', 'get', 'has', 'len', 'keys'):
@@ -11699,6 +11705,9 @@ class TSVZClient(MutableMapping):
 	  defaults row while ``#_return_defaults_when_missing_#`` is true (spec
 	  §14.5), else ``KeyError``. ``get``, ``in``, ``len`` and iteration behave
 	  like a dict; ``keys()``, ``values()`` and ``items()`` return lists.
+	- Each of these raises ``OSError`` where the store could not be read (5.23). A missing store has
+	  no key; a damaged one has the rows that could be read, but for one whose
+	  ``#_on_corruption_#`` is ``stop``, which raises.
 	- ``c[key] = value`` right-strips ``key`` and normalises ``value`` as
 	  ``TSVZed`` does (a string is split on the delimiter, cells are
 	  right-stripped, the key goes first).
@@ -11807,8 +11816,8 @@ class TSVZClient(MutableMapping):
 			_warn(text, self.teeLogger)
 		if status == 2:
 			raise ValueError(message)
-		if status == 1 and write:
-			raise OSError(message)
+		if status == 1 and (write or message != _SERVE_MISSING):
+			raise OSError('{}: {}'.format(self._fileName, message))  # (a read's too: a key that could not be looked for is not a missing one)
 		if status == 1:
 			_warn('TSVZ warning: {}: {}'.format(self._fileName, message), self.teeLogger)
 		return lines, status, message
@@ -11863,7 +11872,7 @@ class TSVZClient(MutableMapping):
 			if status == 0 and lines:
 				return _serveDecodeLine(lines[0])[0], False
 			# (3: neither is live. A legacy ``delete`` still sends ``key`` as given: a 5.19 handler not yet restarted says 3
-			# for a<LF> alone, and deletes it. Where the handler cannot say, 1, the stripped key may be another row.)
+			# for a<LF> alone, and deletes it.)
 			if status != 3 or not self._spec:
 				return key, False
 		return stripped, False
@@ -11899,7 +11908,7 @@ class TSVZClient(MutableMapping):
 
 	def __len__(self):
 		lines = self._request(['len'])[0]
-		return int(lines[0]) if lines else 0  # (none: the file was removed, or the request failed and was warned of; keys() is empty too)
+		return int(lines[0]) if lines else 0  # (none: the store is missing; keys() is empty too)
 
 	def __iter__(self):
 		return iter(self.keys())

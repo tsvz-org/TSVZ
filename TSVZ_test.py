@@ -2500,8 +2500,8 @@ def test_a_client_set_and_update_send_one_request_with_the_key_right_stripped(tm
 
 
 def test_a_client_names_no_stripped_key_in_a_store_read_up_to_damage(tmp_path):
-	# Its `get` answers status 1, not "missing", so `k ` is sent as given and the delete is refused, as `tsvz delete`
-	# refuses it. The client sent `k`, whose tombstone needs no read.
+	# Its `get` answers status 1, not "missing", so the delete is refused, as `tsvz delete` refuses it. The client sent `k`,
+	# whose tombstone needs no read.
 	p = str(tmp_path / 'd.tsvz')
 	original = b'#_on_corruption_#\tstop\nk\t1\n\x00\x00c\t3\n'
 	_touch(p, original)
@@ -2513,7 +2513,8 @@ def test_a_client_names_no_stripped_key_in_a_store_read_up_to_damage(tmp_path):
 
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root reads a file of mode 000')
 def test_a_client_names_no_stripped_key_when_a_part_cannot_be_read(tmp_path):
-	# With `a` and a<LF> live, `del c['a\n']` deleted `a`, and `c['a\n']` gave its row.
+	# With `a` and a<LF> live, `del c['a\n']` deleted `a`, and `c['a\n']` gave its row. (5.23: both raise. 5.20 to 5.22 took
+	# a<LF> in the last part, whatever the other held.)
 	for n, (key, written) in enumerate((('a\n', b'a<LF>'), ('a\t', b'a<sep>'))):
 		p = str(tmp_path / '{}.tsvz'.format(n))
 		content = b'a\t1\n' + written + b'\t2\n'
@@ -2521,9 +2522,11 @@ def test_a_client_names_no_stripped_key_when_a_part_cannot_be_read(tmp_path):
 		os.chmod(p + '.1', 0)
 		_touch(p + '.2', content)
 		with TSVZ.TSVZClient(p) as c:
-			assert c[key] == [key, '2']
-			del c[key]
-		assert _bytes(p + '.2') == content + written + b'\n'
+			with pytest.raises(OSError):
+				c[key]
+			with pytest.raises(OSError):
+				del c[key]
+		assert _bytes(p + '.2') == content
 
 
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
@@ -30138,11 +30141,12 @@ def test_tsvzedlite_switchfile_reads_the_new_file_by_the_arguments_given(tmp_pat
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
 def test_a_client_made_while_its_store_cannot_be_looked_at_reads_it_once_it_can(tmp_path, monkeypatch, suffix):
-	# (a client with no handler asks its files at each request, and says what it could not read: 5.22's raise is not for it)
+	# (a client with no handler asks its files at each request: its making reads nothing, and raises nothing)
 	p = _store_of(tmp_path, suffix)
 	failing = _looks_fail(monkeypatch, str(tmp_path), 'stat open write', PermissionError(errno.EACCES, 'Permission denied'))
 	c = TSVZ.TSVZClient(p)
-	assert c.get('a') is None
+	with pytest.raises(OSError):
+		c.get('a')
 	del failing[:]
 	assert c['a'] == ['a', 'A']
 	c.close()
@@ -30168,3 +30172,91 @@ def test_a_delete_that_writes_nothing_does_not_say_that_it_is_written(tmp_path):
 	done = _cli('--x-header', 'id\\tv', 'delete', p, 'a')
 	assert (done.returncode, _bytes(p)) == (1, before) and 'can only be a deletion line' in done.stderr, done.stderr
 	assert 'is written' not in done.stderr
+
+
+#: Every read of a client.
+_CLIENT_READS = {'in': lambda c: 'a' in c, 'get': lambda c: c.get('a', 'none'), 'getitem': lambda c: c['a'], 'len': len, 'bool': bool,
+				 'keys': lambda c: c.keys(), 'values': lambda c: c.values(), 'items': lambda c: c.items(), 'iter': list,
+				 'setdefault': lambda c: c.setdefault('a')}
+
+
+def _every_read_raises(client, p):
+	for name, read in sorted(_CLIENT_READS.items()):
+		with pytest.raises(OSError) as raised:
+			pytest.fail('{} gave {!r}'.format(name, read(client)))
+		assert p in str(raised.value), name  # (says which store)
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('looks, error', [
+	('open list write', OSError(errno.EMFILE, 'Too many open files')), ('read', OSError(errno.EIO, 'Input/output error')),
+	('open write', PermissionError(errno.EACCES, 'Permission denied')), ('stat open write', PermissionError(errno.EACCES, 'Permission denied'))],
+	ids=['no-descriptor', 'io', 'file-denied', 'directory-denied'])
+def test_a_clients_read_of_a_store_that_cannot_be_read_raises(tmp_path, monkeypatch, suffix, looks, error):
+	# It answered as if the key were missing, and `if k not in c: c[k] = first` then wrote over the stored row (5.22).
+	p = _store_of(tmp_path, suffix, b'a\told\n')
+	c = TSVZ.TSVZClient(p)
+	_store_of(tmp_path, suffix)  # (written anew, so it is to be read again)
+	failing = _looks_fail(monkeypatch, str(tmp_path), looks, error)
+	_every_read_raises(c, p)
+	del failing[:]
+	assert 'a' in c and c.get('a') == c['a'] == c.setdefault('a') == ['a', 'A'] and len(c) == 3 and c.keys() == list(c) == ['a', 'b', 'c']
+	c.close()
+
+
+@pytest.mark.parametrize('mode', ['local', 'served'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_a_clients_read_of_a_missing_store_still_finds_no_key(tmp_path, served, suffix, mode):
+	p = _store_of(tmp_path, suffix)
+	c = _client(p, served, mode)
+	assert 'a' in c
+	os.remove(p)
+	assert 'a' not in c and c.get('a') is None and len(c) == 0 and c.keys() == list(c) == c.values() == c.items() == []
+	with pytest.raises(KeyError):
+		c['a']
+	c['a'] = ['a', 'first']
+	assert c['a'] == ['a', 'first']
+	c.close()
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root reads a file of mode 000')
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz'])
+def test_a_clients_read_through_a_server_that_cannot_read_the_store_raises(tmp_path, served, suffix):
+	p = _store_of(tmp_path, suffix)
+	c = _client(p, served, 'served')
+	assert c['a'] == ['a', 'A']
+	os.chmod(p, 0)
+	_every_read_raises(c, p)
+	os.chmod(p, 0o600)
+	assert c['a'] == ['a', 'A'] and len(c) == 3
+	c.close()
+
+
+@pytest.mark.parametrize('policy', ['stop', 'skip', 'recover'])
+def test_a_clients_read_of_a_damaged_store_raises_only_where_the_damage_stops_the_read(tmp_path, policy):
+	# (spec §4.10: under stop "the read has failed, as when a part cannot be read")
+	p = _store_of(tmp_path, 'tsvz', '#_on_corruption_#\t{}\na\tA\n'.format(policy).encode() + b'\0' * 600 + b'\nb\tB\n')
+	c = TSVZ.TSVZClient(p)
+	if policy == 'stop':
+		_every_read_raises(c, p)
+	else:
+		assert c.get('a') == ['a', 'A'] and c['b'] == ['b', 'B'] and c.get('z') is None and len(c) == 2
+	c.close()
+
+
+@pytest.mark.parametrize('failing', ['s.tsvz', 's.tsvz.1'], ids=['older-part', 'last-part'])
+def test_a_client_reads_a_part_again_once_the_error_is_over(tmp_path, monkeypatch, failing):
+	# (nothing of the file shows that an I/O error is over: an older part's stayed until that part changed, 5.22)
+	p = _store_of(tmp_path, 'tsvz', b'a\tA\n')
+	_touch(p + '.1', b'b\tB\n')
+	os.utime(str(tmp_path), (time.time() - 100,) * 2)
+	c = TSVZ.TSVZClient(p)
+	part = str(tmp_path / failing)
+	os.utime(part, (time.time() - 50,) * 2)  # (to be read again)
+	switch = _open_fails_for(monkeypatch, part, OSError(errno.EIO, 'Input/output error'))
+	for _ in range(2):
+		_every_read_raises(c, p)
+	c['n'] = ['n', 'N']  # (a set reads no row)
+	del switch[:]
+	assert c['a'] == ['a', 'A'] and c['b'] == ['b', 'B'] and c['n'] == ['n', 'N'] and len(c) == 3
+	c.close()
