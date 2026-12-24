@@ -8117,6 +8117,7 @@ memoryOnly:{self.memoryOnly}
 		lock (_readLock), so another process's rewrite is waited out, never met part way; a read still cut short by
 		damage is read again under the write lock, once the READ lock is let go of (_readLocked)."""
 		def sync():
+			_refuseNoFile(self._fileName)  # (a FIFO that has taken the file's name: the open would wait on it for good, and close() too)
 			with _readLock(self._fileName), open(self._fileName, 'rb') as f:
 				cut = self._syncFrom(f, False)
 			if cut:

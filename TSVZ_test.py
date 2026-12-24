@@ -31041,6 +31041,27 @@ def test_a_stop_answers_where_a_fifo_has_taken_the_stores_name(tmp_path, suffix)
 		os.close(reader)
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='FIFOs')
+def test_a_running_store_closes_where_a_fifo_has_taken_its_files_name(tmp_path, capsys):
+	# (5.24: the writer thread's next look opened the FIFO and waited on it for good, and close() waited for the thread. Both ends are
+	# held open here, so with the fault back it says another thing)
+	p = _store_of(tmp_path, 'tsv')
+	t = TSVZ.TSVZed(p)
+	os.mkfifo(p + '.pipe')
+	ends = [os.open(p + '.pipe', os.O_RDONLY | os.O_NONBLOCK)]
+	try:
+		ends.append(os.open(p + '.pipe', os.O_WRONLY | os.O_NONBLOCK))
+		os.replace(p + '.pipe', p)
+		t['d'] = ['d', 'D']
+		t.close()
+	finally:
+		for end in ends:
+			os.close(end)
+	assert 'not a regular file' in capsys.readouterr().out
+	assert list(t) == ['a', 'b', 'c', 'd'] and len(t.appendQueue) == 1  # (which the program's exit says)
+	t.appendQueue.clear()
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='FIFOs, sockets and links')
 @pytest.mark.parametrize('kind', sorted(_NOT_A_STORE))
 @pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])

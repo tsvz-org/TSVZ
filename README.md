@@ -500,6 +500,7 @@ What else changes:
 - **A delete in a compressed `.tsv`-family file no longer decodes the file's first member whole** (a `TSVZedLite`'s, a `TSVZClient`'s,
   `tsvz delete`, a `pop`): it reads the first lines, as an append does since 5.24. With 200,000 rows in one `.gz` member a delete took
   some 6 ms, and takes 0.1 to 0.4 ms now. A file of one column is rewritten for each delete, as before.
+- **A running `TSVZed` whose `.tsv`-family file a FIFO has replaced says so, and closes.** Its next look waited for good, and so did `close()`.
 
 ## Upgrading to 5.24 from 5.23
 
