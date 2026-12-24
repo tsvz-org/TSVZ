@@ -1321,7 +1321,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   end of every row. 2: no width suits both that old reader and a strict one that is given no header.
 - Revisit when: someone keeps comment headers and writes without naming them, or reads such a file with 5.4 or earlier.
 - Approved: 1: chief's decision C1201, 2026-12-24, not the user's words. To undo, the user says: "take a comment on line 1 for the header".
-  2: not decided yet. Asked for: no.
+  2: chief's decision C1205, 2026-12-24, not the user's words. To undo, the user says: "pad rows to the comment's width". Asked for: no.
 
 ### TSVZed.clear() on a .tsv file keeps the defaults set just before it only by chance
 - Kind: deferred
