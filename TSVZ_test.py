@@ -26963,6 +26963,11 @@ def test_a_store_of_a_relative_path_goes_on_after_setuid_or_chroot(tmp_path, kin
 	sys.path.insert(0, sys.argv[1])
 	import TSVZ
 	kind, ext, how = sys.argv[2:]
+	if sys.version_info < (3, 7) and how == 'chroot':
+		# (the thread that the import starts there and joins can still be ending, and its end loads this library: after the
+		# chroot that ends the process, 1 of 480 runs)
+		import ctypes
+		ctypes.CDLL('libgcc_s.so.1')
 	with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
 		t = getattr(TSVZ, kind)('rel.' + ext)
 		t['a'] = ['a', 'A']
