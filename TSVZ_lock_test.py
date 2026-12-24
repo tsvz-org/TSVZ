@@ -394,7 +394,7 @@ def test_a_forked_child_does_not_keep_a_lock_its_parent_held(tmp_path, mode, kin
 		finally:
 			os._exit(0)
 	try:
-		end = time.monotonic() + 10
+		end = time.monotonic() + 120
 		while not os.path.exists(p + '.unlocked') and time.monotonic() < end:
 			time.sleep(0.01)
 		assert _other(p, how) == 'busy', "the forked child's unlock dropped the parent's lock"

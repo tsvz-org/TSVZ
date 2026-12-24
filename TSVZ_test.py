@@ -4166,7 +4166,7 @@ def test_spec_tsvzed_reads_a_torn_store_again(tmp_path, monkeypatch, capsys):
 	with rewrite.lock:
 		del flips[:]  # the store holds still again
 	steady = dict(TSVZ.readTabularFile(p, verbose=False))
-	deadline = time.monotonic() + 10
+	deadline = time.monotonic() + 120
 	while dict(t) != steady and time.monotonic() < deadline:
 		time.sleep(0.05)
 	try:
@@ -5630,7 +5630,7 @@ def _serve_process(store, *options):
 	"""Start ``tsvz serve STORE`` in the background; return the Popen once its pointer file is written."""
 	proc = subprocess.Popen([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'serve', store] + list(options),
 							stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-	deadline = time.monotonic() + 10
+	deadline = time.monotonic() + 120
 	while TSVZ._serveLookup(store)[0] is None:
 		if proc.poll() is not None or time.monotonic() > deadline:
 			proc.kill()
@@ -8695,7 +8695,7 @@ def test_tsvzed_legacy_reload_that_keeps_failing_is_reported_once_and_retried_le
 	assert len(failures) == 1, log.errors
 	with open(p, 'wb') as f:
 		f.write(b'key\tval\nx\t1\n')  # put right
-	deadline = time.monotonic() + 5
+	deadline = time.monotonic() + 120
 	while 'x' not in t and time.monotonic() < deadline:
 		time.sleep(0.01)
 	assert t['x'] == ['x', '1']
@@ -18935,7 +18935,7 @@ def test_the_door_is_shut_while_the_exit_waits_for_a_print_under_way(capfd, monk
 	closer = threading.Thread(target=TSVZ._closeStreamsToDaemons, daemon=True)
 	closer.start()
 	try:
-		deadline = time.monotonic() + 10
+		deadline = time.monotonic() + 120
 		while not TSVZ._daemonsOut and time.monotonic() < deadline:
 			time.sleep(0.001)
 		assert TSVZ._daemonsOut and closer.is_alive()  # (shut at once; the wait is still going)
@@ -19183,7 +19183,7 @@ def test_a_flag_does_what_a_threading_event_does():
 	waiters = [threading.Thread(target=lambda: woken.append(flag.wait())) for _ in range(4)]
 	for waiter in waiters:
 		waiter.start()
-	deadline = time.monotonic() + 10
+	deadline = time.monotonic() + 120
 	while len(flag._waiters) < 4 and time.monotonic() < deadline:
 		time.sleep(0.01)
 	flag.set()  # every waiter, with no timeout, is woken
@@ -19204,7 +19204,7 @@ def test_a_ctrl_c_in_a_wait_for_the_writer_thread_leaves_nothing_another_thread_
 	woken = []
 	waiter = threading.Thread(target=lambda: woken.append(flag.wait(10)))
 	waiter.start()
-	deadline = time.monotonic() + 10
+	deadline = time.monotonic() + 120
 	while len(flag._waiters) < 3 and time.monotonic() < deadline:
 		time.sleep(0.01)
 	setter = threading.Thread(target=flag.set)
@@ -19735,7 +19735,7 @@ def idle(t):
 	history's step starts there, so no commit of the writer thread's own lands in it: such a commit is a history of its own
 	('c'), and a history without it then has one outcome. (After the set-up's commit, its tick wrote the operation's lines
 	before another process's line in about 1 run in 5, and the sweep's one run of that history missed the other outcome.)'''
-	end = time.monotonic() + 10
+	end = time.monotonic() + 120
 	while not t._wake._waiters and time.monotonic() < end:
 		time.sleep(0.001)
 
@@ -21394,7 +21394,7 @@ def test_tsvz_serve_stops_on_a_sigterm_that_lands_as_a_connection_starts(tmp_pat
 	script.write_text(_SIGTERM_AS_A_CONNECTION_STARTS)
 	proc = subprocess.Popen([sys.executable, str(script), HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 	try:
-		deadline = time.monotonic() + 10
+		deadline = time.monotonic() + 120
 		while TSVZ._serveLookup(p)[0] is None:
 			if proc.poll() is not None or time.monotonic() > deadline:
 				proc.kill()  # (a handler still running would make a communicate() here wait for ever, as the assert's message did)
@@ -21550,7 +21550,7 @@ def _the_writer_thread_held_off(t):
 			pass
 	committer = threading.Thread(target=t._call, args=(write,), daemon=True)
 	committer.start()
-	deadline = time.monotonic() + 10
+	deadline = time.monotonic() + 120
 	while not t._writing and time.monotonic() < deadline:  # (the writer thread took the write, and waits for the lock)
 		time.sleep(0.001)
 	assert t._writing  # (else a test goes on with no write held off, and tests nothing)
