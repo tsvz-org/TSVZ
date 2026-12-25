@@ -1270,7 +1270,7 @@ entries go last, in the same commit as the change:
   several change one list and each sets it after its change, memory and the file have every change.
 - Why we had to change: a set makes its row from the list, looks at memory, and then changes memory and queues the line in one step. What
   another set of the same list did in between was undone: the older copy went over it in memory and in the file, or in the file alone. Two
-  threads that set one row 20,000 times each without a pause ended without one's last value in 58 to 92% of the rounds, and a
+  threads that took one row and set it, 20,000 times each without a pause, with cells of text, ended without one's last value in 58 to 92% of the rounds, and a
   signal aimed at a set lost the handler's change in 4 to 91% (Python 3.14, 3.11, 3.6). 5.25 did the same.
 - Original design was wrong because: 5.20 made the change of memory and the line one step, and took what they are made from for settled, as
   it had been read. The store's lock and gate guard the store's own state. The list is the program's, which other threads change without them.
@@ -1308,3 +1308,35 @@ entries go last, in the same commit as the change:
   open (with two different rows it was before).
 - Lesson: before a flag is set in one more case, list who reads it and which question each asks of it. Where the questions differ, the new
   case is a second flag.
+
+## 2026-12-24 TSVZ 5.28: a scrub or a clear keeps what others append while it reads
+- Changed: a scrub, and a clear of a `.tsvz` store of one part, no longer reads again where another program has only appended since the read. Before it
+  locks the file, and under the lock where another row came since, it looks whether the file still begins with the bytes it read (by their digest, as a store that follows a file
+  does), and what comes after them goes behind the new content, byte for byte. Such rows are not in what `scrubTabularFile()`
+  returns, and a clear leaves them. The copy of a damaged part is made in the rewrite, under its lock. (A clear of a `.tsv`-family file reads
+  no rows and was never overtaken.)
+- Why we had to change: the file was written only where nobody had written during the read. At 20 MB beside ten rows a second each of the
+  three reads was overtaken, and every scrub and every clear of a `.tsvz` gave up (`kept changing`); at 200 MB beside one a second. None of the 20 MB
+  runs gives up now, and none lost a row.
+- Original design was wrong because: it took every change of the file for one that makes the read worthless. An append takes nothing back of
+  what was read, and a compacted file must leave its readers in the state the old one left them in anyway (spec §19.4), as rows are
+  appended after every scrub. So the rows that come during a read need no rule of their own: the file is, byte for byte, what it is when they come a
+  moment after the scrub (a test compares the two on random files). A line that was not ended when it was read is not taken for read.
+- What was built first and taken back: the second read under the file's lock, kept until the rewrite was done. It ended the giving up too, but
+  other programs waited up to 1.5 s at 20 MB on a busy host (now 0.06 s), and a signal handler of the program, which runs in the thread it interrupted,
+  landed in half a second of a held lock where it had met hundredths. A handler that closed its store hung in half of the runs; the lock was then let go of
+  wherever TSVZ waits; and a handler that joined the program's own writer thread, a wait that TSVZ does not see, still hung in 21 of 40. That a
+  carry-over is possible was seen in that build, and left for three rules it would need; none of the three was needed.
+- What to watch: a program that takes no lock (`echo >> f`) had made nearly every scrub give up, and so lost no row to one. Now that a scrub gets to its
+  write beside it, a row that comes while the file is written would be cut off (in 17 of 100 scrubs beside twenty rows a second): the file is looked at right before it is
+  cut, and where it has grown the old bytes are put back and the scrub reads again. A store whose own clear left rows of others must not take the file for
+  what its memory holds.
+- Lesson: when a try without a lock is overtaken, first ask what the change took back of the work done. Where it only added, take over what it added in
+  the short locked step, instead of doing the long step again under the lock: a lock held for long is held against the program's own code too, and no list of
+  the places that wait for it is complete.
+
+## 2026-12-24 TSVZ: a wheel of its own for macOS, without the command file `TSVZ`
+- Changed: a release has two wheels. The plain one (`py3-none-any`) is as before. The one for macOS (`py3-none-macosx_10_9_universal2`) is made from it by the build script and lacks the script file `TSVZ`. On a Mac's usual disk that name goes on working, as the disk takes it for `tsvz`; on a volume that tells case apart it is gone.
+- Why we had to change: `RECORD` lists `tsvz` and `TSVZ`, one file on a Mac. pip moves each listed file away before it installs or removes anything, and stops at the second name. Up to pip 26.2 the file was gone after that, and a second run went through; from 26.3 on pip puts it back, and no run goes through.
+- Original design was wrong because: it took two names for two files. That holds on Linux, but not on every disk of a system the package installs on.
+- Lesson: two installed names that differ only in case are one file on a disk that folds case. Where both must stay for Linux, give the other system a wheel with one of the two. The cure reaches only what is installed from it: each old install needs one removal by hand.

@@ -1124,6 +1124,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1025, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must support a Python
   without the global lock".
 
+### On a Mac, `pip` stops at an upgrade from, or an uninstall of, 5.27 and earlier
+- Kind: known limitation
+- What the operator sees: on a Mac's usual disk both end with `No such file or directory: .../bin/tsvz`, with pip 26.3 and later on every run; an older pip has removed the file by then, and a second run goes through. Remove the file if it is still there and run the same command again; with `pipx`, uninstall and install; `uv` upgrades as it is. From 5.28 on both go through with pip 21.0 and later, which takes the macOS wheel.
+- Why: those releases install `tsvz` and `TSVZ`, one file on such a disk, and pip's list of the installed files names it twice. Nothing in a new release can change the list of the installed one.
+- Revisit when: pip takes such names for one, or never.
+- Approved: chief's decision C1250, 2026-12-24 (not the user's words); C1263 of the same day, a second wheel for macOS, left this part of it.
+
 ### pip 9 cannot upgrade from or uninstall 5.5 and earlier
 - Kind: known limitation
 - What the operator sees: With pip 9, the pip of EL7 and EL8 (`pip3 --version`), upgrading from 5.5 (5.05) or earlier and `pip3 uninstall TSVZ` of those releases stop with `configparser.DuplicateOptionError: ... option 'tsvz' in section 'console_scripts' already exists`, and nothing changes: the installed release keeps working. Run `pip3 install -U pip` once, then upgrade or uninstall. With `--user` the same happens, except that `pip3 install --user -U TSVZ` with no version does not stop: it installs the new release, which works, and leaves the old release's metadata behind. `pip3 list` then shows the old release after `pip3 uninstall TSVZ`, and the next uninstall stops with that error. To avoid this, run `pip3 install --user -U pip` once first. If it has already happened, run that, run `pip3 uninstall TSVZ` until it says TSVZ is not installed, and install again.

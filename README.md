@@ -17,7 +17,7 @@ pip install -e .          # editable, from this directory
 
 - With pip 9, the pip of EL7 and EL8 (`pip3 --version`), upgrading from 5.5 (5.05) or earlier and `pip3 uninstall TSVZ` of those releases stop with `configparser.DuplicateOptionError: ... option 'tsvz' in section 'console_scripts' already exists`, and nothing changes: the installed release keeps working. Run `pip3 install -U pip` once, then upgrade or uninstall.
 - With `--user` the same happens, except that `pip3 install --user -U TSVZ` with no version does not stop: it installs the new release, which works, and leaves the old release's metadata behind. `pip3 list` then shows the old release after `pip3 uninstall TSVZ`, and the next uninstall stops with that error. To avoid this, run `pip3 install --user -U pip` once first. If it has already happened, run that, run `pip3 uninstall TSVZ` until it says TSVZ is not installed, and install again.
-- On a Mac, `pip install -U tsvz` and `pip uninstall tsvz` stop with `No such file or directory: .../bin/tsvz`: `tsvz` and `TSVZ` are one file there, and pip looks for it twice. Use `uv pip install -U tsvz`, or remove the file that the message names and run the same command again. (Up to pip 26.2 the failed run has removed it, and a second run goes through.)
+- On a Mac's usual disk, `pip` stops at an upgrade from, or an uninstall of, 5.27 and earlier with `No such file or directory: .../bin/tsvz`. Remove that file if it is still there and run the same command again, once: later releases have a wheel for macOS, which pip takes from 21.0 on and with which both go through. With `pipx`, uninstall and install again; `uv` needs none of this. On a case-sensitive volume that wheel has no `TSVZ` command: use `tsvz` ([limitations](docs/limitations.md#on-a-mac-pip-stops-at-an-upgrade-from-or-an-uninstall-of-527-and-earlier)).
 - With pip 10 or later, in a venv whose path has a space or is too long for the kernel's `#!` line, the `TSVZ` spelling does not start (the error varies: "bad interpreter", `import: command not found`), because pip gives a script file a plain `#!` line: use `tsvz`. With pip 9 no spelling starts in such a venv, as in 5.5. uv and system or `--user` installs are not affected.
 
 ## Two file dialects, one API
@@ -96,9 +96,11 @@ tsvz -V
   multi-part store. Rows are written as given (no padding); a lone key is a
   tombstone; a row of empty cells (`k\t\t`) is a live row.
 - **Compaction is manual.** `scrubTabularFile` / `tsvz scrub f.tsvz` rewrites a
-  single-part store in place (same inode). If another writer commits while it
-  runs, it reads the store again; after three tries it writes nothing, with a
-  warning (`clearTabularFile` does the same). The automatic rewrite options of
+  single-part store in place (same inode). Rows that other programs append while
+  it reads stay, behind the rows it compacted, and those programs wait only while
+  the file is written. If one rewrites the store meanwhile, or writes to it with no
+  lock (`>>`) just then, it is read again; after three reads nothing is written, with
+  a warning (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
 - **Missing keys:** `t[key]` returns the defaults row while
@@ -479,6 +481,37 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.28 from 5.27
+
+The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
+
+- **`scrub` and `clear` get through beside a program that keeps writing to the file**, on the command line, through a `tsvz serve` and from
+  Python. 5.27 gave up (`kept changing`, exit 1, nothing written) where a row came during each of its three reads: at 20 MB from ten rows a
+  second on, at 200 MB from one a second. Now rows that other programs append while a `scrub` or a `clear` reads stay in the file as they
+  are, behind what it writes. Other programs wait no longer than for a `scrub` that got through in 5.27, while the file is written (at most
+  0.06 s at 20 MB in a test on a busy host). Both still give up beside a program that rewrites the file, or moves another over its name,
+  during each of three reads, or that keeps writing to it with no lock (`>>`; use `tsvz append`).
+- **Such rows are not in what `scrubTabularFile()` returns**, which is what it read, and **a `clear` of a `.tsvz` leaves them**: 5.27, where it
+  got through, had read them too.
+- **A scrub keeps a `.damaged-` copy only of a part that it rewrites.** Beside a program that kept writing it left three, and wrote nothing;
+  scrubs that ran at once could leave copies of a healthy file, and warn of damage that was not there.
+- **A `.tsv`-family file that is removed while it is scrubbed stays removed.** It came back with its header alone.
+- **`t.dirty` is true also where another program appends two lines of a new key at once to a `.tsv`-family file that a `TSVZed` follows**, so
+  `rewrite_interval` compacts it. Only a store opened after that saw it.
+- **A program takes less memory for as long as it runs:** `import TSVZ` 3.4 MB of its own in place of 4.8 on Python 3.14, 3.7 in place of 5.0 with
+  a `.tsvz` store open. OpenSSL (4 MB more, which processes share) and the compression libraries are loaded only where they are used. A
+  `TSVZed` of a `.tsv` file (4.5 MB in place of 5.0), a program that scrubs, or clears a `.tsvz`, a `TSVZClient` with no server and `tsvz serve`
+  still use OpenSSL.
+- **A second wheel, for macOS, without the command file `TSVZ`**, so that `pip`
+  can upgrade and uninstall TSVZ there. The name `TSVZ` goes on working on a
+  Mac's usual disk; on a case-sensitive volume it is gone: use `tsvz`. On the
+  usual disk `pip` still stops at the upgrade to 5.28 itself: remove the file
+  that its message names, and run it again
+  ([limitations](docs/limitations.md#on-a-mac-pip-stops-at-an-upgrade-from-or-an-uninstall-of-527-and-earlier)).
+  `pip download tsvz` on a Mac fetches that wheel,
+  which Linux refuses: for a Linux host, add
+  `--only-binary=:all: --platform manylinux2014_x86_64`.
 
 ## Upgrading to 5.27 from 5.26
 
@@ -2187,7 +2220,7 @@ writes.
   or a `TSVZed` rewrite**: see [docs/limitations.md](docs/limitations.md#readers-given-other-arguments-than-the-scrubs-can-see-a-different-file-after-a-scrub-or-a-rewrite).
 - **A file whose first keyed line is a bare `#_defaults_#` reads as one column without
   defaults**: pass the defaults the file's program uses
-  ([docs/limitations.md](docs/limitations.md#a-file-whose-first-keyed-line-is-a-bare-_defaults_-reads-as-one-column-without-defaults)).
+  ([docs/limitations.md](docs/limitations.md#a-file-whose-first-keyed-line-is-a-bare-defaults-reads-as-one-column-without-defaults)).
 - **A `TSVZed` given a header that line 1 is not takes its column count as readers do**:
   from the defaults when they have two cells or more, else from the first keyed line; with
   no keyed line yet, the header's, even with wider defaults (it took the header's, and a

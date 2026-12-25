@@ -17,16 +17,13 @@ import atexit
 import bisect
 import codecs
 import contextlib
-import copy
 import errno
 import functools
-import hashlib
 import io
 import itertools
 import operator
 import os
 import re
-import shutil
 import stat
 import threading
 import _thread
@@ -46,7 +43,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.27'
+version = '5.28'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-24'
@@ -650,8 +647,17 @@ def _fileIdentity(st):
 	return (st.st_dev, st.st_ino) if st.st_ino else (None, None)
 
 
-#: What a legacy store knows its file holds (TSVZed._known) when it knows the file holds nothing, whichever file it is.
-_KNOWN_NOTHING = ((None, None), 0, hashlib.sha256())
+def _sha256():
+	"""A new digest for what a store or a handler has read of a file, by which it tells what others append from any other change.
+	hashlib is imported where it is used: a program that follows, scrubs or clears no file, and meets no checksum but crc32, does without it. It
+	loads OpenSSL, on Python 3.14 0.8 MB of a process's own memory and 4 MB that processes share."""
+	import hashlib
+	return hashlib.sha256()
+
+
+def _knownNothing():
+	"""What a legacy store knows its file holds (TSVZed._known) when it knows the file holds nothing, whichever file it is."""
+	return (None, None), 0, _sha256()
 
 
 class _LoadStopped(BaseException):
@@ -680,7 +686,7 @@ class _HashingReader(object):
 
 	def __init__(self, f):
 		self.f = f
-		self.digest = hashlib.sha256()
+		self.digest = _sha256()
 		self.size = 0
 		self.at = 0  # the offset in ``f``: a codec's reader seeks back (_checkedMembers), and bytes are hashed once
 
@@ -725,7 +731,7 @@ def _fileKnown(fd, end=None):
 	closed right after)."""
 	st = os.fstat(fd)
 	end = st.st_size if end is None else end
-	digest = hashlib.sha256()
+	digest = _sha256()
 	size = 0
 	os.lseek(fd, 0, os.SEEK_SET)
 	while size < end:
@@ -875,6 +881,7 @@ def get_terminal_size():
 			continue
 		columns, rows = columns or size[0], rows or size[1]
 	if not (columns and rows):
+		import shutil
 		size = shutil.get_terminal_size(fallback=(240, 50))  # (before Python 3.11 a terminal's 0 comes back as it is)
 		columns, rows = columns or size[0] or 240, rows or size[1] or 50
 	return os.terminal_size((columns, rows))
@@ -1421,6 +1428,7 @@ class _Reporter(object):
 		self.stop = None  # a load job (TSVZed._specReload): its reads stop once the job's waiter left (TSVZed._call)
 		self.failed = None  # the OSError that made the read say nothing of the store (failure)
 		self.passing = False  # an error that may pass while nothing of the files changes to show it (failure)
+		self.follows = False  # the read keeps what it saw of each part, for what is appended to be told by (_PartInfo.known)
 
 	def failure(self, error, detail, last=True):
 		"""A look at a part, or at the list of the parts, failed with the OSError ``error``: the read goes on without it,
@@ -2968,7 +2976,7 @@ def _legacyBeginsBlankIn(f, encoding, delimiter):
 	finally:
 		f.seek(0)
 
-def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b'', expect=None):
+def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b'', expect=None, known=None):
 	"""Make the existing legacy file ``fileName`` hold ``kept``, the header list it keeps (_legacyKeptHeader), and then
 	``payload`` (whole lines): the one write of ``clearTabularFile`` and ``scrubTabularFile``. ``delimiter`` is a
 	resolved delimiter. Where ``kept`` is empty, ``blank`` says whether the file begins with an empty line in its
@@ -2977,16 +2985,15 @@ def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b
 	The new bytes are made whole first, then written over the file from its start and the file is cut there, under
 	its locks (_specRewriteInPlace: spec §18.7 / §19.8, as ``TSVZed``'s whole rewrites do), so a reader that takes no
 	lock never meets the file emptied. A compressed file is written as whole members of at most 1 MiB. Nothing is
-	written when the header cannot be encoded. ``expect``, the ``_specStamp`` of the file as a caller read it: the
-	file is left alone when it no longer matches under the lock (another writer committed since), and None is
-	returned; else the result is not None."""
+	written when the header cannot be encoded. ``expect`` and ``known``, what a caller read, are _specRewriteInPlace's: None
+	is returned where the file was changed since otherwise than by appends; else the result is not None."""
 	# Encoded before the file is written to, which would leave it cut short.
 	headerBytes = _encodeRow(_sanitize(kept,delimiter=delimiter),delimiter,encoding,errors,what='header') + b'\n' if kept else b'\n' if blank else b''
 	if not stat.S_ISREG(os.stat(fileName).st_mode):
 		with open(fileName, 'wb') as f:  # /dev/null holds nothing to empty, and cannot be cut or given space
 			f.write(headerBytes + payload)
 		return True, None
-	return _specRewriteInPlace(fileName, headerBytes + payload, expect=expect)
+	return _specRewriteInPlace(fileName, headerBytes + payload, expect=expect, known=known)
 
 def getFileUpdateTimeNs(fileName):
 	# return 0 if the file does not exist
@@ -3012,7 +3019,7 @@ def scrubTSV(fileName,teeLogger = None,header = '',createIfNotExist = False, las
 	"""
 	Compatibility method, calls scrubTabularFile.
 	Scrub a Tabular (CSV / TSV / NSV) file by reading it and writing the contents back into the file.
-	Return the data as a dictionary.
+	Return the data as a dictionary: the rows it read. Rows that other programs append meanwhile stay in the file, behind the others.
 
 	Parameters:
 	- fileName (str): The path to the Tabular file.
@@ -3043,7 +3050,7 @@ def scrubTabularFile(fileName,teeLogger = None,header = '',createIfNotExist = Fa
 	"""
 	Scrub a Tabular (CSV / TSV / NSV) file by reading it and writing the contents back into the file.
 	If using compressed files. This will recompress the file in whole and possibily increase the compression ratio reducing the file size.
-	Return the data as a dictionary.
+	Return the data as a dictionary: the rows it read. Rows that other programs append meanwhile stay in the file, behind the others.
 
 	For a .tsv-family file the scrub drops comments, empty lines, superseded lines and dead keys' lines, and keeps
 	every other line as the file has it, in place (line 1 and every #_defaults_# line included), so every reader
@@ -3822,31 +3829,50 @@ class _RawTap(object):
 def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic, encoding, strict, delimiter, defaults,
 					 correctColumnNum):
 	"""The one read of a scrub attempt: the legacy file read into ``taskDic`` exactly as readTabularFile reads it (the
-	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W)``, every
-	line that read took (bytes, without the newline; nothing past damage it stopped at) and the column count it ended
-	with. ``header`` is formatted and ``delimiter`` resolved."""
+	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W, known)``, every
+	line that read took (bytes, without the newline; nothing past damage it stopped at), the column count it ended
+	with and the bytes it read, as _readAfter takes them (None for a compressed file that does not end with a whole member and
+	line). ``header`` is formatted and ``delimiter`` resolved."""
 	reporter = _Reporter(fileName, teeLogger)
-	tap = None
-	width = correctColumnNum
+	raw, width, known = [], correctColumnNum, None
+	codec = _fileCodec(fileName)
 	try:
-		with _readLock(fileName), openFileAsCompressed(fileName, mode='rb', encoding=encoding, teeLogger=teeLogger) as file:
-			tap = _RawTap(file)
-			start = _legacyReadHeader(tap, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter,
-									  correctColumnNum, encoding, reporter)
-			if start is not None:
-				width = _legacyReadLoop(tap, fileName, taskDic, start[0], start[1], strict, delimiter, defaults, False,
-										encoding, reporter)[0]
+		with _readLock(fileName), open(fileName, 'rb') as src:
+			hashed = _HashingReader(src) if codec and _codecSupported(codec) else None
+			with _openStreams(codec, hashed) if hashed else openFileAsCompressed(fileName, mode='rb', encoding=encoding, teeLogger=teeLogger) as file:
+				tap = _RawTap(file)
+				raw = tap.raw
+				start = _legacyReadHeader(tap, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter,
+										  correctColumnNum, encoding, reporter)
+				if start is not None:
+					width, end, _ = _legacyReadLoop(tap, fileName, taskDic, start[0], start[1], strict, delimiter, defaults, False,
+													encoding, reporter)
+					if not hashed:
+						known = _linesKnown(raw)
+					elif end == tap.tell() and len(file.raw.damage) == file.raw.noted:  # (as _ServeStore._loadLegacy)
+						known = (None, None), hashed.size, hashed.digest
 	finally:
 		reporter.flush()
-	return (tap.raw if tap is not None else []), width
+	return raw, width, known
+
+
+def _linesKnown(raw):
+	"""The bytes of the legacy lines ``raw``, each with its newline, as _readAfter takes them. A last line that had none is ended by the
+	compaction: a file that goes on in it (and not with that newline, as an append does) is then not one that begins so."""
+	size, digest = 0, _sha256()
+	for i in range(0, len(raw), 4096):
+		piece = b'\n'.join(raw[i:i + 4096]) + b'\n'
+		size += len(piece)
+		digest.update(piece)
+	return (None, None), size, digest
 
 
 def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,verifyHeader = True,verbose = False,
 				 taskDic = None,encoding = 'utf8',strict = False,delimiter = ...,defaults = ...,correctColumnNum = -1,errors = 'strict'):
 	"""Compact a legacy file in place; return ``(taskDic, done)``: the rows read, and whether the file was written (or
-	had nothing to write). ``done`` is False when nothing was written because the file kept changing (the shape of
-	``_specScrub``): it is rewritten only if it is what the read saw (spec §19.8), so a row another process appends
-	after the read is not scrubbed away; the read is made again, up to ``_SPEC_REWRITE_ATTEMPTS`` times.
+	had nothing to write). Lines that other programs append after the read are kept behind what is written
+	(_specRewriteInPlace), and are not in ``taskDic``. ``done`` is False when nothing was written because the file kept changing
+	in another way (the shape of ``_specScrub``): the read is made again, up to ``_SPEC_REWRITE_ATTEMPTS`` times.
 
 	One read per attempt (_legacyScrubRead) gives the rows and the lines; the lines are compacted by dropping lines
 	(_legacyCompact): comments, empty lines, superseded lines and dead keys' lines go, every other line stays as the file
@@ -3874,8 +3900,8 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 			return taskDic, True  # no byte (or only empty streams) to compact: as it is
 		# The stamp is taken before the read, and compared under the file lock.
 		stamp = _specFileStamp(fileName)
-		raw, width = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
-									  dlm, list(givenDefaults), correctColumnNum)
+		raw, width, known = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
+											 dlm, list(givenDefaults), correctColumnNum)
 		line0 = raw[0].decode(enc, errors='replace').rstrip('\r\n') if raw else None
 		matched = consumed and line0 is not None and _headerMatches(formatted, line0, dlm)
 		if consumed and line0 is not None and not matched and not tries:
@@ -3890,10 +3916,8 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 			# damage before line 1 took nothing, and the file is made again with the header given.
 			lines.insert(0, _encodeRow(_sanitize(formatted,delimiter=dlm),dlm,encoding,errors,what='header'))
 		payload = b''.join(line + b'\n' for line in lines)
-		if not _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = teeLogger,header = formatted,encoding = encoding,strict = False,delimiter=dlm,errors = errors):
-			raise FileNotFoundError("Something catastrophic happened! File still not found after creation")  # (removed since the read: made again)
-		if _legacyReplace(fileName, [], False, encoding, dlm, errors, payload, expect=stamp) is None:
-			continue  # another writer changed the file after the read
+		if _specFileStamp(fileName) is None or _legacyReplace(fileName, [], False, encoding, dlm, errors, payload, expect=stamp, known=known) is None:
+			continue  # another program removed or rewrote the file after the read
 		if verbose:
 			__teePrintOrNot(f"Cleared {fileName}",teeLogger=teeLogger)
 			__teePrintOrNot(f"Appended {len(lines)} lines to {fileName}" if lines else f"No lines to append to {fileName}",teeLogger=teeLogger)
@@ -4222,7 +4246,6 @@ class _Crc32(object):
 		return '%08x' % (self.value & 0xffffffff)
 
 
-_HASHLIB_ALGORITHMS = frozenset(name.lower() for name in hashlib.algorithms_available)
 _DIGEST_SUPPORT = {}
 
 
@@ -4230,7 +4253,8 @@ def _newDigest(algo):
 	"""Return a fresh accumulator for ``algo`` (spec §15), or None if unsupported."""
 	if algo == 'crc32':
 		return _Crc32()
-	if algo not in _HASHLIB_ALGORITHMS:
+	import hashlib  # (as _sha256's)
+	if algo not in map(str.lower, hashlib.algorithms_available):
 		return None
 	try:
 		digest = hashlib.new(algo)
@@ -4622,9 +4646,9 @@ def _iterPartLines(info, reporter, label=''):
 		return
 	rest = b''
 	atStart = True
-	digest = hashlib.sha256()  # of a plain part's committed lines
+	digest = _sha256() if reporter.follows and not info.codec else None  # of a plain part's committed lines
 	with f:
-		raw = _HashingReader(f) if info.codec else None
+		raw = _HashingReader(f) if reporter.follows and info.codec else f
 		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
 		offset = 0
 		try:
@@ -4646,7 +4670,8 @@ def _iterPartLines(info, reporter, label=''):
 						continue
 					atStart = False
 					if data.startswith(b'\xef\xbb\xbf'):
-						digest.update(data[:3])
+						if digest is not None:
+							digest.update(data[:3])
 						data = data[3:]
 						offset = 3
 						reporter.note('bom', '{}line 1'.format(label), 'stripped a UTF-8 byte order mark')
@@ -4660,7 +4685,8 @@ def _iterPartLines(info, reporter, label=''):
 					start = nl + 1
 				rest = data[start:]
 				if start and not info.codec:
-					digest.update(memoryview(data)[:start])
+					if digest is not None:
+						digest.update(memoryview(data)[:start])
 					info.check = (info.check + data[max(0, start - _SERVE_CHECK_BYTES):start])[-_SERVE_CHECK_BYTES:]
 		except OSError as e:
 			info.unreadable = True
@@ -4672,9 +4698,9 @@ def _iterPartLines(info, reporter, label=''):
 	if rest:
 		info.tail = rest
 		reporter.note('tail', None, 'ignored uncommitted bytes after the last newline: {!r}'.format(rest[:80]))
-	if not info.codec:
+	if digest is not None:
 		info.known = (None, None), offset, digest
-	elif info.whole and not rest:
+	elif reporter.follows and info.whole and not rest:
 		info.known = (None, None), raw.size, raw.digest
 	_reportPartDamage(info, reporter)
 
@@ -5371,48 +5397,39 @@ def _fsyncDirectory(path):
 			raise  # some network and FUSE file systems do not sync directories, and a write-only one cannot be opened
 
 
-def _specBackupPart(path, reporter):
-	"""Copy a part's bytes to a new ``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken) and sync it.
+def _specBackupPart(path, fd, reporter):
+	"""Copy the bytes of the part ``path``, open as ``fd`` and locked by the rewrite that overwrites them, to a new
+	``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken) and sync it.
 
 	For a rewrite that drops damaged members (spec §16.6). Raises OSError when
 	the copy cannot be made; a partial copy is removed.
 	"""
-	lock = _pathLock(path)
-	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-		with lock:
-			with open(path, 'r+b') as f:
-				_lockFile(f, mode=_REWRITE)
-				try:
-					first = backup = '{}.damaged-{}'.format(path, time.strftime('%Y%m%dT%H%M%S'))
-					# Readable by whoever could read the part, writable by its owner only, never setuid,
-					# setgid, sticky or executable (the umask still applies on top).
-					st = os.fstat(f.fileno())
-					mode = st.st_mode & 0o644
-					suffix = 0
-					while True:
-						try:
-							# never overwrite an earlier backup; O_BINARY: no newline translation on Windows
-							flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
-							copy = os.fdopen(os.open(backup, flags, mode), 'wb')
-							break
-						except FileExistsError:
-							suffix += 1
-							backup = '{}.{}'.format(first, suffix)
-					try:
-						with copy:
-							_matchOwner(copy.fileno(), st)
-							shutil.copyfileobj(f, copy)
-							copy.flush()
-							os.fsync(copy.fileno())
-					except BaseException:
-						os.remove(backup)  # a partial copy is no backup
-						raise
-					_fsyncDirectory(backup)  # the new name is durable before the part is rewritten
-				finally:
-					_unlockFile(f)
+	first = backup = '{}.damaged-{}'.format(path, time.strftime('%Y%m%dT%H%M%S'))
+	# Readable by whoever could read the part, writable by its owner only, never setuid,
+	# setgid, sticky or executable (the umask still applies on top).
+	st = os.fstat(fd)
+	mode = st.st_mode & 0o644
+	suffix = 0
+	while True:
+		try:
+			# never overwrite an earlier backup; O_BINARY: no newline translation on Windows
+			flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+			copy = os.fdopen(os.open(backup, flags, mode), 'wb')
+			break
+		except FileExistsError:
+			suffix += 1
+			backup = '{}.{}'.format(first, suffix)
+	try:
+		with copy:
+			_matchOwner(copy.fileno(), st)
+			os.lseek(fd, 0, os.SEEK_SET)
+			copy.writelines(iter(functools.partial(os.read, fd, 1 << 20), b''))
+			copy.flush()
+			os.fsync(copy.fileno())
 	except BaseException:
-		lock.letGo()
+		os.remove(backup)  # a partial copy is no backup
 		raise
+	_fsyncDirectory(backup)  # the new name is durable before the part is rewritten
 	reporter.note('backup', None, 'kept the bytes of {}, whose damaged members are not rewritten, in {}'.format(path, backup))
 	return backup
 
@@ -5458,7 +5475,8 @@ def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, he
 		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, header)
 
 
-#: Reads a scrub or clear makes before it gives up on a store that keeps changing.
+#: Reads a scrub or clear makes before it gives up on a store that keeps changing: another program's rewrite (a scrub, a clear), a file moved
+#: to the name or a row of a program that takes no lock comes between once or twice. Other appends do not count: they are kept (_specRewriteInPlace).
 _SPEC_REWRITE_ATTEMPTS = 3
 
 
@@ -5499,23 +5517,40 @@ def _matchOwner(fd, st):
 		os.fchmod(fd, created.st_mode & 0o7707)  # what the umask left, without the group bits
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None):
+class _AppendedMeanwhile(Exception):
+	"""A program that takes no lock appended to the file while it was rewritten (_specRewriteInPlace): the old bytes are back, its row behind them."""
+
+
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
 	``content`` is uncompressed; it is compressed for a compressed part. The
 	file is left alone when its bytes already match. Returns ``(written, stamp)``:
 	whether it wrote, and the part's ``_specStamp`` then, taken under the lock.
-	``expect`` is a ``_specStamp`` taken before the caller read the part: when
-	the part no longer matches it under the lock, another writer committed in
-	between, so nothing is written and None is returned. ``build``, instead of
-	``content``: called with the open file, locked, to read it and return the
+	``expect`` is a ``_specStamp`` taken before the caller read the part, and ``known`` the bytes it
+	read (_readAfter): when the part no longer matches the stamp under the lock but still begins with those
+	bytes, what other writers have appended since goes behind the new content, byte for byte, and the stamp
+	returned is None, as the caller does not know those rows. They read there as they did: ``content`` leaves a reader in the
+	state that the bytes read left it in, as for any row that is appended after a rewrite (spec §19.4; _legacyCompact keeps the lines
+	that a reader's column count comes from). When it begins otherwise, or a program that takes no lock appends during the rewrite, the file
+	stays as it was and None is returned.
+	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
-	and the write.
+	and the write. ``keep``: called with the file's descriptor just before its bytes are changed; nothing is written where it gives False.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
 	raw = None if build else _compressBytes(codec, content, memberSize=memberSize) if codec else content  # (nothing: one empty member)
+	rest = b''
+	if expect is not None and _specFileStamp(path) != expect:
+		# (looked at before the lock too: where nobody comes in between, it is held for the write alone, not while what was read is compared)
+		with contextlib.suppress(OSError), open(path, 'rb') as f:
+			now, found = _specStamp(os.fstat(f.fileno())), _readAfter(f, known)
+			if found is None:
+				return None
+			if _specStamp(os.fstat(f.fileno())) == now:
+				expect, rest = now, found[0]
 	lock = _pathLock(path)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 		with lock:
@@ -5523,35 +5558,52 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None)
 				_lockFile(f, mode=_REWRITE)
 				try:
 					st = os.fstat(f.fileno())
-					if expect is not None and _specStamp(st) != expect:
-						return None
+					size, stamp = st.st_size, _specStamp(st)
+					if expect is not None and stamp != expect:
+						found = _readAfter(f, known)
+						if found is None:
+							return None
+						size, rest = found[1][1], found[0]
+					if rest:
+						raw, stamp = raw + rest, None
 					if build:
 						content = build(f)
 						if content is None:
-							return False, _specStamp(st)
+							return False, stamp
 						raw = _compressBytes(codec, content, memberSize=memberSize) if codec else content
 					fd = f.fileno()
 					# Read unbuffered, as the file is written below: a read-ahead in f would leave it a stale position to
 					# close at. What a failed rewrite puts back is kept: the bytes the write overwrites (from the start to
 					# the shorter end) and the old size to cut back to. A clear of a huge file reads none of it.
-					size = st.st_size
 					old = _readFrom0(fd, min(size, len(raw)))
 					if size == len(raw) and old == raw:
-						return False, _specStamp(st)
+						return False, stamp
+					if keep is not None and not keep(fd):
+						return False, stamp
+					# Under the lock only a program that takes none (`>>`) still appends. Its row would be written over where the file grows, or
+					# cut off: where one has come, nothing is written either. (Only one that comes between such a look and the next call is lost.)
+					if expect is not None and os.fstat(fd).st_size > size:
+						return None
 					try:
 						_reserveSpace(fd, len(raw))  # spec §19.8: a full disk refuses the rewrite before any byte changes
 						_writeFrom0(fd, raw)
+						if len(raw) < size:
+							_reserveSpace(fd, 1)  # (there already: this waits for an append that has waited for the write)
+							if expect is not None and os.fstat(fd).st_size > size:
+								raise _AppendedMeanwhile
+							os.ftruncate(fd, len(raw))
 					except BaseException as e:
 						# Once the cut is made the rewrite is done: only the cut makes the file shorter, and it follows the
 						# whole write, so the new bytes are complete (what was cut off is not kept to put back).
 						if os.fstat(fd).st_size < size:
 							raise
-						# Put the old bytes back rather than leave a half-rewritten part (or one a failed
+						# Put the old bytes back rather than leave a half-rewritten part (or one that a
 						# reservation lengthened): the write left what it did not overwrite as it was.
 						try:
 							os.lseek(fd, 0, os.SEEK_SET)
 							_writeAll(fd, old)
-							os.ftruncate(fd, size)
+							if len(raw) > size:
+								os.ftruncate(fd, size)
 							os.fsync(fd)
 						except OSError as undo:
 							damaged = '{}: the rewrite failed ({!r}) and the old bytes could not be put back ({}): the part is damaged'.format(
@@ -5561,13 +5613,15 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None)
 							_warn('TSVZ warning: ' + damaged)  # an interrupt stays an interrupt
 						raise
 					os.fsync(fd)
-					return True, _specStamp(os.fstat(fd))
+					return True, stamp and _specStamp(os.fstat(fd))
 				finally:
 					try:
 						_seekRawStart(f)  # msvcrt unlocks from the raw position: the range it locked
 					except OSError:
 						pass
 					_unlockFile(f)
+	except _AppendedMeanwhile:
+		return None
 	except BaseException:
 		lock.letGo()
 		raise
@@ -5600,10 +5654,9 @@ def _readFrom0(fd, length):
 
 
 def _writeFrom0(fd, data):
-	"""Write ``data`` over the file from offset 0 and cut the file there (unbuffered)."""
+	"""Write ``data`` over the file from offset 0 (unbuffered)."""
 	os.lseek(fd, 0, os.SEEK_SET)
 	_writeAll(fd, data)
-	os.ftruncate(fd, len(data))
 
 
 def _specPreamble(state, delimiter, compensate=False, version=True):
@@ -5803,12 +5856,12 @@ def _specClearTabularFile(fileName, **kwargs):
 def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=False,
 			   encoding='utf8', strict=False, delimiter=..., errors='strict', defaults=None):
 	"""Clear a spec store (design §5.5, §5.8); return ``(cleared, seen)``: whether it was cleared, and the
-	``_specStamp`` of the part written, taken under its lock right after the write (None when none was).
+	``_specStamp`` of the part written, taken under its lock right after the write (None when none was, or when it holds rows of others').
 	``defaults``: as a read's, for a store that has no line for them yet.
 
-	A single file is read without a lock and rewritten in place only if no
-	other writer changed it since the read (else it is read again, up to
-	``_SPEC_REWRITE_ATTEMPTS`` times). A store whose read may be torn is left
+	A single file is read without a lock and rewritten in place; rows that other
+	writers appended since the read stay (_specRewriteInPlace). Where one changed it otherwise it is read again, up to
+	``_SPEC_REWRITE_ATTEMPTS`` times. A store whose read may be torn is left
 	alone, so a multi-part store never gets tombstones for the keys of a torn
 	view. A path naming one part of a multi-part store is refused, and so is a
 	single file declaring a spec version newer than ``MAX_SPEC_VERSION``.
@@ -5829,6 +5882,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 		headerChecked = False
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
+			attempt.follows = True
 			parts, stamp = _specSnapshot(fileName)
 			load = _specLoad(fileName, delimiter, header=header, verifyHeader=False, strict=False, defaults=defaults,
 							 reporter=attempt, teeLogger=teeLogger, verbose=verbose)
@@ -5860,7 +5914,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 					__teePrintOrNot(f'Warning: Header mismatch in {fileName}. Keeping original header in file...','warning',teeLogger)
 			lines = _specKeptHeader(load, header, delimiter, errors) + _specPreamble(load.state, delimiter, version=False)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),
-									   expect=stamp, memberSize=load.state.memberSize)
+									   expect=stamp, memberSize=load.state.memberSize, known=load.infos[0].known)
 			if done is not None:
 				cleared, seen = True, done[1]
 				break
@@ -5931,10 +5985,10 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 			   taskDic=None, encoding='utf8', strict=False, delimiter=..., defaults=..., correctColumnNum=-1, errors='strict'):
 	"""Compact a single-part store in place; return ``(taskDic, done)``.
 
-	The store is read without a lock and rewritten in place only if no other
-	writer changed it since the read (else it is read again, up to
-	``_SPEC_REWRITE_ATTEMPTS`` times), so a record committed meanwhile is
-	never compacted away. ``done`` is False when nothing was written because
+	The store is read without a lock and rewritten in place. Records that other
+	writers appended since the read are kept behind what is written, as they are (_specRewriteInPlace), and are not in ``taskDic``; where one
+	changed the store otherwise it is read again, up to
+	``_SPEC_REWRITE_ATTEMPTS`` times. ``done`` is False when nothing was written because
 	the store is missing, has several parts (or the path names one part),
 	declares a spec version newer than ``MAX_SPEC_VERSION``, or kept changing. It is None when the read stopped at damaged data (spec
 	§4.10): the part was rewritten from what was read, the original kept.
@@ -5951,13 +6005,13 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 			return taskDic, False
 		name = _parsePartName(fileName)
 		given = list(taskDic.items()) if taskDic else []
-		backedUp = None  # the stamp of the part the last backup copied
 		for tries in range(_SPEC_REWRITE_ATTEMPTS):
 			if tries:
 				# Read again into the dict as the caller passed it.
 				taskDic.clear()
 				taskDic.update(given)
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
+			attempt.follows = True
 			parts, stamp = _specSnapshot(fileName)
 			load = _specLoad(fileName, delimiter, header=header, verifyHeader=verifyHeader, strict=strict,
 							 defaults=initial, correctColumnNum=correctColumnNum, taskDic=taskDic,
@@ -5994,19 +6048,19 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 			lines += [_specFormatRecord(cells, delimiter) for cells in rows]
 			if compensate:
 				lines += _specPostamble(state, delimiter)
-			if (info.lost or info.damaged) and backedUp != stamp:
-				# Damaged data is not in what is written, or only unverified (spec §4.10, §16.6): keep the original
-				# bytes, again whenever the part changed since the last copy.
+
+			def keep(fd):
 				try:
-					_specBackupPart(load.parts[0], reporter)
+					return _specBackupPart(load.parts[0], fd, reporter)
 				except OSError as e:
 					attempt.note('refused', None, 'scrub skipped: could not keep a copy of the damaged part ({}); nothing was written'.format(e))
-					return taskDic, False
-				backedUp = stamp
+			# (damaged data is not in what is written, or only unverified, spec §4.10, §16.6: the original bytes are kept)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),
-									   expect=stamp, memberSize=state.memberSize)
+									   expect=stamp, memberSize=state.memberSize, known=info.known, keep=keep if info.lost or info.damaged else None)
 			if done is None:
-				continue  # another writer committed after the read
+				continue  # another program rewrote the part after the read
+			if attempt.has('refused'):
+				return taskDic, False
 			written = done[0]
 			if verbose:
 				__teePrintOrNot(f"Scrubbed {fileName}: {len(rows)} records, {'rewritten' if written else 'unchanged'}",teeLogger=teeLogger)
@@ -6435,6 +6489,8 @@ class _TSVZedMerge(_TSVZedLoad):
 
 	def _note(self, key, row):
 		last = OrderedDict.get(self, key)
+		if last is not None and last[0] is not None:
+			self.dirty = True  # (as in a load: the file holds the key twice, though memory may not have held it)
 		if row is None:
 			OrderedDict.__setitem__(self, key, (None, False))
 		elif last is not None and last[0] is None:  # set again after a delete: added again, at the end
@@ -7280,7 +7336,8 @@ class TSVZed(OrderedDict):
 		steps = (lock.gate or lock.open(),)
 		reporter = _Reporter(self._fileName, self.teeLogger)
 		if keyLower in _SPEC_MARKER_KEYS:
-			state = copy.copy(self._specState)  # (applied to a copy, which takes the store's place for it in the one call)
+			state = _SpecState()
+			state.__dict__.update(self._specState.__dict__)  # (applied to a copy, which takes the store's place for it in the one call)
 			if not _specApplyMarker(state, keyLower, value[1:], reporter, None):
 				reporter.flush()
 				return
@@ -8136,7 +8193,7 @@ memoryOnly:{self.memoryOnly}
 				# there meanwhile is merged, whatever file it is. deSynced: tried again if this one is refused, once the
 				# refusal wait (_refusalWait) is over, without waiting for the file to keep still for rewrite_interval.
 				self.dirty = self.deSynced = self._damaged = True
-				self._known, self._unseen = _KNOWN_NOTHING, False  # merged whatever is there, whichever file it is
+				self._known, self._unseen = _knownNothing(), False  # merged whatever is there, whichever file it is
 			if _noFile(self._fileName):
 				removed()
 			started = False
@@ -8340,6 +8397,8 @@ memoryOnly:{self.memoryOnly}
 				return True, False
 			queued = set(row[0] for row in _listed(self.appendQueue) if row)  # (a list: as in _dropQueued)
 			over = 0  # (with ``read``: the keys memory keeps otherwise than they were appended)
+			if changes.dirty:
+				self._twice = not self._remake  # (not over damage: _readFrom)
 			for key, (row, readded) in changes.items():
 				held = dict.get(self, key)
 				if key in queued or (read and read[0].get(key) is not (None if held is None else True)):
@@ -8377,7 +8436,7 @@ memoryOnly:{self.memoryOnly}
 		given = self._givenDefaults
 		loaded = _TSVZedLoad(self, self._givenColumns, [''] + given[1:])  # (as the first read did; a line that sets defaults puts its key there)
 		width = -1
-		known = _KNOWN_NOTHING
+		known = _knownNothing()
 		damaged = False
 		widened = False
 		if f is not None:
@@ -10382,6 +10441,7 @@ class _ServeStore(object):
 	def reload(self, log):
 		"""Replay the whole store. (The caller has the lock; in _atomic the writer thread calls it while the thread that has it waits.)"""
 		reporter = _Reporter(self.path, log)
+		reporter.follows = True
 		try:
 			self._noteDirMtime(_dirMtimeNs(self.path))
 			if self.spec:
@@ -11719,6 +11779,7 @@ class _ServeHandle(object):
 		if self.server is not None:
 			self.server.server_close()  # (a client that connected meanwhile finds its connection ended, its request unread)
 		if self.socketDir is not None:
+			import shutil  # (it is there: tempfile, which made the directory, imports it)
 			shutil.rmtree(self.socketDir, ignore_errors=True)
 		with self.guard:
 			sockets = list(self.sockets)
