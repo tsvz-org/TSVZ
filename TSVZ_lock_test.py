@@ -1197,9 +1197,9 @@ def test_a_handler_reads_a_loose_file_and_compares_it_under_the_read_lock(tmp_pa
 	def locked(name):
 		real = getattr(TSVZ, name)
 
-		def call(*args):
+		def call(*args, **kwargs):
 			seen.append((name, len(TSVZ._HELD)))
-			return real(*args)
+			return real(*args, **kwargs)
 		monkeypatch.setattr(TSVZ, name, call)
 	locked('_legacyReadLoop')
 	locked('_readAfter')
