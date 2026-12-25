@@ -32572,3 +32572,45 @@ def test_the_deletion_of_a_key_that_is_no_text_holds_through_a_compaction(tmp_pa
 	for again in range(2):
 		assert TSVZ.scrubTabularFile(p, header='id\tv') == {'b': ['b', '1']}
 		assert TSVZ.readTabularFile(p, header='id\tv') == {'b': ['b', '1']}
+
+
+# --------------------------------------------------------------------------
+# 5.29: a one-column .tsv file that is made again from memory stays one
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('content, header, change', [
+	(b'id\na\nb\n', 'id\tv', lambda t: t.update({'a': ['a', '1']})),
+	(b'a\nb\n', '', lambda t: t.update({'a': ['a', '1'], 'b': ['b', '2']})),
+	(b'x\nb\t\n', '', lambda t: (t.pop('x'), t.update({'c': ['c', '1']}))),
+	(b'a\nb\nc\n', '', lambda t: t.update({'a': ['a', '1']}))],
+						 ids=['a header it does not hold', 'every row with a value', 'no row of one cell', 'the first row with a value'])
+@pytest.mark.parametrize('how', ['hardMapToFile', 'rewrite'])
+def test_a_one_column_file_made_again_from_memory_reads_as_memory_does(tmp_path, content, header, change, how):
+	# (a row with a value came first, and the file read at two columns, where each lone key is a deletion)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, content)
+	t = TSVZ.TSVZed(p, header=header, verbose=False, append_check_delay=60)
+	assert t.correctColumnNum == 1
+	change(t)
+	t.commitAppendToFile()
+	held = list(t.items())
+	os.remove(p)
+	t.hardMapToFile() if how == 'hardMapToFile' else t.rewrite(force=True)
+	assert list(TSVZ.readTabularFile(p, header=header, strict=False).items()) == held == list(t.items())
+	t['z'] = ['z']
+	held = list(t.items())
+	t.close()
+	with TSVZ.TSVZed(p, header=header, verbose=False) as u:
+		assert list(u.items()) == held and u.correctColumnNum == 1
+
+
+def test_a_file_made_again_under_a_narrower_header_than_it_had_is_counted_anew(tmp_path):
+	# (another program had widened it. Memory went on counting two columns, so a delete wrote a<TAB>, which is a row there)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\n')
+	t = TSVZ.TSVZed(p, header='id', verbose=False, append_check_delay=60)
+	assert t.correctColumnNum == 2
+	os.remove(p)
+	t.hardMapToFile()
+	del t['a']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id', strict=False) == {'b': ['b', '2']}

@@ -8024,24 +8024,24 @@ memoryOnly:{self.memoryOnly}
 
 	def _remadeLines(self, f):
 		"""What a file made again from memory begins with, the lines that keep its reading: the header line (None for
-		none: _headerLine), its first cell alone for a one-column store holding rows with no value; under no header, a line that keeps the column count: the first row memory holds exactly that
-		wide, moved to the front, else at two columns or more an empty #_defaults_# line as wide (a reset, deleting
-		nothing)."""
+		none: _headerLine), its first cell alone for a one-column store holding rows with no value; then, there and under no header, a line that
+		keeps the column count. At one column that is memory's first key alone, before its row (5.29: a row of more cells first would
+		make the lone keys after it deletions). At more it is the first row memory holds exactly that wide,
+		moved to the front, else an empty #_defaults_# line as wide (a reset, deleting nothing)."""
 		delimiter, encoding, errors = self.delimiter, self.encoding, self.errors
 		line = self._headerLine(f)
 		lines = [] if line is None else [line]
 		width = self.correctColumnNum
-		if any(self.header) or width <= 0:
-			with self._memLock:
-				lone = width == 1 and len(self.header) > 1 and any(not any(row[1:]) for row in OrderedDict.values(self))
-			if lone:  # (under the whole header they would read as deletions: _legacyWidened)
-				lines = [_encodeRow(_sanitize(self.header[:1],delimiter=delimiter),delimiter,encoding,errors,what='header')]
-			return lines
 		with self._memLock:
-			key = next((key for key, row in OrderedDict.items(self) if len(row) == width and not str(key).startswith('#')
-						and (width == 1 or any(row[1:]))), None)
-			row = None if key is None else dict.get(self, key)
-			if key is not None:
+			if any(self.header) or width <= 0:
+				if not (width == 1 and len(self.header) > 1 and any(not any(row[1:]) for row in OrderedDict.values(self))):
+					return lines
+				# (under the whole header those rows would read as deletions: _legacyWidened)
+				lines = [_encodeRow(_sanitize(self.header[:1],delimiter=delimiter),delimiter,encoding,errors,what='header')]
+			key = next((key for key, row in OrderedDict.items(self) if not str(key).startswith('#')
+						and (width == 1 or (len(row) == width and any(row[1:])))), None)
+			row = None if key is None else [key] if width == 1 else dict.get(self, key)
+			if key is not None and width > 1:
 				OrderedDict.move_to_end(self, key, last=False)
 		if row is None and width > 1:
 			row = [DEFAULTS_INDICATOR_KEY] + [''] * (width - 1)
@@ -8189,8 +8189,8 @@ memoryOnly:{self.memoryOnly}
 		values = [_fitRow(row, rowWidth) if len(row) < rowWidth and any(row[1:]) else row for row in values]
 		rows = _RewriteRows(kept, values, delimiter, encoding, errors, self.header, tail=tail)
 		# (memory reads the file again when its lines were widened to the header, or a file made again begins with a
-		# header wider than the rows memory holds: they are padded in the file, so memory follows)
-		rows.widened = bool(widened) or readAgain or (remade and matched and 0 < self.correctColumnNum < len(header))
+		# header of another width than memory counts: the file's rows are padded to it, or its lone keys are rows, so memory follows)
+		rows.widened = bool(widened) or readAgain or (remade and matched and self.correctColumnNum != len(header))
 		del values
 		rows.check()
 		return None, rows, queued
