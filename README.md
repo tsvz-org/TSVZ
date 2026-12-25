@@ -521,6 +521,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   It goes on where its standard error is gone (a terminal that was closed, `2>&-`): a request that failed was left without an answer, and the client waited 30 s. `tsvz stop`
   exits 0 on a store that the server may only read, if it wrote nothing. It may have as many clients at once as the hard limit of open files allows (`ulimit -Hn`), and
   no longer takes a whole core once there are more.
+- **A `TSVZed` that follows a `.tsv`-family file leaves a line that another program is still writing** until it has its line break, or has stood still for
+  0.01 s. As it stood, the first half of a line could delete the live row of its key, or give it part of a value, until the next look (at most 0.1 s).
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

@@ -32820,3 +32820,37 @@ TSVZ._ServeHandle.serve = serve
 	assert _run('stop', p)[0] == 0
 	soft, hard = proc.communicate(timeout=30)[1].decode().partition('soft, hard: ')[2].split()[:2]
 	assert soft == hard != '64'
+
+
+# --------------------------------------------------------------------------
+# 5.29: a store that follows its file leaves a line that is still being written
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('part', [b'k', b'k\t', b'k\tne'], ids=['in the key', 'before the value', 'in the value'])
+@pytest.mark.parametrize('before', [b'', b'other\t1\n'], ids=['alone', 'after a whole line'])
+def test_a_store_does_not_take_in_a_line_that_is_still_being_written(tmp_path, monkeypatch, part, before):
+	# (as it stood it deleted the live key, or gave it part of a value, until the next look)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\nk\told\n')
+	monkeypatch.setattr(TSVZ, '_HOLD_STILL', 1000)
+	t = _stopped(p, header='id\tv', verbose=False)
+	_append_external(p, before + part)
+	for tick in range(3):
+		_legacyTick(t)
+		assert t['k'] == ['k', 'old'] and ('other' in t) == bool(before)
+	_append_external(p, b'2\tnew\n')
+	_legacyTick(t)
+	assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', strict=False) and t._known[1] == os.path.getsize(p)
+	t['z'] = ['z', '1']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv', strict=False)['z'] == ['z', '1']
+
+
+def test_a_last_line_with_no_newline_that_stands_still_is_a_row_to_a_store_that_follows_its_file(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\nk\told\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False)
+	_append_external(p, b'made\tby hand')
+	assert _wait_for(lambda: t.get('made') == ['made', 'by hand'], 20)
+	t['z'] = ['z', '1']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv') == {'k': ['k', 'old'], 'made': ['made', 'by hand'], 'z': ['z', '1']}

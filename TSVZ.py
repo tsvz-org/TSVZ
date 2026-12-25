@@ -1833,7 +1833,8 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
-#: Seconds between two looks at a .tsvz part that ends within a line (_specAppendTo). A copy under way (`cp new.tsvz s.tsvz`) has written more by
+#: Seconds between two looks at a .tsvz part that ends within a line (_specAppendTo), and how old a .tsv file that does is before a store that
+#: follows it takes that line for a row (_syncFrom). A copy under way (`cp new.tsvz s.tsvz`) has written more by
 #: then: looks 10 ms apart took none of 600 for an end that a program left behind, 1 ms apart 10 of 200 (measured with tsvz-rs).
 _HOLD_STILL = 0.01
 
@@ -8374,6 +8375,12 @@ memoryOnly:{self.memoryOnly}
 											or not all(map(str.startswith, map(str, itertools.chain.from_iterable(
 												map(OrderedDict.keys, (self,)))), itertools.repeat('#'))))))):
 			rest, known, _ = found
+			if not locked and 0 <= time.time() - seen / 1e9 < _HOLD_STILL and not (rest.endswith(b'\n') or _isCompressedFile(self._fileName)):
+				# A line that may still be written: as it stands a key alone deletes that key's row, and part of a value replaces the whole
+				# one, until the next look (5.29). It is left for that one, which the size that is not known brings.
+				whole, digest = rest.rfind(b'\n') + 1, self._known[2].copy()
+				digest.update(rest[:whole])
+				rest, known = rest[:whole], (known[0], self._known[1] + whole, digest)
 			header, torn = self._applyAppended(f, rest, self._known[1])
 			if header is None:
 				cut = torn and not locked  # a member cut short may be an append still being written
