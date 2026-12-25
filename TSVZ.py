@@ -5463,7 +5463,7 @@ def _specBackupPart(path, fd, reporter):
 			os.lseek(fd, 0, os.SEEK_SET)
 			copy.writelines(iter(functools.partial(os.read, fd, 1 << 20), b''))
 			copy.flush()
-			os.fsync(copy.fileno())
+			_fsync(copy.fileno())
 	except BaseException:
 		os.remove(backup)  # a partial copy is no backup
 		raise
@@ -5712,7 +5712,7 @@ def _specPreamble(state, delimiter, compensate=False, version=True):
 
 	``compensate`` forces stripping and fill-empty off for the rows that follow
 	(the §19.4 compensating layout; ``_specPostamble`` restores them).
-	A clear (``version`` False) keeps the line that takes the defaults off too: a store given defaults of its own writes them into a file
+	The line that takes the defaults off is one of them too: a store given defaults of its own writes them into a file
 	that has no line for them (_specReload, _specBeginning), and they were back (5.29).
 	"""
 	d = delimiter
@@ -5737,7 +5737,7 @@ def _specPreamble(state, delimiter, compensate=False, version=True):
 		lines.append('#_on_corruption_#' + d + state.onCorruption)
 	if any(state.defaults[1:]):
 		lines.append(_specFormatRecord(state.defaults, d, marker=True))
-	elif state.defaultsReset and not version:
+	elif state.defaultsReset:
 		lines.append(DEFAULTS_INDICATOR_KEY)
 	return lines
 
