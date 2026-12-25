@@ -32435,3 +32435,21 @@ def test_a_second_serve_is_told_at_once_that_the_store_is_served(tmp_path, serve
 	with pytest.raises(TSVZ._ServeBusy) as busy:
 		TSVZ._ServeHandle(p).lock()
 	assert busy.value.args[0]['address'] == handle.address and not waits
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_pointer_file_with_a_second_name_is_not_used(tmp_path, served):
+	p, q = str(tmp_path / 's.tsvz'), str(tmp_path / 't.tsvz')
+	_touch(p, b'a\t1\n')
+	_touch(q, b'b\t2\n')
+	served(p)
+	os.link(p + '.serve', q + '.serve')
+	for store, rows in ((p, 'a\t1\n'), (q, 'b\t2\n')):
+		status, out, err = _run('read', store)
+		assert (status, out) == (0, rows) and 'has a second name' in err
+		with TSVZ.TSVZClient(store) as c:
+			c['k'] = ['k', 'v']
+		assert _bytes(store) == rows.encode() + b'k\tv\n'
+		assert _run('stop', store)[0] == 1
+	os.unlink(q + '.serve')
+	assert _run('read', p) == (0, 'a\t1\nk\tv\n', '')

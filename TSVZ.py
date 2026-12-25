@@ -11429,7 +11429,7 @@ def _serveLookup(store):
 	``info`` is None when there is no usable pointer file; ``problem`` then
 	says why one that exists was not trusted (None: nothing to report).
 	A pointer file is trusted only when it is a regular file owned by this
-	user or by the store's owner, not writable by others, with plain values
+	user or by the store's owner, not writable by others, with one name, plain values
 	and a Unix-domain socket address.
 	"""
 	path = _servePointerPath(store)
@@ -11451,6 +11451,8 @@ def _serveLookup(store):
 			return None, '{} is owned by uid {}, neither you nor the owner of the store'.format(path, st.st_uid)
 		if st.st_mode & 0o022:
 			return None, '{} is writable by others than its owner'.format(path)
+	if st.st_nlink > 1:
+		return None, '{} has a second name (a hard link)'.format(path)
 	for name, value in fields.items():
 		if any(ord(c) < 32 for c in value):
 			return None, '{} has control characters in its {}'.format(path, name)

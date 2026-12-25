@@ -205,7 +205,7 @@ status stay the same.
   adapter (for example TCP with TLS) that would relay to the socket.
 - **Trust.** Clients use `STORE.serve` only while a server holds it (not one that a killed server
   left, nor a copy of it), and only when it is a regular file owned by
-  them or by the store's owner, not writable by anyone else, naming a socket that
+  them or by the store's owner, not writable by anyone else, with no second name (a hard link), naming a socket that
   belongs to that owner. Otherwise they warn and use the
   files. `serve` never writes through a symbolic link or into a file it did not
   create.
@@ -496,6 +496,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   command, `tsvz stop` too, and every `TSVZClient` on the copy (`cp -r`, a snapshot, a restored backup) went to that server: a `set` or `clear` meant for the copy
   changed the original, and a read showed the original's rows. Clients now use the file only while a server holds it; else they say so and work on the
   files. If you have worked on such a copy while the original was served, look at both.
+- **A `STORE.serve` with a second name (a hard link) is not used:** a command or a `TSVZClient` says so and works on the files, until the
+  other name is gone. `cp -al` or a backup that links files makes one.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
