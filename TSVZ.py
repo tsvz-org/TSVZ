@@ -8177,11 +8177,12 @@ memoryOnly:{self.memoryOnly}
 				kept.extend(lines)  # (before memory's rows: they read with the store's defaults)
 			else:
 				tail.extend(lines)  # (after the rows: a file made again, or no column count yet, so it does not set one)
-		if values and diffWidth > 0:
+		if values and diffWidth > 1:
 			# A row memory adds with an empty cell where the defaults then in effect hold a value would read filled:
-			# those rows go between a reset and the same defaults again (the file still ends with them).
+			# those rows go between a reset and the same defaults again (the file still ends with them). Not for a row with no value:
+			# no line says it here, so it would add the two again at each rewrite; nor at one column, where a reset is a row (5.29).
 			end = endOf(kept, defaults)
-			if any(i < len(end) and end[i] and not str(row[i]).strip() for row in values for i in range(1, len(row))):
+			if any(i < len(end) and end[i] and not str(row[i]).strip() for row in values if any(row[1:]) for i in range(1, len(row))):
 				if remade:
 					kept.append(reset)  # (the store's reader starts from its own defaults; the file's line is the tail)
 				else:

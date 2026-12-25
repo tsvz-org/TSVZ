@@ -32643,3 +32643,18 @@ def test_what_a_clear_of_a_tsvz_leaves_of_its_defaults(tmp_path):
 		_touch(p, content)
 		for again in range(2):
 			assert _run('clear', p)[0] == 0 and _bytes(p) == left
+
+
+@pytest.mark.parametrize('content', [b'a\nb\t\n', b'\n#_defaults_#\na\t\n', b'\n#_defaults_#\nb\t1\na\t\n', b'\n#_defaults_#\nb\t\t3\n', b'a\nb\t\t3\n'])
+def test_rewrites_after_a_late_setdefaults_do_not_grow_the_file(tmp_path, content):
+	# (each put a reset and the defaults behind the rows once more, 28 bytes, for a row that no line can say there)
+	p, sizes, read = str(tmp_path / 's.tsv'), [], []
+	_touch(p, content)
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
+	t.setDefaults(['#_defaults_#', 'P'])
+	for again in range(5):
+		t.hardMapToFile()
+		sizes.append(os.path.getsize(p))
+		read.append([TSVZ.readTabularFile(p, defaults=given, strict=False) for given in (None, ['#_defaults_#', 'P'])])
+	t.close()
+	assert len(set(sizes[1:])) == 1 and read[1:] == read[1:2] * 4, sizes

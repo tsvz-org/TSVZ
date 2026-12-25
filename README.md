@@ -512,6 +512,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   were gone at the next open. The file can begin with a line that holds the first key alone.
 - **`clear()` of a `.tsvz` store no longer brings back defaults that the program took off** (`setDefaults(None)`, `del t['#_defaults_#']`): the store
   wrote those it was opened with into the emptied file, or had them back at its next open. The clear leaves the line `#_defaults_#` that says there are none.
+- **A `.tsv`-family file no longer grows at each rewrite after a late `setDefaults()`** (28 bytes each time, where the first line with a key has one
+  cell and a row has no value).
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
@@ -2298,7 +2300,7 @@ writes.
 - **A late `setDefaults()` on a file whose first keyed line has one cell grows it at each
   rewrite** (a bare `#_defaults_#` or a lone key, and a row with an empty cell the defaults
   fill): 28 bytes per `hardMapToFile()` with one default. Reads do not change
-  ([entry](docs/limitations.md#a-late-setdefaults-on-a-file-whose-first-keyed-line-has-one-cell-grows-it-at-each-rewrite)).
+  (mended in 5.29).
 - **A header wider than the file's line 1 is not written into line 1** (5.4 widened it at a
   rewrite, and from 5.6 a rewrite does again, see
   [Upgrading to 5.6](#upgrading-to-56-from-55)). A program that adds a column to its header

@@ -663,9 +663,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   header that line 1 holds (`readTabularFile(p)`, `tsvz read`, a `TSVZed` given no defaults), takes its column count
   from that line: one. The reader then shows a row named `#_defaults_#`; a strict read (`readTabularFile`'s default)
   drops every row of more than one cell, and a loose one shows them whole. Read with the defaults the file's
-  program uses (or its header) it reads right. Scrubs and rewrites keep such a file as it is. (A late `setDefaults()` on
-  such a file makes a rewrite grow it: see the entry after the move-growth one, "A late setDefaults() on a file whose
-  first keyed line has one cell grows it at each rewrite".) A delete of the file's first key (`K\n#_defaults_#\t\n`,
+  program uses (or its header) it reads right. Scrubs and rewrites keep such a file as it is. A delete of the
+  file's first key (`K\n#_defaults_#\t\n`,
   or `K\n<wider row>\n#_defaults_#\n`) takes that row, or the bare line with it, out of the read: the bare line was the
   row `#_defaults_#` at one column and is a reset at the width the file reads at after the delete. No key's row changes.
 - Why: the column count comes from the first keyed line in every version from 3.39, and old and new readers must
@@ -712,22 +711,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   file.
 - Revisit when: someone sees a file grow this way.
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
-
-### A late setDefaults() on a file whose first keyed line has one cell grows it at each rewrite
-- Kind: known limitation
-- What the operator sees: a program opens a `.tsv`-family file with no defaults, the file's first keyed line has one
-  cell (a bare `#_defaults_#`, or a lone key: `a\nb\t\n`), and the file has a row with an empty cell that the
-  defaults would fill. The program then calls `setDefaults()`. Each `hardMapToFile()` after that adds one more reset
-  and defaults pair, 28 bytes with one default `P`: 60, 88, 116, 144, 172 bytes over five rewrites of the bare-line
-  file, and 50 to 162 of `a\nb\t\n`. In a probe, 59 of 76 files of that shape grew and none of 3,124 others did.
-  Reads never changed across the rewrites. Defaults given to the constructor never grew (0 of 5,716). 5.4's size
-  stays flat, but after its rewrite a reopen does not match memory. Automatic rewrites are off by default, so it
-  takes a program that rewrites.
-- Why: the cause is not verified. It looks like the compaction keeping every `#_defaults_#` line, as in the
-  move-growth entry above.
-- Revisit when: a real store shows the growth.
-- Approved: 2026-11-05, the user chose "Known limitation (Recommended)" on the wider shape (a first keyed line of one
-  cell, not only a bare `#_defaults_#`).
 
 ### A wider row that a move writes again is lost to old strict readers
 - Kind: known limitation
