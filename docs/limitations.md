@@ -1339,3 +1339,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone keeps comment headers and writes without naming them, or reads such a file with 5.4 or earlier.
 - Approved: 1: chief's decision C1201, 2026-12-24, not the user's words. To undo, the user says: "take a comment on line 1 for the header".
   2: chief's decision C1205, 2026-12-24, not the user's words. To undo, the user says: "pad rows to the comment's width". Asked for: no.
+
+### A signal handler that waits for a store's file, while the thread it interrupted holds it, waits for ever
+- Kind: known limitation
+- What the operator sees: a program's signal handler writes to a store, closes a `TSVZed` of it, or waits for a thread or a program that
+  writes to it, while the main thread, which it interrupted, holds that file's lock: the program hangs until SIGKILL, and other programs'
+  writes to that store wait too. The lock is held while an append, a scrub, a clear or a rewrite writes, not while a scrub or a clear of a
+  `.tsvz` reads, and through each read of a `.tsv`-family file. With a signal forced ten times a second: a handler that closes its store hung 3
+  of 852 runs of a scrub and 5 of 120 of a clear (5.27: 3 and 6). The way out: set a flag in the handler and write in the program's loop, or
+  make every scrub, clear and append of that store, and every read of a `.tsv`-family file, on a thread other than the main one, where
+  handlers run.
+- Why: a rewrite cannot be left half done.
+- Revisit when: a program meets it.
+- Approved: chief's decision C1344, 2026-12-25, not the user's words. To undo, the user says: "the write of each scrub and clear in a thread of its own".

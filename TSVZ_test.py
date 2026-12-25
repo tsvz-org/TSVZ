@@ -1809,23 +1809,27 @@ def test_unlock_uses_the_lock_kind_that_took_the_lock(tmp_path, monkeypatch):
 		f2.close()
 
 
-def test_spec_scrub_copies_a_damaged_part_as_it_is_when_it_is_rewritten(tmp_path, monkeypatch):
-	# A writer appended a cut member and a whole one after the read: the copy has them, and the part keeps them as they are.
+@pytest.mark.parametrize('cut', [False, True])
+def test_spec_scrub_copies_a_damaged_part_as_it_is_when_it_is_rewritten(tmp_path, monkeypatch, cut):
+	# A writer appended a member after the read: the copy has it, and the part keeps it as it is. (Behind one that was cut short it is read again: the
+	# member may be one that a copy over the part is still writing.)
 	p = str(tmp_path / 'm.tsvz.gz')
 	_touch(p, gzip.compress(b'a\t1\n') + GZ_CORRUPT + gzip.compress(b'b\t2\n'))
-	real = TSVZ._specRewriteInPlace
-	more = gzip.compress(b'Q\tq\n')[:-6] + gzip.compress(b'c\t3\n')
+	real, tries = TSVZ._specRewriteInPlace, []
+	more = (gzip.compress(b'Q\tq\n')[:-6] if cut else b'') + gzip.compress(b'c\t3\n')
 
 	def rewrite(path, content, **kwargs):
-		with open(path, 'ab') as f:
-			f.write(more)
+		tries.append(1)
+		if len(tries) == 1:
+			with open(path, 'ab') as f:
+				f.write(more)
 		return real(path, content, **kwargs)
 	monkeypatch.setattr(TSVZ, '_specRewriteInPlace', rewrite)
 	whole = _bytes(p) + more
-	assert TSVZ._specScrub(p, delimiter='\t')[1] is True
+	assert TSVZ._specScrub(p, delimiter='\t')[1] is True and len(tries) == (2 if cut else 1)
 	(backup,) = [n for n in os.listdir(str(tmp_path)) if n.startswith('m.tsvz.gz.damaged-')]
 	assert _bytes(str(tmp_path / backup)) == whole
-	assert _bytes(p).endswith(more) and {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p))
+	assert _bytes(p).endswith(more) is not cut and {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p))
 
 
 def test_cli_stop_policy_fails_the_read_but_lets_scrub_rewrite(tmp_path):
@@ -3253,6 +3257,37 @@ def test_spec_scrub_empty_stores(tmp_path):
 		assert TSVZ.readTabularFile(p) == {}
 
 
+def test_spec_scrub_of_an_empty_store_writes_the_rows_it_is_given(tmp_path):
+	p, mine = str(tmp_path / 'e.tsvz'), {'z': ['z', '1']}
+	_touch(p)
+	assert TSVZ.scrubTabularFile(p, taskDic=mine) is mine
+	assert _bytes(p) == b'#_version_#\t1\nz\t1\n'
+
+
+@pytest.mark.parametrize('suffix', ['.tsv', '.tsvz'])
+def test_a_scrub_on_a_file_system_that_cannot_sync(tmp_path, monkeypatch, suffix):
+	# (its data is written all the same: _fsync. Up to 5.27 the scrub raised once it had written)
+	p = str(tmp_path / ('s' + suffix))
+	_touch(p, b'x\t0\na\t1\na\t2\n')
+
+	def fsync(fd):
+		raise OSError(errno.EINVAL, 'Invalid argument')
+	monkeypatch.setattr(TSVZ.os, 'fsync', fsync)
+	assert TSVZ.scrubTabularFile(p) == {'x': ['x', '0'], 'a': ['a', '2']}
+	assert _bytes(p) == (b'#_version_#\t1\n' if suffix == '.tsvz' else b'') + b'x\t0\na\t2\n'
+
+
+# (ids: up to Python 3.13 gzip.compress() writes the time into what it gives, and a test's name would differ from process to process)
+@pytest.mark.parametrize('suffix, content', [('.tsvz', b''), ('.tsvz.gz', b''), ('.tsvz.gz', gzip.compress(b''))], ids=['plain', 'gz', 'gz-empty-member'])
+def test_spec_scrub_of_a_store_nobody_has_begun_leaves_it_so(tmp_path, suffix, content):
+	# (up to 5.27 it wrote the version line, and a strict append or read with the header then raised a mismatch)
+	p = str(tmp_path / ('e' + suffix))
+	_touch(p, content)
+	assert TSVZ._specScrub(p) == ({}, True) and _bytes(p) == content
+	TSVZ.appendTabularFile(p, ['a', '1'], header='id\tv')
+	assert TSVZ.readTabularFile(p, header='id\tv') == {'a': ['a', '1']}
+
+
 # ==========================================================================
 # TSVZed on spec stores: loading and reading (design §5.6, §6)
 # ==========================================================================
@@ -3862,6 +3897,7 @@ def _rewrite_after_loads(monkeypatch, path, data):
 		result = real(*args, **kwargs)
 		calls.append(1)
 		_touch(path, b'#%d\n' % len(calls) + data)
+		os.utime(path, (len(calls), len(calls)))  # (as large as the last one, and before Linux 6.13 maybe within the same tick of the clock)
 		return result
 	monkeypatch.setattr(TSVZ, '_specLoad', loadThenRewrite)
 	return calls
@@ -4330,6 +4366,24 @@ def test_spec_a_single_part_rewritten_while_it_is_read_is_read_again(tmp_path, m
 	reads = _during_reads(monkeypatch, p, _rewrites(p, [new]), afterLines=1)
 	assert list(TSVZ.readTabularFile(p)) == [line.split(b'\t')[0].decode() for line in new.splitlines()]
 	assert len(reads) == 2
+	assert not _tsvz_warnings(capsys)
+
+
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
+def test_spec_a_part_that_a_scrub_left_longer_while_it_was_read_is_read_again(tmp_path, monkeypatch, capsys, name):
+	# (a scrub adds the version line, and keeps what others append meanwhile. Up to 5.27 the read's last 64 bytes alone were compared, which it had
+	# taken from the new content, and a compressed part's first 64: a row was missing, or one old, with no word)
+	p = str(tmp_path / name)
+	pack = gzip.compress if name.endswith('.gz') else bytes
+	monkeypatch.setattr(TSVZ._PartBytes.__init__, '__defaults__', (8,))  # (as _during_reads does with _CHUNK, which a compressed part's reader has from its def)
+	head = pack(b''.join(b'h%03d\t%d\n' % (i, i * 7919) for i in range(100)))
+	rows = b''.join(pack(b'k%03d\t%d\n' % (i, i * 7919)) for i in range(1, 200))
+	# (head and rows lie at the same place in both files, so a read that goes from one to the other meets no damage)
+	_touch(p, head + pack(b'k000\told\n') + rows + pack(b'k000\t1\n'))
+	new = head + pack(b'k000\tnew\n') + rows + pack(b'n\t1\n' + b''.join(b'n%d\t%d\n' % (i, i * 7919) for i in range(200)))
+	reads = _during_reads(monkeypatch, p, lambda: len(reads) == 1 and _touch(p, new), afterLines=120)
+	got = TSVZ.readTabularFile(p)
+	assert len(reads) == 2 and got['k000'] == ['k000', 'new'] and len(got) == 501
 	assert not _tsvz_warnings(capsys)
 
 
@@ -12646,9 +12700,20 @@ def _rewrite_between_read_and_write(monkeypatch, p, times=99):
 		reads.append(1)
 		if len(reads) <= times:
 			_touch(p, b'id\tv\ny%d\t0\n' % len(reads))
+			os.utime(p, (len(reads), len(reads)))  # (as in _rewrite_after_loads)
 		return result
 	monkeypatch.setattr(TSVZ, '_legacyScrubRead', read_then_rewrite)
 	return reads
+
+
+def test_legacy_scrub_whose_look_at_the_file_fails_once_keeps_a_row_appended_after_its_read(tmp_path, monkeypatch):
+	# (up to 5.27 it then wrote with no look for a change, and the row was gone)
+	p = _overwrite_fixture(tmp_path, '.tsv')
+	_append_between_read_and_write(monkeypatch, p, [['z', '9']])
+	real, looks = TSVZ._specFileStamp, []
+	monkeypatch.setattr(TSVZ, '_specFileStamp', lambda path: looks.append(1) or (real(path) if len(looks) > 1 else None))
+	TSVZ.scrubTabularFile(p, header='id\tv')
+	assert TSVZ.readTabularFile(p, header='id\tv')['z'] == ['z', '9']
 
 
 def test_legacy_scrub_given_a_dict_reads_into_it_again_after_a_change(tmp_path, monkeypatch):
