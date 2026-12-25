@@ -545,6 +545,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **An append with `strict=False` that finds no file says so**; it returned as if the row were written. **`tsvz set S -`** reads an input that does not block to its
   end; it stored what had come so far, and exited 0.
 - **A `tsvz` command does its work where standard error takes nothing** (`2>&-`, a full disk under the log): a message ended a `set` before it wrote.
+- **A `TSVZedLite` fills an empty cell with the defaults that hold where the row stands** in a `.tsv` file with several `#_defaults_#` lines, as every other reader
+  does; it took the file's last ones, and a set of such a row wrote them. After `switchFile()` to a file of another kind (`.tsv`, then `.csv`)
+  it uses that file's delimiter, unless it was given one.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

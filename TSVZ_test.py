@@ -33168,3 +33168,48 @@ def test_a_command_does_its_work_where_stderr_takes_nothing(tmp_path, stderr):
 		return done.returncode, done.stdout
 	assert run('set', p, 'b', '2') == (0, b'') and _bytes(p) == b'a\t1\nb\t2\n'
 	assert run('pop', p, 'a') == (0, b'a\t1\n') and run('get', p, 'a')[0] == 3
+
+
+@pytest.mark.parametrize('text', [
+	b'#_defaults_#\t\tguest\nann\tAnn\t\n#_defaults_#\t\tadmin\nbob\tBob\t\n',
+	b'ann\tAnn\t\n#_defaults_#\tX\tguest\nbob\t\t\ncat\t\tc\n#_defaults_#\t\t\n#_defaults_#\t\tadmin\ndan\tDan\t\n'])
+def test_a_lite_fills_a_row_with_the_defaults_that_hold_where_it_stands(tmp_path, text):
+	# (with those the file ends with, and a set of such a row wrote them for every reader)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, text)
+	rows = TSVZ.readTabularFile(p)
+	with TSVZ.TSVZedLite(p) as t:
+		assert dict((key, t[key]) for key in t) == rows
+		assert dict(t.copy().items()) == rows
+		row = t['ann']
+		row[1] = 'Anne'
+		t['ann'] = row
+		del t['#_defaults_#']
+		t['eve'] = ['eve', '', 'e']
+		held = dict((key, t[key]) for key in t)
+	assert held == TSVZ.readTabularFile(p) == dict(rows, ann=['ann', 'Anne', rows['ann'][2]], eve=['eve', '', 'e'])
+
+
+def test_a_lite_reads_random_files_with_defaults_as_a_whole_read_does(tmp_path):
+	p = str(tmp_path / 'r.tsv')
+	for seed in range(150):
+		r = random.Random(seed)
+		lines = ['id\tv\tw'] + [
+			r.choice(['#_defaults_#\t%s\t%s' % (r.choice(['', 'P', 'Q']), r.choice(['', 'X', 'Y'])),
+					  '%s\t%s\t%s' % (r.choice('abcd'), r.choice(['', '1', '2']), r.choice(['', '3']))]) for _ in range(r.randrange(1, 9))]
+		_touch(p, ('\n'.join(lines) + '\n').encode())
+		with TSVZ.TSVZedLite(p, header='id\tv\tw') as t:
+			assert dict((key, t[key]) for key in t) == TSVZ.readTabularFile(p, header='id\tv\tw'), lines
+
+
+@pytest.mark.parametrize('given', [..., '\t'], ids=['none given', 'a tab given'])
+def test_a_lite_that_switches_to_a_csv_file_writes_commas_unless_a_delimiter_was_given(tmp_path, given):
+	p, q = str(tmp_path / 's.tsv'), str(tmp_path / 'q.csv')
+	d = b',' if given is ... else b'\t'
+	_touch(q, b'k,v\nq,9\n'.replace(b',', d))
+	with TSVZ.TSVZedLite(p, delimiter=given) as t:
+		t['a'] = ['a', '1']
+		t.switchFile(q)
+		assert t['q'] == ['q', '9']
+		t['n'] = ['n', '2']
+	assert _bytes(q) == b'k,v\nq,9\nn,2\n'.replace(b',', d)

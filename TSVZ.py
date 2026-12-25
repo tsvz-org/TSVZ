@@ -2693,6 +2693,11 @@ def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, 
 	return correctColumnNum, 1
 
 
+class _DefaultsByOffset(list):
+	"""The defaults that a TSVZedLite's read works on. ``before``: for each #_defaults_# line its offset and those in effect up to it, as
+	a row that is read again at its own offset is filled with those that held there (5.29)."""
+
+
 def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, delimiter, defaults, storeOffset,
 					encoding, reporter, waits=False):
 	"""3.39's read loop over the rest of an open legacy file (``readTabularFile``).
@@ -2729,6 +2734,8 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 			text = line.decode(encoding=encoding,errors='replace')
 			reporter.note('decode', 'line {}'.format(lineNo), 'invalid {} replaced with U+FFFD'.format(encoding))
 		position = file.tell()
+		if storeOffset and text.startswith(DEFAULTS_INDICATOR_KEY) and isinstance(defaults, _DefaultsByOffset):
+			defaults.before.append((position - len(line), list(defaults)))
 		correctColumnNum, _ = _processLine(text,taskDic,correctColumnNum,strict = strict,delimiter=delimiter,defaults = defaults,storeOffset=storeOffset,offset=position-len(line),reporter=reporter)
 		if line.endswith(b'\n'):
 			committed = position
@@ -9532,6 +9539,7 @@ class TSVZedLite(MutableMapping):
 	--------
 	collections.abc.MutableMapping : The abstract base class that this class implements.
 	"""
+	_defaultsBefore = []  # (_DefaultsByOffset.before of the .tsv file as read)
 	_pendingDefaults = False  # the .tsvz store just read lacks the defaults given: they are still to be written to it
 	_fileName, _activePath = _keptPath, _keptPart
 
@@ -9545,6 +9553,7 @@ class TSVZedLite(MutableMapping):
 					indexes = ..., fileObj = ..., errors = 'strict'
 					):
 		self._constructed = False  # setDefaults() writes a #_defaults_# marker only once this is True
+		self._givenDelimiter = delimiter  # (none: each file's own, by its name)
 		self._spec = _isSpecPath(fileName)
 		self.version = version
 		self.strict = strict
@@ -9820,15 +9829,16 @@ class TSVZedLite(MutableMapping):
 		if self._spec:
 			self._specLiteLoad(index, hold)
 			return index
-		# (the read works on ``defaults``: a row is read at its offset with the defaults the file ends with; it
+		# (the read works on ``defaults``, which it leaves as those the file ends with; it
 		# starts from the store's own, as a fresh open does, not from those the last read left)
-		defaults = list(self._constructorDefaults)
+		defaults = _DefaultsByOffset(self._constructorDefaults)
+		defaults.before = []
 		width = _legacyRead(self._fileName, None, self.header, self.createIfNotExist, False, self.verifyHeader, self.verbose,
 							index, self.encoding if self.encoding else None, self.strict, self.delimiter, defaults,
 							-1, not _isCompressedFile(self._fileName), self.errors)[1]
 		if hold:
 			self._hold(self._fileName)
-		self.defaults = defaults
+		self.defaults, self._defaultsBefore = list(defaults), defaults.before
 		# (the file's count. Where the read met no row: that of the header given, as a TSVZed takes it, but for a comment that is not
 		# verified, which no reader counts; else that of the defaults the next read starts from; else one column stays one, where a lone
 		# key is a row; else the first row set says it. One that the program gave stays)
@@ -9904,6 +9914,8 @@ class TSVZedLite(MutableMapping):
 			self.delimiter = _EXTENSION_DELIMITERS[_parsePartName(newFileName).ext]
 			self._specState = _SpecState(self._constructorDefaults)
 			self._activePath = self._fileName
+		else:
+			self.delimiter = get_delimiter(self._givenDelimiter, file_name=newFileName)
 		self._anew()
 		return self
 
@@ -9955,10 +9967,12 @@ class TSVZedLite(MutableMapping):
 		# this method does NOT touch the index (previously it re-added the key,
 		# pointing it at the tombstone line).
 		if key == DEFAULTS_INDICATOR_KEY:
-			self.defaults = [DEFAULTS_INDICATOR_KEY]
+			heldBefore, self.defaults = self.defaults, [DEFAULTS_INDICATOR_KEY]
 			if self.verbose:
 				eprint("Defaults cleared")
-			self.__writeValues([key])
+			at = self.__writeValues([key])
+			if not isinstance(at, list):
+				self._defaultsBefore = self._defaultsBefore + [(at, heldBefore)]
 			return
 		if key.startswith('#'):
 			# comment / internal keys are in-memory only; nothing to persist
@@ -9990,7 +10004,7 @@ class TSVZedLite(MutableMapping):
 						correctColumnNum=self.correctColumnNum,
 						strict=False,  # (the read that listed the row judged it)
 						delimiter=self.delimiter,
-						defaults=self.defaults,
+						defaults=next((list(held) for at, held in self._defaultsBefore if at > pos), self.defaults),
 					)
 		segments = segments or next(iter(held.values()), [])  # (_processLine returns no row for a lone key in a one-column file)
 		if self.verbose:
@@ -10206,7 +10220,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		return (
 			self.__class__,
 			(self._fileName, self.header, self.createIfNotExist, self.verifyHeader,
-			 self.verbose, self.encoding, self.delimiter, self._constructorDefaults, self.strict, 
+			 self.verbose, self.encoding, self._givenDelimiter, self._constructorDefaults, self.strict,
 			 # (an emptied file does not say that it was of one column, where a lone key is a row; a '#' key is memory's alone)
 			 1 if self.correctColumnNum == 1 and all(key.startswith('#') for key in self.indexes) else self._givenColumns,
 			 ..., ..., self.errors),
@@ -10223,7 +10237,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.verifyHeader,
 			self.verbose,
 			self.encoding,
-			self.delimiter,
+			self._givenDelimiter,
 			self._constructorDefaults,
 			self.strict,
 			self._givenColumns,
@@ -10233,7 +10247,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		)
 		new.correctColumnNum = self.correctColumnNum  # (what this one's read of the file took)
 		if not self._spec:  # (a .tsvz copy has read the file's)
-			new.defaults = self.defaults
+			new.defaults, new._defaultsBefore = self.defaults, self._defaultsBefore
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
