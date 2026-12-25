@@ -11094,8 +11094,8 @@ class _ServeStore(object):
 	def flush(self):
 		"""Write and fsync everything submitted so far (``stop``, spec §21.9)."""
 		self.writer.barrier()
-		if self.writer.unsynced:  # (else there is nothing of its own to sync, and it may be a store that it can only read)
-			with self.lock:
+		with self.lock:  # (a scrub or clear under way holds it: the answer to a stop waits for that)
+			if self.writer.unsynced:  # (else there is nothing of its own to sync, and it may be a store that it can only read)
 				self._fsync()
 
 	def close(self):

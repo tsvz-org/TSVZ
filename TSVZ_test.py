@@ -16080,9 +16080,9 @@ def test_a_one_column_file_made_again_stays_one_column(tmp_path):
 	t = _remade(p)
 	t.move_to_end('b')  # (memory holds a first)
 	t.hardMapToFile()
-	assert _bytes(p).startswith(b'\nc\n') and list(t) == ['c', 'a', 'b']
+	assert _bytes(p) == b'\na\na\tX\nc\nb\n' and list(t) == ['a', 'c', 'b']  # (up to 5.28 c went first, a row of one cell, and memory followed)
 	t.close()
-	assert list(TSVZ.readTabularFile(p, strict=False)) == ['c', 'a', 'b']
+	assert list(TSVZ.readTabularFile(p, strict=False)) == ['a', 'c', 'b']
 
 
 @pytest.mark.parametrize('header, first', [('id\tv\tw', b'id\tv\tw\n'), ('', b'')])
@@ -20706,13 +20706,13 @@ def test_a_change_made_again_alone_reads_no_cells_text_with_the_stores_lock_held
 
 
 def test_a_set_made_again_alone_writes_what_its_first_try_would_have(tmp_path, monkeypatch):
-	# The try made again shapes the row from the cells read for it: a None, a 0 and an empty cell stay empty, in their places.
+	# The try made again shapes the row from the cells read for it: a None and an empty cell stay empty, in their places, and a 0 is 0.
 	t = TSVZ.TSVZed(str(tmp_path / 'e.tsv'), header='id\ta\tb\tc', verbose=False, rewrite_on_load=False, append_check_delay=60)
 	came = _a_section_after_every_gate(monkeypatch)
 	t._memLock.gate = None
 	_ends(lambda: t.__setitem__('k', ['k', None, 0, 'z']))
 	_ends(lambda: t.__setitem__('m', ('m', '', 0, 'z')))
-	assert len(came) == 2 and t['k'] == ['k', '', '', 'z'] and t['m'] == ['m', '', '', 'z']
+	assert len(came) == 2 and t['k'] == ['k', '', '0', 'z'] and t['m'] == ['m', '', '0', 'z']
 	monkeypatch.undo()
 	t.close()
 
@@ -32579,6 +32579,11 @@ def test_the_deletion_of_a_key_that_is_no_text_holds_through_a_compaction(tmp_pa
 # --------------------------------------------------------------------------
 # 5.29: a one-column .tsv file that is made again from memory stays one
 # --------------------------------------------------------------------------
+def _rowsIn(items):
+	"""(key, row) of ``items``, in order, without the empty cells at a row's end: a lone key and one with an empty cell are one row there."""
+	return [(key, TSVZ._trimmedCells(row)) for key, row in items]
+
+
 @pytest.mark.parametrize('content, header, change', [
 	(b'id\na\nb\n', 'id\tv', lambda t: t.update({'a': ['a', '1']})),
 	(b'a\nb\n', '', lambda t: t.update({'a': ['a', '1'], 'b': ['b', '2']})),
@@ -32594,15 +32599,15 @@ def test_a_one_column_file_made_again_from_memory_reads_as_memory_does(tmp_path,
 	assert t.correctColumnNum == 1
 	change(t)
 	t.commitAppendToFile()
-	held = list(t.items())
+	held = _rowsIn(t.items())
 	os.remove(p)
 	t.hardMapToFile() if how == 'hardMapToFile' else t.rewrite(force=True)
-	assert list(TSVZ.readTabularFile(p, header=header, strict=False).items()) == held == list(t.items())
+	assert _rowsIn(TSVZ.readTabularFile(p, header=header, strict=False).items()) == held == _rowsIn(t.items())
 	t['z'] = ['z']
-	held = list(t.items())
+	held = _rowsIn(t.items())
 	t.close()
 	with TSVZ.TSVZed(p, header=header, verbose=False) as u:
-		assert list(u.items()) == held and u.correctColumnNum == 1
+		assert _rowsIn(u.items()) == held and u.correctColumnNum == 1
 
 
 def test_a_file_made_again_under_a_narrower_header_than_it_had_is_counted_anew(tmp_path):
@@ -32841,6 +32846,7 @@ def test_a_store_does_not_take_in_a_line_that_is_still_being_written(tmp_path, m
 	_legacyTick(t)
 	assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', strict=False) and t._known[1] == os.path.getsize(p)
 	t['z'] = ['z', '1']
+	t.commitAppendToFile()
 	t.close()
 	assert TSVZ.readTabularFile(p, header='id\tv', strict=False)['z'] == ['z', '1']
 
