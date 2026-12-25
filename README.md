@@ -495,7 +495,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   0.06 s at 20 MB in a test on a busy host); as before, one that writes through `tsvz serve` waits for the whole of the server's `scrub`, and on
   macOS one that writes to a `.tsv`-family file for its read too. Both can still give up beside a program that rewrites the file, or moves another over its name,
   during each of three reads, or that keeps writing to it with no lock (`>>`). Let such a program use `tsvz append`: a row that it writes in
-  the very instant in which the file is written or cut is lost, as in any rewrite. And put a new file in a store's place
+  the very instant in which the file is written or cut is lost, as in any rewrite. (In a compressed `.tsv`-family file, where it writes a block in
+  several pieces, as `gzip` does on a Mac, and on CentOS 7 with more than about 30 KB of rows, what follows that place can then no longer be read,
+  and the next `scrub` drops it.) And put a new file in a store's place
   [with `mv`](#upgrading-to-525-from-524), as before: a copy over it (`cp`, `scp`, `>`) can lose rows to a `scrub` or `clear` that comes while it is under way.
 - **So a `scrub` or `clear` that succeeds can leave rows that it did not see:** `scrubTabularFile()` returns what it read, without them, and a
   `clear` of a `.tsvz` leaves them in the store. 5.27 got through only where none had come since its last read.
