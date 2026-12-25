@@ -1354,6 +1354,25 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program meets it.
 - Approved: chief's decision C1344, 2026-12-25, not the user's words. To undo, the user says: "the write of each scrub and clear in a thread of its own".
 
+### A program that takes no lock can lose a row to a scrub, or make it give up
+- Kind: known limitation
+- What the operator sees: a shell's `>>`, or a copy or a `>` over the store, writes while a `scrub`, or a `clear` of a `.tsvz`, runs. What
+  comes while the file is read is kept. A row written in the very instant in which the file is written or cut is lost, with no message (in
+  tests of 10 MB beside 20 rows a second: 1 row in 137 scrubs, and none in 137 after a last change to the code). In a compressed `.tsv`-family
+  file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
+  rows): what was written behind that place can no longer be read, and the next scrub drops it (on a Mac beside `gzip -c >>` 100 times a second
+  twice in 200 scrubs, then never in 56). Where that program writes
+  during each of three tries, the scrub gives up, exit 1 (`kept changing`), nothing written: at 20 MB beside 100 rows a second 46 of 50,
+  beside 20 a second none (5.27 gave up in all, and lost no row). A copy over the store that stands still meanwhile, or stands exactly at a
+  line's end, goes on behind the cut: mostly that leaves a run of zero bytes, which a default read passes over, and rows are lost where the
+  scrub makes the file longer, as with a `.tsvz` that has no `#_version_#` line yet (one scrub during each slow copy: with rows of mixed
+  length 1 of 86 copies lost rows, with rows all 16 bytes long, in such a `.tsvz`, 14 of 30, two or three rows each; 5.27 none and 1). A
+  `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
+  store's place with `mv`.
+- Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
+- Revisit when: somebody loses a row so.
+- Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)".
+
 ### A scrub or a rewrite can take a half-written line of a writer that uses no lock
 - Kind: deferred
 - What the operator sees: a program that appends without the lock (`>>`) is half way through a line while a `.tsv`-family file is scrubbed or
@@ -1379,4 +1398,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
 - Revisit when: 5.30.
-
