@@ -203,7 +203,8 @@ status stay the same.
   `--x-group G` or `--x-mode 0660` opens it on purpose. The server listens on a
   Unix-domain socket only; reaching it from other hosts is left to a separate
   adapter (for example TCP with TLS) that would relay to the socket.
-- **Trust.** Clients use `STORE.serve` only when it is a regular file owned by
+- **Trust.** Clients use `STORE.serve` only while a server holds it (not one that a killed server
+  left, nor a copy of it), and only when it is a regular file owned by
   them or by the store's owner, not writable by anyone else, naming a socket that
   belongs to that owner. Otherwise they warn and use the
   files. `serve` never writes through a symbolic link or into a file it did not
@@ -491,6 +492,10 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   program of yours stores numbers, look for rows that are missing, or empty, where a 0 belongs. `None` is an empty cell, as before.
 - **A dict given to `appendLinesTabularFile()` may have numbers for keys**, for a `.tsvz` store too (a `TypeError` before). In a `.tsv` file
   the key 0 was written as an empty one, which no reader shows, and `{1: ['1', 'ok']}` as `1<TAB>1<TAB>ok`; it is `1<TAB>ok` now.
+- **A copy of the folder of a store that is served is a store of its own.** Its `STORE.serve` names the server of the original, and up to 5.28 every
+  command, `tsvz stop` too, and every `TSVZClient` on the copy (`cp -r`, a snapshot, a restored backup) went to that server: a `set` or `clear` meant for the copy
+  changed the original, and a read showed the original's rows. Clients now use the file only while a server holds it; else they say so and work on the
+  files. If you have worked on such a copy while the original was served, look at both.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

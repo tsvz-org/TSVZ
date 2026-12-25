@@ -6281,6 +6281,7 @@ def test_clients_ignore_untrusted_pointer_files(tmp_path):
 @pytest.mark.skipif(not (_ROOT and _UNIX), reason='needs root to make files owned by another user')
 def test_clients_trust_only_pointers_and_sockets_of_the_store_owner(tmp_path, served):
 	"""C3/I2: another user's pointer, or a socket another user re-created, is not used."""
+	import fcntl
 	import socket
 	p = str(tmp_path / 'w.tsvz')
 	_touch(p, b'a\t1\n')
@@ -6292,6 +6293,8 @@ def test_clients_trust_only_pointers_and_sockets_of_the_store_owner(tmp_path, se
 	try:
 		os.chown(planted, _NOBODY, _NOBODY)
 		_write_pointer(p + '.serve', ['tsvz-handler\t1', 'address\tunix:' + planted, 'host\t' + host, 'pid\t1'])
+		held = open(p + '.serve', 'rb')  # (as its handler holds it)
+		fcntl.flock(held.fileno(), fcntl.LOCK_EX)
 		status, out, err = _run('get', p, 'a')
 		assert (status, out) == (0, 'a\t1\n') and 'socket' in err and 'owned by' in err
 		os.chown(p + '.serve', _NOBODY, _NOBODY)
@@ -6299,6 +6302,7 @@ def test_clients_trust_only_pointers_and_sockets_of_the_store_owner(tmp_path, se
 		assert (status, out) == (0, 'a\t1\n') and 'owned by' in err
 	finally:
 		listener.close()
+		held.close()
 
 
 def test_routed_writes_report_failures_and_pop_keeps_the_key(tmp_path, served, monkeypatch):
@@ -32368,3 +32372,66 @@ def test_a_set_made_again_alone_keeps_a_0(tmp_path, monkeypatch, ext):
 	assert sections and t[0] == ['0', '0', '']
 	t.close()
 	assert TSVZ.readTabularFile(p, header='id\tv\tw') == {'0': ['0', '0', '']}
+
+
+# --------------------------------------------------------------------------
+# 5.29: a pointer file is used only while a handler holds it
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_copy_of_a_served_stores_folder_is_a_store_of_its_own(tmp_path, served):
+	# Its pointer file names the handler of the original, which took each command for the copy: a set and a clear landed in the
+	# original, a get read it, and a stop stopped it.
+	one, two = tmp_path / 'one', tmp_path / 'two'
+	one.mkdir()
+	p, copy = str(one / 's.tsvz'), str(two / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	handle = served(p)
+	shutil.copytree(str(one), str(two))
+	assert TSVZ._serveLookup(copy)[0]['address'] == handle.address
+	assert _run('set', p, 'a', '2') == (0, '', '')
+	status, out, err = _run('get', copy, 'a')
+	assert (status, out) == (0, 'a\t1\n') and 'the file is a copy' in err
+	assert _run('set', copy, 'b', '1')[0] == 0
+	with TSVZ.TSVZClient(copy) as c:
+		c['c'] = ['c', '1']
+	assert _bytes(copy) == b'a\t1\nb\t1\nc\t1\n'
+	assert _run('clear', copy)[0] == 0 and _bytes(copy) == b''
+	status, out, err = _run('stop', copy)
+	assert status == 1 and 'the file is a copy' in err
+	assert not handle.stopping and _run('read', p) == (0, 'a\t2\n', '')
+	other = served(copy)  # (served itself, it has a pointer file of its own)
+	assert _run('set', copy, 'd', '1') == (0, '', '') and TSVZ._serveLookup(copy)[0]['address'] == other.address
+	assert _bytes(copy) == b'd\t1\n' and _run('len', p) == (0, '1\n', '')
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('at', [1, 2], ids=['the pointer file left', 'the new one'])
+def test_a_serve_starts_beside_clients_that_look_at_the_pointer_file(tmp_path, monkeypatch, at):
+	# (a client's look holds it for a moment, with a shared lock)
+	import fcntl
+	p = str(tmp_path / 's.tsvz')
+	_pointer_file(p + '.serve', b'tsvz-handler\t1\naddress\tunix:/gone\nhost\tnowhere\npid\t1\n')
+	real, tries = TSVZ._tryLockFile, []
+
+	def looked_at(f):
+		tries.append(1)
+		if len(tries) == at:
+			look = open(p + '.serve', 'rb')
+			fcntl.flock(look.fileno(), fcntl.LOCK_SH)
+			threading.Timer(0.05, look.close).start()
+		return real(f)
+	monkeypatch.setattr(TSVZ, '_tryLockFile', looked_at)
+	handle = TSVZ._ServeHandle(p)
+	handle.lock()
+	assert len(tries) > 2 and TSVZ._serveHeld(p + '.serve')
+	handle.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_second_serve_is_told_at_once_that_the_store_is_served(tmp_path, served, monkeypatch):
+	p, waits, sleep = str(tmp_path / 's.tsvz'), [], time.sleep
+	handle = served(p)
+	monkeypatch.setattr(TSVZ.time, 'sleep', lambda s: (waits.append(s) if threading.current_thread() is threading.main_thread() else None, sleep(s)))
+	with pytest.raises(TSVZ._ServeBusy) as busy:
+		TSVZ._ServeHandle(p).lock()
+	assert busy.value.args[0]['address'] == handle.address and not waits

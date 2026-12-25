@@ -11465,8 +11465,8 @@ def _serveLookup(store):
 
 def _serveHeld(path):
 	"""Whether a handler holds the pointer file ``path``: its lock, which the system lets go of as the handler's process ends,
-	so a handler that was killed holds none. True where that cannot be told. The look takes a shared lock for a moment when
-	none is held: a ``serve`` that starts in that moment finds the file taken."""
+	so a handler that was killed holds none, nor does anyone hold a copy of the file. True where that cannot be told. The look takes a
+	shared lock for a moment when none is held: a ``serve`` that starts in that moment tries again (_ServeHandle._takeFile)."""
 	try:
 		fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
 		with os.fdopen(fd, 'rb') as f:  # (closing it lets go of what is taken here)
@@ -11492,9 +11492,11 @@ def _serveWaitGone(store, info, deadline):
 
 
 class _ServeConnection(object):
-	"""A connection to the handler a trusted pointer file names (spec §21.3–§21.6)."""
+	"""A connection to the handler a trusted pointer file names (spec §21.3–§21.6). ``pointer``: that file's path, for a client:
+	it is used only while a handler holds it (spec §21.2.3). A copy of a served store's folder has a pointer file that names the
+	handler of the original, which would take what is meant for the copy (5.29)."""
 
-	def __init__(self, info, timeout=None):
+	def __init__(self, info, timeout=None, pointer=None):
 		import socket
 		if info.get('host') != socket.gethostname():
 			raise _ServeUnreachable('it runs on host {}'.format(info.get('host')), quiet=True)
@@ -11503,8 +11505,10 @@ class _ServeConnection(object):
 		if not address.startswith('unix:') or not hasattr(socket, 'AF_UNIX'):
 			raise _ServeUnreachable('{!r} is not a Unix-domain socket this platform can reach'.format(address),
 									quiet=True)
+		if pointer is not None and not _serveHeld(pointer):
+			raise _ServeUnreachable('no handler holds the pointer file: it was killed, or the file is a copy')
 		try:
-			sock = self._connectUnix(socket, address[5:], owner)
+			sock =self._connectUnix(socket, address[5:], owner)
 		except OSError as e:
 			raise _ServeUnreachable(str(e), quiet=e.errno in (errno.EACCES, errno.EPERM))
 		sock.settimeout(timeout)
@@ -11675,7 +11679,7 @@ class _ServeHandle(object):
 			with os.fdopen(fd, 'rb') as old:  # (closed before the new one is made: an SMB mount keeps the name of an open file)
 				if not stat.S_ISREG(os.fstat(old.fileno()).st_mode):
 					raise OSError('{} is not a regular file; remove it'.format(self.pointer))
-				if not _tryLockFile(old):
+				if not self._takeFile(old):
 					raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 				if self._isPointer(old):
 					self._removeLeft()
@@ -11686,7 +11690,7 @@ class _ServeHandle(object):
 			raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 		f = os.fdopen(fd, 'r+b')
 		try:
-			locked = _tryLockFile(f)
+			locked = self._takeFile(f)
 		except OSError:
 			f.close()
 			try:
@@ -11698,6 +11702,23 @@ class _ServeHandle(object):
 			f.close()
 			raise _ServeBusy(_serveReadPointer(self.pointer)[0] or {})
 		self.pointerFile = f
+
+	@staticmethod
+	def _takeFile(f):
+		"""_tryLockFile for the pointer file ``f``, tried again while only looks at it hold it (_serveHeld: a shared lock, for a moment, which
+		one of our own goes beside; a handler's own lock refuses that). For 0.5 s: a look takes microseconds, but its process can lose
+		the processor in it."""
+		until = time.monotonic() + 0.5
+		while not _tryLockFile(f):
+			try:
+				fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+			except OSError:
+				return False
+			fcntl.flock(f.fileno(), fcntl.LOCK_UN)  # (kept, two that start at once would keep each other out)
+			if time.monotonic() >= until:
+				return False
+			time.sleep(0.002)
+		return True
 
 	def _removeLeft(self):
 		"""Remove the socket that the handler of the stale pointer file left as it was killed, and then its folder, by the rule of
@@ -12024,7 +12045,7 @@ class TSVZClient(MutableMapping):
 		reason = problem or 'no handler is running'
 		if info is not None:
 			try:
-				self._backend = _ServeConnection(info, self._timeout)
+				self._backend = _ServeConnection(info, self._timeout, _servePointerPath(self._fileName))
 				self.delimiter = info.get('x-delimiter', self.delimiter)  # a loose store's, as its handler splits it
 				return
 			except _ServeUnreachable as e:
@@ -12887,7 +12908,7 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: {}'.format(args.store, problem or 'no handler is running'), 'error')
 		return 1
 	try:
-		connection = _ServeConnection(info)  # (no limit: the answer waits for the flush, and so for a scrub or clear under way)
+		connection = _ServeConnection(info, pointer=_servePointerPath(args.store))  # (no limit: the answer waits for the flush, and so for a scrub or clear under way)
 	except _ServeUnreachable as e:
 		logger.teelog('tsvz: {}: the handler does not answer ({})'.format(args.store, e), 'error')
 		return 1
@@ -12939,7 +12960,7 @@ def _cliHandler(args, delimiter, logger):
 	if not _isSpecPath(args.store) and info.get('x-delimiter', delimiter) != delimiter:
 		return None
 	try:
-		return _ServeConnection(info)
+		return _ServeConnection(info, pointer=_servePointerPath(args.store))
 	except _ServeUnreachable as e:
 		if not e.quiet:
 			logger.teelog('TSVZ warning: {}: the handler in {} does not answer ({}); using the files directly'.format(

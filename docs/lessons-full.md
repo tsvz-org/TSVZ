@@ -1366,3 +1366,14 @@ entries go last, in the same commit as the change:
   the program: 0 and `False` are as much there as 1 and `True` are.
 - What stays: an append writes the text `None` for a `None`, where a set stores an empty cell, as in 3.39.
 - Lesson: whether a value is missing is asked of the one value that means missing (`is None`), never of its truth; test every setter with 0 and False.
+
+## 2026-12-25 TSVZ 5.29: a client uses a pointer file only while a handler holds it
+- Changed: a `tsvz` command, `tsvz stop` and a `TSVZClient` connect to the handler that a pointer file names only while some process holds the
+  exclusive lock on that file (spec §21.2.3). Where none does, they say so and work on the files (`stop` fails). The look takes a shared lock for a moment, so a
+  `serve` that finds the file locked looks whether a shared lock goes beside it, and then tries again for up to 0.5 s.
+- Why we had to change: `cp -r` of a served store's folder copies the pointer file too, with its owner and mode. Every command on the copy was answered by
+  the original's handler, exit 0: a `clear` of the copy emptied the original.
+- Original design was wrong because: it checked who wrote the pointer file and whether the socket answers, and never whether the file is
+  still that handler's. The lock was there to say it; only `serve` and the wait for a handler that stops asked it.
+- Lesson: a file that says where a process is can be copied, restored or left behind. Whoever follows it asks for something that a copy cannot
+  have, such as a lock held on that very file, and not only whether its content looks right.
