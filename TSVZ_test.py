@@ -33214,3 +33214,21 @@ def test_a_lite_that_switches_to_a_csv_file_writes_commas_unless_a_delimiter_was
 		assert t['q'] == ['q', '9']
 		t['n'] = ['n', '2']
 	assert _bytes(q) == b'k,v\nq,9\nn,2\n'.replace(b',', d)
+
+
+def test_a_store_of_one_column_keeps_its_defaults_off_and_its_empty_cells(tmp_path):
+	# (a store takes a bare #_defaults_# for a reset at one column too: the rewrite that a move makes needs one there, and so does the del)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'c\nb\t\tX\tX\n')
+	with TSVZ.TSVZed(p, verbose=False, append_check_delay=60) as t:
+		t['#_defaults_#'] = ['#_defaults_#', 'N', 'M']
+		t['a'] = ['a', '', '', '2']
+		t.move_to_end('b')
+		held = [('c', ['c']), ('a', ['a', 'N', 'M', '2']), ('b', ['b', '', 'X', 'X'])]
+		assert list(t.items()) == held
+	with TSVZ.TSVZed(p, verbose=False, append_check_delay=60) as t:
+		assert list(t.items()) == held and t.defaults == ['#_defaults_#', 'N', 'M']
+		del t['#_defaults_#']
+		t['d'] = ['d', '', '3']
+	with TSVZ.TSVZed(p, verbose=False) as t:
+		assert t['d'] == ['d', '', '3'] and not any(t.defaults[1:]) and t['a'] == held[1][1]
