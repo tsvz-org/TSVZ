@@ -507,7 +507,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **A scrub or a rewrite of a `.tsv`-family file keeps each line of a key that is not text in the encoding it reads by.** A cp1252 file (Excel's
   plain CSV) read as UTF-8 gives `Müller` and `Möller` one name, with U+FFFD in it, and the later line took the place of the other: that row was gone
   from the file. Give the encoding the file is in (`encoding='cp1252'`) to have such lines compacted too.
-- **A one-column `.tsv`-family file that a `TSVZed` makes again from memory** (removed by another program, damaged, `hardMapToFile()`) **stays one
+- **A one-column `.tsv`-family file that a `TSVZed` makes again from memory** (removed by another program, or damaged) **stays one
   column.** Where the first row had a value, the file read at two columns from then on, and each key that stands alone in it was a deletion: such rows
   were gone at the next open. The file can begin with a line that holds the first key alone.
 - **`clear()` of a `.tsvz` store no longer brings back defaults that the program took off** (`setDefaults(None)`, `del t['#_defaults_#']`): the store
