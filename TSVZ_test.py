@@ -32881,3 +32881,134 @@ def test_a_served_stores_folder_that_is_renamed_is_worked_on_under_its_new_name(
 	assert (status, out) == (0, '') and 'using the files directly' in err and handle.stopping
 	assert _bytes(q) == b'a\t1\nb\t2\n' and _run('clear', q)[0] == 0 and _bytes(q) == b''
 	assert _bytes(p) == b'n\t1\n'
+
+
+# --------------------------------------------------------------------------
+# 5.29: rows that were lost at an exit, a restore, a disk that was away, a close, a full disk
+# --------------------------------------------------------------------------
+#: ARGV: TSVZ's directory, then stores. The program ends with a row queued in each; a SIGTERM comes as the exit writes the first.
+_SIGTERM_AT_THE_EXIT = r"""
+import os, signal, sys, time
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+stores = [TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60) for p in sys.argv[2:]]
+real, sent = TSVZ._appendOpen, []
+def slow(*args, **kwargs):
+	if not sent:
+		sent.append(1)
+		os.kill(os.getpid(), signal.SIGTERM)
+		time.sleep(0.5)
+	return real(*args, **kwargs)
+for t in stores:
+	t.commitAppendToFile()
+	t['a'] = ['a', '1']
+TSVZ._appendOpen = slow
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='signals')
+def test_a_sigterm_during_the_exit_leaves_no_row_unwritten(tmp_path):
+	# (a handler that calls sys.exit(), as README's: the first signal at the exit abandoned every store, where a first Ctrl-C waits)
+	script, stores = tmp_path / 'ends.py', [str(tmp_path / name) for name in ('s.tsv', 's.tsvz', 't.tsv')]
+	script.write_text(_SIGTERM_AT_THE_EXIT)
+	done = subprocess.run([sys.executable, str(script), HERE] + stores, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+	for p in stores:
+		assert _bytes(p).endswith(b'id\tv\na\t1\n'), (p, done.stderr)
+
+
+@pytest.mark.parametrize('how', ['written over', 'moved over'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz', 'tsvz'])
+def test_a_store_follows_an_older_copy_of_the_same_size_that_is_put_back(tmp_path, ext, how):
+	# (cp -p or rsync of yesterday's backup: an earlier time was no change, and the next mapToFile() wrote memory over the restored rows)
+	p, pack = str(tmp_path / ('s.' + ext)), gzip.compress if ext == 'tsv.gz' else bytes
+	older, newer = pack(b'web1\tup\n'), pack(b'web1\tno\n')
+	assert len(older) == len(newer)
+	_touch(p, newer)
+	t = _stopped(p, header='', verbose=False)
+	assert t['web1'] == ['web1', 'no']
+	if how == 'written over':
+		with open(p, 'r+b') as f:
+			f.write(older)
+	else:
+		_touch(p + '.old', older)
+		os.rename(p + '.old', p)
+	os.utime(p, (time.time() - 86400,) * 2)
+	t.checkExternalChanges()
+	t.rewrite()
+	assert t['web1'] == ['web1', 'up']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='links')
+@pytest.mark.parametrize('ext', ['tsvz', 'tsv'])
+@pytest.mark.parametrize('opened', ['before', 'meanwhile'])
+def test_a_store_whose_link_leads_nowhere_for_a_while_is_read_again(tmp_path, ext, opened):
+	# (a link to a disk that was away: the server found no file, and gave an empty store for good, over whose rows a setdefault wrote)
+	disk, away, home = tmp_path / 'disk', tmp_path / 'away', tmp_path / 'home'
+	disk.mkdir()
+	home.mkdir()
+	real, p = str(disk / ('s.' + ext)), str(home / ('s.' + ext))
+	_touch(real, b'k\told\nm\t2\n')
+	os.symlink(real, p)
+	os.utime(str(home), (1, 1))  # (a directory just changed is listed again at each request)
+	s = TSVZ._ServeStore(p) if opened == 'before' else None
+	if s:
+		assert TSVZ._serveRespond(s, 'len') == ['2', '#0']
+	os.rename(str(disk), str(away))
+	s = s or TSVZ._ServeStore(p)
+	assert TSVZ._serveRespond(s, 'len')[-1].startswith('#1')
+	os.rename(str(away), str(disk))
+	assert TSVZ._serveRespond(s, 'setdefault\tk\tnew') == ['k\told', '#0']
+	assert TSVZ._serveRespond(s, 'len') == ['2', '#0']
+	s.close()
+	assert _bytes(real) == b'k\told\nm\t2\n'
+
+
+def test_a_one_column_delete_queued_just_before_the_close_is_made(tmp_path, capsys):
+	# (queued after the commit under way had looked for one, as close() began: it was taken for refused, and the row stayed)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'host\nweb1\nweb2\nweb3\n')
+	t = _stopped(p, header='host', verbose=False)
+	real, first = t._dropQueued, [False]
+	t['web4'] = ['web4']
+	del t['web2']
+	t._dropQueued = lambda: first.pop() if first else real()
+	t._closing = True
+	t.commitAppendToFile()
+	t.commitAppendToFile()
+	assert _bytes(p) == b'host\nweb1\nweb3\nweb4\n' and 'is not written' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+@pytest.mark.parametrize('back', [False, True], ids=['closed so', 'turned off again'])
+def test_what_was_set_before_memoryonly_is_written_and_what_is_set_under_it_is_not(tmp_path, ext, back):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['before'] = ['before', '1']
+	t.memoryOnly = True
+	t['under'] = ['under', '1']
+	if back:
+		t.memoryOnly = False
+		t['after'] = ['after', '1']
+	t.close()
+	assert sorted(TSVZ.readTabularFile(p, header='id\tv')) == (['after', 'before'] if back else ['before'])
+
+
+@pytest.mark.parametrize('ext', ['tsvz', 'tsv'])
+def test_a_lites_delete_that_failed_is_made_when_it_is_tried_again(tmp_path, monkeypatch, ext):
+	# (the .tsvz one had left memory before it was written: the second try found no key, and the row was back at the next open)
+	p = str(tmp_path / ('s.' + ext))
+	with TSVZ.TSVZedLite(p, header='id\tv') as t:
+		t['a'] = ['a', '1']
+		t['b'] = ['b', '1']
+
+		def full(*args, **kwargs):
+			raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+		monkeypatch.setattr(TSVZ, '_appendOpen', full)
+		with pytest.raises(OSError):
+			del t['a']
+		assert t['a'] == ['a', '1']
+		monkeypatch.undo()
+		del t['a']
+		assert 'a' not in t
+	assert list(TSVZ.readTabularFile(p, header='id\tv')) == ['b']

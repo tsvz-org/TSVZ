@@ -6385,7 +6385,7 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 						store._atExit()
 				abandoned = False
 				return
-			except KeyboardInterrupt:
+			except (KeyboardInterrupt, SystemExit):  # (SystemExit: a SIGTERM whose handler ends the program as usual, sys.exit(), 5.29)
 				if interrupted:
 					raise
 				interrupted = True
@@ -7446,9 +7446,6 @@ class TSVZed(OrderedDict):
 		replay, a clear), and a set only appends."""
 		if items is None and not self.appendQueue:
 			return True  # (nothing queued; a row queued meanwhile waits for the next commit)
-		if self.memoryOnly:
-			self.appendQueue.clear()
-			return True
 		if items is None:
 			items = _listed(self.appendQueue)  # (in one step: a set only appends)
 		if not items:
@@ -7842,14 +7839,14 @@ memoryOnly:{self.memoryOnly}
 			and time.time() - getFileUpdateTimeNs(self._fileName) / 1e9 >= self.rewrite_interval))
 
 	def _externalChange(self):
-		"""True when the file changed since this object last wrote or read it: a later modification time, or another
+		"""True when the file changed since this object last wrote or read it: another modification time, or another
 		size than the bytes it knows (an append that landed right after its own, in the same tick); or it holds another
 		process's change a commit wrote after without reading it (_unseen)."""
 		try:
 			st = os.stat(self._fileName)
 		except OSError:
 			return False
-		return (self._unseen or self.externalFileUpdateTime < _updateTimeNs(st)
+		return (self._unseen or self.externalFileUpdateTime != _updateTimeNs(st)  # (earlier: an older copy put in its place, 5.29)
 				or (self._known is not None and st.st_size != self._known[1]))
 
 	# dirty's two halves: _dirty, this store changed or deleted a row the file holds, or a write of its own failed; _twice, a read
@@ -9004,13 +9001,13 @@ memoryOnly:{self.memoryOnly}
 		file was removed just before it was opened: either way the next one makes it again from memory."""
 		if not self.appendQueue:
 			return self
-		if self.memoryOnly:
-			self.appendQueue.clear()
-			if self.verbose:
-				self.__teePrintOrNot("Memory only mode. Append queue cleared.")
-			return self
 		missing = not os.path.exists(self._fileName)
 		dropping = self._dropQueued()
+		if self.memoryOnly and (missing or dropping or self._remakeDue()):  # (queued before it was set. Only a rewrite could write them, from a
+			# memory that holds what is not to be written)
+			self.__teePrintOrNot(f"{len(self.appendQueue)} change(s) made before memoryOnly was set are not written to {self._fileName}",'warning')
+			self.appendQueue.clear()
+			return self
 		if missing or self._remakeDue() or (dropping and self._rewriteAllowed()):
 			# Removed (rm, a log rotation): memory is the only copy, so the file is made again from it, as a rewrite
 			# makes it, not begun with these rows alone (the next read would then drop every other row from memory).
@@ -9078,7 +9075,8 @@ memoryOnly:{self.memoryOnly}
 					# the file's time says (a time that ticks coarsely may not have moved).
 					self._unseen, self.externalFileUpdateTime = self._unseen or (self._known,), 0
 				rows = _listed(self.appendQueue)  # (in one step: a set only appends)
-				if not self._closing:
+				if not (dropping and self._closing):
+					# (closing with no drop item seen above: one queued since is for the next commit, which makes the rewrite it needs, 5.29)
 					# Only what comes before a drop item: a row after it must stay after the lines the drop takes out.
 					rows = list(itertools.takewhile(lambda row: not isinstance(row, _DropKey), rows))
 				chunks = []
@@ -10090,8 +10088,8 @@ class TSVZedLite(MutableMapping):
 					eprint(f"Key {key} not found")
 				return
 			self._checkDelete(key)
-			self.indexes.pop(key, None)
 			self.__mapDeleteToFile(key)
+			self.indexes.pop(key, None)  # (once it is written: a delete that fails leaves the key, as in the file)
 			return
 		if key == DEFAULTS_INDICATOR_KEY:
 			self.__mapDeleteToFile(key)
@@ -10644,7 +10642,7 @@ class _ServeStore(object):
 		"""Follow what was appended to the files since they were last read; False when they changed in any other way. ``f``: the
 		active part, open and locked by the caller, to read it through."""
 		dirMtime = _dirMtimeNs(self.path)
-		if dirMtime != self.dirMtime or self.dirRacy:
+		if dirMtime != self.dirMtime or self.dirRacy or not self.parts:  # (none: its name can be a link to what was away, 5.29)
 			look = _Reporter(self.path)  # (never flushed)
 			parts = _storeParts(self.path, look)[0] if self.spec else ([self.path] if _fileThere(self.path, look) else [])
 			if not look.failed:  # (else it is listed again at the next request)

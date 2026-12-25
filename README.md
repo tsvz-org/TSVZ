@@ -525,6 +525,15 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   0.01 s. As it stood, the first half of a line could delete the live row of its key, or give it part of a value, until the next look (at most 0.1 s).
 - **A server whose store's folder is renamed stops** at the next request, and commands go on with the files under the new name. It went on with
   what was at the old name: a `set` or `clear` meant for the store changed a new one there.
+- **Rows that were lost:**
+  - A signal during the program's exit whose handler calls `sys.exit()`, as the usual one for SIGTERM does, dropped the rows not yet written, of every
+    store. The first one is waited out now, as a first Ctrl-C is; a second abandons them.
+  - An older copy of the same size put back over the file of a running `TSVZed` (`cp -p`, `rsync` of yesterday's backup) was not seen in a `.tsv`-family
+    file, and the next `mapToFile()` wrote the store's own rows over it.
+  - A store that is a link to a disk that was away for a moment stayed empty for a server or a `TSVZClient`, and a `setdefault` then wrote over its rows.
+  - In a one-column file, a delete made just before `close()` could be left out, with a message that the rewrite was refused.
+  - Rows set just before `t.memoryOnly = True` did not reach the file. They do; those set after it do not, as before.
+  - A `del` on a `TSVZedLite` of a `.tsvz` store that failed (a full disk) and was tried again did nothing, and the row was back at the next open.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
