@@ -101,7 +101,7 @@ tsvz -V
   is written and, where rows keep coming, compared with what was read. If one
   rewrites the store meanwhile, or writes to it with no lock (`>>`) just then, it is
   read again (what such a program writes in the very instant of the rewrite can be
-  lost); after three reads nothing is written, with a warning
+  lost: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
   (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
