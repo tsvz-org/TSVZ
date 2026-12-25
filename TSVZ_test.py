@@ -33012,3 +33012,50 @@ def test_a_lites_delete_that_failed_is_made_when_it_is_tried_again(tmp_path, mon
 		del t['a']
 		assert 'a' not in t
 	assert list(TSVZ.readTabularFile(p, header='id\tv')) == ['b']
+
+
+# --------------------------------------------------------------------------
+# 5.29: a reset of the defaults where it is needed, and none where it is a row
+# --------------------------------------------------------------------------
+def test_taking_the_defaults_off_a_store_without_rows_does_not_make_it_one_column(tmp_path):
+	# (the bare line was the file's first keyed one: it read at one column, where the later delete's line is a row)
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
+	del t['#_defaults_#']
+	t['a'] = ['a', '1', '2']
+	t['b'] = ['b', '1', '2']
+	t.commitAppendToFile()
+	del t['a']
+	t.close()
+	assert TSVZ.readTabularFile(p) == {'b': ['b', '1', '2']}
+
+
+def test_new_defaults_that_leave_a_cell_empty_hold_at_the_programs_next_start(tmp_path):
+	# (the constructor's filled it again: a line that leaves a cell empty takes it from the one before)
+	p, given = str(tmp_path / 's.tsv'), dict(header='id\tv\tw', defaults=['#_defaults_#', 'P', 'Q'], verbose=False)
+	t = TSVZ.TSVZed(p, append_check_delay=60, **given)
+	t['k'] = ['k', '1', '2']
+	t.commitAppendToFile()
+	t.setDefaults(['#_defaults_#', 'R'])
+	t.mapToFile()
+	t['q'] = ['q', '1', '']
+	held = t['q']
+	t.close()
+	with TSVZ.TSVZed(p, **given) as u:
+		assert u['q'] == held == ['q', '1', ''] and TSVZ._trimmedCells(u.defaults) == ['#_defaults_#', 'R']
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('how', ['server', 'files'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_clients_new_defaults_take_the_place_of_the_old_ones(tmp_path, served, ext, how):
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, ('' if ext == 'tsv' else '#').encode() + b'id\tv\tw\n#_defaults_#\tX\tY\n')
+	if how == 'server':
+		served(p)
+	with TSVZ.TSVZClient(p) as c:
+		c.setDefaults(['#_defaults_#', '', 'Z'])
+		c['d'] = ['d', '1']
+		c['e'] = ['e', '', '3']
+	rows = TSVZ.readTabularFile(p, header='id\tv\tw', strict=False)
+	assert rows == {'d': ['d', '1', 'Z'], 'e': ['e', '', '3']}

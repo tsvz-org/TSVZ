@@ -534,6 +534,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   - In a one-column file, a delete made just before `close()` could be left out, with a message that the rewrite was refused.
   - Rows set just before `t.memoryOnly = True` did not reach the file. They do; those set after it do not, as before.
   - A `del` on a `TSVZedLite` of a `.tsvz` store that failed (a full disk) and was tried again did nothing, and the row was back at the next open.
+- **New defaults that leave a cell empty** take the place of the old ones in a `.tsv`-family file also when a `TSVZClient` sets them, and at the next start of a
+  program that was given others: such a cell went on being filled with the old value. `del t['#_defaults_#']` in a store without rows no
+  longer makes the file one column wide.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

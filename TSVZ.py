@@ -7306,7 +7306,7 @@ class TSVZed(OrderedDict):
 		if key == DEFAULTS_INDICATOR_KEY:
 			lock = self._memLock
 			steps = (lock.gate or lock.open(), self._setting('defaults', [DEFAULTS_INDICATOR_KEY])) + lock.shutting()
-			if not self.memoryOnly:
+			if not self.memoryOnly and self.correctColumnNum > 1:  # (at one column, or before the first row, the line would be a row, 5.29)
 				steps += (map(self.appendQueue.append, (self._deletion(key),)),)
 			if not next(zip(*steps), None):
 				return self._alone(TSVZed.__delitem__, key)
@@ -8166,7 +8166,8 @@ memoryOnly:{self.memoryOnly}
 									what='defaults')]
 				# (from none and from the store's defaults: a strict reader takes a narrower defaults line only under
 				# defaults with values, so the file's lines can read differently from the two)
-				if endOf(itertools.chain(kept, lines)) != goal or endOf(itertools.chain(kept, lines), defaults) != goal:
+				# (and from the constructor's, which the next start of the program begins with, 5.29)
+				if any(endOf(itertools.chain(kept, lines), begin) != goal for begin in ((), defaults, self._constructorDefaults)):
 					lines.insert(0, reset)
 		elif any(own[1:]) or (remade and any(defaults[1:])):
 			lines = [reset]
@@ -12357,7 +12358,11 @@ class TSVZClient(MutableMapping):
 		cells = _textCells(defaults or [])
 		if not cells or cells[0] != DEFAULTS_INDICATOR_KEY:
 			cells = [DEFAULTS_INDICATOR_KEY] + cells
-		self._request(['set'] + self._fields(cells), write=True)
+		if self._spec or not any(cells[1:]):
+			self._request(['set'] + self._fields(cells), write=True)
+		else:  # (a cell that a loose file's defaults line leaves empty is the one before it: a reset as wide goes first, 5.29)
+			reset = cells[:1] + [''] * (len(cells) - 1)
+			self._request(['set', '-'], write=True, bulk=[_serveRecordLine(row, True) for row in (reset, cells)])
 
 	def move_to_end(self, key, last=True):
 		raise NotImplementedError('a served store keeps first-appearance order (spec §3.4)')
