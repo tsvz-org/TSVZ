@@ -516,6 +516,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   cell and a row has no value).
 - **On a file system that cannot sync a file** (some network and FUSE mounts, `Invalid argument`), **`tsvz serve` starts, `tsvz stop` exits 0**, and a write
   with `sync=True` that is in the file no longer raises. A `TSVZed` of a `.tsvz` store there appended its queued rows again at every tick.
+- **`del c['-']` on a `TSVZClient` deletes that key.** It waited for ever for the server's answer (`timeout=` ended it), and with no server deleted nothing.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

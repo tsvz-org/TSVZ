@@ -12099,6 +12099,8 @@ class TSVZClient(MutableMapping):
 
 	def _request(self, fields, write=False, bulk=None, retry=True):
 		"""Send a request; return ``(lines, status, message)``. Usage errors raise ``ValueError``."""
+		if bulk is None and fields in (['set', '-'], ['delete', '-']):
+			bulk = ['-']  # (a - alone says that records follow, which the handler would wait for: the key - is sent as one, 5.29)
 		if write:
 			if self._errors == 'strict':
 				self._checkSendable(fields, bulk)

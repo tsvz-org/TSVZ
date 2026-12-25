@@ -32695,3 +32695,23 @@ def test_a_store_is_served_on_a_file_system_that_cannot_sync(tmp_path, monkeypat
 		c['b'] = ['b', '2']
 	assert _bytes(p) == b'a\t1\nb\t2\n'
 	assert TSVZ._serveRespond(handle.store, 'stop') == ['#0']
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('how', ['server', 'files'])
+@pytest.mark.parametrize('ext', ['tsvz', 'tsv'])
+@pytest.mark.parametrize('delete', ['del', 'set the key alone'])
+def test_a_client_deletes_the_key_that_is_a_dash(tmp_path, served, how, ext, delete):
+	# (a - alone says that records follow: the server waited for them, and the client for its answer; with no server nothing was deleted)
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, b'-\t1\na\t1\n')
+	if how == 'server':
+		served(p)
+	with TSVZ.TSVZClient(p, timeout=3) as c:
+		if delete == 'del':
+			del c['-']
+		else:
+			c['-'] = ['-']
+		assert c.keys() == ['a'] and '-' not in c
+		c['-'] = ['-', '2']
+		assert c['-'] == ['-', '2'] and c.pop('-') == ['-', '2'] and c.keys() == ['a']
