@@ -393,8 +393,8 @@ normal exit. Its store follows the file whatever `monitor_external_changes` says
 the parent writes the file too (5.16), and takes none of its parent's duties to the file
 or settings that assume one writer (5.17): the parent's failed writes are the parent's to
 try again, and `rewrite_on_exit` and `rewrite_interval` read `False` and `0` in the
-child, so its close and exit only append. To have a child compact the file at its exit,
-set `rewrite_on_exit` again in the child, or open the store after the fork. Setting it is also
+child, so its close and exit only append. To have a child compact the file, call
+`rewrite(force=True)` in the child before it closes the store. That call is also
 how a child mends a file that the parent's failed rewrite left damaged, where the parent
 ends without a rewrite getting through (a daemon's fork), if it appended nothing after the
 damage. A store opened after the fork does not mend it: it reads only what the damaged file
@@ -406,8 +406,8 @@ it had queued, so commit before forking a child that outlives its parent.
 A child forked while its parent holds `get_file_obj()`, or whose ancestor held it at an
 earlier fork (5.17), writes nothing at its close or exit, since the parent may be waiting
 for it, and says so, even once both have let go of the file. Its `commitAppendToFile()`
-writes once the parent lets go, so a child that commits while its parent holds the file
-and waits for it waits for ever. Its
+and `rewrite(force=True)` write once the parent lets go, so a child that calls one while its
+parent holds the file and waits for it waits for ever. Its
 `move_to_end()`, and its `checkExternalChanges()` then `rewrite()`, follow a change to the
 file first (one since the child's store last read or wrote it; from 5.16 with
 `monitor_external_changes` off too), and wait for ever there as well where the parent's
@@ -481,6 +481,30 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.29 from 5.28
+
+The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
+
+- **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
+  `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
+  standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
+
+  | Option | Call |
+  |---|---|
+  | `rewrite_on_load=True` | `t.rewrite(force=True)` after the open |
+  | `rewrite_on_exit=True` | `t.rewrite(force=True)` before `t.close()`, or as the last line of the `with` block, in a `finally:` where an error or `sys.exit()` must not skip it; for a store that nobody closes, `atexit.register(t.rewrite, force=True)` after the open |
+  | `rewrite_interval=N` | `if t.dirty: t.rewrite(force=True)` after the open, and in a long-running program from time to time, say once a day |
+
+  - Without `rewrite_on_exit` or its call, a row changed in place and not set is lost at the end of the program.
+  - `rewrite_interval` rewrites a file once nobody has written to it for that long, so one that is written more often only grows.
+  - Do not call `mapToFile()` instead where another program writes to the file too: it can write over that program's changes, which
+    `rewrite(force=True)` reads first.
+  - The call takes 0.4 to 1.7 s at 100,000 rows, and returns `False`, with a message, where the file could not be written. In a compressed
+    file that is damaged, as the open warns, it drops what lies behind the damage.
+  - In a child that `fork()` made, which has none of the three, call it at the child's end, before its `close()` (not where you set
+    `rewrite_on_exit` again), and not while the parent holds the file (`get_file_obj()`) and waits for the child: the call would wait for
+    the parent. The child's normal exit makes an `atexit` call registered before the fork too.
 
 ## Upgrading to 5.28 from 5.27
 

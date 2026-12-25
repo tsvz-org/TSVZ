@@ -16,6 +16,10 @@ from collections import OrderedDict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import TSVZ
 
+# (each automatic rewrite says once a process that it is to go: not here, where the first test to use one would say it, whichever
+# that is; the tests of that line begin anew)
+TSVZ._saidRewrites.update(('rewrite_on_load', 'rewrite_on_exit', 'rewrite_interval'))
+
 
 def _tmp(suffix='.tsv'):
 	fd, path = tempfile.mkstemp(suffix=suffix)
@@ -294,6 +298,7 @@ import subprocess
 import threading
 import traceback
 import types
+import warnings
 from collections import OrderedDict
 
 import pytest
@@ -22290,7 +22295,8 @@ def test_a_forked_childs_own_child_writes_nothing_at_its_exit_even_once_the_ance
 	assert done.stderr.count(said) == 1, done.stderr
 
 
-#: ARGV: TSVZ's directory, the file, AGAIN ('again': the child sets rewrite_on_exit again; else 'as-forked'). A store with
+#: ARGV: TSVZ's directory, the file, AGAIN ('again': the child sets rewrite_on_exit again; 'call': it calls rewrite(force=True)
+#: before it ends; else 'as-forked'). A store with
 #: rewrite_on_exit, rewrite_interval and monitoring off, holding a twice (a superseded line) and b; then fork(): the child
 #: prints its three settings, sets c and ends by its normal exit; the parent prints its own once the child ended, and
 #: ends by os._exit (its own rewrite at exit would hide what the child's exit wrote). The child has 10 s (an alarm): it
@@ -22299,7 +22305,7 @@ _FORKED_SETTINGS = r"""
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
 import TSVZ
-p, again = sys.argv[2], sys.argv[3] == 'again'
+p, again = sys.argv[2:4]
 t = TSVZ.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False, append_check_delay=60,  # (no tick writes)
 				rewrite_on_exit=True, rewrite_interval=3600, monitor_external_changes=False)
 for value in '12':
@@ -22311,9 +22317,11 @@ pid = os.fork()
 if pid == 0:
 	signal.alarm(10)
 	print('child', t.rewrite_on_exit, t.rewrite_interval, t.monitor_external_changes, flush=True)
-	if again:
+	if again == 'again':
 		t.rewrite_on_exit = True
 	t['c'] = ['c', '1']
+	if again == 'call':
+		t.rewrite(force=True)
 	sys.exit(0)  # (the normal exit: atexit runs)
 _, code = os.waitpid(pid, 0)
 print('parent', t.rewrite_on_exit, t.rewrite_interval, t.monitor_external_changes,
@@ -22323,12 +22331,13 @@ os._exit(0)
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork()')
-@pytest.mark.parametrize('again', ['as-forked', 'again'])
+@pytest.mark.parametrize('again', ['as-forked', 'again', 'call'])
 def test_a_forked_child_takes_none_of_its_parents_single_writer_settings(tmp_path, again):
 	# The parent writes the file too, so a forked child takes none of the settings that assume one writer: it follows the
 	# file (monitor_external_changes reads True there, 5.16) and does not rewrite it on its own (rewrite_on_exit False,
 	# rewrite_interval 0, 5.17). The parent keeps what it was given. So the child's exit only appends: the superseded line of
-	# a stays, until a rewrite by anyone; a child that sets rewrite_on_exit again compacts the file at its exit, as before.
+	# a stays, until a rewrite by anyone; a child that calls rewrite(force=True) compacts the file (the README's way from 5.29 on), and one
+	# that sets rewrite_on_exit again does at its exit, as before.
 	p = str(tmp_path / 's.tsv')
 	script = tmp_path / 'forked.py'
 	script.write_text(_FORKED_SETTINGS)
@@ -22339,12 +22348,13 @@ def test_a_forked_child_takes_none_of_its_parents_single_writer_settings(tmp_pat
 	assert 'child False 0 True\n' in done.stdout and 'parent True 3600 False 0\n' in done.stdout, done.stdout + done.stderr
 	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', '2'], 'b': ['b', '1'], 'c': ['c', '1']}
 	compacted = b'id\tv\na\t2\nb\t1\nc\t1\n'
-	assert (_bytes(p) == compacted) == (again == 'again'), _bytes(p)
+	assert (_bytes(p) == compacted) == (again != 'as-forked'), _bytes(p)
 
 
 #: ARGV: TSVZ's directory, the file (.tsv or .tsv.gz), END, PARENT, AGAIN. A store whose rewrite fails part way (an ENOSPC
 #: injected into its write, in this process only) leaves the file damaged and memory the only good copy; then fork(). The
-#: child, AGAIN 'again' having set rewrite_on_exit again, sets c2, commits and ends by END (close: close(), then os._exit;
+#: child, AGAIN 'again' having set rewrite_on_exit again, sets c2, commits, calls rewrite(force=True) where AGAIN is 'call', and
+#: ends by END (close: close(), then os._exit;
 #: exit: its normal exit; roe-exit: the same with rewrite_on_exit, given to the parent's store). PARENT 'closes': the parent
 #: sets p2 and commits (merged after the damage) before the child goes on, and closes once it ended, and its rewrite gets
 #: through; 'exits': it sets nothing and ends by os._exit, as a daemon's does, and mends nothing. Printed: the damage the
@@ -22392,6 +22402,8 @@ if pid == 0:
 		t.rewrite_on_exit = True
 	t['c2'] = ['c2', '2']
 	t.commitAppendToFile()
+	if again == 'call':
+		t.rewrite(force=True)
 	if end == 'close':
 		t.close()
 		os._exit(0)
@@ -22437,16 +22449,16 @@ def test_a_forked_childs_row_survives_its_parents_failed_rewrite(tmp_path, end, 
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork()')
-@pytest.mark.parametrize('again', ['as-forked', 'again'])
+@pytest.mark.parametrize('again', ['as-forked', 'again', 'call'])
 @pytest.mark.parametrize('end', ['close', 'exit'])
 def test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again(
 		tmp_path, end, again):
 	# docs/limitations.md, known limitation approved 2026-11-11 ("After a parent's failed rewrite, a forked child no longer
 	# mends the file"): the child's close and exit only append, so where the parent ends without a rewrite getting through (a
 	# daemon's os._exit, a kill), a compressed file stays damaged and every read stops at it, the child's row included. 5.16's
-	# child made the file again from its memory at its close or exit. A child that sets rewrite_on_exit again does that now
-	# too (the workaround the README gives, as for compaction). This pins the limitation: a change that ends it fails here, and
-	# the entry changes with it.
+	# child made the file again from its memory at its close or exit. A child that calls rewrite(force=True) does that now too (the
+	# workaround the README gives, as for compaction), and one that sets rewrite_on_exit again (the README's until 5.25). This pins
+	# the limitation: a change that ends it fails here, and the entry changes with it.
 	p = str(tmp_path / 's.tsv.gz')
 	script = tmp_path / 'forked.py'
 	script.write_text(_FORKED_DAMAGED_PARENT)
@@ -22460,7 +22472,7 @@ def test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rew
 	want.update(c2=['c2', '2'])
 	with contextlib.redirect_stderr(io.StringIO()):
 		rows = TSVZ.readTabularFile(p, header='id\tv', verbose=False)
-	if again == 'again':
+	if again != 'as-forked':
 		assert rows == want, (list(rows), done.stderr)
 	else:
 		assert not any(rows.get(k) == v for k, v in want.items()), (list(rows), done.stderr)
@@ -32144,3 +32156,114 @@ def test_what_a_program_does_not_use_is_not_loaded(tmp_path, store, does, loads)
 					  'print("loaded", *sorted({"hashlib", "shutil", "copy", "bz2", "lzma", "traceback"} & (set(sys.modules) - before)))'])
 	out = subprocess.check_output([sys.executable, '-c', code, HERE, p]).decode().splitlines()
 	assert out[-1].split() == ['loaded'] + loads
+# 5.29: the three automatic rewrites are to go: each says once which call to make, and goes on working
+# --------------------------------------------------------------------------
+_AUTOMATIC = [('rewrite_on_load', True, 'after the open'), ('rewrite_on_exit', True, 'before close()'),
+			  ('rewrite_interval', 3600, 'now and then where dirty is True')]
+
+
+@pytest.mark.parametrize('to', ['the logger', 'stderr'])
+@pytest.mark.parametrize('later', [False, True], ids=['as it is opened', 'later'])
+@pytest.mark.parametrize('name, value, when', _AUTOMATIC, ids=[name for name, _, _ in _AUTOMATIC])
+def test_the_first_store_given_an_automatic_rewrite_says_which_call_to_make(tmp_path, monkeypatch, capsys, name, value, when, later, to):
+	monkeypatch.setattr(TSVZ, '_saidRewrites', set())
+	log = _SlowLog(0) if to == 'the logger' else None
+	for i in range(3):  # (a program that opens many stores, or one again and again, says it once)
+		p = str(tmp_path / ('s%d.tsv' % i))
+		_touch(p, b'id\tv\n')
+		with warnings.catch_warnings():
+			warnings.simplefilter('error')  # (python -W error: the store opens all the same)
+			t = TSVZ.TSVZed(p, header='id\tv', teeLogger=log, append_check_delay=60, **({} if later else {name: value}))
+			if later:
+				setattr(t, name, value)
+		assert getattr(t, name) == value
+		t.close()
+	out, err = capsys.readouterr()
+	assert out == '' and (err == '') == (log is not None)
+	said = log.said if log is not None else err.splitlines()
+	assert len(said) == 1 and said[0].startswith('TSVZ warning: %s: %s=%r ' % (tmp_path / 's0.tsv', name, value))
+	assert 'call rewrite(force=True) %s instead' % when in said[0]
+
+
+def test_a_store_given_no_automatic_rewrite_says_nothing_of_them(tmp_path, monkeypatch, capsys):
+	monkeypatch.setattr(TSVZ, '_saidRewrites', set())
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\n')
+	for kwargs in ({}, {'rewrite_on_load': ..., 'rewrite_on_exit': False, 'rewrite_interval': 0}):
+		t = TSVZ.TSVZed(p, header='id\tv', **kwargs)
+		assert (t.rewrite_on_load, t.rewrite_on_exit, t.rewrite_interval) == (False, False, 0)
+		t.rewrite_on_exit = False
+		t.close()
+	TSVZ.TSVZed.fromkeys(['a'], ['a', '1'], fileName=p, header='id\tv').close()
+
+	class Early(TSVZ.TSVZed):  # (sets it before the constructor, whose own argument counts, as up to 5.25)
+		def __init__(self, path):
+			self.rewrite_on_exit = True
+			super().__init__(path, header='id\tv')
+	t = Early(p)
+	assert t.rewrite_on_exit is False
+	t.close()
+	assert tuple(capsys.readouterr()) == ('', '') and not TSVZ._saidRewrites
+
+
+def test_each_tsvz_store_says_that_it_ignores_an_automatic_rewrite(tmp_path, monkeypatch, capsys):
+	monkeypatch.setattr(TSVZ, '_saidRewrites', set())
+	for i in range(2):
+		t = TSVZ.TSVZed(str(tmp_path / ('s%d.tsvz' % i)), rewrite_on_exit=True)
+		t.rewrite_on_exit = True
+		t.rewrite_interval = 5
+		t.close()
+	said = _tsvz_warnings(capsys)
+	assert len(said) == 4 and all('is ignored for .tsvz' in line for line in said) and not TSVZ._saidRewrites
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('name', ['rewrite_on_load', 'rewrite_on_exit', 'rewrite_interval'])
+def test_the_call_leaves_the_file_as_the_automatic_rewrite_does(tmp_path, name, ext):
+	# README, "Upgrading to 5.29": the call for each option, on a file with a superseded line, a deletion, a comment, a line 1 that
+	# is the beginning of the header given, and defaults given that it does not hold.
+	content, left = b'id\tv\na\t1\n# note\na\t2\nb\t1\nc\t1\nb\t\n', []
+	for how in ('option', 'call'):
+		p = str(tmp_path / (how + '.' + ext))
+		_touch(p, gzip.compress(content) if ext.endswith('gz') else content)
+		option = {'rewrite_on_load': True, 'rewrite_on_exit': True, 'rewrite_interval': 0.05}[name]
+		t = TSVZ.TSVZed(p, header='id\tv\tw', defaults=['#_defaults_#', '', 'D'], verbose=False, append_check_delay=0.01,
+						**({name: option} if how == 'option' else {}))
+		if how == 'call' and name != 'rewrite_on_exit' and (name == 'rewrite_on_load' or t.dirty):
+			assert t.rewrite(force=True) is True
+		if name == 'rewrite_interval':
+			assert _wait_for(lambda: not t.dirty, 30)
+		if name == 'rewrite_on_exit':
+			t['a'][1] = 'x'  # (a row changed in place and not set)
+			if how == 'call':
+				assert t.rewrite(force=True) is True
+		t.close()
+		left.append(_content(p))
+	assert left[0] == left[1] and b'note' not in left[0] and (b'\nb\t' not in left[0]), left
+	assert dict(TSVZ.readTabularFile(p, header='id\tv\tw', verbose=False))['a'][1] == ('x' if name == 'rewrite_on_exit' else '2')
+
+
+#: ARGV: TSVZ's directory, the file, END. A store that nobody closes, with the call for its exit, changes a row in place.
+_REWRITES_AT_ITS_EXIT = r"""
+import atexit, sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+t = TSVZ.TSVZed(sys.argv[2], header='id\tv', verbose=False)
+atexit.register(t.rewrite, force=True)
+t['a'][1] = 'x'
+if sys.argv[3] == 'exit':
+	sys.exit(3)
+raise RuntimeError('the program failed')
+"""
+
+
+@pytest.mark.parametrize('end, status', [('exit', 3), ('error', 1)])
+def test_a_store_that_nobody_closes_is_rewritten_at_the_exit_by_the_call_registered_for_it(tmp_path, end, status):
+	p, script = str(tmp_path / 's.tsv'), tmp_path / 'exits.py'
+	_touch(p, b'id\tv\na\t1\nb\t1\nb\t2\n')
+	script.write_text(_REWRITES_AT_ITS_EXIT)
+	# 60 s: the run takes a fraction of a second; only a wait for ever takes this long, on a machine the suite keeps busy.
+	done = subprocess.run([sys.executable, str(script), HERE, p, end], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+						  universal_newlines=True, timeout=60)
+	assert done.returncode == status and 'TSVZ warning' not in done.stderr and b'b\t1\n' not in _bytes(p), done.stderr
+	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', 'x'], 'b': ['b', '2']}

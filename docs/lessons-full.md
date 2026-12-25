@@ -1340,3 +1340,18 @@ entries go last, in the same commit as the change:
 - Why we had to change: `RECORD` lists `tsvz` and `TSVZ`, one file on a Mac. pip moves each listed file away before it installs or removes anything, and stops at the second name. Up to pip 26.2 the file was gone after that, and a second run went through; from 26.3 on pip puts it back, and no run goes through.
 - Original design was wrong because: it took two names for two files. That holds on Linux, but not on every disk of a system the package installs on.
 - Lesson: two installed names that differ only in case are one file on a disk that folds case. Where both must stay for Linux, give the other system a wheel with one of the two. The cure reaches only what is installed from it: each old install needs one removal by hand.
+## 2026-12-25 TSVZ 5.29: the automatic rewrites say which call to make
+- Changed: a `TSVZed` of a `.tsv`-family file that is given `rewrite_on_load`, `rewrite_on_exit` or `rewrite_interval`, as it is opened or as an
+  attribute later, says that a later version will ignore it and which call to make instead: once a process for each of the three, to the
+  store's `teeLogger`, else on standard error. They work as before. A `.tsvz` store says for itself that it ignores them, as before, and now
+  also when the attribute is set later. A forked child is told to call `rewrite(force=True)`, where it was told to set `rewrite_on_exit` again.
+- Why we had to change: the user wants rewrites to be calls. `rewrite_on_exit` also saves rows changed in place and not set, so a program
+  that is not told would lose them on the day the option stops working. And `rewrite_interval` never did what its text said ("minimum
+  time between full rewrites"): it counts from the file's last write by any program, so a file that is written more often is never compacted.
+- Original design was wrong because: the options rewrite by themselves where a call says when, and so hid when a file is rewritten, and that a
+  store in memory and its file differ until then.
+- Not taken: a `DeprecationWarning` (hidden by default outside `__main__`, and with `-W error` the store would not open); a line for each
+  store, as a `.tsvz` store says it (a program that opens a thousand stores, or one for each request, would say the same thing each
+  time); naming `mapToFile()` as the call (it can write over what another program changed).
+- Lesson: before an option goes, the code that still obeys it says which call takes its place, once a program, and each such call is run
+  beside the option first: what the option did on the side (rows saved at the exit) is what its users lose.
