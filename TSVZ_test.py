@@ -32530,9 +32530,11 @@ def test_a_one_column_delete_leaves_one_column_in_any_encoding(tmp_path, encodin
 	# (the line that stands in for a's is the first cell of b's: with the whole of b's, the file read at two columns, and c was gone)
 	p, d = str(tmp_path / name), '|' if name.endswith('psv') else '\t'
 	enc = 'utf8' if encoding == 'utf-8-sig' else encoding
-	_touch(p, 'a\n{}\t1\nc\n'.format(key).replace('\t', d).encode(enc))
+	_touch(p, 'a\n{}\t1\n'.format(key).replace('\t', d).encode(enc))
 	with TSVZ.TSVZed(p, encoding=encoding, verbose=False, append_check_delay=60) as t:
 		del t['a']
+		t.commitAppendToFile()
+		t['c'] = ['c']
 	assert TSVZ.readTabularFile(p, encoding=encoding, strict=False) == {key: [key, '1'], 'c': ['c']}
 
 
@@ -32543,3 +32545,30 @@ def test_a_rewrite_adds_no_defaults_line_that_the_file_has_in_any_encoding(tmp_p
 	with TSVZ.TSVZed(p, header='id\tv\tw', encoding=encoding, verbose=False, append_check_delay=60) as t:
 		assert t.rewrite(force=True) and t.defaults == ['#_defaults_#', 'P', '']
 	assert _bytes(p) == content
+
+
+@pytest.mark.parametrize('how', ['scrub', 'command', 'rewrite'])
+def test_a_compaction_keeps_the_rows_of_keys_that_differ_only_in_bytes_that_are_no_text(tmp_path, how):
+	# (a cp1252 file, which Excel writes: both names read as M<U+FFFD>ller in UTF-8, and the second one's row took the first one's place)
+	p, content = str(tmp_path / 's.tsv'), b'\nM\xfcller\t1\nM\xf6ller\t2\n'
+	_touch(p, content + b'a\t1\na\t2\nM\xfcller\t3\n')
+	if how == 'rewrite':
+		with TSVZ.TSVZed(p, verbose=False, append_check_delay=60) as t:
+			assert t.rewrite(force=True)
+	else:
+		assert (_run('scrub', p)[0] == 0) if how == 'command' else TSVZ.scrubTabularFile(p)
+	assert _bytes(p) == content + b'a\t2\nM\xfcller\t3\n'
+	assert TSVZ.readTabularFile(p, encoding='cp1252') == {'M\xfcller': ['M\xfcller', '3'], 'M\xf6ller': ['M\xf6ller', '2'], 'a': ['a', '2']}
+	TSVZ.scrubTabularFile(p, encoding='cp1252')  # (read as what it is, it is compacted)
+	assert _bytes(p) == b'\nM\xfcller\t3\nM\xf6ller\t2\na\t2\n'
+
+
+def test_the_deletion_of_a_key_that_is_no_text_holds_through_a_compaction(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\nM\xfcller\t1\nM\xf6ller\t2\nb\t1\n')
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60) as t:
+		del t['M\ufffdller']
+		assert t.rewrite(force=True)
+	for again in range(2):
+		assert TSVZ.scrubTabularFile(p, header='id\tv') == {'b': ['b', '1']}
+		assert TSVZ.readTabularFile(p, header='id\tv') == {'b': ['b', '1']}

@@ -1386,3 +1386,23 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the writer and the check each had a rule of their own for one line, and no test read a store back with a header
   that the writer changes.
 - Lesson: what a check expects is made by the writer's own function, never described a second time. Test it on values that the writer changes.
+
+## 2026-12-25 TSVZ 5.29: the bytes of a delimiter are those it has inside a line
+- Changed: a scrub, a widening and a one-column delete of a `.tsv`-family file make a delimiter's bytes as they stand inside a line, and cut a first cell where
+  the decoded text says it ends. 5.24 had done so for the padding of an append alone.
+- Why we had to change: with `encoding='utf-8-sig'`, `delimiter.encode(encoding)` is a byte order mark and a tab. Splitting on that found nothing: a dead key's
+  line stayed whole while its deletion went, and the row was back. Padding with it put U+FEFF at the end of every value in a widened file.
+- Original design was wrong because: it took `text.encode(e)` for a function of the text alone. Such codecs encode a whole text, with a beginning, and in
+  others a delimiter's byte is half of some character.
+- Lesson: encode a piece of a line as a piece of a line, in one helper; and when one place that met an encoding's quirk is mended, look for every other place
+  that makes the same bytes.
+
+## 2026-12-25 TSVZ 5.29: a compaction keeps every line of a key that is no text
+- Changed: a compaction of a `.tsv`-family file (a scrub, a `TSVZed`'s rewrite) keeps each line of a key that holds U+FFFD, in its place.
+- Why we had to change: bytes that do not decode read as U+FFFD, so two keys that differ in those alone read as one key, whose last line took the place of
+  its first. For a reader with the file's own encoding a row was gone, for good, and only the usual note on undecodable bytes was printed.
+- Original design was wrong because: it dropped what no reader given the same arguments needs, and a reading that had to replace bytes does not know what
+  the file holds.
+- Not taken: keys told apart by their bytes. A deletion that a program writes has U+FFFD itself (`EF BF BD`) and would then delete neither key: deleted rows
+  would come back.
+- Lesson: where a read had to replace what it could not decode, the file is worth more than the reading: write back only what was read whole, and leave the rest as it is.

@@ -504,6 +504,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **With `encoding='utf-8-sig'`, a scrub no longer brings a deleted row back**, a `TSVZed` that widens a file adds no byte order mark to the end of
   each value it pads, and a delete in a one-column file leaves it one column. With GBK and other encodings in which the byte of `|` can be the
   second half of a character, such a key is no longer cut there. If you gave that encoding to a scrub or a `TSVZed`, look for values that end in U+FEFF.
+- **A scrub or a rewrite of a `.tsv`-family file keeps each line of a key that is not text in the encoding it reads by.** A cp1252 file (Excel's
+  plain CSV) read as UTF-8 gives `Müller` and `Möller` one name, with U+FFFD in it, and the later line took the place of the other: that row was gone
+  from the file. Give the encoding the file is in (`encoding='cp1252'`) to have such lines compacted too.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

@@ -3181,7 +3181,8 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 
 	``width`` is the column count of the reader (-1: taken from the first keyed line), ``consumed`` whether it takes line
 	1 for its header, ``matched`` whether line 1 holds that header, ``defaults`` the caller's.
-	Kept: line 1; every #_defaults_# line; for each live key since its last deletion, its first line (its place) and
+	Kept: line 1; every #_defaults_# line; every line of a key that holds U+FFFD, which stands for bytes that are no text in this
+	encoding: keys that differ in those alone read as one (5.29); for each live key since its last deletion, its first line (its place) and
 	its last (its value), and the first and last a strict reader takes, unless nothing between the first and the last
 	changes how a row reads, when the last line takes the first one's place; the first keyed line after line 1 when a
 	reader takes its column count from it (line 1 holds no key, or a header the reader does not take): a dead key's line
@@ -3218,6 +3219,7 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 	killer = {}  # protectable index whose key died -> the deletion that ended it
 	lastDelete = {}  # key -> its last deletion
 	boundaries = []  # #_defaults_# lines, in order
+	unread = []  # lines of the keys that hold U+FFFD
 	firstKeyed = None
 	for i, line in enumerate(raw):
 		if i == 0 and consumed:
@@ -3237,6 +3239,11 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 		if not takesOld and kind == 'row' and width == 1:  # (a line with no value is a row at width 1, whatever its cells)
 			takesOld = not any(_legacyCells(_legacyLineBody(text), delimiter)[1:])
 		mask = (1 if takes else 0) | (2 if takesOld else 0)
+		if kind in ('row', 'delete') and '\ufffd' in key:
+			unread.append(i)
+			if kind == 'row':
+				rowTaken[1][i], rowTaken[2][i] = mask & 1, mask >> 1
+			continue
 		if kind in ('defaults', 'reset'):
 			if boundaries and raw[i] == raw[boundaries[-1]] and i not in protectable:
 				continue  # (the same line again, nothing between them changing the defaults: it changes nothing)
@@ -3296,7 +3303,7 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 			if lives:
 				lineLife[i] = slot
 	kept = bytearray(len(raw))  # (one byte a line: whether it is kept)
-	for i in boundaries:
+	for i in itertools.chain(boundaries, unread):
 		kept[i] = 1
 	if raw:
 		kept[0] = 1
