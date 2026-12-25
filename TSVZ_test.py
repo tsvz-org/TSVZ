@@ -32614,3 +32614,32 @@ def test_a_file_made_again_under_a_narrower_header_than_it_had_is_counted_anew(t
 	del t['a']
 	t.close()
 	assert TSVZ.readTabularFile(p, header='id', strict=False) == {'b': ['b', '2']}
+
+
+@pytest.mark.parametrize('header', ['', 'id\tv\tw'])
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])
+@pytest.mark.parametrize('ext', ['tsvz', 'tsvz.gz', 'tsv'])
+def test_a_clear_does_not_bring_back_defaults_that_the_program_took_off(tmp_path, ext, cls, header):
+	# (5.25 mended the .tsv store. A .tsvz one wrote those it was given into the emptied file, or read them at its next open)
+	p, given = str(tmp_path / ('s.' + ext)), dict(header=header, defaults=['#_defaults_#', '', 'X'], strict=False)
+	t = _open_class(cls, p, **given)
+	t.setDefaults(None)
+	t.clear()
+	assert not any(t.defaults[1:])
+	t['a'] = 'a\t1'
+	assert TSVZ._trimmedCells(t['a']) == ['a', '1']
+	t.close()
+	if ext != 'tsv':
+		with _open_class(cls, p, **given) as u:
+			assert not any(u.defaults[1:]) and TSVZ._trimmedCells(u['a']) == ['a', '1']
+	assert TSVZ._trimmedCells(TSVZ.readTabularFile(p, header=header, strict=False)['a']) == ['a', '1']
+
+
+def test_what_a_clear_of_a_tsvz_leaves_of_its_defaults(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	for content, left in [(b'', b''), (b'a\t1\n', b''), (b'#_defaults_#\tP\na\t1\n', b'#_defaults_#\tP\n'),
+						  (b'#_defaults_#\tP\n#_defaults_#\na\t1\n', b'#_defaults_#\n'),
+						  (b'#h\n#_defaults_#\t\t\na\t1\n#_defaults_#\t\tQ\n', b'#h\n#_defaults_#\t\tQ\n')]:
+		_touch(p, content)
+		for again in range(2):
+			assert _run('clear', p)[0] == 0 and _bytes(p) == left

@@ -4153,6 +4153,7 @@ class _SpecState(object):
 		self.memberSize = _DEFAULT_MEMBER_SIZE
 		self.onCorruption = 'recover'  # what a reader does with damaged data (spec §4.10)
 		self.sawDefaults = False
+		self.defaultsReset = False  # the last line of the defaults read holds no value
 		self.digests = {}
 		self.mismatches = []
 		self.rowState = None
@@ -4191,6 +4192,7 @@ def _specApplyMarker(state, keyLower, values, reporter, where):
 	if keyLower == DEFAULTS_INDICATOR_KEY:
 		state.defaults = [DEFAULTS_INDICATOR_KEY] + list(values)
 		state.sawDefaults = True
+		state.defaultsReset = not any(values)
 	elif keyLower == '#_version_#':
 		if value:  # an empty value resets to version 1, which changes nothing that is read
 			number = _asciiInt(value)
@@ -5712,6 +5714,8 @@ def _specPreamble(state, delimiter, compensate=False, version=True):
 
 	``compensate`` forces stripping and fill-empty off for the rows that follow
 	(the §19.4 compensating layout; ``_specPostamble`` restores them).
+	A clear (``version`` False) keeps the line that takes the defaults off too: a store given defaults of its own writes them into a file
+	that has no line for them (_specReload, _specBeginning), and they were back (5.29).
 	"""
 	d = delimiter
 	lines = ['#_version_#' + d + '1'] if version else []
@@ -5735,6 +5739,8 @@ def _specPreamble(state, delimiter, compensate=False, version=True):
 		lines.append('#_on_corruption_#' + d + state.onCorruption)
 	if any(state.defaults[1:]):
 		lines.append(_specFormatRecord(state.defaults, d, marker=True))
+	elif state.defaultsReset and not version:
+		lines.append(DEFAULTS_INDICATOR_KEY)
 	return lines
 
 

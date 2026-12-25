@@ -510,6 +510,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **A one-column `.tsv`-family file that a `TSVZed` makes again from memory** (removed by another program, damaged, `hardMapToFile()`) **stays one
   column.** Where the first row had a value, the file read at two columns from then on, and each key that stands alone in it was a deletion: such rows
   were gone at the next open. The file can begin with a line that holds the first key alone.
+- **`clear()` of a `.tsvz` store no longer brings back defaults that the program took off** (`setDefaults(None)`, `del t['#_defaults_#']`): the store
+  wrote those it was opened with into the emptied file, or had them back at its next open. The clear leaves the line `#_defaults_#` that says there are none.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
