@@ -5217,7 +5217,8 @@ def test_cli_delimiter_option_is_checked(tmp_path):
 	assert open(y, 'rb').read().endswith(b'a,b\n')
 	status, out, err = _run('read', y, '-d', '::')
 	assert status == 0 and 'one character' in err
-	status, out, err = _run('read', y, '-d', '\\')
+	assert _run('read', y, '-d', '\\')[0] == 0  # (5.29: one character is a delimiter, a backslash too)
+	status, out, err = _run('read', y, '-d', '\\x')
 	assert (status, out) == (2, '') and 'usage: tsvz' in err
 
 
@@ -19128,7 +19129,7 @@ def test_a_daemon_thread_whose_descriptor_2_cannot_be_written_says_nothing_and_f
 	assert failed == []
 
 
-def test_a_time_anomaly_is_news_only_to_a_verbose_store(tmp_path, capsys):
+def test_an_earlier_file_time_is_a_change_and_news_only_to_a_verbose_store(tmp_path, capsys):
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\na\t1\n')
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
@@ -19141,7 +19142,7 @@ def test_a_time_anomaly_is_news_only_to_a_verbose_store(tmp_path, capsys):
 		seen[verbose] = capsys.readouterr().out
 	t.verbose = False
 	t.close()
-	assert seen[False] == '' and 'Time anomalies detected in ' in seen[True]
+	assert seen[False] == '' and 'External changes detected in ' in seen[True]  # (5.29: an older copy put back; up to 5.28 a time anomaly)
 
 
 @pytest.mark.parametrize('verbose', [False, True])
