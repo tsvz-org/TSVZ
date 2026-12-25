@@ -200,7 +200,8 @@ status stay the same.
   for 100 MB, so let programs that write often go through the server.
 - **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
   `memory`, the default), or after `fsync` (`#_write_ack_#` `disk`, or
-  `TSVZClient(..., sync=True)`). Reads always see acknowledged writes.
+  `TSVZClient(..., sync=True)`; where the file system cannot sync, once written).
+  Reads always see acknowledged writes.
 - **Access.** Only the user who started the server can connect (socket mode 0600).
   `--x-group G` or `--x-mode 0660` opens it on purpose. The server listens on a
   Unix-domain socket only; reaching it from other hosts is left to a separate
@@ -212,7 +213,8 @@ status stay the same.
   files. `serve` never writes through a symbolic link or into a file it did not
   create.
 - **Lifetime.** It runs in the foreground until `tsvz stop STORE`, SIGINT or
-  SIGTERM, or `--x-idle-timeout S` seconds without connections. It then finishes
+  SIGTERM, `--x-idle-timeout S` seconds without connections, or (5.29) the first
+  request after its store's folder is renamed or its `STORE.serve` is removed. It then finishes
   the requests it has taken, writes and `fsync`s everything and removes
   `STORE.serve`. A `scrub` or `clear` under way is waited for, since a cut one
   can leave the store half rewritten: give it time before a SIGKILL (systemd's
@@ -347,7 +349,8 @@ constructor's load hand it the job and wait, so a Ctrl-C stops the wait: a write
 thread has begun is finished, one it has not begun is not made (its rows stay queued
 for the next commit), and a load stops, leaving memory as it was (the call still
 raises `KeyboardInterrupt`). At exit a write in progress is
-finished: a Ctrl-C then says so and keeps waiting, and a second one abandons it. The
+finished: a Ctrl-C (or a `sys.exit()` from a signal handler, 5.29) then says so and keeps
+waiting, and a second one abandons it. The
 thread's own read of another process's change is not stopped, and the end of the program can
 wait for it on a big store
 ([known](docs/limitations.md#a-ctrl-c-while-the-writer-thread-reads-another-processs-change-waits-for-that-read)). A
@@ -489,67 +492,15 @@ damaged file, as asked, and warns.
 
 The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 
-- **The number 0 is stored as `0`**, and `False` as `False`, in a row (`t[host] = [host, 0]`), as a key and as a default. Up to 5.28 a set
-  stored an empty cell: that deleted the row in a `.tsv`-family file of two columns, and took the column's default where it has one. If a
-  program of yours stores numbers, look for rows that are missing, or empty, where a 0 belongs. `None` is an empty cell, as before.
-- **A dict given to `appendLinesTabularFile()` may have numbers for keys**, for a `.tsvz` store too (a `TypeError` before). In a `.tsv` file
-  the key 0 was written as an empty one, which no reader shows, and `{1: ['1', 'ok']}` as `1<TAB>1<TAB>ok`; it is `1<TAB>ok` now.
-- **A copy of the folder of a store that is served is a store of its own.** Its `STORE.serve` names the server of the original, and up to 5.28 every
-  command, `tsvz stop` too, and every `TSVZClient` on the copy (`cp -r`, a snapshot, a restored backup) went to that server: a `set` or `clear` meant for the copy
-  changed the original, and a read showed the original's rows. Clients now use the file only while a server holds it; else they say so and work on the
-  files. If you have worked on such a copy while the original was served, look at both.
-- **A `STORE.serve` with a second name (a hard link) is not used:** a command or a `TSVZClient` says so and works on the files, until the
-  other name is gone. `cp -al` or a backup that links files makes one.
-- **A `.tsvz` store takes the header it was made with**, also where that begins with `#` (`header='#id\tv'`) or has a `<` in it. Up to 5.28 the
-  first `appendTabularFile(..., createIfNotExist=True)` made the file and raised "Header mismatch", as did every later append, every read and every
-  `TSVZedLite` of it; a `TSVZed` only said so. (A `.tsv` file took both.)
-- **With `encoding='utf-8-sig'`, a scrub no longer brings a deleted row back**, a `TSVZed` that widens a file adds no byte order mark to the end of
-  each value it pads, and a delete in a one-column file leaves it one column. With GBK and other encodings in which the byte of `|` can be the
-  second half of a character, such a key is no longer cut there. If you gave that encoding to a scrub or a `TSVZed`, look for values that end in U+FEFF.
-- **A scrub or a rewrite of a `.tsv`-family file keeps each line of a key that is not text in the encoding it reads by.** A cp1252 file (Excel's
-  plain CSV) read as UTF-8 gives `Müller` and `Möller` one name, with U+FFFD in it, and the later line took the place of the other: that row was gone
-  from the file. Give the encoding the file is in (`encoding='cp1252'`) to have such lines compacted too.
-- **A one-column `.tsv`-family file that a `TSVZed` makes again from memory** (removed by another program, or damaged) **stays one
-  column.** Where the first row had a value, the file read at two columns from then on, and each key that stands alone in it was a deletion: such rows
-  were gone at the next open. The file can begin with a line that holds the first key alone.
-- **`clear()` of a `.tsvz` store no longer brings back defaults that the program took off** (`setDefaults(None)`, `del t['#_defaults_#']`): the store
-  wrote those it was opened with into the emptied file, or had them back at its next open. The clear leaves the line `#_defaults_#` that says there are none.
-- **A `.tsv`-family file no longer grows at each rewrite after a late `setDefaults()`** (28 bytes each time, where the first line with a key has one
-  cell and a row has no value).
-- **On a file system that cannot sync a file** (some network and FUSE mounts, `Invalid argument`), **`tsvz serve` starts, `tsvz stop` exits 0**, and a write
-  with `sync=True` that is in the file no longer raises. A `TSVZed` of a `.tsvz` store there appended its queued rows again at every tick.
-- **`del c['-']` on a `TSVZClient` deletes that key.** It waited for ever for the server's answer (`timeout=` ended it), and with no server deleted nothing.
-- **`tsvz serve`:** with `--x-idle-timeout` it is idle from the moment it serves; a store that took longer to read than that stopped it at once.
-  It goes on where its standard error is gone (a terminal that was closed, `2>&-`): a request that failed was left without an answer, and the client waited 30 s. `tsvz stop`
-  exits 0 on a store that the server may only read, if it wrote nothing. It may have as many clients at once as the hard limit of open files allows (`ulimit -Hn`), and
-  no longer takes a whole core once there are more.
-- **A `TSVZed` that follows a `.tsv`-family file leaves a line that another program is still writing** until it has its line break, or has stood still for
-  0.01 s. As it stood, the first half of a line could delete the live row of its key, or give it part of a value, until the next look (at most 0.1 s).
-- **A server whose store's folder is renamed stops** at the next request, and commands go on with the files under the new name. It went on with
-  what was at the old name: a `set` or `clear` meant for the store changed a new one there.
-- **Rows that were lost:**
-  - A signal during the program's exit whose handler calls `sys.exit()`, as the usual one for SIGTERM does, dropped the rows not yet written, of every
-    store. The first one is waited out now, as a first Ctrl-C is; a second abandons them.
-  - An older copy of the same size put back over the file of a running `TSVZed` (`cp -p`, `rsync` of yesterday's backup) was not seen in a `.tsv`-family
-    file, and the next `mapToFile()` wrote the store's own rows over it.
-  - A store that is a link to a disk that was away for a moment stayed empty for a server or a `TSVZClient`, and a `setdefault` then wrote over its rows.
-  - In a one-column file, a delete made just before `close()` could be left out, with a message that the rewrite was refused.
-  - Rows set just before `t.memoryOnly = True` did not reach the file. They do; those set after it do not, as before.
-  - A `del` on a `TSVZedLite` of a `.tsvz` store that failed (a full disk) and was tried again did nothing, and the row was back at the next open.
-- **New defaults that leave a cell empty** take the place of the old ones in a `.tsv`-family file also when a `TSVZClient` sets them, and at the next start of a
-  program that was given others: such a cell went on being filled with the old value. `del t['#_defaults_#']` in a store without rows no
-  longer makes the file one column wide.
-- **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, differently at each pass, so that a file
-  held another delimiter and its rows came back under wrong keys: look at files that were written with one. `delimiter=None` and
-  `-d ''` (an unset variable) are the file's own delimiter by its name; they meant a tab, also in a `.csv`.
-- **A read of a `.tsv`-family file beside a program that appends to it no longer gives half a line** (`readTabularFile`, `tsvz get`, an open): a value cut
-  short, or a key taken for deleted. A read waits 0.01 s where the last line has no line break.
-- **An append with `strict=False` that finds no file says so**; it returned as if the row were written. **`tsvz set S -`** reads an input that does not block to its
-  end; it stored what had come so far, and exited 0.
-- **A `tsvz` command does its work where standard error takes nothing** (`2>&-`, a full disk under the log): a message ended a `set` before it wrote.
-- **A `TSVZedLite` fills an empty cell with the defaults that hold where the row stands** in a `.tsv` file with several `#_defaults_#` lines, as every other reader
-  does; it took the file's last ones, and a set of such a row wrote them. After `switchFile()` to a file of another kind (`.tsv`, then `.csv`)
-  it uses that file's delimiter, unless it was given one.
+**Check your programs and files**
+
+- **A program that stores 0 or `False` and tests `if row[1]:` now takes the other branch, without a word.** They are stored as `0` and
+  `False`, in a row, as a key and as a default, and read back as text, which is true. Up to 5.28 a set stored them empty: the default
+  filled in, or a `.tsv`-family row with nothing else was deleted. Look for rows that are missing, or empty, where a 0 belongs. `None` in a
+  set is still an empty cell. In `defaults=` of `readTabularFile` and `scrubTabularFile` a 0 or `False` now fills cells too, as text; other
+  numbers fill them as before. The keys of a dict given to `appendLinesTabularFile()` may be numbers.
+- **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, so a file held another
+  delimiter and its rows came back under wrong keys: look at files that were written with one.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
@@ -561,14 +512,52 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   | `rewrite_interval=N` | `if t.dirty: t.rewrite(force=True)` after the open, and in a long-running program from time to time, say once a day |
 
   - Without `rewrite_on_exit` or its call, a row changed in place and not set is lost at the end of the program.
-  - `rewrite_interval` rewrites a file once nobody has written to it for that long, so one that is written more often only grows.
-  - Do not call `mapToFile()` instead where another program writes to the file too: it can write over that program's changes, which
-    `rewrite(force=True)` reads first.
-  - The call takes 0.4 to 1.7 s at 100,000 rows, and returns `False`, with a message, where the file could not be written. In a compressed
-    file that is damaged, as the open warns, it drops what lies behind the damage.
-  - In a child that `fork()` made, which has none of the three, call it at the child's end, before its `close()` (not where you set
-    `rewrite_on_exit` again), and not while the parent holds the file (`get_file_obj()`) and waits for the child: the call would wait for
-    the parent. The child's normal exit makes an `atexit` call registered before the fork too.
+  - Do not call `mapToFile()` instead where another program writes to the file too: it can write over that program's changes (see
+    [Fault tolerance](#fault-tolerance)).
+  - In a child that `fork()` made, call it at the child's end, before its `close()`, and not while the parent holds the file
+    (`get_file_obj()`) and waits for the child. An `atexit` call registered before the fork runs at the child's normal exit too.
+- **A copy of a served store's folder (`cp -r`, a snapshot, a restored backup) is a store of its own.** Commands and `TSVZClient`s on it went
+  to the original's server: if you worked on one while the original was served, look at both. A `STORE.serve` that no server holds is no
+  longer used; remove it to end the warning.
+- **A `STORE.serve` with a second name (a hard link, as `cp -al` or a linking backup leaves) is not used:** work goes to the files, and
+  `tsvz stop` fails, until the other name is gone.
+
+**Rows that were lost, or came back**
+
+- A scrub or a rewrite of a `.tsv`-family file keeps every line of a key that holds U+FFFD, where the lines of that name differ in the key's
+  bytes: a cp1252 file read as UTF-8 made `Müller` and `Möller` one row. Give `encoding='cp1252'` to compact them.
+- With `encoding='utf-8-sig'` a scrub brought deleted rows back, and a `TSVZed` that widened a file put U+FEFF at the end of values: look for
+  both. (Also mended: a delete in such a one-column file leaves it one column, and with `|` as the delimiter a GBK key is no longer cut
+  inside a character.)
+- A one-column `.tsv`-family file that a `TSVZed` made again from memory could turn two-column, losing the rows that are a key alone.
+- A half-written line of a `.tsv`-family file is no longer taken for a row (by a following `TSVZed`, a read or an open): it is read on until
+  its line break, or until nothing has come for 0.01 s. A read or a follow of a file with no last line break takes 10 ms longer.
+- A `sys.exit()` from a signal handler during the program's exit dropped unwritten rows. The first such signal is now waited out, as a first
+  Ctrl-C is; a second abandons them.
+- An older copy of the same size put back over the file of a running `TSVZed` (`cp -p`, `rsync`) was not seen in a `.tsv`-family file, and
+  the next `mapToFile()` wrote the store's own rows over it.
+- A store linked to a disk that was briefly away stayed empty in a server or a `TSVZClient`, and a `setdefault` then wrote over its rows.
+- A delete in a one-column file made just before `close()` could be left out. Rows set just before `t.memoryOnly = True` did not reach the
+  file; they do now (those set after it still do not). A `del` on a `.tsvz` `TSVZedLite` that failed and was tried again did nothing, and
+  the row came back.
+
+**Also mended**
+
+- Defaults: a scrub or `clear()` of a `.tsvz` store no longer brings back those you took off. In a `.tsv`-family file, new ones that leave a
+  cell empty replace the old (from a `TSVZClient` too, and at the next start of a program that was given others), a late `setDefaults()` no
+  longer grows the file at each rewrite, deleting them in a store without rows no longer makes it one column, and a `TSVZedLite` fills each
+  row with those that hold where it stands.
+- A `.tsvz` store takes the header it was made with also where that begins with `#` or holds `<` (it said `Header mismatch`).
+- `tsvz serve`: `--x-idle-timeout` counts from when it serves. It takes as many clients at once as the hard limit of open files allows
+  (`ulimit -Hn`), and no longer takes a whole core once there are more. After its folder is renamed, or its `STORE.serve` is removed, it
+  stops at the next request (that request may fail), and its log says so. `tsvz stop` exits 0 on a store that the server may only read, if
+  it wrote nothing.
+- A closed or full standard error no longer stops a command or leaves a server's client unanswered.
+- On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0, and
+  writes with `sync=True` no longer raise or repeat.
+- `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads an
+  input that does not block to its end. A `TSVZedLite`'s `switchFile()` to a file of another kind takes that file's delimiter, unless it was
+  given one.
 
 ## Upgrading to 5.28 from 5.27
 

@@ -1353,3 +1353,30 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a rewrite cannot be left half done.
 - Revisit when: a program meets it.
 - Approved: chief's decision C1344, 2026-12-25, not the user's words. To undo, the user says: "the write of each scrub and clear in a thread of its own".
+
+### A scrub or a rewrite can take a half-written line of a writer that uses no lock
+- Kind: deferred
+- What the operator sees: a program that appends without the lock (`>>`) is half way through a line while a `.tsv`-family file is scrubbed or
+  rewritten: the half is taken as it stands, so its key's row can be deleted, or keep part of its value.
+- Why: 5.29 mends the follower, the read and the open; the reads made under the lock still take the line. From the review of 5.29 (read, not run).
+- Revisit when: 5.30.
+
+### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
+- Kind: deferred
+- What the operator sees: the server stops as it should, but `tsvz stop` exits 1 with "a scrub or clear under way can be half done".
+- Why: the server closes the connection unanswered and leaves the pointer file, which `stop` reads as a killed server. From the review of 5.29 (read).
+- Revisit when: 5.30.
+
+### A TSVZClient's setDefaults with an empty cell adds a row to a one-column .tsv file
+- Kind: deferred
+- What the operator sees: after `setDefaults(['', 'Z'])` on such a file, `tsvz read`, `keys` and one-shot reads show a key `#_defaults_#`.
+- Why: the reset line that an empty default needs is a row at one column. From the review of 5.29.
+- Revisit when: 5.30.
+
+### tsvz-rs's scrub and clear drop the line that takes the defaults off
+- Kind: deferred
+- What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
+  empty cells with them again.
+- Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
+- Revisit when: 5.30.
+
