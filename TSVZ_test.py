@@ -7344,6 +7344,7 @@ def fsync(self):
 TSVZ._ServeStore._fsync = fsync
 """)
 	try:
+		assert _run('set', p, 'b', '2')[0] == 0  # (5.29: with none made there is nothing to sync)
 		status, out, err = _run('stop', p)
 		assert (status, out) == (1, '') and 'the handler stopped, but [Errno 13] Permission denied' in err
 		assert proc.wait(10) == 0 and not os.path.exists(p + '.serve')
@@ -31118,6 +31119,7 @@ def test_a_stop_answers_where_a_fifo_has_taken_the_stores_name(tmp_path, suffix)
 	# (its sync opened the FIFO, and waited on it for good. A reader is held here, so with the fault back the answer is another one)
 	p = _store_of(tmp_path, suffix)
 	s = TSVZ._ServeStore(p)
+	assert TSVZ._serveRespond(s, '--x-written\tset\tz\t1') == ['#0']  # (5.29: with no write made there is nothing to sync)
 	os.remove(p)
 	os.mkfifo(p)
 	reader = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
@@ -32715,3 +32717,106 @@ def test_a_client_deletes_the_key_that_is_a_dash(tmp_path, served, how, ext, del
 		assert c.keys() == ['a'] and '-' not in c
 		c['-'] = ['-', '2']
 		assert c['-'] == ['-', '2'] and c.pop('-') == ['-', '2'] and c.keys() == ['a']
+
+
+# --------------------------------------------------------------------------
+# 5.29: a server that starts slowly, has no stderr, may only read its store, or has no descriptor free
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_server_is_idle_from_the_moment_it_serves(tmp_path):
+	# (a store that took longer to read than --x-idle-timeout: it stopped as soon as it served)
+	p = str(tmp_path / 's.tsvz')
+	handle = TSVZ._ServeHandle(p, idleTimeout=50)
+	handle.lock()
+	handle.lastActivity -= 100  # (the store took that long to read)
+	handle.start(TSVZ._ServeStore(p, create=True))
+	try:
+		handle.quiet()
+		assert not handle.stopping
+		handle.lastActivity -= 100
+		handle.quiet()
+		assert handle.stopping
+	finally:
+		handle.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('how', ['closed at the start', 'its reader gone'])
+def test_a_server_without_a_stderr_answers_all_the_same(tmp_path, how):
+	# (its line on a failed request raised, and the client waited 30 s to be told that the server went away. With none at the start it ended at once)
+	p, script = str(tmp_path / 's.tsvz'), tmp_path / 'serve.py'
+	_touch(p, b'a\t1\n')
+	script.write_text(_SERVE_AFTER.format('def full(*args, **kwargs):\n\traise OSError(28, "No space left on device")\nTSVZ._specAppendPayload = full'))
+	argv, closed = [sys.executable, str(script), HERE, p], how.startswith('closed')
+	read, write = os.pipe()
+	proc = subprocess.Popen(['sh', '-c', 'exec "$@" 2>&-', 'sh'] + argv if closed else argv, stdout=subprocess.DEVNULL, stderr=write)
+	os.close(write)
+	try:
+		assert _wait_for(lambda: TSVZ._serveLookup(p)[0] or proc.poll() is not None, 60) and proc.poll() is None
+		if not closed:
+			assert _wait_for(lambda: b'serving' in os.read(read, 1000), 60)
+		os.close(read)
+		status, out, err = _run('set', p, 'b', '2')
+		assert (status, out) == (1, '') and 'No space left' in err
+		assert _run('get', p, 'a')[:2] == (0, 'a\t1\n') and _run('stop', p)[0] == 0
+		assert proc.wait(30) == 0 and not os.path.exists(p + '.serve')
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+			proc.wait()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_stop_syncs_what_the_server_wrote_and_nothing_else(tmp_path, monkeypatch):
+	# (a store that the server may read and not write: tsvz stop exited 1, though nothing was to be written)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+
+	def refused(self):
+		raise PermissionError(errno.EACCES, 'Permission denied')
+	monkeypatch.setattr(TSVZ._ServeStore, '_fsync', refused)
+	s = TSVZ._ServeStore(p)
+	assert TSVZ._serveRespond(s, 'get\ta') == ['a\t1', '#0']
+	assert TSVZ._serveRespond(s, 'stop') == ['#0']
+	assert TSVZ._serveRespond(s, 'set\tb\t2') == ['#0']
+	assert TSVZ._serveRespond(s, 'stop')[-1].startswith('#1\t')
+	s.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_server_with_no_descriptor_free_waits_between_its_tries(tmp_path, served, monkeypatch):
+	# (it tried again at once, for as long as none was free: a whole core)
+	import socketserver
+	p, tries = str(tmp_path / 's.tsvz'), []
+	_touch(p, b'a\t1\n')
+
+	def none(self):
+		tries.append(1)
+		raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+	handle = served(p)
+	monkeypatch.setattr(socketserver.UnixStreamServer, 'get_request', none, raising=False)
+	sock = _socket_to(handle, b'get\ta\n')
+	time.sleep(0.5)
+	assert 0 < len(tries) < 50
+	monkeypatch.undo()
+	sock.settimeout(20)
+	assert sock.recv(100) == b'a\t1\n#0\n'
+	sock.close()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_server_raises_its_limit_of_descriptors_to_the_one_it_may_have(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	proc = _serve_after(tmp_path, p, """
+import resource
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 512 if hard == resource.RLIM_INFINITY else min(hard, 512)))
+real = TSVZ._ServeHandle.serve
+def serve(self):
+	print('soft, hard:', *resource.getrlimit(resource.RLIMIT_NOFILE), file=sys.stderr, flush=True)
+	real(self)
+TSVZ._ServeHandle.serve = serve
+""")
+	assert _run('stop', p)[0] == 0
+	soft, hard = proc.communicate(timeout=30)[1].decode().partition('soft, hard: ')[2].split()[:2]
+	assert soft == hard != '64'

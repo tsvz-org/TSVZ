@@ -517,6 +517,10 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **On a file system that cannot sync a file** (some network and FUSE mounts, `Invalid argument`), **`tsvz serve` starts, `tsvz stop` exits 0**, and a write
   with `sync=True` that is in the file no longer raises. A `TSVZed` of a `.tsvz` store there appended its queued rows again at every tick.
 - **`del c['-']` on a `TSVZClient` deletes that key.** It waited for ever for the server's answer (`timeout=` ended it), and with no server deleted nothing.
+- **`tsvz serve`:** with `--x-idle-timeout` it is idle from the moment it serves; a store that took longer to read than that stopped it at once.
+  It goes on where its standard error is gone (a terminal that was closed, `2>&-`): a request that failed was left without an answer, and the client waited 30 s. `tsvz stop`
+  exits 0 on a store that the server may only read, if it wrote nothing. It may have as many clients at once as the hard limit of open files allows (`ulimit -Hn`), and
+  no longer takes a whole core once there are more.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

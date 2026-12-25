@@ -11087,8 +11087,9 @@ class _ServeStore(object):
 	def flush(self):
 		"""Write and fsync everything submitted so far (``stop``, spec §21.9)."""
 		self.writer.barrier()
-		with self.lock:
-			self._fsync()
+		if self.writer.unsynced:  # (else there is nothing of its own to sync, and it may be a store that it can only read)
+			with self.lock:
+				self._fsync()
 
 	def close(self):
 		"""Write and fsync everything queued and stop the writer."""
@@ -11638,6 +11639,13 @@ def _serveClasses():
 				request_queue_size = 128
 				timeout = 0.2  # seconds serve() waits for a connection before it looks whether to stop
 
+				def get_request(self):
+					try:
+						return socketserver.UnixStreamServer.get_request(self)
+					except OSError:  # (no descriptor is free: serve() would come back at once, and take a whole core until one is)
+						time.sleep(0.05)
+						raise
+
 				def handle_timeout(self):
 					self.serving.quiet()
 
@@ -11818,6 +11826,7 @@ class _ServeHandle(object):
 		f.write(''.join(line + '\n' for line in lines).encode('utf-8'))
 		f.flush()
 		_fsync(f.fileno())
+		self.lastActivity = time.monotonic()  # (idle from here on: a store can take longer to read than idleTimeout)
 
 	def serve(self):
 		"""Take connections in this thread, each answered in one of its own, until ``stopping`` is set."""
@@ -12603,16 +12612,24 @@ def _cliWrite(stream, text):
 
 
 class _CliLogger(object):
-	"""``teeLogger`` for the CLI: every diagnostic on stderr (spec §20.5); ``quiet`` keeps errors only."""
+	"""``teeLogger`` for the CLI: every diagnostic on stderr (spec §20.5); ``quiet`` keeps errors only. ``drops``: one that stderr does not
+	take (none is there, or its terminal is gone) is dropped. A server's: it goes on answering without its log."""
 
-	def __init__(self, stream, quiet=False):
+	def __init__(self, stream, quiet=False, drops=False):
 		self.stream = stream
 		self.quiet = quiet
+		self.drops = drops
 
 	def teelog(self, message, level='info', callerStackDepth=None):
 		if self.quiet and level not in ('error', 'critical'):
 			return
-		_cliWrite(self.stream, '{}\n'.format(message))
+		try:
+			_cliWrite(self.stream, '{}\n'.format(message))
+		except (OSError, ValueError, AttributeError) as e:
+			if not self.drops:
+				raise
+			if getattr(e, 'errno', None) in (errno.EPIPE, errno.EIO):  # (its reader is gone for good: nor does the last flush find one)
+				_cliDropOutput(self.stream)
 
 
 def _cliFormat(args, stdout):
@@ -12910,6 +12927,8 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: tsvz serve needs Unix-domain sockets, which Python does not provide on this '
 					  'platform; tsvz commands work on the files'.format(args.store), 'error')
 		return 1
+	with contextlib.suppress(OSError, ValueError):  # (a descriptor for each client: a soft limit of 1024 is there for select(), not used here)
+		resource.setrlimit(resource.RLIMIT_NOFILE, resource.getrlimit(resource.RLIMIT_NOFILE)[1:] * 2)
 	handle = _ServeHandle(args.store, logger=logger, group=args.group, mode=mode, idleTimeout=idle)
 	try:
 		handle.lock()
@@ -13092,7 +13111,7 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 		prog = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else 'tsvz'
 		_cliWrite(stdout, '{} {} @ {} by {}\n'.format(prog, version, COMMIT_DATE, author))
 		return 0
-	logger = _CliLogger(stderr, quiet=args.quiet)
+	logger = _CliLogger(stderr, quiet=args.quiet, drops=args.operation == 'serve')
 	try:
 		with contextlib.redirect_stdout(stderr):
 			delimiter = _cliDelimiter(args, logger)
