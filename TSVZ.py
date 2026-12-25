@@ -351,11 +351,12 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	"""
 	Resolve the delimiter to use for an operation.
 
-	When the delimiter is not provided (the ``...`` sentinel or a falsy value),
-	it is determined automatically: inferred from the file name when one is
+	When the delimiter is not provided (the ``...`` sentinel), it is determined
+	automatically: inferred from the file name when one is
 	available (a trailing compression extension such as ``.gz`` is ignored for
 	the purpose of inference), otherwise falling back to the module default
-	(``DEFAULT_DELIMITER``, a tab). Explicit delimiters (including the aliases
+	(``DEFAULT_DELIMITER``, a tab). ``None`` and ``''`` are that default whatever
+	the name says, as in every version. Explicit delimiters (including the aliases
 	'comma', 'tab', 'pipe', 'null' and escape sequences) are normalized.
 
 	This function is pure: it has no side effects and never mutates module
@@ -363,13 +364,13 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	interfere with one another.
 
 	Parameters:
-	- delimiter: The delimiter or alias, or ``...``/``None`` to auto-determine.
+	- delimiter: The delimiter or alias, or ``...`` to auto-determine.
 	- file_name (str, optional): The file name to infer the delimiter from.
 
 	Returns:
 	str: The resolved delimiter.
 	"""
-	if delimiter is ... or not delimiter:
+	if delimiter is ...:
 		if not file_name:
 			# Nothing to infer from; fall back to the module default.
 			return DEFAULT_DELIMITER
@@ -390,6 +391,8 @@ def get_delimiter(delimiter = ...,file_name = ''):
 			return '|'
 		else:
 			return '\t'
+	elif not delimiter:  # (a .csv file that a program wrote so holds tabs: read by its name, none of its rows would be found)
+		return DEFAULT_DELIMITER
 	elif delimiter == 'comma':
 		return ','
 	elif delimiter == 'tab':
@@ -776,10 +779,11 @@ def _decodeMembers(codec, data, first=True):
 	damage = []
 	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage, first)), damage
 
-# What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL and EROFS ("fd is
+# What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL ("fd is
 # bound to a special file which does not support synchronization"), ENOTSUP / EOPNOTSUPP (some FUSE and network
-# file systems). Not EIO, ENOSPC or EDQUOT: those mean the data may not be on disk.
-_FSYNC_UNSUPPORTED = frozenset([errno.EINVAL, errno.EROFS] + [getattr(errno, name) for name in ('ENOTSUP', 'EOPNOTSUPP') if hasattr(errno, name)])
+# file systems). Not EIO, ENOSPC or EDQUOT: those mean the data may not be on disk; nor EROFS, which the manual names beside
+# EINVAL: ext4 answers it once a disk error has made it read-only, between the write and its sync (5.29).
+_FSYNC_UNSUPPORTED = frozenset([errno.EINVAL] + [getattr(errno, name) for name in ('ENOTSUP', 'EOPNOTSUPP') if hasattr(errno, name)])
 
 
 def _fsync(fd):
@@ -1833,8 +1837,8 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
-#: Seconds between two looks at a .tsvz part that ends within a line (_specAppendTo), and how old a .tsv file that does is before a store that
-#: follows it takes that line for a row (_syncFrom). A copy under way (`cp new.tsvz s.tsvz`) has written more by
+#: Seconds between two looks at a file that ends within a line: a .tsvz part before an append (_specAppendTo), a .tsv file before that line
+#: is taken for a row (_lineWhole). A copy under way (`cp new.tsvz s.tsvz`) has written more by
 #: then: looks 10 ms apart took none of 600 for an end that a program left behind, 1 ms apart 10 of 200 (measured with tsvz-rs).
 _HOLD_STILL = 0.01
 
@@ -2282,7 +2286,7 @@ def _sanitize(data,delimiter = ...):
 	if isinstance(data,str):
 		return pattern.sub(repl, data)
 	else:
-		return [pattern.sub(repl,str(segment)) if segment or segment not in (None, '') else '' for segment in data]  # (0 is a value)
+		return [pattern.sub(repl,str(segment)) if segment or segment == 0 else '' for segment in data]  # (0 is a value: _textCells)
 
 def _unsanitize(data,delimiter = ...):
 	if not data:
@@ -2698,6 +2702,19 @@ class _DefaultsByOffset(list):
 	a row that is read again at its own offset is filled with those that held there (5.29)."""
 
 
+def _lineWhole(f, text):
+	"""``text``, the last that was read of the open file ``f``, with the rest of a last line that has no line break: another program may be
+	writing it just now, and as it stands a key alone deletes that key's row, and part of a value replaces the whole one. It is read on
+	until nothing has come for _HOLD_STILL (5.29); then it is a line that a program or an editor left so."""
+	while text and not text.endswith(b'\n'):
+		time.sleep(_HOLD_STILL)
+		more = f.readline()
+		if not more:
+			break
+		text += more
+	return text
+
+
 def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, delimiter, defaults, storeOffset,
 					encoding, reporter, waits=False):
 	"""3.39's read loop over the rest of an open legacy file (``readTabularFile``).
@@ -2705,8 +2722,7 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 	Returns ``(correctColumnNum, committed, lineNo)``: the column count after
 	the last line, the offset just past the last line that ends in b'\\n'
 	(decompressed bytes for a compressed file) and the number of lines read. ``waits``: a last line with no line break may be one that
-	another program is appending just now: it is read on until nothing has come for _HOLD_STILL (5.29: a value was cut short, or the
-	key's row deleted, without a word).
+	another program is appending just now (_lineWhole).
 	"""
 	committed = file.tell()
 	lines = iter(file)
@@ -2721,12 +2737,8 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 				raise
 			reporter.note('damaged', None, _streamDamage(e))
 			break
-		while waits and not line.endswith(b'\n') and not _isCompressedFile(fileName):
-			time.sleep(_HOLD_STILL)
-			more = file.readline()
-			if not more:
-				break
-			line += more
+		if waits and not _isCompressedFile(fileName):
+			line = _lineWhole(file, line)
 		lineNo += 1
 		try:
 			text = line.decode(encoding=encoding)
@@ -3186,6 +3198,20 @@ def _legacyLineKind(text, width, strictActive, delimiter):
 	return ('defaults' if cells[0] == DEFAULTS_INDICATOR_KEY else 'row'), cells[0], len(cells), takes
 
 
+def _legacySeveralKeys(raw, delimiter, encoding):
+	"""The names among the keys of the legacy lines ``raw`` that stand for several keys: each holds U+FFFD, for bytes that are no text in this
+	encoding, and its lines differ in the key's bytes. (Lines with the same bytes there are one key's in every encoding.)"""
+	found, several = {}, set()
+	for line in raw:
+		text = line.decode(encoding, errors='replace')
+		key = _legacyLineKind(text, 1, False, delimiter)[1] if '\ufffd' in text else None
+		if key and '\ufffd' in key:
+			held = _firstCellIn(line.strip(b'\x00'), delimiter, encoding).rstrip()
+			if found.setdefault(key, held) != held:
+				several.add(key)
+	return several
+
+
 def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matched, still=(), lives=False):
 	"""What one reader's compaction of the legacy lines ``raw`` (bytes, without their newline) keeps:
 	``(kept, content, moved, lineLife, lifeEnd, width, alone)``, ``width`` the column count it reads at,
@@ -3199,8 +3225,7 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 
 	``width`` is the column count of the reader (-1: taken from the first keyed line), ``consumed`` whether it takes line
 	1 for its header, ``matched`` whether line 1 holds that header, ``defaults`` the caller's.
-	Kept: line 1; every #_defaults_# line; every line of a key that holds U+FFFD, which stands for bytes that are no text in this
-	encoding: keys that differ in those alone read as one (5.29); for each live key since its last deletion, its first line (its place) and
+	Kept: line 1; every #_defaults_# line; every line of a name that stands for several keys (_legacySeveralKeys, 5.29); for each live key since its last deletion, its first line (its place) and
 	its last (its value), and the first and last a strict reader takes, unless nothing between the first and the last
 	changes how a row reads, when the last line takes the first one's place; the first keyed line after line 1 when a
 	reader takes its column count from it (line 1 holds no key, or a header the reader does not take): a dead key's line
@@ -3237,7 +3262,7 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 	killer = {}  # protectable index whose key died -> the deletion that ended it
 	lastDelete = {}  # key -> its last deletion
 	boundaries = []  # #_defaults_# lines, in order
-	unread = []  # lines of the keys that hold U+FFFD
+	unread, several = [], None  # lines of the names that stand for several keys; those names, looked for once a key holds U+FFFD
 	firstKeyed = None
 	for i, line in enumerate(raw):
 		if i == 0 and consumed:
@@ -3258,10 +3283,12 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 			takesOld = not any(_legacyCells(_legacyLineBody(text), delimiter)[1:])
 		mask = (1 if takes else 0) | (2 if takesOld else 0)
 		if kind in ('row', 'delete') and '\ufffd' in key:
-			unread.append(i)
-			if kind == 'row':
-				rowTaken[1][i], rowTaken[2][i] = mask & 1, mask >> 1
-			continue
+			several = _legacySeveralKeys(raw, delimiter, enc) if several is None else several
+			if key in several:
+				unread.append(i)
+				if kind == 'row':
+					rowTaken[1][i], rowTaken[2][i] = mask & 1, mask >> 1
+				continue
 		if kind in ('defaults', 'reset'):
 			if boundaries and raw[i] == raw[boundaries[-1]] and i not in protectable:
 				continue  # (the same line again, nothing between them changing the defaults: it changes nothing)
@@ -4351,18 +4378,18 @@ def _normalizeDefaults(defaults, delimiter):
 
 def _readerDefaults(defaults, delimiter):
 	"""The ``defaults=`` of a legacy reader or scrub as the list it works on, the caller's never: text as TSVZed takes it
-	(_normalizeDefaults), a sequence as a copy of text cells (5.29: a default of 0 fills cells too). The first cell of a sequence stands
+	(_normalizeDefaults), a sequence copied as it is, but for a 0, which fills cells as its text (5.29). The first cell of a sequence stands
 	in the key's column whatever it holds, as in every reader from 3.39 (``['', 'X']`` fills cell 1), where TSVZed puts
 	#_defaults_# in front of one that does not begin with it."""
 	if isinstance(defaults, str):
 		return _normalizeDefaults(defaults, delimiter)
-	return ['' if cell is None else str(cell) for cell in defaults] if defaults and defaults is not ... else []
+	return [cell if cell or cell != 0 else str(cell) for cell in defaults] if defaults and defaults is not ... else []
 
 
 def _textCells(cells):
-	"""``cells`` as a set keeps them: text, right-stripped, and an empty cell for None alone. The number 0 and False are values (5.29).
-	A list and no call for each cell: every set comes through here."""
-	return ['' if cell is None else str(cell).rstrip() for cell in cells]
+	"""``cells`` as a set keeps them: text, right-stripped, and an empty cell for None and what else is empty ('', b'', []). The number 0
+	and False are values (5.29). A list and no call for each cell: every set comes through here."""
+	return [str(cell).rstrip() if cell or cell == 0 else '' for cell in cells]
 
 
 def _cellText(item):
@@ -5435,6 +5462,17 @@ def _fsyncDirectory(path):
 			raise  # some network and FUSE file systems do not sync directories, and a write-only one cannot be opened
 
 
+def _listedGroup(fd):
+	"""What the access control list of the open file ``fd`` lets the file's own group do, as the group bits of a mode; all of them where it has
+	no list. With one, those bits of its mode are the most that anyone it names may do."""
+	try:
+		entries = os.getxattr(fd, 'system.posix_acl_access')[4:]
+	except (AttributeError, OSError):  # (none, or not on this system or file system)
+		return 0o070
+	# (eight bytes for each entry: whose it is, 4 for the group, and its rights, two bytes each)
+	return next(((entries[i + 2] & 7) << 3 for i in range(0, len(entries) - 7, 8) if entries[i:i + 2] == b'\4\0'), 0o070)
+
+
 def _specBackupPart(path, fd, reporter):
 	"""Copy the bytes of the part ``path``, open as ``fd`` and locked by the rewrite that overwrites them, to a new
 	``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken) and sync it.
@@ -5443,10 +5481,10 @@ def _specBackupPart(path, fd, reporter):
 	the copy cannot be made; a partial copy is removed.
 	"""
 	first = backup = '{}.damaged-{}'.format(path, time.strftime('%Y%m%dT%H%M%S'))
-	# Readable by whoever could read the part, writable by its owner only, never setuid,
+	# Readable by whoever could read the part, its group where that could, writable by its owner only, never setuid,
 	# setgid, sticky or executable (the umask still applies on top).
 	st = os.fstat(fd)
-	mode = st.st_mode & 0o644
+	mode = st.st_mode & 0o644 & (0o604 | _listedGroup(fd))
 	suffix = 0
 	while True:
 		try:
@@ -6379,7 +6417,7 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 			try:
 				_exitArmed = True
 				for store in reversed(list(_LIVE_STORES.values())):  # the last made first, as atexit runs its own
-					if store is cut:
+					if store is cut and store._workerRuns():  # (a forked child's has no writer thread: its stop is made anew, 5.29)
 						store._finish()  # (the store whose stop the first Ctrl-C cut: what is queued and under way, finished)
 					else:
 						cut = store
@@ -7162,7 +7200,7 @@ class TSVZed(OrderedDict):
 		seen, texts = (), ()
 		while True:
 			known, now = dict(zip(map(id, seen), texts)), given[:]  # (id: ``seen`` still holds the cells)
-			texts = now if isinstance(now, str) else [known[id(s)] if id(s) in known else '' if s is None else str(s) for s in now]
+			texts = now if isinstance(now, str) else [known[id(s)] if id(s) in known else str(s) if s or s == 0 else '' for s in now]
 			seen = now
 			if not self._alone(TSVZed.__setitem__, key, texts, given, seen):
 				return
@@ -8375,12 +8413,10 @@ memoryOnly:{self.memoryOnly}
 											or not all(map(str.startswith, map(str, itertools.chain.from_iterable(
 												map(OrderedDict.keys, (self,)))), itertools.repeat('#'))))))):
 			rest, known, _ = found
-			if not locked and 0 <= time.time() - seen / 1e9 < _HOLD_STILL and not (rest.endswith(b'\n') or _isCompressedFile(self._fileName)):
-				# A line that may still be written: as it stands a key alone deletes that key's row, and part of a value replaces the whole
-				# one, until the next look (5.29). It is left for that one, which the size that is not known brings.
-				whole, digest = rest.rfind(b'\n') + 1, self._known[2].copy()
-				digest.update(rest[:whole])
-				rest, known = rest[:whole], (known[0], self._known[1] + whole, digest)
+			if not (locked or _isCompressedFile(self._fileName)):
+				whole = _lineWhole(f, rest)
+				known[2].update(whole[len(rest):])
+				rest, known = whole, (known[0], known[1] + len(whole) - len(rest), known[2])
 			header, torn = self._applyAppended(f, rest, self._known[1])
 			if header is None:
 				cut = torn and not locked  # a member cut short may be an append still being written
@@ -8681,15 +8717,10 @@ memoryOnly:{self.memoryOnly}
 
 	def _checkExternalChanges(self):
 		"""checkExternalChanges() for a legacy file, on the writer thread: never in the middle of this object's own write."""
-		realExternalFileUpdateTime = getFileUpdateTimeNs(self._fileName)
 		if self._externalChange():
 			self.deSynced = True
 			if self.verbose:
 				self.__teePrintOrNot(f"External changes detected in {self._fileName}")
-		elif self.externalFileUpdateTime > realExternalFileUpdateTime:
-			self.externalFileUpdateTime = realExternalFileUpdateTime
-			if self.verbose:
-				self.__teePrintOrNot(f"Time anomalies detected in {self._fileName}, resetting externalFileUpdateTime")
 
 	def _call(self, fn, *args):
 		"""``fn(*args)``, run on the store's writer thread while this one waits. A KeyboardInterrupt stops the wait: a
@@ -8910,8 +8941,8 @@ memoryOnly:{self.memoryOnly}
 			if self._requests:
 				self._runRequests()
 				busy = _specClock()  # (a program that asks for something is not idle)
-			if not self.memoryOnly:
-				try:  # nothing stops the thread: the store would stop writing
+			try:  # nothing stops the thread: the store would stop writing
+				if not self.memoryOnly:
 					self.checkExternalChanges()
 					if self.appendQueue or self.deSynced:
 						busy = _specClock()
@@ -8919,12 +8950,13 @@ memoryOnly:{self.memoryOnly}
 						self._specSync()
 					elif not self._failing('sync'):
 						self._rewrite(background=True)  # it waits after a failed rewrite itself, but never to take in a change
-					# Also to a file a failed rewrite damaged: the rewrite that makes it again merges them back as they
-					# are, in their order among another process's appends (the last writer wins).
-					if self._spec or not self._failing('append'):
-						self.commitAppendToFile()
-				except Exception as e:
-					self._failed('sync', f"Failed to write at sync() to {self._fileName}: {e}")
+				# Also to a file a failed rewrite damaged: the rewrite that makes it again merges them back as they
+				# are, in their order among another process's appends (the last writer wins). And what was queued before memoryOnly was
+				# set: written at the close, it would go over what another process has set since (5.29).
+				if self._spec or not self._failing('append'):
+					self.commitAppendToFile()
+			except Exception as e:
+				self._failed('sync', f"Failed to write at sync() to {self._fileName}: {e}")
 			self._rest(busy)
 		self._runRequests()
 		if self.verbose:
@@ -9953,9 +9985,11 @@ class TSVZedLite(MutableMapping):
 			heldBefore, self.defaults = self.defaults, [DEFAULTS_INDICATOR_KEY]
 			if self.verbose:
 				eprint("Defaults cleared")
-			at = self.__writeValues([key])
-			if not isinstance(at, list):
-				self._defaultsBefore = self._defaultsBefore + [(at, heldBefore)]
+			if self.correctColumnNum > 0:  # (before the first row there is none to reset. As wide as the rows: alone, a file's first line would
+				# make it one column wide, 5.29)
+				at = self.__writeValues([key] + [''] * (self.correctColumnNum - 1))
+				if not isinstance(at, list):
+					self._defaultsBefore = self._defaultsBefore + [(at, heldBefore)]
 			return
 		if key.startswith('#'):
 			# comment / internal keys are in-memory only; nothing to persist
@@ -11801,12 +11835,12 @@ class _ServeHandle(object):
 						os.unlink(os.path.join(folder, name))
 						os.rmdir(folder)
 
-	def _isPointer(self, f):
-		"""True while the pointer path still names the open file ``f``."""
+	def _isPointer(self, f, unsure=False):
+		"""True while the pointer path still names the open file ``f``; ``unsure`` where the look fails (a mount that is away for a moment)."""
 		try:
 			return os.lstat(self.pointer).st_ino == os.fstat(f.fileno()).st_ino
-		except OSError:
-			return False
+		except OSError as e:
+			return unsure and not isinstance(e, _MISSING)
 
 	def start(self, store):
 		"""Bind the socket for ``store`` and write the pointer file."""
@@ -11945,10 +11979,14 @@ class _ServeHandle(object):
 				with self.guard:
 					if self.closing:
 						continue  # not taken: close() ends the connection, once what was taken is written
-					if not self._isPointer(self.pointerFile):  # (the store's folder was renamed: this handler would work on what is at the old name now)
-						self.stop()
-						return
-					self.taken[sock] = False
+					moved = not self._isPointer(self.pointerFile, unsure=True)
+					if not moved:
+						self.taken[sock] = False
+				if moved:  # (the store's folder was renamed: this handler would work on what is at the old name now)
+					if self.logger is not None and not self.stopping:
+						self.logger.teelog('tsvz: {}: {} is gone or was replaced; stopping'.format(self.storePath, self.pointer), 'error')
+					self.stop()
+					return
 				try:
 					stop = _serveIsStop(line)
 					if stop:
@@ -12367,7 +12405,7 @@ class TSVZClient(MutableMapping):
 		cells = _textCells(defaults or [])
 		if not cells or cells[0] != DEFAULTS_INDICATOR_KEY:
 			cells = [DEFAULTS_INDICATOR_KEY] + cells
-		if self._spec or not any(cells[1:]):
+		if self._spec or '' not in cells[1:] or not any(cells[1:]):
 			self._request(['set'] + self._fields(cells), write=True)
 		else:  # (a cell that a loose file's defaults line leaves empty is the one before it: a reset as wide goes first, 5.29)
 			reset = cells[:1] + [''] * (len(cells) - 1)

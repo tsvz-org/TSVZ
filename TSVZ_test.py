@@ -1873,6 +1873,28 @@ def test_a_backup_copy_is_never_more_open_than_its_part(tmp_path, part_mode):
 	assert mode & ~(part_mode & 0o644) == 0, '%o' % mode
 
 
+@pytest.mark.skipif(not hasattr(os, 'setxattr'), reason='access control lists')
+@pytest.mark.parametrize('group, left', [(0, 0o600), (4, 0o640)], ids=['its group may not read it', 'its group may'])
+def test_a_backup_copy_is_readable_by_the_parts_group_where_the_part_is(tmp_path, group, left):
+	# (with an access control list the group bits of a file's mode are the most that anyone the list names may do)
+	import struct
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
+	entries = [(1, 6, -1), (2, 4, 33), (4, group, -1), (16, 4, -1), (32, 0, -1)]  # (owner, user 33, group, mask, others)
+	try:
+		os.setxattr(p, 'system.posix_acl_access', struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries))
+	except OSError:
+		pytest.skip('no access control lists here')
+	assert os.stat(p).st_mode & 0o777 == 0o640
+	umask = os.umask(0o022)
+	try:
+		assert _run('scrub', p)[0] == 1
+	finally:
+		os.umask(umask)
+	backup = [n for n in os.listdir(str(tmp_path)) if n.startswith('s.tsvz.damaged-')][0]
+	assert os.stat(str(tmp_path / backup)).st_mode & 0o7777 == left and os.stat(p).st_mode & 0o777 == 0o640
+
+
 @pytest.mark.skipif(getattr(os, 'geteuid', lambda: -1)() != 0, reason='needs root to give the part another owner')
 def test_a_backup_copy_belongs_to_the_owner_and_group_of_its_part(tmp_path):
 	# A copy root makes of alice's part stays alice's, in the part's group, not root's.
@@ -9609,10 +9631,10 @@ def test_tsvzed_legacy_failed_rewrite_and_its_fallback_count_as_one_try(tmp_path
 # --- fifth review round: a rewrite lets go of the file once, whatever stops it where ----------
 @pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
 @pytest.mark.parametrize('method', ['rewrite', 'hardMapToFile', 'clear_file', 'append'])
-@pytest.mark.parametrize('code', ['EINVAL', 'ENOTSUP', 'EIO', 'ENOSPC'])
+@pytest.mark.parametrize('code', ['EINVAL', 'ENOTSUP', 'EIO', 'ENOSPC', 'EROFS'])
 def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkeypatch, capsys, suffix, method, code):
 	# Where fsync always fails because the file system cannot sync (EINVAL, ENOTSUP), a write whose data was written
-	# is a written one; only an fsync error that may mean the data is not on disk (EIO, ENOSPC) fails it.
+	# is a written one; only an fsync error that may mean the data is not on disk (EIO, ENOSPC; EROFS, 5.29) fails it.
 	if not hasattr(errno, code):
 		pytest.skip('no errno.' + code + ' here')
 	p = str(tmp_path / ('nosync.' + suffix))
@@ -9635,7 +9657,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 	monkeypatch.undo()
 	out = capsys.readouterr().out
 	assert calls
-	if code in ('EIO', 'ENOSPC'):
+	if code in ('EIO', 'ENOSPC', 'EROFS'):
 		assert os.strerror(getattr(errno, code)) in out, out
 		if method != 'append':
 			assert t.deSynced, 'a rewrite whose fsync failed was taken for done'
@@ -19132,6 +19154,9 @@ class _InterruptedStore(object):
 	def _finish(self):
 		raise KeyboardInterrupt
 
+	def _workerRuns(self):
+		return True
+
 
 def test_a_ctrl_c_that_abandons_a_write_at_exit_still_shuts_the_door(capsys, monkeypatch):
 	store = _InterruptedStore()
@@ -19197,7 +19222,7 @@ def test_a_daemon_thread_whose_descriptor_2_cannot_be_written_says_nothing_and_f
 def test_an_earlier_file_time_is_a_change_and_news_only_to_a_verbose_store(tmp_path, capsys):
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\na\t1\n')
-	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t = _stopped(p, header='id\tv', verbose=False)  # (the writer thread's first tick could take the change in before the call here)
 	seen = {}
 	for verbose in (False, True):
 		t.verbose = verbose
@@ -32342,7 +32367,7 @@ def test_a_store_that_nobody_closes_is_rewritten_at_the_exit_by_the_call_registe
 
 
 # --------------------------------------------------------------------------
-# 5.29: the number 0 is a value; None alone is an empty cell
+# 5.29: the number 0 is a value; what else is false is an empty cell
 # --------------------------------------------------------------------------
 _ZEROS = [(0, '0'), (0.0, '0.0'), (False, 'False'), (None, '')]
 
@@ -32422,11 +32447,38 @@ def test_the_one_shot_calls_keep_a_key_a_cell_and_a_default_of_0(tmp_path, ext):
 
 def test_a_row_changed_in_place_to_0_is_written_by_a_rewrite(tmp_path):
 	p = str(tmp_path / 's.tsv')
-	_touch(p, b'id\tv\na\t1\nb\t2\n')
-	with TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60) as t:
-		t['a'][1] = 0
+	_touch(p, b'id\tv\tw\na\t1\tx\nb\t2\tx\n')
+	with TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60) as t:
+		t['a'][1], t['b'][1] = 0, b''  # (an empty bytes is an empty cell, as ever)
 		assert t.mapToFile() is not False
-	assert TSVZ.readTabularFile(p, header='id\tv') == {'a': ['a', '0'], 'b': ['b', '2']}
+	assert TSVZ.readTabularFile(p, header='id\tv\tw') == {'a': ['a', '0', 'x'], 'b': ['b', '', 'x']}
+
+
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_cell_that_is_empty_and_no_number_is_stored_as_an_empty_one(tmp_path, monkeypatch, cls):
+	# (the output of a command that printed nothing, a list without items: '' as ever, not b'' or [] as text)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'')
+	t = _open_class(cls, p)
+	given = [b'', [], {}, (), None, '', 'x']
+	t['k'] = ['k'] + given
+	if cls == 'TSVZed':
+		_a_section_after_every_gate(monkeypatch, most=1)
+		t._memLock.gate = None  # (the set takes a gate of its own, and is made again)
+		t['m'] = ['m'] + given
+		monkeypatch.undo()
+		assert t['m'][1:] == [''] * 6 + ['x']
+		del t['m']
+	assert t['k'] == ['k'] + [''] * 6 + ['x']
+	t.close()
+	assert _bytes(p).startswith(b'k' + b'\t' * 7 + b'x\n')
+
+
+def test_a_one_shot_reads_defaults_fill_cells_as_they_are_given_and_a_0_does_too(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t\tx\n')
+	for given, filled in ((5, 5), ('5', '5'), (0, '0'), (False, 'False'), (None, ''), (b'', '')):
+		assert TSVZ.readTabularFile(p, defaults=['#_defaults_#', given]) == {'a': ['a', filled, 'x']}, given
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
@@ -32631,6 +32683,21 @@ def test_a_compaction_keeps_the_rows_of_keys_that_differ_only_in_bytes_that_are_
 	assert _bytes(p) == b'\nM\xfcller\t3\nM\xf6ller\t2\na\t2\n'
 
 
+@pytest.mark.parametrize('how', ['scrub', 'rewrite'])
+def test_a_compaction_makes_one_line_of_a_key_whose_lines_have_the_same_bytes(tmp_path, how):
+	# (a name decoded with errors='replace' holds a real U+FFFD, and one cp1252 name alone reads as such a one: one key in every encoding.
+	# With all of its lines kept, a store that updates it grew at each update, for good)
+	p, name = str(tmp_path / 's.tsv'), 'caf\ufffd.mp3'
+	content = 'id\tv\n{0}\t1\nM\xfcller\t1\n{0}\t2\n{0}\t3\nM\xfcller\t2\ngone\ufffd\t1\ngone\ufffd\t\n'.format(name)
+	_touch(p, b''.join(line.encode('cp1252' if '\xfc' in line else 'utf8') for line in content.splitlines(True)))
+	if how == 'rewrite':
+		with TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60) as t:
+			assert t.rewrite(force=True)
+	else:
+		TSVZ.scrubTabularFile(p, header='id\tv')
+	assert _bytes(p) == 'id\tv\n{}\t3\n'.format(name).encode() + b'M\xfcller\t2\n'
+
+
 def test_the_deletion_of_a_key_that_is_no_text_holds_through_a_compaction(tmp_path):
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\nM\xfcller\t1\nM\xf6ller\t2\nb\t1\n')
@@ -32736,9 +32803,9 @@ def test_rewrites_after_a_late_setdefaults_do_not_grow_the_file(tmp_path, conten
 # --------------------------------------------------------------------------
 # 5.29: a file system that cannot sync
 # --------------------------------------------------------------------------
-def _nothing_syncs(monkeypatch):
+def _nothing_syncs(monkeypatch, code=errno.EINVAL):
 	def fsync(fd):
-		raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+		raise OSError(code, os.strerror(code))
 	monkeypatch.setattr(TSVZ.os, 'fsync', fsync)
 
 
@@ -32766,8 +32833,22 @@ def test_a_store_is_served_on_a_file_system_that_cannot_sync(tmp_path, monkeypat
 	handle = served(p)
 	with TSVZ.TSVZClient(p, sync=True) as c:
 		c['b'] = ['b', '2']
-	assert _bytes(p) == b'a\t1\nb\t2\n'
+	assert _run('set', p, 'c', '3') == (0, '', '')  # (not synced yet: the stop has something to sync)
 	assert TSVZ._serveRespond(handle.store, 'stop') == ['#0']
+	assert _bytes(p) == b'a\t1\nb\t2\nc\t3\n'
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_sync_that_fails_as_the_disk_goes_read_only_fails_the_write(tmp_path, monkeypatch, served):
+	# (EROFS from a sync: ext4 made itself read-only after a disk error, and the row may not be on the disk)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	served(p)
+	with TSVZ.TSVZClient(p, sync=True) as c:
+		_nothing_syncs(monkeypatch, errno.EROFS)
+		with pytest.raises(OSError):
+			c['b'] = ['b', '2']
+		monkeypatch.undo()
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
@@ -32864,11 +32945,13 @@ def test_a_server_with_no_descriptor_free_waits_between_its_tries(tmp_path, serv
 	def none(self):
 		tries.append(1)
 		raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
-	handle = served(p)
+	handle, began = served(p), time.monotonic()
 	monkeypatch.setattr(socketserver.UnixStreamServer, 'get_request', none, raising=False)
 	sock = _socket_to(handle, b'get\ta\n')
+	assert _wait_for(lambda: tries, 20)
 	time.sleep(0.5)
-	assert 0 < len(tries) < 50
+	made = len(tries)
+	assert made <= (time.monotonic() - began) / 0.05 + 2  # (0.05 s between two)
 	monkeypatch.undo()
 	sock.settimeout(20)
 	assert sock.recv(100) == b'a\t1\n#0\n'
@@ -32894,22 +32977,28 @@ TSVZ._ServeHandle.serve = serve
 
 
 # --------------------------------------------------------------------------
-# 5.29: a store that follows its file leaves a line that is still being written
+# 5.29: a store that follows its file takes a line once it is whole
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize('part', [b'k', b'k\t', b'k\tne'], ids=['in the key', 'before the value', 'in the value'])
 @pytest.mark.parametrize('before', [b'', b'other\t1\n'], ids=['alone', 'after a whole line'])
 def test_a_store_does_not_take_in_a_line_that_is_still_being_written(tmp_path, monkeypatch, part, before):
-	# (as it stood it deleted the live key, or gave it part of a value, until the next look)
+	# (as it stood it deleted the live key, or gave it part of a value, until the next look. The file's time does not tell: a server's
+	# clock is another one, and to compare a long file takes longer than the 0.01 s)
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\nk\told\n')
-	monkeypatch.setattr(TSVZ, '_HOLD_STILL', 1000)
 	t = _stopped(p, header='id\tv', verbose=False)
 	_append_external(p, before + part)
-	for tick in range(3):
-		_legacyTick(t)
-		assert t['k'] == ['k', 'old'] and ('other' in t) == bool(before)
-	_append_external(p, b'2\tnew\n')
+	os.utime(p, (1, 1))
+	real, rest = time.sleep, [b'2', b'\tnew\n']
+
+	def sleep(seconds):
+		if seconds == TSVZ._HOLD_STILL and rest:
+			assert t['k'] == ['k', 'old']
+			_append_external(p, rest.pop(0))  # (the other program goes on)
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleep)
 	_legacyTick(t)
+	assert not rest and ('other' in t) == bool(before)
 	assert dict(t) == TSVZ.readTabularFile(p, header='id\tv', strict=False) and t._known[1] == os.path.getsize(p)
 	t['z'] = ['z', '1']
 	t.commitAppendToFile()
@@ -32949,6 +33038,28 @@ def test_a_served_stores_folder_that_is_renamed_is_worked_on_under_its_new_name(
 	assert _bytes(p) == b'n\t1\n'
 
 
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_server_stops_once_its_pointer_file_is_gone_and_not_where_it_cannot_be_looked_at(tmp_path, served, monkeypatch):
+	# (a network mount that failed one look, with EIO or ESTALE, stopped it for good)
+	p, log, real = str(tmp_path / 's.tsvz'), _SlowLog(0), os.lstat
+	_touch(p, b'a\t1\n')
+	handle = served(p, logger=log)
+
+	def lstat(path, *args, **kwargs):
+		if path == p + '.serve':
+			raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+		return real(path, *args, **kwargs)
+	monkeypatch.setattr(TSVZ.os, 'lstat', lstat)
+	sock = _socket_to(handle, b'get\ta\n')
+	assert sock.recv(100) == b'a\t1\n#0\n' and not handle.stopping and not log.said
+	monkeypatch.undo()
+	os.unlink(p + '.serve')
+	sock.sendall(b'get\ta\n')
+	assert sock.recv(100) == b'' and handle.stopping  # (unanswered: the client goes on with the files)
+	assert log.said == ['tsvz: {0}: {0}.serve is gone or was replaced; stopping'.format(p)]
+	sock.close()
+
+
 # --------------------------------------------------------------------------
 # 5.29: rows that were lost at an exit, a restore, a disk that was away, a close, a full disk
 # --------------------------------------------------------------------------
@@ -32963,11 +33074,14 @@ real, sent = TSVZ._appendOpen, []
 def slow(*args, **kwargs):
 	if not sent:
 		sent.append(1)
+		print('sent', file=sys.stderr, flush=True)
 		os.kill(os.getpid(), signal.SIGTERM)
 		time.sleep(0.5)
 	return real(*args, **kwargs)
 for t in stores:
 	t.commitAppendToFile()
+time.sleep(0.5)  # (each writer thread waits its 60 s: what is set now is the exit's to write)
+for t in stores:
 	t['a'] = ['a', '1']
 TSVZ._appendOpen = slow
 """
@@ -32979,8 +33093,43 @@ def test_a_sigterm_during_the_exit_leaves_no_row_unwritten(tmp_path):
 	script, stores = tmp_path / 'ends.py', [str(tmp_path / name) for name in ('s.tsv', 's.tsvz', 't.tsv')]
 	script.write_text(_SIGTERM_AT_THE_EXIT)
 	done = subprocess.run([sys.executable, str(script), HERE] + stores, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+	assert b'sent\n' in done.stderr
 	for p in stores:
 		assert _bytes(p).endswith(b'id\tv\na\t1\n'), (p, done.stderr)
+
+
+#: ARGV: TSVZ's directory, the file, a signal. A forked child sets a row and ends by its normal exit; the signal comes as that writes the row.
+_A_SIGNAL_AT_A_FORKED_CHILDS_EXIT = r"""
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+t = TSVZ.TSVZed(sys.argv[2], header='id\tv', verbose=False, append_check_delay=60)
+pid = os.fork()
+if pid == 0:
+	real, sent = TSVZ._lockFile, []
+	def lockFile(*args, **kwargs):
+		if not sent:
+			sent.append(1)
+			os.kill(os.getpid(), getattr(signal, sys.argv[3]))
+		return real(*args, **kwargs)
+	TSVZ._lockFile = lockFile
+	t['child'] = ['child', '1']
+	sys.exit(0)
+os.waitpid(pid, 0)
+t.close()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork()')
+@pytest.mark.parametrize('name', ['SIGTERM', 'SIGINT'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_signal_at_a_forked_childs_exit_leaves_its_row_written(tmp_path, ext, name):
+	# (its exit writes the row itself, with no writer thread: cut there, the row was gone, though the message said that the write is being finished)
+	script, p = tmp_path / 'forks.py', str(tmp_path / ('s.' + ext))
+	script.write_text(_A_SIGNAL_AT_A_FORKED_CHILDS_EXIT)
+	done = subprocess.run([sys.executable, str(script), HERE, p, name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+	assert _bytes(p).endswith(b'id\tv\nchild\t1\n') and b'is being finished' in done.stderr, done.stderr
 
 
 @pytest.mark.parametrize('how', ['written over', 'moved over'])
@@ -33060,6 +33209,22 @@ def test_what_was_set_before_memoryonly_is_written_and_what_is_set_under_it_is_n
 	assert sorted(TSVZ.readTabularFile(p, header='id\tv')) == (['after', 'before'] if back else ['before'])
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_what_was_set_before_memoryonly_does_not_wait_for_the_close(tmp_path, ext):
+	# (written then, it went over what another program had set since)
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=0.5)
+	t['job'] = ['job', 'queued']
+	t.commitAppendToFile()
+	time.sleep(0.1)  # (the writer thread's tick after that is over: the next one comes once memoryOnly is set)
+	t['job'] = ['job', 'running']
+	t.memoryOnly = True
+	assert _wait_for(lambda: b'job\trunning\n' in _bytes(p), 20)
+	TSVZ.appendTabularFile(p, ['job', 'done'], header='id\tv')
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv')['job'] == ['job', 'done']
+
+
 @pytest.mark.parametrize('ext', ['tsvz', 'tsv'])
 def test_a_lites_delete_that_failed_is_made_when_it_is_tried_again(tmp_path, monkeypatch, ext):
 	# (the .tsvz one had left memory before it was written: the second try found no key, and the row was back at the next open)
@@ -33083,17 +33248,21 @@ def test_a_lites_delete_that_failed_is_made_when_it_is_tried_again(tmp_path, mon
 # --------------------------------------------------------------------------
 # 5.29: a reset of the defaults where it is needed, and none where it is a row
 # --------------------------------------------------------------------------
-def test_taking_the_defaults_off_a_store_without_rows_does_not_make_it_one_column(tmp_path):
+@pytest.mark.parametrize('given', [{}, {'defaults': ['#_defaults_#', 'P', 'Q']}], ids=['no defaults', 'defaults given'])
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])
+def test_taking_the_defaults_off_a_store_without_rows_does_not_make_it_one_column(tmp_path, cls, given):
 	# (the bare line was the file's first keyed one: it read at one column, where the later delete's line is a row)
 	p = str(tmp_path / 's.tsv')
-	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
+	t = _open_class(cls, p, **given)
 	del t['#_defaults_#']
 	t['a'] = ['a', '1', '2']
-	t['b'] = ['b', '1', '2']
-	t.commitAppendToFile()
+	t['b'] = ['b', '', '2']
+	if cls == 'TSVZed':
+		t.commitAppendToFile()
 	del t['a']
+	assert dict(t.items()) == {'b': ['b', '', '2']}
 	t.close()
-	assert TSVZ.readTabularFile(p) == {'b': ['b', '1', '2']}
+	assert TSVZ.readTabularFile(p) == TSVZ.readTabularFile(p, defaults=['#_defaults_#', 'P', 'Q'] if given else ...) == {'b': ['b', '', '2']}
 
 
 def test_new_defaults_that_leave_a_cell_empty_hold_at_the_programs_next_start(tmp_path):
@@ -33127,6 +33296,21 @@ def test_a_clients_new_defaults_take_the_place_of_the_old_ones(tmp_path, served,
 	assert rows == {'d': ['d', '1', 'Z'], 'e': ['e', '', '3']}
 
 
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('how', ['server', 'files'])
+@pytest.mark.parametrize('given', [['x'], ['#_defaults_#', 'P', 'Q']], ids=['one', 'two'])
+def test_a_clients_defaults_are_no_row_of_a_one_column_file(tmp_path, served, given, how):
+	# (a line that resets them would be one)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\nb\n')
+	if how == 'server':
+		served(p)
+	with TSVZ.TSVZClient(p) as c:
+		c.setDefaults(given)
+		assert c.keys() == ['a', 'b'] and len(c) == 2
+	assert list(TSVZ.readTabularFile(p)) == ['a', 'b']
+
+
 # --------------------------------------------------------------------------
 # 5.29: delimiters
 # --------------------------------------------------------------------------
@@ -33147,16 +33331,19 @@ def test_a_delimiter_is_the_character_given(tmp_path, delimiter):
 
 
 @pytest.mark.parametrize('none', [None, ''])
-@pytest.mark.parametrize('name, d', [('s.csv', ','), ('s.psv', '|'), ('s.tsv', '\t'), ('s.csv.gz', ',')])
-def test_no_delimiter_given_is_the_files_own(tmp_path, none, name, d):
-	# (None and '' meant a tab, also for a .csv: tsvz -d "$UNSET" wrote a row with a tab into it)
-	p = str(tmp_path / name)
-	assert TSVZ.get_delimiter(none, p) == d and TSVZ.get_delimiter(none) == '\t'
-	TSVZ.appendTabularFile(p, ['k', 'v'], delimiter=none, createIfNotExist=True)
+def test_an_empty_delimiter_stays_a_tab_whatever_the_files_name_says(tmp_path, none):
+	# (a .csv file that a program wrote so holds tabs: taken for the name's own, each old line was one cell, and under two defaults a deletion)
+	p = str(tmp_path / 's.csv')
+	_touch(p, b'k\tv\nl\tw\n')
+	assert TSVZ.get_delimiter(none, p) == TSVZ.get_delimiter(none) == '\t'
+	with TSVZ.TSVZed(p, delimiter=none, defaults=['#_defaults_#', 'D'], verbose=False, append_check_delay=60) as t:
+		assert dict(t) == {'k': ['k', 'v'], 'l': ['l', 'w']}
+		t['m'] = ['m', 'new']
+		assert t.rewrite(force=True)
+	TSVZ.scrubTabularFile(p, delimiter=none)
+	assert TSVZ.readTabularFile(p, delimiter=none) == {'k': ['k', 'v'], 'l': ['l', 'w'], 'm': ['m', 'new']}
 	if none is not None:
-		assert _run('-d', none, 'set', p, 'j', '2')[0] == 0
-		assert _run('get', p, 'j')[:2] == (0, 'j{}2\n'.format(d))
-	assert TSVZ.readTabularFile(p)['k'] == ['k', 'v']
+		assert _run('-d', none, 'get', p, 'l') == (0, 'l\tw\n', '')
 
 
 # --------------------------------------------------------------------------
@@ -33220,8 +33407,8 @@ def test_a_bulk_set_reads_a_pipe_that_does_not_block_to_its_end(tmp_path):
 	assert (proc.returncode, out) == (0, b'') and _bytes(p) == b'a\t1\nb\t2\n', err
 
 
-@pytest.mark.skipif(not os.path.exists('/dev/full'), reason='/dev/full')
-@pytest.mark.parametrize('stderr', ['2>/dev/full', '2>&-'])
+@pytest.mark.parametrize('stderr', [
+	pytest.param('2>/dev/full', marks=pytest.mark.skipif(not os.path.exists('/dev/full'), reason='/dev/full')), '2>&-'])
 def test_a_command_does_its_work_where_stderr_takes_nothing(tmp_path, stderr):
 	# (a message, here on the pointer file that a killed server left, ended a set before it wrote, and a pop once it had deleted the row)
 	import socket

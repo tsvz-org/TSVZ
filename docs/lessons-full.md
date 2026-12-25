@@ -1350,8 +1350,8 @@ entries go last, in the same commit as the change:
   store's `teeLogger`, else on standard error. They work as before. A `.tsvz` store says for itself that it ignores them, as before, and now
   also when the attribute is set later. A forked child is told to call `rewrite(force=True)`, where it was told to set `rewrite_on_exit` again.
 - Why we had to change: the user wants rewrites to be calls. `rewrite_on_exit` also saves rows changed in place and not set, so a program
-  that is not told would lose them on the day the option stops working. And `rewrite_interval` never did what its text said ("minimum
-  time between full rewrites"): it counts from the file's last write by any program, so a file that is written more often is never compacted.
+  that is not told would lose them on the day the option stops working. And `rewrite_interval` never did what its text said (a minimum
+  time between full rewrites): it counts from the file's last write by any program, so a file that is written more often is never compacted.
 - Original design was wrong because: the options rewrite by themselves where a call says when, and so hid when a file is rewritten, and that a
   store in memory and its file differ until then.
 - Not taken: a `DeprecationWarning` (hidden by default outside `__main__`, and with `-W error` the store would not open); a line for each
@@ -1362,18 +1362,22 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 TSVZ 5.29: the number 0 is a value
 - Changed: a cell, a key or a default given as the number 0 or as `False` is stored as its text, `0` or `False`, in a `TSVZed`, a `TSVZedLite`, a
-  `TSVZClient` and by the one-shot calls. `None` alone is an empty cell. A default given to a one-shot read as a number fills cells as text, as in the
-  file. The key of a dict given to `appendLinesTabularFile()` is taken as text before it is compared with the first cell of its row.
+  `TSVZClient` and by the one-shot calls. The key of a dict given to `appendLinesTabularFile()` is taken as text before it is compared with the first
+  cell of its row.
 - Why we had to change: `t[host] = [host, 0]`, an exit status, deleted the host from a `.tsv` file of two columns, with one warning a store for the
   first key only; elsewhere the cell was empty or took the default. `t[0] = [0, 'x']` had its value one column off, where `t[1]` was right.
 - Original design was wrong because: 3.39 asked `if s` where it meant "is there a cell". Truth is the wrong question for a value that comes from
   the program: 0 and `False` are as much there as 1 and `True` are.
-- What stays: an append writes the text `None` for a `None`, where a set stores an empty cell, as in 3.39.
-- Lesson: whether a value is missing is asked of the one value that means missing (`is None`), never of its truth; test every setter with 0 and False.
+- What stays: a set stores an empty cell for `None`, and for what else is false and no number (`b''`, `[]`); an append writes the text `None` for a
+  `None`, as in 3.39. A default of 5 given to a one-shot read fills cells with the number 5, as before.
+- Not taken: `None` alone as the empty cell. It is the simpler rule, but `t[host] = [host, output]` with an empty `bytes` would then store the text `b''`,
+  where a program that worked finds an empty cell.
+- Lesson: whether a value is there is never asked of its truth: test every setter with 0 and False. And mend the values that were wrong, not every
+  value the old test took with them.
 
 ## 2026-12-25 TSVZ 5.29: a client uses a pointer file only while a handler holds it
 - Changed: a `tsvz` command, `tsvz stop` and a `TSVZClient` connect to the handler that a pointer file names only while some process holds the
-  exclusive lock on that file (spec §21.2.3). Where none does, they say so and work on the files (`stop` fails). The look comes once the client is
+  exclusive lock that a handler keeps on that file (spec §21.2.3). Where none does, they say so and work on the files (`stop` fails). The look comes once the client is
   connected, so not at a stale file, whose lock a starting `serve` may just be taking; and since it takes a shared lock for a moment, a
   `serve` that finds the file locked looks whether a shared lock goes beside it, and then tries again for up to 0.5 s.
   A handler looks at each request whether its pointer file is still at its place, and stops where it is not.
@@ -1405,7 +1409,8 @@ entries go last, in the same commit as the change:
   that makes the same bytes.
 
 ## 2026-12-25 TSVZ 5.29: a compaction keeps every line of a key that is no text
-- Changed: a compaction of a `.tsv`-family file (a scrub, a `TSVZed`'s rewrite) keeps each line of a key that holds U+FFFD, in its place.
+- Changed: a compaction of a `.tsv`-family file (a scrub, a `TSVZed`'s rewrite) keeps each line of a key that holds U+FFFD, in its place, where the
+  lines of that name differ in the key's bytes. Lines with the same bytes are one key's in every encoding, and are compacted.
 - Why we had to change: bytes that do not decode read as U+FFFD, so two keys that differ in those alone read as one key, whose last line took the place of
   its first. For a reader with the file's own encoding a row was gone, for good, and only the usual note on undecodable bytes was printed.
 - Original design was wrong because: it dropped what no reader given the same arguments needs, and a reading that had to replace bytes does not know what
@@ -1414,19 +1419,19 @@ entries go last, in the same commit as the change:
   would come back.
 - Lesson: where a read had to replace what it could not decode, the file is worth more than the reading: write back only what was read whole, and leave the rest as it is.
 
-## 2026-12-25 TSVZ 5.29: a delimiter is the character given, and none given is the file's own
-- Changed: `delimiter='§'` and `-d '§'` are used as they are; a text with a backslash is still decoded (`\t`). `None` and an empty text mean what
-  leaving the argument out means: the delimiter that the file's name says.
+## 2026-12-25 TSVZ 5.29: a delimiter is the character given
+- Changed: `delimiter='§'` and `-d '§'` are used as they are; a text with a backslash is still decoded (`\t`).
 - Why we had to change: each pass through `get_delimiter()` read the UTF-8 bytes of a character outside ASCII as Latin-1, and the resolved
-  delimiter went through it again in seven inner places, so a row was joined with one text and split with another. `None` and `''` were a tab, and
-  `tsvz -d "$UNSET" set f.csv` wrote a row with a tab into a file of commas.
+  delimiter went through it again in seven inner places, so a row was joined with one text and split with another.
 - Original design was wrong because: a function that resolves an argument was called on its own result, and was not idempotent for every value.
-- Lesson: what resolves an argument gives its own result back unchanged, for every value it can give (test f(f(x)) == f(x) outside ASCII); and an empty
-  argument means the same as none.
+- Not taken: `None` and `''` as the delimiter that the file's name says, as the docstring had it. They were a tab in every version, so a `.csv` that a program
+  wrote so holds tabs, and none of its rows would be found. The docstring says a tab now.
+- Lesson: what resolves an argument gives its own result back unchanged, for every value it can give (test f(f(x)) == f(x) outside ASCII). And where
+  the text and the code differ on a form that files were written by, the files decide.
 
-## 2026-12-25 TSVZ 5.29: the first signal at the exit is waited out, whatever exception it raises
+## 2026-12-25 TSVZ 5.29: the first signal at the exit is waited out, also where its handler calls sys.exit()
 - Changed: a SIGTERM whose handler calls `sys.exit()`, during the program's exit, is taken as a first Ctrl-C there is: the stores' last writes go on, and a second one ends them.
-- Why we had to change: the exit's loop caught `KeyboardInterrupt` alone. The usual handler raises `SystemExit`, and service managers and `timeout` send the signal
-  twice: with 2 ms between the two, rows were lost in 17 of 40 runs, without a word.
+- Why we had to change: the exit's loop caught `KeyboardInterrupt` alone. The usual handler raises `SystemExit`, and a program that passes a signal on
+  (`timeout`, a shell) sends it twice within a moment: with 2 ms between the two, rows were lost in 17 of 40 runs, without a word.
 - Original design was wrong because: it named the exception of one signal where it meant "the program was told to end".
 - Lesson: code that must outlast a signal names every exception by which a handler ends a program, `SystemExit` with `KeyboardInterrupt`.

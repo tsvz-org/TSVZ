@@ -364,8 +364,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     `rewrite_on_exit` again there, which a later version will ignore). Opening the
     store after the fork mends nothing: it reads what the damaged file still yields.
     The call, as that setting did, mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
-    row the parent appended after it, the child's rewrite left it reading as empty (close) or as the child's row alone
-    (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14; a plain `.tsv` read right).
+    row the parent appended after it, that setting's rewrite left it reading as empty (close) or as the child's row alone
+    (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14), and the call, made after the child
+    had committed its row, a header alone (25 bytes) either way (5.29, the same variant). A plain `.tsv` read right in each.
   - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):
     a change that ends it fails there, and this entry changes with it.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
