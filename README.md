@@ -514,6 +514,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   wrote those it was opened with into the emptied file, or had them back at its next open. The clear leaves the line `#_defaults_#` that says there are none.
 - **A `.tsv`-family file no longer grows at each rewrite after a late `setDefaults()`** (28 bytes each time, where the first line with a key has one
   cell and a row has no value).
+- **On a file system that cannot sync a file** (some network and FUSE mounts, `Invalid argument`), **`tsvz serve` starts, `tsvz stop` exits 0**, and a write
+  with `sync=True` that is in the file no longer raises. A `TSVZed` of a `.tsvz` store there appended its queued rows again at every tick.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

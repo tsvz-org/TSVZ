@@ -1923,7 +1923,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		if written is not None:
 			written.append(data)
 		if fsync:
-			os.fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
+			_fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
 	finally:
 		f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
 	return start if codec else start + len(prefix)
@@ -11124,7 +11124,7 @@ class _ServeStore(object):
 		_refuseNoFile(path)  # (a FIFO that has taken the file's name: the open would wait on it for good, and so would a stop)
 		if os.path.exists(path):
 			with open(path, 'ab') as f:
-				os.fsync(f.fileno())
+				_fsync(f.fileno())
 
 
 # ===========================================================================
@@ -11817,7 +11817,7 @@ class _ServeHandle(object):
 		f.truncate()
 		f.write(''.join(line + '\n' for line in lines).encode('utf-8'))
 		f.flush()
-		os.fsync(f.fileno())
+		_fsync(f.fileno())
 
 	def serve(self):
 		"""Take connections in this thread, each answered in one of its own, until ``stopping`` is set."""

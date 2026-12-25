@@ -32658,3 +32658,40 @@ def test_rewrites_after_a_late_setdefaults_do_not_grow_the_file(tmp_path, conten
 		read.append([TSVZ.readTabularFile(p, defaults=given, strict=False) for given in (None, ['#_defaults_#', 'P'])])
 	t.close()
 	assert len(set(sizes[1:])) == 1 and read[1:] == read[1:2] * 4, sizes
+
+
+# --------------------------------------------------------------------------
+# 5.29: a file system that cannot sync
+# --------------------------------------------------------------------------
+def _nothing_syncs(monkeypatch):
+	def fsync(fd):
+		raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+	monkeypatch.setattr(TSVZ.os, 'fsync', fsync)
+
+
+@pytest.mark.parametrize('ext', ['tsvz', 'tsvz.gz', 'tsv', 'tsv.gz'])
+def test_a_store_on_a_file_system_that_cannot_sync_writes_each_row_once(tmp_path, monkeypatch, capsys, ext):
+	# (a .tsvz store took the row for not written, and appended its queue again at every tick)
+	p = str(tmp_path / ('s.' + ext))
+	t = _stopped(p, header='')
+	_nothing_syncs(monkeypatch)
+	t['b'] = ['b', '1']
+	for tick in range(3):
+		t.commitAppendToFile()
+	t.close()
+	monkeypatch.undo()
+	assert _content(p).strip() == b'b\t1' and 'Invalid argument' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('ext', ['tsvz', 'tsv'])
+def test_a_store_is_served_on_a_file_system_that_cannot_sync(tmp_path, monkeypatch, served, ext):
+	# (tsvz serve did not start, a set with sync=True raised though its row was in the file, and tsvz stop exited 1)
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, b'a\t1\n')
+	_nothing_syncs(monkeypatch)
+	handle = served(p)
+	with TSVZ.TSVZClient(p, sync=True) as c:
+		c['b'] = ['b', '2']
+	assert _bytes(p) == b'a\t1\nb\t2\n'
+	assert TSVZ._serveRespond(handle.store, 'stop') == ['#0']
