@@ -540,6 +540,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, differently at each pass, so that a file
   held another delimiter and its rows came back under wrong keys: look at files that were written with one. `delimiter=None` and
   `-d ''` (an unset variable) are the file's own delimiter by its name; they meant a tab, also in a `.csv`.
+- **A read of a `.tsv`-family file beside a program that appends to it no longer gives half a line** (`readTabularFile`, `tsvz get`, an open): a value cut
+  short, or a key taken for deleted. A read waits 0.01 s where the last line has no line break.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

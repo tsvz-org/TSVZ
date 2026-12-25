@@ -2644,7 +2644,7 @@ def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, ver
 			if lastLineOnly:
 				return read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter, defaults=defaults,storeOffset=storeOffset), correctColumnNum
 			correctColumnNum = _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, delimiter, defaults,
-											   storeOffset, encoding, reporter)[0]
+											   storeOffset, encoding, reporter, waits=True)[0]
 	finally:
 		reporter.flush()
 	return taskDic, correctColumnNum
@@ -2694,12 +2694,14 @@ def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, 
 
 
 def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, delimiter, defaults, storeOffset,
-					encoding, reporter):
+					encoding, reporter, waits=False):
 	"""3.39's read loop over the rest of an open legacy file (``readTabularFile``).
 
 	Returns ``(correctColumnNum, committed, lineNo)``: the column count after
 	the last line, the offset just past the last line that ends in b'\\n'
-	(decompressed bytes for a compressed file) and the number of lines read.
+	(decompressed bytes for a compressed file) and the number of lines read. ``waits``: a last line with no line break may be one that
+	another program is appending just now: it is read on until nothing has come for _HOLD_STILL (5.29: a value was cut short, or the
+	key's row deleted, without a word).
 	"""
 	committed = file.tell()
 	lines = iter(file)
@@ -2714,6 +2716,12 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 				raise
 			reporter.note('damaged', None, _streamDamage(e))
 			break
+		while waits and not line.endswith(b'\n') and not _isCompressedFile(fileName):
+			time.sleep(_HOLD_STILL)
+			more = file.readline()
+			if not more:
+				break
+			line += more
 		lineNo += 1
 		try:
 			text = line.decode(encoding=encoding)
@@ -8528,7 +8536,7 @@ memoryOnly:{self.memoryOnly}
 							# reader would drop every row narrower than the new count, and a rewrite then delete them)
 							widened = start[0] > len(self.header)
 							width = _legacyReadLoop(stream, self._fileName, loaded, start[0], start[1], self.strict and not widened,
-													self.delimiter, loaded.defaults, False, self.encoding, reporter)[0]
+													self.delimiter, loaded.defaults, False, self.encoding, reporter, waits=not locked)[0]
 					finally:
 						if codec:
 							stream.close()
@@ -10624,7 +10632,7 @@ class _ServeStore(object):
 							self._apply(raw, reporter)  # line 1 is a row
 					self.width, self.offset, self.lineNo = _legacyReadLoop(
 						f, self.path, self.data, self.width, self.lineNo, self.strict, self.delimiter,
-						self.legacyDefaults, False, 'utf8', reporter)
+						self.legacyDefaults, False, 'utf8', reporter, waits=True)
 					# (not where the last member is damaged or the last line has no newline, nor with a codec this Python lacks)
 					if self.offset == f.tell() and (not codec or isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted):
 						hashed = f.raw.f if codec else f

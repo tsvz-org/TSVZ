@@ -33091,3 +33091,36 @@ def test_no_delimiter_given_is_the_files_own(tmp_path, none, name, d):
 		assert _run('-d', none, 'set', p, 'j', '2')[0] == 0
 		assert _run('get', p, 'j')[:2] == (0, 'j{}2\n'.format(d))
 	assert TSVZ.readTabularFile(p)['k'] == ['k', 'v']
+
+
+# --------------------------------------------------------------------------
+# 5.29: a read beside a program that appends
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('part, rest', [(b'k\tne', b'w\n'), (b'k\t', b'new\n'), (b'k', b'\tnew\n'), (b'k\tnew', b'\nj\t3\n')])
+@pytest.mark.parametrize('who', ['readTabularFile', 'TSVZed', 'TSVZedLite', 'get'])
+def test_a_read_that_meets_a_line_half_written_reads_it_whole(tmp_path, monkeypatch, who, part, rest):
+	# (its value was cut short, or its key deleted, without a word)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\nk\told\n' + part)
+	real, waits = time.sleep, []
+
+	def sleep(seconds):
+		if seconds == TSVZ._HOLD_STILL and not waits:
+			waits.append(1)
+			_append_external(p, rest)  # (the other program goes on)
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleep)
+	if who == 'get':
+		assert _run('get', p, 'k') == (0, 'k\tnew\n', '')
+	else:
+		read = {'readTabularFile': lambda: TSVZ.readTabularFile(p, header='id\tv'),
+				'TSVZed': lambda: _stopped(p, header='id\tv', verbose=False), 'TSVZedLite': lambda: TSVZ.TSVZedLite(p, header='id\tv')}[who]()
+		assert read['k'] == ['k', 'new']
+	assert waits
+
+
+def test_a_file_whose_last_line_has_no_newline_reads_as_it_did(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2')
+	assert TSVZ.readTabularFile(p, header='id\tv') == {'a': ['a', '1'], 'b': ['b', '2']}
+	assert _run('get', p, 'b') == (0, 'b\t2\n', '')
