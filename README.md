@@ -96,11 +96,12 @@ tsvz -V
   multi-part store. Rows are written as given (no padding); a lone key is a
   tombstone; a row of empty cells (`k\t\t`) is a live row.
 - **Compaction is manual.** `scrubTabularFile` / `tsvz scrub f.tsvz` rewrites a
-  single-part store in place (same inode). Rows that other programs append while
-  it reads stay, behind the rows it compacted, and those programs wait only while
-  the file is written. If one rewrites the store meanwhile, or writes to it with no
-  lock (`>>`) just then, it is read again; after three reads nothing is written, with
-  a warning (`clearTabularFile` does the same). The automatic rewrite options of
+  single-part store in place (same inode). Rows that other programs append after
+  its read stay, behind the rows it compacted; those programs wait while the file
+  is written and, where rows keep coming, compared with what was read. If one
+  rewrites the store meanwhile, or writes to it with no lock (`>>`) just then, it is
+  read again; after three reads nothing is written, with a warning
+  (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
 - **Missing keys:** `t[key]` returns the defaults row while
@@ -486,17 +487,26 @@ damaged file, as asked, and warns.
 
 The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 
-- **`scrub` and `clear` get through beside a program that keeps writing to the file**, on the command line, through a `tsvz serve` and from
-  Python. 5.27 gave up (`kept changing`, exit 1, nothing written) where a row came during each of its three reads: at 20 MB from ten rows a
-  second on, at 200 MB from one a second. Now rows that other programs append while a `scrub` or a `clear` reads stay in the file as they
-  are, behind what it writes. Other programs wait no longer than for a `scrub` that got through in 5.27, while the file is written (at most
-  0.06 s at 20 MB in a test on a busy host). Both still give up beside a program that rewrites the file, or moves another over its name,
-  during each of three reads, or that keeps writing to it with no lock (`>>`; use `tsvz append`).
-- **Such rows are not in what `scrubTabularFile()` returns**, which is what it read, and **a `clear` of a `.tsvz` leaves them**: 5.27, where it
-  got through, had read them too.
-- **A scrub keeps a `.damaged-` copy only of a part that it rewrites.** Beside a program that kept writing it left three, and wrote nothing;
-  scrubs that ran at once could leave copies of a healthy file, and warn of damage that was not there.
-- **A `.tsv`-family file that is removed while it is scrubbed stays removed.** It came back with its header alone.
+- **`scrub`, and `clear` of a `.tsvz`, get through beside a program that keeps appending to the file**, on the command line, through
+  `tsvz serve` and from Python. 5.27 gave up (`kept changing`, exit 1, nothing written) where a row came during each of its three reads: at 20 MB
+  from ten rows a second on, at 200 MB from one a second. Now rows that other programs append after the read stay in the file as they are,
+  behind what is written. Those programs wait while the file is written and, where rows keep coming, compared with what was read (at most
+  0.06 s at 20 MB in a test on a busy host); as before, one that writes through `tsvz serve` waits for the whole of the server's `scrub`, and on
+  macOS one that writes to a `.tsv`-family file for its read too. Both can still give up beside a program that rewrites the file, or moves another over its name,
+  during each of three reads, or that keeps writing to it with no lock (`>>`). Let such a program use `tsvz append`: a row that it writes in
+  the instant in which the file is cut is lost, as in any rewrite.
+- **So a `scrub` or `clear` that succeeds can leave rows that it did not see:** `scrubTabularFile()` returns what it read, without them, and a
+  `clear` of a `.tsvz` leaves them in the store. 5.27 got through only where none had come since its last read.
+- **A `TSVZedLite` follows no rewrite:** call its `reload()` after another program's `scrub` or `clear`, which now get through also while the
+  Lite writes.
+- **A scrub makes a `.damaged-` copy only as it is about to write that part.** 5.27 left three beside a program that kept writing, and wrote
+  nothing; scrubs that ran at once could leave copies of a healthy file, and warn of damage that was not there. (Beside `>>`, or on a full
+  disk, a copy can still stay with nothing written.)
+- **A one-shot read of a `.tsvz` store (`readTabularFile()`, `tsvz get`) beside a scrub that leaves the file longer reads it again.** It could
+  miss a row, or give an old one, with no warning: only the last 64 bytes that it had read were compared, now all of them.
+- **A `scrub` of an empty `.tsvz` file leaves it empty.** It wrote the version line, and a strict append or read with a header then failed with
+  `Header mismatch`.
+- **A `.tsv`-family file that is removed while it is scrubbed stays removed.** 5.27 made it again, with its header alone.
 - **`t.dirty` is true also where another program appends two lines of a new key at once to a `.tsv`-family file that a `TSVZed` follows**, so
   `rewrite_interval` compacts it. Only a store opened after that saw it.
 - **A program takes less memory for as long as it runs:** `import TSVZ` 3.4 MB of its own in place of 4.8 on Python 3.14, 3.7 in place of 5.0 with
@@ -2598,7 +2608,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L13 | A compressed file is rewritten in members of at most 1 MiB, as appends already were: the bytes differ, the rows read are the same, and 3.39 reads them. |
 | L14 | `TSVZed` opening a compressed file in a codec this Python lacks (zstd before Python 3.14) raises `ImportError` instead of reading the compressed bytes as text. |
 | L15 | `scrubTabularFile`, `clearTabularFile`, `tsvz scrub`, `tsvz clear` and `TSVZedLite.clear_file()` write the new content over the file and then cut it, under the file's lock; 3.39 emptied the file first, with no lock, so a reader could meet it empty. |
-| L16 | A scrub writes only if the file is still what its read saw: it reads again up to three times, then writes nothing, with a warning (`tsvz scrub` exits 1, C6); 3.39 wrote over rows appended after its read. |
+| L16 | A scrub keeps the rows that other programs append after its read, behind what it writes (5.28). A file changed in another way is read again, up to three times; then nothing is written, with a warning (`tsvz scrub` exits 1, C6). 3.39 wrote over rows appended after its read. |
 | L17 | `scrubTabularFile(lastLineOnly=True)` returns the last row and writes nothing; 3.39 wrote that row back as deletion lines, and the store was gone. |
 | L18 | A scrub keeps every `#_defaults_#` line as the file has it, where it was, so every row reads as it did; 3.39 dropped them, so rows appended later got no defaults. |
 | L19 | A scrub never changes line 1, except that a header you pass with `verifyHeader=False` is added; a `TSVZed` rewrite of a healthy file never changes it, unless a delete in a one-column file takes line 1 out or (5.6) line 1 is the start of a wider header the program gives; 3.39 put an empty line in front of a header line, and a reader given the header then read the header as a row. |

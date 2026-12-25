@@ -3248,6 +3248,16 @@ def test_spec_scrub_empty_stores(tmp_path):
 		assert TSVZ.readTabularFile(p) == {}
 
 
+@pytest.mark.parametrize('suffix, content', [('.tsvz', b''), ('.tsvz.gz', b''), ('.tsvz.gz', gzip.compress(b''))])
+def test_spec_scrub_of_a_store_nobody_has_begun_leaves_it_so(tmp_path, suffix, content):
+	# (up to 5.27 it wrote the version line, and a strict append or read with the header then raised a mismatch)
+	p = str(tmp_path / ('e' + suffix))
+	_touch(p, content)
+	assert TSVZ._specScrub(p) == ({}, True) and _bytes(p) == content
+	TSVZ.appendTabularFile(p, ['a', '1'], header='id\tv')
+	assert TSVZ.readTabularFile(p, header='id\tv') == {'a': ['a', '1']}
+
+
 # ==========================================================================
 # TSVZed on spec stores: loading and reading (design §5.6, §6)
 # ==========================================================================
@@ -3857,6 +3867,7 @@ def _rewrite_after_loads(monkeypatch, path, data):
 		result = real(*args, **kwargs)
 		calls.append(1)
 		_touch(path, b'#%d\n' % len(calls) + data)
+		os.utime(path, (len(calls), len(calls)))  # (as large as the last one, and before Linux 6.13 maybe within the same tick of the clock)
 		return result
 	monkeypatch.setattr(TSVZ, '_specLoad', loadThenRewrite)
 	return calls
@@ -4325,6 +4336,21 @@ def test_spec_a_single_part_rewritten_while_it_is_read_is_read_again(tmp_path, m
 	reads = _during_reads(monkeypatch, p, _rewrites(p, [new]), afterLines=1)
 	assert list(TSVZ.readTabularFile(p)) == [line.split(b'\t')[0].decode() for line in new.splitlines()]
 	assert len(reads) == 2
+	assert not _tsvz_warnings(capsys)
+
+
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
+def test_spec_a_part_that_a_scrub_left_longer_while_it_was_read_is_read_again(tmp_path, monkeypatch, capsys, name):
+	# (a scrub adds the version line, and keeps what others append meanwhile. Up to 5.27 the read's last 64 bytes alone were compared, which it had
+	# taken from the new content: a row was missing, or one old, with no word)
+	p = str(tmp_path / name)
+	pack = gzip.compress if name.endswith('.gz') else bytes
+	rows = [b'k%03d\t%d\n' % (i, i * 7919) for i in range(200)]
+	_touch(p, b''.join(map(pack, [b'k000\told\n' + rows[1]] + rows[2:])) + pack(rows[0]))
+	new = b'k000\tnew\n' + b''.join(rows[1:]) + b'n\t1\n' + b''.join(b'n%d\t%s\n' % (i, os.urandom(60).hex().encode()) for i in range(200))  # (longer packed too)
+	reads = _during_reads(monkeypatch, p, _rewrites(p, [new]), afterLines=20)
+	got = TSVZ.readTabularFile(p)
+	assert len(reads) == 2 and got['k000'] == ['k000', 'new'] and len(got) == 401
 	assert not _tsvz_warnings(capsys)
 
 
@@ -12635,9 +12661,20 @@ def _rewrite_between_read_and_write(monkeypatch, p, times=99):
 		reads.append(1)
 		if len(reads) <= times:
 			_touch(p, b'id\tv\ny%d\t0\n' % len(reads))
+			os.utime(p, (len(reads), len(reads)))  # (as in _rewrite_after_loads)
 		return result
 	monkeypatch.setattr(TSVZ, '_legacyScrubRead', read_then_rewrite)
 	return reads
+
+
+def test_legacy_scrub_whose_look_at_the_file_fails_once_keeps_a_row_appended_after_its_read(tmp_path, monkeypatch):
+	# (up to 5.27 it then wrote with no look for a change, and the row was gone)
+	p = _overwrite_fixture(tmp_path, '.tsv')
+	_append_between_read_and_write(monkeypatch, p, [['z', '9']])
+	real, looks = TSVZ._specFileStamp, []
+	monkeypatch.setattr(TSVZ, '_specFileStamp', lambda path: looks.append(1) or (real(path) if len(looks) > 1 else None))
+	TSVZ.scrubTabularFile(p, header='id\tv')
+	assert TSVZ.readTabularFile(p, header='id\tv')['z'] == ['z', '9']
 
 
 def test_legacy_scrub_given_a_dict_reads_into_it_again_after_a_change(tmp_path, monkeypatch):

@@ -684,9 +684,9 @@ class _HashingReader(object):
 	that what a read parsed is what the store then knows the file holds, byte for byte, even when another writer
 	appends meanwhile. A codec's reader reads through it too."""
 
-	def __init__(self, f):
+	def __init__(self, f, digest=None):
 		self.f = f
-		self.digest = _sha256()
+		self.digest = digest or _sha256()
 		self.size = 0
 		self.at = 0  # the offset in ``f``: a codec's reader seeks back (_checkedMembers), and bytes are hashed once
 
@@ -745,7 +745,7 @@ def _fileKnown(fd, end=None):
 
 def _readAfter(f, known):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
-	size, sha256)``) says it holds, what is known of it once that is read, and whether those bytes end a line (or
+	size, digest)``) says it holds, what is known of it once that is read, and whether those bytes end a line (or
 	are none). None when ``known`` is None, or the file is not one that begins with them: another file (an
 	identity of None stands for any), shorter, or other bytes there."""
 	if known is None:
@@ -753,7 +753,7 @@ def _readAfter(f, known):
 	identity, size, digest = known
 	if identity[1] is not None and _fileIdentity(os.fstat(f.fileno())) != identity:
 		return None
-	reader = _HashingReader(f)
+	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else None)
 	f.seek(0)
 	last = b''
 	while reader.size < size:
@@ -2921,7 +2921,7 @@ def clearTSV(fileName,teeLogger = None,header = '',verifyHeader = False,verbose 
 
 def clearTabularFile(fileName,teeLogger = None,header = '',verifyHeader = False,verbose = False,encoding = 'utf8',strict = False,delimiter = ...,errors = 'strict'):
 	"""
-	Clear the contents of a Tabular file. Will create if not exist.
+	Clear the contents of a Tabular file. Will create if not exist. Rows that other programs append after a .tsvz store was read for it stay.
 	Parameters:
 	- fileName (str): The path of the Tabular file.
 	- teeLogger (optional): A logger object for logging messages.
@@ -3900,6 +3900,8 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 			return taskDic, True  # no byte (or only empty streams) to compact: as it is
 		# The stamp is taken before the read, and compared under the file lock.
 		stamp = _specFileStamp(fileName)
+		if stamp is None:
+			continue  # (gone as it was looked at: with no stamp the rewrite would look for no change)
 		raw, width, known = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
 											 dlm, list(givenDefaults), correctColumnNum)
 		line0 = raw[0].decode(enc, errors='replace').rstrip('\r\n') if raw else None
@@ -4242,6 +4244,9 @@ class _Crc32(object):
 		import zlib
 		self.value = zlib.crc32(data, self.value)
 
+	def digest(self):
+		return self.value
+
 	def hexdigest(self):
 		return '%08x' % (self.value & 0xffffffff)
 
@@ -4307,11 +4312,6 @@ def _cellText(item):
 		return str(e)
 
 
-#: How many of the last bytes read of a part (and of a compressed one's first) must still be there as a read of the store ends
-#: (_specUnsteady).
-_SERVE_CHECK_BYTES = 64
-
-
 class _PartInfo(object):
 	"""What reading one part found: its codec, uncommitted tail and damage."""
 
@@ -4328,17 +4328,12 @@ class _PartInfo(object):
 		self.committed = 0  # bytes of committed lines read (decompressed bytes for a compressed part)
 		self.lines = 0  # committed lines replayed (set by _specReplay)
 		self.stamp = None  # the part's _specStamp just before it was opened
-		# The last bytes (_SERVE_CHECK_BYTES at most) of a plain part's committed lines as read, ending at
-		# ``committed`` unless a stop policy ended the read.
-		self.check = b''
-		# For a compressed part: its first bytes and the last ones before where its members were read
-		# up to (_SERVE_CHECK_BYTES at most each), as they were read, and that raw offset.
-		self.rawHead = b''
-		self.rawEnd = 0
-		self.rawCheck = b''
 		self.whole = False  # a compressed part was read to its end, its last member whole
-		# Once a part is read to its end, its bytes as read, for what is appended to follow (_readAfter): a plain part's committed
-		# lines, a compressed one's members where the last one and its last line are whole.
+		# Once a part is read to its end, its bytes as read (_readAfter), by which an append is told from any other change
+		# (_specUnsteady): a plain part's committed lines, all of a compressed one.
+		self.seen = None
+		# The same where what is appended can be followed (_Reporter.follows): of a compressed part only where its last member and
+		# its last line are whole.
 		self.known = None
 		self.skipped = False  # not read: a later snapshot part holds the store's state (spec §19.10.3)
 
@@ -4369,8 +4364,6 @@ class _PartBytes(object):
 		self.block = b''
 		self.at = 0  # offset of the next unread byte in ``block``
 		self.base = 0  # raw offset of ``block[0]``
-		self.before = b''  # the last _SERVE_CHECK_BYTES bytes read before ``block``, since the last seek
-		self.head = None  # the first _SERVE_CHECK_BYTES bytes of the part, as read
 
 	def offset(self):
 		return self.base + self.at
@@ -4378,16 +4371,12 @@ class _PartBytes(object):
 	def seek(self, offset):
 		self.f.seek(offset)
 		self.block, self.at, self.base = b'', 0, offset
-		self.before = b''
 
 	def take(self, size):
 		"""Up to ``size`` unread bytes (a memoryview), or an empty one at the end of the part."""
 		if self.at >= len(self.block):
-			self.before = (self.before + self.block[-_SERVE_CHECK_BYTES:])[-_SERVE_CHECK_BYTES:]
 			self.base += len(self.block)
 			self.block, self.at = self.f.read(self.size), 0
-			if self.head is None and self.base == 0:
-				self.head = self.block[:_SERVE_CHECK_BYTES]
 		piece = memoryview(self.block)[self.at:self.at + size]
 		self.at += len(piece)
 		return piece
@@ -4395,10 +4384,6 @@ class _PartBytes(object):
 	def giveBack(self, size):
 		"""Return the last ``size`` bytes of the piece just taken."""
 		self.at -= size
-
-	def tail(self):
-		"""The last ``_SERVE_CHECK_BYTES`` bytes before the current offset, as read (since the last seek)."""
-		return (self.before + self.block[max(0, self.at - _SERVE_CHECK_BYTES):self.at])[-_SERVE_CHECK_BYTES:]
 
 
 def _gzipPadding(piece, codec):
@@ -4580,47 +4565,43 @@ def _decompressChunks(f, info):
 	unfinished at the damage. Damage is recorded on ``info``.
 	"""
 	src = _PartBytes(f)
-	try:
-		while True:
-			status, out, start, end, error = _readMember(src, info.codec)
-			if status == 'none':  # (never just after a damaged member: a member begins where it ends)
-				info.whole = True
-				break
-			if status == 'complete':
-				if out:
-					yield out
-				continue
-			following = _nextMemberStart(f, info.codec, start + 1)
-			stop = f.seek(0, os.SEEK_END) if following is None else following
-			f.seek(start)
-			raw = f.read(max(stop - start, 0))  # (the file may be cut back meanwhile: the part is then read again)
-			if _CODEC_NAMES[info.codec] == 'gzip':
-				raw = _gzipUnpad(raw)  # zero padding before the next member (spec §16.6)
-			cutShort, out, error = _decodeAlone(raw, info.codec)
-			if cutShort:
-				info.damaged.append('the member at byte {} is cut short; its whole lines are read'.format(start))
-				if out:
-					yield out
+	while True:
+		status, out, start, end, error = _readMember(src, info.codec)
+		if status == 'none':  # (never just after a damaged member: a member begins where it ends)
+			info.whole = True
+			break
+		if status == 'complete':
+			if out:
+				yield out
+			continue
+		following = _nextMemberStart(f, info.codec, start + 1)
+		stop = f.seek(0, os.SEEK_END) if following is None else following
+		f.seek(start)
+		raw = f.read(max(stop - start, 0))  # (the file may be cut back meanwhile: the part is then read again)
+		if _CODEC_NAMES[info.codec] == 'gzip':
+			raw = _gzipUnpad(raw)  # zero padding before the next member (spec §16.6)
+		cutShort, out, error = _decodeAlone(raw, info.codec)
+		if cutShort:
+			info.damaged.append('the member at byte {} is cut short; its whole lines are read'.format(start))
+			if out:
+				yield out
+		else:
+			info.lost = True
+			policy = info.state.onCorruption if info.state is not None else 'recover'
+			if policy == 'stop':
+				info.damaged.append('the member at byte {} is corrupt ({}); reading stopped there (#_on_corruption_# stop)'.format(start, error))
+				yield _STOP
+				return
+			if policy == 'skip':
+				info.damaged.append('skipped the corrupt member at byte {} ({})'.format(start, error))
 			else:
-				info.lost = True
-				policy = info.state.onCorruption if info.state is not None else 'recover'
-				if policy == 'stop':
-					info.damaged.append('the member at byte {} is corrupt ({}); reading stopped there (#_on_corruption_# stop)'.format(start, error))
-					yield _STOP
-					return
-				if policy == 'skip':
-					info.damaged.append('skipped the corrupt member at byte {} ({})'.format(start, error))
-				else:
-					info.damaged.append('used {} bytes the corrupt member at byte {} decoded before it failed ({}); they are not verified'.format(len(out), start, error))
-					if out:
-						yield out
-			if following is None:
-				break
-			yield None
-			src.seek(following)  # the next member, damaged or not; the search moved the file
-	finally:
-		info.rawHead = src.head or b''
-		info.rawEnd, info.rawCheck = src.offset(), src.tail()
+				info.damaged.append('used {} bytes the corrupt member at byte {} decoded before it failed ({}); they are not verified'.format(len(out), start, error))
+				if out:
+					yield out
+		if following is None:
+			break
+		yield None
+		src.seek(following)  # the next member, damaged or not; the search moved the file
 
 
 def _iterPartLines(info, reporter, label=''):
@@ -4646,9 +4627,9 @@ def _iterPartLines(info, reporter, label=''):
 		return
 	rest = b''
 	atStart = True
-	digest = _sha256() if reporter.follows and not info.codec else None  # of a plain part's committed lines
+	digest = _sha256() if reporter.follows else _Crc32()  # (which loads no OpenSSL) of info.seen
 	with f:
-		raw = _HashingReader(f) if reporter.follows and info.codec else f
+		raw = _HashingReader(f, digest) if info.codec else f
 		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
 		offset = 0
 		try:
@@ -4670,7 +4651,7 @@ def _iterPartLines(info, reporter, label=''):
 						continue
 					atStart = False
 					if data.startswith(b'\xef\xbb\xbf'):
-						if digest is not None:
+						if not info.codec:
 							digest.update(data[:3])
 						data = data[3:]
 						offset = 3
@@ -4685,9 +4666,7 @@ def _iterPartLines(info, reporter, label=''):
 					start = nl + 1
 				rest = data[start:]
 				if start and not info.codec:
-					if digest is not None:
-						digest.update(memoryview(data)[:start])
-					info.check = (info.check + data[max(0, start - _SERVE_CHECK_BYTES):start])[-_SERVE_CHECK_BYTES:]
+					digest.update(memoryview(data)[:start])
 		except OSError as e:
 			info.unreadable = True
 			reporter.failure(e, 'stopped reading part {} ({})'.format(info.path, e), info.last)
@@ -4698,10 +4677,9 @@ def _iterPartLines(info, reporter, label=''):
 	if rest:
 		info.tail = rest
 		reporter.note('tail', None, 'ignored uncommitted bytes after the last newline: {!r}'.format(rest[:80]))
-	if digest is not None:
-		info.known = (None, None), offset, digest
-	elif reporter.follows and info.whole and not rest:
-		info.known = (None, None), raw.size, raw.digest
+	info.seen = (None, None), raw.size if info.codec else offset, digest
+	if reporter.follows and (not info.codec or info.whole and not rest):
+		info.known = info.seen
 	_reportPartDamage(info, reporter)
 
 
@@ -4992,11 +4970,8 @@ def _specUnsteady(parts, infos):
 
 	A part before the last must be as it was just before it was opened. The
 	last part may also have grown by appends, as the handler's follower accepts
-	them: the same file, longer, and for a plain part still holding the bytes
-	read just before its committed offset; for a compressed part, still beginning
-	with the raw bytes it began with when read, and holding those read just before
-	where the read ended (appends add members after them, and change neither; damage
-	the part held before is no change; a rewrite in place changes its first bytes). A
+	them: the same file, longer, and still beginning with the bytes that were read (all of them
+	are compared: a rewrite in place that left the part longer has the read's last bytes where it read them). A
 	part that was not there to open is not checked.
 	"""
 	last = len(parts) - 1
@@ -5009,15 +4984,10 @@ def _specUnsteady(parts, infos):
 		if i != last:
 			return 'the parts before the last kept changing while they were read'
 		appended = stamp is not None and not info.stopped and stamp[0] == info.stamp[0] and stamp[1] > info.stamp[1]
-		if appended:
-			# Where the read ended, in raw bytes, and the bytes it saw before that (committed counts raw
-			# bytes only in a plain part, whose rawHead is empty).
-			end, check = (info.rawEnd, info.rawCheck) if info.codec else (info.committed, info.check)
+		if appended and info.seen:
 			try:
 				with open(info.path, 'rb') as f:
-					appended = stamp[1] >= end and f.read(len(info.rawHead)) == info.rawHead
-					f.seek(end - len(check))
-					appended = appended and f.read(len(check)) == check
+					appended = _readAfter(f, info.seen) is not None
 			except OSError:
 				appended = False
 		if not appended:
@@ -5533,8 +5503,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	bytes, what other writers have appended since goes behind the new content, byte for byte, and the stamp
 	returned is None, as the caller does not know those rows. They read there as they did: ``content`` leaves a reader in the
 	state that the bytes read left it in, as for any row that is appended after a rewrite (spec §19.4; _legacyCompact keeps the lines
-	that a reader's column count comes from). When it begins otherwise, or a program that takes no lock appends during the rewrite, the file
-	stays as it was and None is returned.
+	that a reader's column count comes from). When it begins otherwise, ends within a line, or a program that takes no lock appends during the
+	rewrite, the file stays as it was and None is returned.
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. ``keep``: called with the file's descriptor just before its bytes are changed; nothing is written where it gives False.
@@ -5543,9 +5513,12 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	_requireCodec(codec)
 	raw = None if build else _compressBytes(codec, content, memberSize=memberSize) if codec else content  # (nothing: one empty member)
 	rest = b''
+	if known and not known[1]:
+		known = None  # (nothing was read: every file begins with that, one that another program has begun since too)
 	if expect is not None and _specFileStamp(path) != expect:
 		# (looked at before the lock too: where nobody comes in between, it is held for the write alone, not while what was read is compared)
-		with contextlib.suppress(OSError), open(path, 'rb') as f:
+		# (what the open below says too, or a Windows lock; no other: a signal handler's TimeoutError is an OSError)
+		with contextlib.suppress(FileNotFoundError, PermissionError), open(path, 'rb') as f:
 			now, found = _specStamp(os.fstat(f.fileno())), _readAfter(f, known)
 			if found is None:
 				return None
@@ -5565,6 +5538,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 							return None
 						size, rest = found[1][1], found[0]
 					if rest:
+						if not codec and not rest.endswith(b'\n'):
+							return None  # a program with no lock is within a line, such as a copy over the file: it goes on where it was, and the cut would split that line
 						raw, stamp = raw + rest, None
 					if build:
 						content = build(f)
@@ -5588,7 +5563,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						_reserveSpace(fd, len(raw))  # spec §19.8: a full disk refuses the rewrite before any byte changes
 						_writeFrom0(fd, raw)
 						if len(raw) < size:
-							_reserveSpace(fd, 1)  # (there already: this waits for an append that has waited for the write)
+							os.lseek(fd, 0, os.SEEK_SET)
+							os.write(fd, raw[:1])  # (as it is there: an append that has waited for the write goes before this one)
 							if expect is not None and os.fstat(fd).st_size > size:
 								raise _AppendedMeanwhile
 							os.ftruncate(fd, len(raw))
@@ -5604,15 +5580,15 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 							_writeAll(fd, old)
 							if len(raw) > size:
 								os.ftruncate(fd, size)
-							os.fsync(fd)
+							_fsync(fd)
 						except OSError as undo:
 							damaged = '{}: the rewrite failed ({!r}) and the old bytes could not be put back ({}): the part is damaged'.format(
 								path, e, undo)
-							if isinstance(e, OSError):
-								raise OSError(e.errno, damaged)
+							if isinstance(e, (OSError, _AppendedMeanwhile)):
+								raise OSError(getattr(e, 'errno', None) or undo.errno, damaged)
 							_warn('TSVZ warning: ' + damaged)  # an interrupt stays an interrupt
 						raise
-					os.fsync(fd)
+					_fsync(fd)
 					return True, stamp and _specStamp(os.fstat(fd))
 				finally:
 					try:
@@ -6035,6 +6011,8 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 				return taskDic, False
 			info = load.infos[0]
 			state = load.state
+			if not (info.lines or info.tail or info.damaged or taskDic):
+				return taskDic, True  # a store that nobody has begun stays one: its first append writes the header
 			rows = [_specScrubCells(row, state) for row in taskDic.values()]
 			compensate = not all(_specRoundTrips(cells, state) for cells in rows)
 			preamble = _specPreamble(state, delimiter, compensate=compensate)
