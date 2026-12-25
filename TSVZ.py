@@ -369,7 +369,7 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	Returns:
 	str: The resolved delimiter.
 	"""
-	if delimiter is ...:
+	if delimiter is ... or not delimiter:
 		if not file_name:
 			# Nothing to infer from; fall back to the module default.
 			return DEFAULT_DELIMITER
@@ -390,8 +390,6 @@ def get_delimiter(delimiter = ...,file_name = ''):
 			return '|'
 		else:
 			return '\t'
-	elif not delimiter:
-		return DEFAULT_DELIMITER
 	elif delimiter == 'comma':
 		return ','
 	elif delimiter == 'tab':
@@ -401,7 +399,9 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	elif delimiter == 'null':
 		return '\0'
 	else:
-		return delimiter.encode().decode('unicode_escape')
+		if len(delimiter) == 1 or '\\' not in delimiter:  # (as it is: decoded, any but an ASCII one became other characters, 5.29)
+			return delimiter
+		return codecs.decode(delimiter.encode('latin-1', 'backslashreplace'), 'unicode_escape')
 
 #: The exit has let go of every store (_closeStreamsToDaemons): from here on a daemon thread stays out of the streams (_say).
 _daemonsOut = False

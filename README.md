@@ -537,6 +537,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **New defaults that leave a cell empty** take the place of the old ones in a `.tsv`-family file also when a `TSVZClient` sets them, and at the next start of a
   program that was given others: such a cell went on being filled with the old value. `del t['#_defaults_#']` in a store without rows no
   longer makes the file one column wide.
+- **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, differently at each pass, so that a file
+  held another delimiter and its rows came back under wrong keys: look at files that were written with one. `delimiter=None` and
+  `-d ''` (an unset variable) are the file's own delimiter by its name; they meant a tab, also in a `.csv`.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

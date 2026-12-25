@@ -33059,3 +33059,35 @@ def test_a_clients_new_defaults_take_the_place_of_the_old_ones(tmp_path, served,
 		c['e'] = ['e', '', '3']
 	rows = TSVZ.readTabularFile(p, header='id\tv\tw', strict=False)
 	assert rows == {'d': ['d', '1', 'Z'], 'e': ['e', '', '3']}
+
+
+# --------------------------------------------------------------------------
+# 5.29: delimiters
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('delimiter', ['§', '│', '¦', 'é', '::'])
+def test_a_delimiter_is_the_character_given(tmp_path, delimiter):
+	# (each pass read its UTF-8 bytes as Latin-1: the file held another delimiter, and its rows came back under other keys)
+	p = str(tmp_path / 's.txt')
+	TSVZ.appendTabularFile(p, ['k', 'v'], delimiter=delimiter, createIfNotExist=True)
+	assert _bytes(p).split(b'\n')[1:] == ['k{}v'.format(delimiter).encode('utf8'), b'']
+	assert _run('-d', delimiter, 'set', p, 'j', '2')[0] == 0
+	rows = {'k': ['k', 'v'], 'j': ['j', '2']}
+	assert TSVZ.readTabularFile(p, delimiter=delimiter) == rows
+	assert _run('-d', delimiter, 'get', p, 'j')[:2] == (0, 'j{}2\n'.format(delimiter))
+	with TSVZ.TSVZed(p, delimiter=delimiter, verbose=False) as t:
+		assert dict(t) == rows
+		t['l'] = ['l', '3']
+	assert _bytes(p).endswith('l{}3\n'.format(delimiter).encode('utf8'))
+
+
+@pytest.mark.parametrize('none', [None, ''])
+@pytest.mark.parametrize('name, d', [('s.csv', ','), ('s.psv', '|'), ('s.tsv', '\t'), ('s.csv.gz', ',')])
+def test_no_delimiter_given_is_the_files_own(tmp_path, none, name, d):
+	# (None and '' meant a tab, also for a .csv: tsvz -d "$UNSET" wrote a row with a tab into it)
+	p = str(tmp_path / name)
+	assert TSVZ.get_delimiter(none, p) == d and TSVZ.get_delimiter(none) == '\t'
+	TSVZ.appendTabularFile(p, ['k', 'v'], delimiter=none, createIfNotExist=True)
+	if none is not None:
+		assert _run('-d', none, 'set', p, 'j', '2')[0] == 0
+		assert _run('get', p, 'j')[:2] == (0, 'j{}2\n'.format(d))
+	assert TSVZ.readTabularFile(p)['k'] == ['k', 'v']
