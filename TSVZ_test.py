@@ -32392,14 +32392,14 @@ def test_a_copy_of_a_served_stores_folder_is_a_store_of_its_own(tmp_path, served
 	assert TSVZ._serveLookup(copy)[0]['address'] == handle.address
 	assert _run('set', p, 'a', '2') == (0, '', '')
 	status, out, err = _run('get', copy, 'a')
-	assert (status, out) == (0, 'a\t1\n') and 'the file is a copy' in err
+	assert (status, out) == (0, 'a\t1\n') and 'it is a copy' in err
 	assert _run('set', copy, 'b', '1')[0] == 0
 	with TSVZ.TSVZClient(copy) as c:
 		c['c'] = ['c', '1']
 	assert _bytes(copy) == b'a\t1\nb\t1\nc\t1\n'
 	assert _run('clear', copy)[0] == 0 and _bytes(copy) == b''
 	status, out, err = _run('stop', copy)
-	assert status == 1 and 'the file is a copy' in err
+	assert status == 1 and 'it is a copy' in err
 	assert not handle.stopping and _run('read', p) == (0, 'a\t2\n', '')
 	other = served(copy)  # (served itself, it has a pointer file of its own)
 	assert _run('set', copy, 'd', '1') == (0, '', '') and TSVZ._serveLookup(copy)[0]['address'] == other.address

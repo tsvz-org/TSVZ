@@ -11556,9 +11556,9 @@ class _ServeConnection(object):
 			raise _ServeUnreachable('{!r} is not a Unix-domain socket this platform can reach'.format(address),
 									quiet=True)
 		if pointer is not None and not _serveHeld(pointer):
-			raise _ServeUnreachable('no handler holds the pointer file: it was killed, or the file is a copy')
+			raise _ServeUnreachable('no process holds that file: a handler that was killed left it, or it is a copy; it can be removed')
 		try:
-			sock =self._connectUnix(socket, address[5:], owner)
+			sock = self._connectUnix(socket, address[5:], owner)
 		except OSError as e:
 			raise _ServeUnreachable(str(e), quiet=e.errno in (errno.EACCES, errno.EPERM))
 		sock.settimeout(timeout)
@@ -12978,7 +12978,8 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 		logger.teelog('tsvz: {}: {}'.format(args.store, problem or 'no handler is running'), 'error')
 		return 1
 	try:
-		connection = _ServeConnection(info, pointer=_servePointerPath(args.store))  # (no limit: the answer waits for the flush, and so for a scrub or clear under way)
+		# (no limit: the answer waits for the flush, and so for a scrub or clear under way)
+		connection = _ServeConnection(info, pointer=_servePointerPath(args.store))
 	except _ServeUnreachable as e:
 		logger.teelog('tsvz: {}: the handler does not answer ({})'.format(args.store, e), 'error')
 		return 1
