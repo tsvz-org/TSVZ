@@ -4241,8 +4241,8 @@ class _Crc32(object):
 		self.value = 0
 
 	def update(self, data):
-		import zlib
-		self.value = zlib.crc32(data, self.value)
+		import binascii  # (not zlib, which a Python may lack: a plain file is read all the same)
+		self.value = binascii.crc32(data, self.value)
 
 	def digest(self):
 		return self.value
@@ -5503,8 +5503,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	bytes, what other writers have appended since goes behind the new content, byte for byte, and the stamp
 	returned is None, as the caller does not know those rows. They read there as they did: ``content`` leaves a reader in the
 	state that the bytes read left it in, as for any row that is appended after a rewrite (spec §19.4; _legacyCompact keeps the lines
-	that a reader's column count comes from). When it begins otherwise, ends within a line, or a program that takes no lock appends during the
-	rewrite, the file stays as it was and None is returned.
+	that a reader's column count comes from). When it begins otherwise, is no longer than it was, ends within a line or a member, or a program that takes
+	no lock appends during the rewrite, the file stays as it was and None is returned.
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. ``keep``: called with the file's descriptor just before its bytes are changed; nothing is written where it gives False.
@@ -5512,7 +5512,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
 	raw = None if build else _compressBytes(codec, content, memberSize=memberSize) if codec else content  # (nothing: one empty member)
-	rest = b''
+	begun, rest = expect, b''
 	if known and not known[1]:
 		known = None  # (nothing was read: every file begins with that, one that another program has begun since too)
 	if expect is not None and _specFileStamp(path) != expect:
@@ -5537,9 +5537,13 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if found is None:
 							return None
 						size, rest = found[1][1], found[0]
+					if begun is not None and stamp != begun and (size <= begun[1] or rest and (
+							_decodeMembers(codec, rest)[1] if codec else not rest.endswith(b'\n'))):
+						# No append did that, or one that is not done: a copy over the file (`cp`, `scp`) is under way, which writes the bytes that are
+						# there again first where it brings a newer version of the file, or is within a line or a member. It goes on where it was:
+						# the cut would split what it writes there.
+						return None
 					if rest:
-						if not codec and not rest.endswith(b'\n'):
-							return None  # a program with no lock is within a line, such as a copy over the file: it goes on where it was, and the cut would split that line
 						raw, stamp = raw + rest, None
 					if build:
 						content = build(f)

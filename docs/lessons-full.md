@@ -1329,9 +1329,11 @@ entries go last, in the same commit as the change:
   carry-over is possible was seen in that build, and left for three rules it would need; none of the three was needed.
 - What to watch: a program that takes no lock (`echo >> f`) had made nearly every scrub give up, and so lost no row to one. Now that a scrub gets to its
   write beside it, a row that comes while the file is written would be cut off (in 17 of 100 scrubs beside twenty rows a second): the file is looked at right before it is
-  cut, and where it has grown the old bytes are put back and the scrub reads again (a row that lands between that look and the cut is still lost). What came
-  meanwhile is taken over only where it ends a line: within one, a copy over the file (`cp`, `scp`) is under way, which goes on where it was, and the cut split its
-  line in 12 of 24 runs (5.27: 0). A store whose own clear left rows of others must not take the file for what its memory holds. A file that a scrub leaves longer
+  cut, and where it has grown the old bytes are put back and the scrub reads again (a row that lands between that look and the cut is still lost). A copy over
+  the file (`cp`, `scp`) that is under way is no append: it goes on where it was, and the cut split its line in 12 of 24 runs (5.27: 0). So what came meanwhile is
+  taken over only where the file has grown, by whole lines, or by whole members where it is compressed. (`scp` first writes the bytes again that are there, where
+  it brings a newer version of the file: only the size, which stays, tells that from an append that the read has seen.) A copy that stands at a line's end still
+  passes. A store whose own clear left rows of others must not take the file for what its memory holds. A file that a scrub leaves longer
   looks like one that was appended to: a read without the lock compares all that it read (its last 64 bytes were taken for enough).
 - Lesson: when a try without a lock is overtaken, first ask what the change took back of the work done. Where it only added, take over what it added in
   the short locked step, instead of doing the long step again under the lock: a lock held for long is held against the program's own code too, and no list of

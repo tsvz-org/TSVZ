@@ -1720,6 +1720,75 @@ def test_a_line_that_another_program_is_in_the_middle_of_is_not_split(tmp_path, 
 	assert _text(p) == (b'p\tx\n' if operation == 'clear' else (b'#_version_#\t1\n' if 'tsvz' in suffix else b'id\tv\n') + NEW + b'o\tx\np\tx\n')
 
 
+def test_a_line_that_another_program_begins_after_the_look_before_the_lock_is_not_split(tmp_path, monkeypatch):
+	p = _busy(tmp_path, '.tsvz')
+
+	def write(data):
+		with open(p, 'ab') as f:
+			f.write(data)
+	reads, real, looks = _overtaken(monkeypatch, lambda i: write([b'o\tx\n', b'\tx\n'][i]), times=2), TSVZ._readAfter, []
+
+	def after(*args):
+		result = real(*args)
+		looks.append(1)
+		if len(looks) == 1:
+			write(b'p')
+		return result
+	monkeypatch.setattr(TSVZ, '_readAfter', after)
+	assert _maintain(p, 'scrub') is True and len(reads) == 2
+	assert _text(p) == b'#_version_#\t1\n' + NEW + b'o\tx\np\tx\n'
+
+
+@pytest.mark.parametrize('operation, suffix', [case for case in MAINTAINED if case[1].endswith('.gz')])
+def test_a_member_that_another_program_is_in_the_middle_of_is_not_split(tmp_path, monkeypatch, operation, suffix):
+	# (the same copy over a compressed file: the member was lost)
+	p = _busy(tmp_path, suffix)
+	member = gzip.compress(b'o\tx\np\tx\n')
+
+	def write(i):
+		with open(p, 'ab') as f:
+			f.write([member[:15], member[15:]][i])
+	reads = _overtaken(monkeypatch, write, times=2)
+	assert _maintain(p, operation) is True and len(reads) == 3
+	assert _text(p) == (b'' if operation == 'clear' else (b'#_version_#\t1\n' if 'tsvz' in suffix else b'id\tv\n') + NEW + b'o\tx\np\tx\n')
+
+
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_a_file_that_is_written_over_with_the_bytes_it_holds_is_read_again(tmp_path, monkeypatch, capfd, operation, suffix):
+	# (`scp` of a newer version of the file does so before it comes to the new rows. It does not cut the file first, and goes on where it was, which was
+	# then behind the end of what the scrub left)
+	p = _busy(tmp_path, suffix)
+	with open(p, 'rb') as f:
+		data = f.read()
+
+	def write(i):
+		with open(p, 'r+b') as f:
+			f.write(data[:50])
+		os.utime(p, (i, i))  # (a time of its own, by a coarse clock too)
+	reads = _overtaken(monkeypatch, write)
+	assert _maintain(p, operation) is False and len(reads) == 3
+	out, err = capfd.readouterr()
+	with open(p, 'rb') as f:
+		assert 'kept changing' in out + err and f.read() == data
+
+
+def test_a_signal_handler_that_raises_as_the_read_is_compared_ends_the_scrub(tmp_path, monkeypatch):
+	# (a TimeoutError is an OSError too, and was taken for a file that cannot be looked at: the scrub went on)
+	p = _busy(tmp_path, '.tsvz')
+	_overtaken(monkeypatch, lambda i: TSVZ.appendLinesTabularFile(p, [['o', 'x']]))
+	real, looks = TSVZ._readAfter, []
+
+	def after(*args):
+		looks.append(1)
+		if len(looks) == 1:
+			raise TimeoutError
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_readAfter', after)
+	with pytest.raises(TimeoutError):
+		_maintain(p, 'scrub')
+	assert b'\told\n' in _text(p)
+
+
 @pytest.mark.parametrize('operation, suffix', MAINTAINED)
 def test_a_store_that_is_rewritten_during_every_read_is_given_up_with_nothing_written(tmp_path, monkeypatch, capfd, operation, suffix):
 	p = _busy(tmp_path, suffix)
