@@ -32860,3 +32860,24 @@ def test_a_last_line_with_no_newline_that_stands_still_is_a_row_to_a_store_that_
 	t['z'] = ['z', '1']
 	t.close()
 	assert TSVZ.readTabularFile(p, header='id\tv') == {'k': ['k', 'old'], 'made': ['made', 'by hand'], 'z': ['z', '1']}
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_served_stores_folder_that_is_renamed_is_worked_on_under_its_new_name(tmp_path, served):
+	# (its pointer file went along, still held, and the server works on the old name: what was meant for the store landed in the new one there)
+	one, moved = tmp_path / 'one', tmp_path / 'moved'
+	one.mkdir()
+	p, q = str(one / 's.tsvz'), str(moved / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	handle = served(p)
+	assert _run('get', p, 'a') == (0, 'a\t1\n', '')
+	os.rename(str(one), str(moved))
+	one.mkdir()
+	_touch(p, b'n\t1\n')
+	stopped = threading.Thread(target=lambda: (handle.thread.join(10), handle.close()))
+	stopped.start()
+	status, out, err = _run('set', q, 'b', '2')
+	stopped.join(20)
+	assert (status, out) == (0, '') and 'using the files directly' in err and handle.stopping
+	assert _bytes(q) == b'a\t1\nb\t2\n' and _run('clear', q)[0] == 0 and _bytes(q) == b''
+	assert _bytes(p) == b'n\t1\n'

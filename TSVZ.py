@@ -11555,12 +11555,13 @@ class _ServeConnection(object):
 		if not address.startswith('unix:') or not hasattr(socket, 'AF_UNIX'):
 			raise _ServeUnreachable('{!r} is not a Unix-domain socket this platform can reach'.format(address),
 									quiet=True)
-		if pointer is not None and not _serveHeld(pointer):
-			raise _ServeUnreachable('no process holds that file: a handler that was killed left it, or it is a copy; it can be removed')
 		try:
 			sock = self._connectUnix(socket, address[5:], owner)
 		except OSError as e:
 			raise _ServeUnreachable(str(e), quiet=e.errno in (errno.EACCES, errno.EPERM))
+		if pointer is not None and not _serveHeld(pointer):  # (once connected: the look takes a stale one's lock for a moment, and a serve may start then)
+			sock.close()
+			raise _ServeUnreachable('no process holds that file: it is a copy, or its handler was killed; it can be removed')
 		sock.settimeout(timeout)
 		self.info = info
 		self.sock = sock
@@ -11936,6 +11937,9 @@ class _ServeHandle(object):
 				with self.guard:
 					if self.closing:
 						continue  # not taken: close() ends the connection, once what was taken is written
+					if not self._isPointer(self.pointerFile):  # (the store's folder was renamed: this handler would work on what is at the old name now)
+						self.stop()
+						return
 					self.taken[sock] = False
 				try:
 					stop = _serveIsStop(line)
