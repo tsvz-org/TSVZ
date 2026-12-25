@@ -6663,7 +6663,7 @@ class TSVZed(OrderedDict):
 	deSynced : bool
 		True if synchronization with the file has failed or external changes detected.
 	memoryOnly : bool
-		If True, changes are kept in memory only and not written to disk.
+		If True, changes are kept in memory only and not written to disk. Those made before it was set are written (5.29).
 	appendQueue : deque
 		Queue of lines waiting to be appended to the file.
 	writeLock : threading.Lock
