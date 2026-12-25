@@ -1369,10 +1369,13 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 TSVZ 5.29: a client uses a pointer file only while a handler holds it
 - Changed: a `tsvz` command, `tsvz stop` and a `TSVZClient` connect to the handler that a pointer file names only while some process holds the
-  exclusive lock on that file (spec §21.2.3). Where none does, they say so and work on the files (`stop` fails). The look takes a shared lock for a moment, so a
+  exclusive lock on that file (spec §21.2.3). Where none does, they say so and work on the files (`stop` fails). The look comes once the client is
+  connected, so not at a stale file, whose lock a starting `serve` may just be taking; and since it takes a shared lock for a moment, a
   `serve` that finds the file locked looks whether a shared lock goes beside it, and then tries again for up to 0.5 s.
+  A handler looks at each request whether its pointer file is still at its place, and stops where it is not.
 - Why we had to change: `cp -r` of a served store's folder copies the pointer file too, with its owner and mode. Every command on the copy was answered by
-  the original's handler, exit 0: a `clear` of the copy emptied the original.
+  the original's handler, exit 0: a `clear` of the copy emptied the original. And a folder that was renamed took the held file along, while its
+  handler went on at the old name, where a new store may be.
 - Original design was wrong because: it checked who wrote the pointer file and whether the socket answers, and never whether the file is
   still that handler's. The lock was there to say it; only `serve` and the wait for a handler that stops asked it.
 - Lesson: a file that says where a process is can be copied, restored or left behind. Whoever follows it asks for something that a copy cannot
@@ -1406,3 +1409,20 @@ entries go last, in the same commit as the change:
 - Not taken: keys told apart by their bytes. A deletion that a program writes has U+FFFD itself (`EF BF BD`) and would then delete neither key: deleted rows
   would come back.
 - Lesson: where a read had to replace what it could not decode, the file is worth more than the reading: write back only what was read whole, and leave the rest as it is.
+
+## 2026-12-25 TSVZ 5.29: a delimiter is the character given, and none given is the file's own
+- Changed: `delimiter='§'` and `-d '§'` are used as they are; a text with a backslash is still decoded (`\t`). `None` and an empty text mean what
+  leaving the argument out means: the delimiter that the file's name says.
+- Why we had to change: each pass through `get_delimiter()` read the UTF-8 bytes of a character outside ASCII as Latin-1, and the resolved
+  delimiter went through it again in seven inner places, so a row was joined with one text and split with another. `None` and `''` were a tab, and
+  `tsvz -d "$UNSET" set f.csv` wrote a row with a tab into a file of commas.
+- Original design was wrong because: a function that resolves an argument was called on its own result, and was not idempotent for every value.
+- Lesson: what resolves an argument gives its own result back unchanged, for every value it can give (test f(f(x)) == f(x) outside ASCII); and an empty
+  argument means the same as none.
+
+## 2026-12-25 TSVZ 5.29: the first signal at the exit is waited out, whatever exception it raises
+- Changed: a SIGTERM whose handler calls `sys.exit()`, during the program's exit, is taken as a first Ctrl-C there is: the stores' last writes go on, and a second one ends them.
+- Why we had to change: the exit's loop caught `KeyboardInterrupt` alone. The usual handler raises `SystemExit`, and service managers and `timeout` send the signal
+  twice: with 2 ms between the two, rows were lost in 17 of 40 runs, without a word.
+- Original design was wrong because: it named the exception of one signal where it meant "the program was told to end".
+- Lesson: code that must outlast a signal names every exception by which a handler ends a program, `SystemExit` with `KeyboardInterrupt`.
