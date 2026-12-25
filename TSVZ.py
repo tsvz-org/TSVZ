@@ -626,8 +626,9 @@ def _fileDefaultsAtEnd(lines, width, delimiter, encoding, consumed, strict, star
 	takes it for its header (``consumed``). Without the empty cells at the end; [] when they set none."""
 	defaults = list(start)
 	enc = encoding or 'utf8'
+	marks = _inLine(DEFAULTS_INDICATOR_KEY, enc), DEFAULTS_INDICATOR_KEY.encode(enc)  # (utf-8-sig: a line can begin with a mark)
 	for line in (itertools.islice(lines, 1, None) if consumed else lines):
-		if line.lstrip(b'\x00').startswith(DEFAULTS_INDICATOR_KEY.encode(enc)):
+		if line.lstrip(b'\x00').startswith(marks):
 			_processLine(line.decode(enc, errors='replace') + '\n', {}, width, strict=strict, delimiter=delimiter,
 						 defaults=defaults)  # (a line with its newline, as the reader gets it)
 	return _trimmedCells(defaults)
@@ -2355,6 +2356,22 @@ def _legacyExtendsHeader(header, line, delimiter):
 	return _legacyHeaderWidth(header, line, delimiter) if len(_lineOneCells(line, delimiter)) > len(header) else 0
 
 
+def _inLine(text, encoding):
+	"""The bytes of ``text``, a delimiter or a marker, as they stand inside a line: utf-8-sig puts a byte order mark before each text
+	that it encodes."""
+	return ('.' + text).encode(encoding)[len('.'.encode(encoding)):]
+
+
+def _firstCellIn(line, delimiter, encoding):
+	"""The bytes of the first cell of ``line``, which ends where its text says that it does: in an encoding such as GBK the byte of a
+	delimiter (``|``) can be the second half of a character."""
+	d = _inLine(delimiter, encoding)
+	end = line.find(d)
+	while end >= 0 and delimiter not in line[:end + len(d)].decode(encoding, errors='replace'):
+		end = line.find(d, end + 1)
+	return line if end < 0 else line[:end]
+
+
 class _RowsAsWide(object):
 	"""The one rule by which every writer pads a row it adds to a legacy file: to the column count that the file's first lines say
 	(count), whatever count the writer itself reads the file by. A strict reader leaves a shorter row out, and goes on giving
@@ -2379,8 +2396,8 @@ class _RowsAsWide(object):
 			cells = text.count(self.delimiter) + 1
 			if (cells < width or not width) and any(text.split(self.delimiter)[1:]):
 				width = width or self.count(lines, rows)
-				if cells < width:  # (the padding encoded after a character: utf-8-sig's would begin with a BOM)
-					row += ('.' + self.delimiter * (width - cells)).encode(self.encoding)[len('.'.encode(self.encoding)):]
+				if cells < width:
+					row += _inLine(self.delimiter, self.encoding) * (width - cells)
 			out.append(row)
 		return out
 
@@ -3351,8 +3368,7 @@ def _legacyCompactPlan(raw, width, consumed, defaults, delimiter, encoding, matc
 				# Emptied: a deletion as wide as the line was, so a reader takes the same column count from it and
 				# the key stays dead; the deletion that ended it is then not needed. (Not in .nsv: its readers strip
 				# trailing NULs, so an emptied line would read one cell wide.)
-				d = delimiter.encode(enc)
-				content[j] = raw[j].strip(b'\x00').split(d, 1)[0] + d * (pinfo[j][1] - 1)
+				content[j] = _firstCellIn(raw[j].strip(b'\x00'), delimiter, enc) + _inLine(delimiter, enc) * (pinfo[j][1] - 1)
 			else:
 				kept[killer[j]] = 1
 	if consumed and line0Keyed and not matched:
@@ -3590,7 +3606,6 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 	the key, Q4's kind): at two columns or more the stand-in deletes a key not yet read, at one it is a row the key's
 	later line replaces. No such row: the line just goes."""
 	enc = encoding or 'utf8'
-	d = delimiter.encode(enc)
 	texts = [line.decode(enc, errors='replace') for line in raw]
 	kinds = [_legacyLineKind(text, 1, False, delimiter) for text in texts]
 	keys = [key if exact or key is None else key.rstrip() for _, key, _, _ in kinds]
@@ -3623,7 +3638,7 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 	stand = {}
 	for i in sorted((i for i in places if i is not None and goes(i)), reverse=True):  # (a later stand-in can come in an earlier's place)
 		nxt = after(i)
-		same = nxt is not None and (stand[nxt].count(d) + 1 if nxt in stand else kinds[nxt][2]) == kinds[i][2]
+		same = nxt is not None and kinds[nxt][2] == kinds[i][2]  # (a stand-in has as many cells as the line whose place it takes)
 		if same and both and i == 0:
 			stand[i] = b'#'  # (the count stays: only line 1's place, which a reader given the header skips, is kept)
 			continue
@@ -3652,7 +3667,8 @@ def _legacyDropLines(raw, dropAt, skipFirst, widthFromLines, delimiter, encoding
 			if not pick and not (both and i > 0 and kinds[0][0] != 'skip' and kinds[0][2] == 1):
 				pick = [j for j in later if keys[j] not in named]
 		if pick:
-			stand[i] = raw[pick[0]].lstrip(b'\x00').rstrip(b'\r').split(d)[0] + d * (kinds[i][2] - 1)  # (NULs at its end are the key's)
+			# (NULs at its end are the key's)
+			stand[i] = _firstCellIn(raw[pick[0]].lstrip(b'\x00').rstrip(b'\r'), delimiter, enc) + _inLine(delimiter, enc) * (kinds[i][2] - 1)
 	return [stand.get(i, line) for i, line in enumerate(raw) if i in stand or not goes(i)]
 
 
@@ -3796,7 +3812,7 @@ def _legacyWidened(raw, header, encoding, delimiter, errors):
 	cells = _lineOneCells(raw[0].decode(enc, errors='replace'), delimiter) if raw else []
 	if not cells or len(cells) >= len(header) or not _sameCells(cells, header[:len(cells)]):
 		return None
-	pad = delimiter.encode(enc)
+	pad = _inLine(delimiter, enc)
 	out = [_encodeRow(_sanitize(list(header),delimiter=delimiter),delimiter,encoding,errors,what='header')]
 	valueless = set()  # (the keys whose last line so far holds no value)
 	for line in raw[1:]:

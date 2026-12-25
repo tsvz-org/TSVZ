@@ -501,6 +501,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **A `.tsvz` store takes the header it was made with**, also where that begins with `#` (`header='#id\tv'`) or has a `<` in it. Up to 5.28 the
   first `appendTabularFile(..., createIfNotExist=True)` made the file and raised "Header mismatch", as did every later append, every read and every
   `TSVZedLite` of it; a `TSVZed` only said so. (A `.tsv` file took both.)
+- **With `encoding='utf-8-sig'`, a scrub no longer brings a deleted row back**, a `TSVZed` that widens a file adds no byte order mark to the end of
+  each value it pads, and a delete in a one-column file leaves it one column. With GBK and other encodings in which the byte of `|` can be the
+  second half of a character, such a key is no longer cut there. If you gave that encoding to a scrub or a `TSVZed`, look for values that end in U+FEFF.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

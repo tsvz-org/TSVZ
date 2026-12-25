@@ -32493,3 +32493,53 @@ def test_what_holds_a_header_and_what_does_not(tmp_path, line, header, matches):
 		for call in (lambda: TSVZ.readTabularFile(p, header=header), lambda: TSVZ.appendTabularFile(p, ['b', '1'], header=header)):
 			with pytest.raises(ValueError, match='Header mismatch'):
 				call()
+
+
+# --------------------------------------------------------------------------
+# 5.29: the bytes of a delimiter in an encoding that puts a mark before every text, or has the delimiter's byte in a character
+# --------------------------------------------------------------------------
+#: A character of GBK whose second byte is that of ``|``
+_HALF_A_PIPE = next(chr(n) for n in range(0x4e00, 0x9fa5) if b'|' in chr(n).encode('gbk'))
+
+
+@pytest.mark.parametrize('encoding, key, name', [('utf8', 'a', 's.tsv'), ('utf-8-sig', 'a', 's.tsv'), ('gbk', _HALF_A_PIPE, 's.psv')],
+						 ids=['utf8', 'utf-8-sig', 'gbk'])
+def test_a_scrub_empties_a_dead_keys_line_in_any_encoding(tmp_path, encoding, key, name):
+	# utf-8-sig: the mark was looked for before the tab, so the line stayed whole and its deletion went: the row was back.
+	p, d = str(tmp_path / name), '|' if name.endswith('psv') else '\t'
+	enc = 'utf8' if encoding == 'utf-8-sig' else encoding
+	_touch(p, '\n{0}\t1\n{0}\t\nb\t2\n'.format(key).replace('\t', d).encode(enc))
+	assert TSVZ.scrubTabularFile(p, encoding=encoding) == {'b': ['b', '2']}
+	assert _bytes(p) == '\n{0}\t\nb\t2\n'.format(key).replace('\t', d).encode(enc)
+	assert TSVZ.readTabularFile(p, encoding=encoding) == {'b': ['b', '2']}
+
+
+@pytest.mark.parametrize('encoding', ['utf8', 'utf-8-sig'])
+def test_a_widened_file_pads_its_rows_with_empty_cells_in_any_encoding(tmp_path, encoding):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, 'id\tv\na\t1\nb\t\t\n'.encode(encoding))
+	with TSVZ.TSVZed(p, header='id\tv\tw', encoding=encoding, verbose=False, append_check_delay=60) as t:
+		t.mapToFile()
+		assert dict(t) == {'a': ['a', '1', '']}
+	assert _bytes(p) == 'id\tv\tw\na\t1\t\n'.encode(encoding)
+
+
+@pytest.mark.parametrize('encoding, key, name', [('utf8', 'b', 's.tsv'), ('utf-8-sig', 'b', 's.tsv'), ('gbk', _HALF_A_PIPE, 's.psv')],
+						 ids=['utf8', 'utf-8-sig', 'gbk'])
+def test_a_one_column_delete_leaves_one_column_in_any_encoding(tmp_path, encoding, key, name):
+	# (the line that stands in for a's is the first cell of b's: with the whole of b's, the file read at two columns, and c was gone)
+	p, d = str(tmp_path / name), '|' if name.endswith('psv') else '\t'
+	enc = 'utf8' if encoding == 'utf-8-sig' else encoding
+	_touch(p, 'a\n{}\t1\nc\n'.format(key).replace('\t', d).encode(enc))
+	with TSVZ.TSVZed(p, encoding=encoding, verbose=False, append_check_delay=60) as t:
+		del t['a']
+	assert TSVZ.readTabularFile(p, encoding=encoding, strict=False) == {key: [key, '1'], 'c': ['c']}
+
+
+@pytest.mark.parametrize('encoding', ['utf8', 'utf-8-sig'])
+def test_a_rewrite_adds_no_defaults_line_that_the_file_has_in_any_encoding(tmp_path, encoding):
+	p, content = str(tmp_path / 's.tsv'), 'id\tv\tw\na\t1\tx\n#_defaults_#\tP\t\n'.encode(encoding)
+	_touch(p, content)
+	with TSVZ.TSVZed(p, header='id\tv\tw', encoding=encoding, verbose=False, append_check_delay=60) as t:
+		assert t.rewrite(force=True) and t.defaults == ['#_defaults_#', 'P', '']
+	assert _bytes(p) == content
