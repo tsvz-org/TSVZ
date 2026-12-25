@@ -33124,3 +33124,31 @@ def test_a_file_whose_last_line_has_no_newline_reads_as_it_did(tmp_path):
 	_touch(p, b'id\tv\na\t1\nb\t2')
 	assert TSVZ.readTabularFile(p, header='id\tv') == {'a': ['a', '1'], 'b': ['b', '2']}
 	assert _run('get', p, 'b') == (0, 'b\t2\n', '')
+
+
+# --------------------------------------------------------------------------
+# 5.29: what went missing without a word
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_an_append_that_finds_no_file_says_so_where_it_does_not_raise(tmp_path, capsys, ext):
+	p = str(tmp_path / ('s.' + ext))
+	TSVZ.appendTabularFile(p, ['a', '1'], strict=False)
+	assert 'nothing was appended' in ''.join(capsys.readouterr()) and not os.path.exists(p)
+	with pytest.raises(FileNotFoundError):
+		TSVZ.appendTabularFile(p, ['a', '1'])
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='pipes that do not block')
+def test_a_bulk_set_reads_a_pipe_that_does_not_block_to_its_end(tmp_path):
+	# (it stored the lines that had come so far, exit 0)
+	p = str(tmp_path / 's.tsvz')
+	read, write = os.pipe()
+	os.set_blocking(read, False)
+	proc = subprocess.Popen([sys.executable, os.path.join(HERE, 'TSVZ.py'), 'set', p, '-'], stdin=read, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	os.close(read)
+	os.write(write, b'a\t1\n')
+	time.sleep(1)  # (the command has started and reads)
+	os.write(write, b'b\t2\n')
+	os.close(write)
+	out, err = proc.communicate(timeout=60)
+	assert (proc.returncode, out) == (0, b'') and _bytes(p) == b'a\t1\nb\t2\n', err

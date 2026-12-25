@@ -2818,6 +2818,8 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 		formatted = _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeader, verbose, encoding,
 										 strict, delimiter, errors, rows, assume=header)
 	if not _verifyFileExistence(fileName,createIfNotExist = createIfNotExist,teeLogger = teeLogger,header = header,encoding = encoding,strict = strict,delimiter = delimiter,errors = errors):
+		if not createIfNotExist:
+			__teePrintOrNot(f'File not found: {fileName}; nothing was appended','error',teeLogger=teeLogger)
 		return
 	headerLine = None
 	if any(header):
@@ -5886,6 +5888,8 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 	when the store is missing and may not be created.
 	"""
 	if not _specEnsureStore(fileName, createIfNotExist, header, [DEFAULTS_INDICATOR_KEY], strict, teeLogger, delimiter, errors):
+		if not createIfNotExist:
+			__teePrintOrNot(f'File not found: {fileName}; nothing was appended','error',teeLogger=teeLogger)
 		return False
 	if not records:
 		if verbose:
@@ -12769,6 +12773,8 @@ def _cliStdinLines(stdin, reporter):
 	mark is dropped.
 	"""
 	source = getattr(stdin, 'buffer', stdin)
+	with contextlib.suppress(Exception):  # (one that does not block gave what had come so far, and the rest was lost without a word, 5.29)
+		os.set_blocking(source.fileno(), True)
 	data = source.read()
 	if isinstance(data, str):
 		data = data.encode('utf-8', 'surrogateescape')
