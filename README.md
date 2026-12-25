@@ -498,6 +498,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   files. If you have worked on such a copy while the original was served, look at both.
 - **A `STORE.serve` with a second name (a hard link) is not used:** a command or a `TSVZClient` says so and works on the files, until the
   other name is gone. `cp -al` or a backup that links files makes one.
+- **A `.tsvz` store takes the header it was made with**, also where that begins with `#` (`header='#id\tv'`) or has a `<` in it. Up to 5.28 the
+  first `appendTabularFile(..., createIfNotExist=True)` made the file and raised "Header mismatch", as did every later append, every read and every
+  `TSVZedLite` of it; a `TSVZed` only said so. (A `.tsv` file took both.)
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):

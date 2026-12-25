@@ -5155,8 +5155,8 @@ def _specLoad(fileName, delimiter, header=(), verifyHeader=True, strict=True, de
 			reporter.discard('unreadable')  # (the error says it)
 			raise
 	if load.headerChecked is not None:  # judged silently in each read; said, or raised on, once
-		_lineContainHeader(header, load.headerChecked, verbose=verbose, teeLogger=teeLogger, strict=strict,
-						   delimiter=delimiter)
+		_lineContainHeader(_specHeaderAs(header, load.headerChecked, delimiter), load.headerChecked, verbose=verbose,
+						   teeLogger=teeLogger, strict=strict, delimiter=delimiter)
 	return load
 
 
@@ -5189,7 +5189,7 @@ def _specLoadOnce(fileName, delimiter, header, verifyHeader, strict, defaults, c
 				headerPending = False
 				candidate = text[1:] if isComment else text
 				result.headerChecked = candidate  # said, or raised on, for the read kept only (_specLoad)
-				if _headerMatches(header, candidate, delimiter):
+				if _headerMatches(_specHeaderAs(header, candidate, delimiter), candidate, delimiter):
 					if not isComment:
 						reporter.note('header-as-data', 'line 1', 'first line matches the header but is not a # comment; read as data key {!r} (prefix it with #)'.format(record[0] if record else text))
 					if width == -1:
@@ -5315,6 +5315,13 @@ def _specHeaderComment(header, delimiter):
 	"""Format a header as a spec §11 comment line (without its '\\n')."""
 	line = delimiter.join(_specEncodeField(cell, delimiter) for cell in header)
 	return line if line.startswith('#') else '#' + line
+
+
+def _specHeaderAs(header, line, delimiter):
+	"""The cells to look for in ``line``, a store's first line without its #, to tell whether it holds ``header``: the header's as a writer puts
+	them there (_specHeaderComment: a # of its own is the comment's, a < is escaped) where the line holds those, else as given."""
+	written = _specHeaderComment(header, delimiter)[1:].split(delimiter)
+	return written if _headerMatches(written, line, delimiter) else header
 
 
 def _specBeginning(part, store, header, defaults, delimiter, errors='strict'):
@@ -5797,7 +5804,8 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 		finally:
 			lines.close()
 	candidate = line[1:] if line.startswith('#') else line
-	return _lineContainHeader(header, candidate, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter)
+	return _lineContainHeader(_specHeaderAs(header, candidate, delimiter), candidate, verbose=verbose, teeLogger=teeLogger, strict=strict,
+							  delimiter=delimiter)
 
 
 def _specAppendLinesTabularFile(fileName, linesToAppend, teeLogger=None, header='', createIfNotExist=False,
@@ -5928,7 +5936,9 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 				return False, None
 			if any(header) and verifyHeader and load.headerLine is not None and not headerChecked:
 				headerChecked = True
-				if not _lineContainHeader(header, load.headerLine[1:], verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter):
+				line = load.headerLine[1:]
+				if not _lineContainHeader(_specHeaderAs(header, line, delimiter), line, verbose=verbose, teeLogger=teeLogger, strict=strict,
+										  delimiter=delimiter):
 					__teePrintOrNot(f'Warning: Header mismatch in {fileName}. Keeping original header in file...','warning',teeLogger)
 			lines = _specKeptHeader(load, header, delimiter, errors) + _specPreamble(load.state, delimiter, version=False)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),

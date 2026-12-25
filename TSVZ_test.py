@@ -32453,3 +32453,43 @@ def test_a_pointer_file_with_a_second_name_is_not_used(tmp_path, served):
 		assert _run('stop', store)[0] == 1
 	os.unlink(q + '.serve')
 	assert _run('read', p) == (0, 'a\t1\nk\tv\n', '')
+
+
+# --------------------------------------------------------------------------
+# 5.29: a .tsvz store holds the header it was made with
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsvz', 'csvz', 'tsvz.gz', 'tsv'])
+@pytest.mark.parametrize('header', [['#id', 'v'], ['a<b', 'v'], ['##', 'x y'], ['id', 'v']], ids=' '.join)
+def test_a_store_takes_the_header_it_was_made_with(tmp_path, capsys, ext, header):
+	# The check took one # off the file's line and none off the header given, and held a < against the <lt> that is written for it: every
+	# strict call on the new store raised "Header mismatch", the first append among them, after it had made the file.
+	p = str(tmp_path / ('s.' + ext))
+	TSVZ.appendTabularFile(p, ['a', '1'], header=header, createIfNotExist=True)
+	TSVZ.appendTabularFile(p, ['b', '2'], header=header)
+	assert TSVZ.readTabularFile(p, header=header) == {'a': ['a', '1'], 'b': ['b', '2']}
+	for n, make in enumerate((lambda: TSVZ.TSVZed(p, header=header, strict=True), lambda: TSVZ.TSVZedLite(p, header=header, strict=True))):
+		for again in range(2):
+			with make() as t:
+				t['c%d' % n] = ['c%d' % n, str(again)]
+	assert _run('set', p, 'd', '3', '--x-header', ('\t' if ext != 'csvz' else ',').join(header), '--x-strict')[0] == 0
+	rows = TSVZ.scrubTabularFile(p, header=header)
+	assert rows == {'a': ['a', '1'], 'b': ['b', '2'], 'c0': ['c0', '1'], 'c1': ['c1', '1'], 'd': ['d', '3']}
+	assert TSVZ.readTabularFile(p, header=header) == rows
+	TSVZ.clearTabularFile(p, header=header, verifyHeader=True, strict=True)
+	assert TSVZ.readTabularFile(p, header=header) == {}
+	assert 'mismatch' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.parametrize('line, header, matches', [
+	('#id\tv', '#id\tv', True), ('##id\tv', '#id\tv', True), ('#a<b\tv', 'a<b\tv', True),  # (made by hand: a comment is no record)
+	('#name\tv', '#id\tv', False), ('#id', '#id\tv', False), ('#a<gt>b\tv', 'a<b\tv', False)])
+def test_what_holds_a_header_and_what_does_not(tmp_path, line, header, matches):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, line.encode() + b'\na\t1\n')
+	if matches:
+		assert TSVZ.readTabularFile(p, header=header) == {'a': ['a', '1']}
+		TSVZ.appendTabularFile(p, ['b', '1'], header=header)
+	else:
+		for call in (lambda: TSVZ.readTabularFile(p, header=header), lambda: TSVZ.appendTabularFile(p, ['b', '1'], header=header)):
+			with pytest.raises(ValueError, match='Header mismatch'):
+				call()

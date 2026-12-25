@@ -1377,3 +1377,12 @@ entries go last, in the same commit as the change:
   still that handler's. The lock was there to say it; only `serve` and the wait for a handler that stops asked it.
 - Lesson: a file that says where a process is can be copied, restored or left behind. Whoever follows it asks for something that a copy cannot
   have, such as a lock held on that very file, and not only whether its content looks right.
+
+## 2026-12-25 TSVZ 5.29: a store's first line is held against the header as it is written
+- Changed: a `.tsvz` store whose first line is what this module writes for the header given holds that header: `#id<TAB>v` for `['#id', 'v']`,
+  `#a<lt>b<TAB>v` for `['a<b', 'v']`. A line that holds the header's cells as they are given still does.
+- Why we had to change: such a store refused the header it was made with from its first line on. The writer puts no second # in front of a header that begins
+  with one, and escapes a <; the check took one # off the line, and compared it with the header as given.
+- Original design was wrong because: the writer and the check each had a rule of their own for one line, and no test read a store back with a header
+  that the writer changes.
+- Lesson: what a check expects is made by the writer's own function, never described a second time. Test it on values that the writer changes.
