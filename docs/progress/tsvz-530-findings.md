@@ -261,3 +261,4 @@ What two readings of 5.27 and 5.28 found and 5.29 has no room for (2026-12-24 an
 - What the operator sees: a follower shows another host's row some seconds late, not after 0.1 s.
 - Why: the look is a `stat` by name, which NFS caches. Found on 5.28 (read; not run on NFS).
 - Revisit when: 5.30.
+- A `scrub` of a loose file with keys that are not UTF-8 can change what a reader sees that is given a header of its own: a line that it keeps becomes the first keyed one behind line 1, which sets that reader's column count (12 of 5,000 random files; found beside tsvz-rs, which keeps the line that protects it, 2026-12-25).
