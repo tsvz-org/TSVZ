@@ -12638,13 +12638,14 @@ def _cliWrite(stream, text):
 
 
 class _CliLogger(object):
-	"""``teeLogger`` for the CLI: every diagnostic on stderr (spec §20.5); ``quiet`` keeps errors only. ``drops``: one that stderr does not
-	take (none is there, or its terminal is gone) is dropped. A server's: it goes on answering without its log."""
+	"""``teeLogger`` for the CLI: every diagnostic on stderr (spec §20.5); ``quiet`` keeps errors only. What stderr does not take (none is
+	there, its reader is gone, its disk is full) is dropped, and the work goes on. ``lasting``: a server's, which tries again once
+	a disk that was full has room."""
 
-	def __init__(self, stream, quiet=False, drops=False):
+	def __init__(self, stream, quiet=False, lasting=False):
 		self.stream = stream
 		self.quiet = quiet
-		self.drops = drops
+		self.lasting = lasting
 
 	def teelog(self, message, level='info', callerStackDepth=None):
 		if self.quiet and level not in ('error', 'critical'):
@@ -12652,10 +12653,8 @@ class _CliLogger(object):
 		try:
 			_cliWrite(self.stream, '{}\n'.format(message))
 		except (OSError, ValueError, AttributeError) as e:
-			if not self.drops:
-				raise
-			if getattr(e, 'errno', None) in (errno.EPIPE, errno.EIO):  # (its reader is gone for good: nor does the last flush find one)
-				_cliDropOutput(self.stream)
+			if not (self.lasting and getattr(e, 'errno', None) in (errno.ENOSPC, errno.EDQUOT, errno.EAGAIN)):
+				_cliDropOutput(self.stream)  # (else the interpreter's last flush fails on it, and the command exits 120)
 
 
 def _cliFormat(args, stdout):
@@ -13140,7 +13139,7 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 		prog = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else 'tsvz'
 		_cliWrite(stdout, '{} {} @ {} by {}\n'.format(prog, version, COMMIT_DATE, author))
 		return 0
-	logger = _CliLogger(stderr, quiet=args.quiet, drops=args.operation == 'serve')
+	logger = _CliLogger(stderr, quiet=args.quiet, lasting=args.operation == 'serve')
 	try:
 		with contextlib.redirect_stdout(stderr):
 			delimiter = _cliDelimiter(args, logger)

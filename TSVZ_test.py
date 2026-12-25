@@ -33152,3 +33152,19 @@ def test_a_bulk_set_reads_a_pipe_that_does_not_block_to_its_end(tmp_path):
 	os.close(write)
 	out, err = proc.communicate(timeout=60)
 	assert (proc.returncode, out) == (0, b'') and _bytes(p) == b'a\t1\nb\t2\n', err
+
+
+@pytest.mark.skipif(not os.path.exists('/dev/full'), reason='/dev/full')
+@pytest.mark.parametrize('stderr', ['2>/dev/full', '2>&-'])
+def test_a_command_does_its_work_where_stderr_takes_nothing(tmp_path, stderr):
+	# (a message, here on the pointer file that a killed server left, ended a set before it wrote, and a pop once it had deleted the row)
+	import socket
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	_pointer_file(p + '.serve', 'tsvz-handler\t1\naddress\tunix:{}\nhost\t{}\npid\t1\n'.format(str(tmp_path / 'gone'), socket.gethostname()).encode())
+
+	def run(*args):
+		done = subprocess.run(['sh', '-c', 'exec "$@" ' + stderr, 'sh', sys.executable, os.path.join(HERE, 'TSVZ.py')] + list(args), stdout=subprocess.PIPE, timeout=60)
+		return done.returncode, done.stdout
+	assert run('set', p, 'b', '2') == (0, b'') and _bytes(p) == b'a\t1\nb\t2\n'
+	assert run('pop', p, 'a') == (0, b'a\t1\n') and run('get', p, 'a')[0] == 3
