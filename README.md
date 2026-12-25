@@ -514,7 +514,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **A program takes less memory for as long as it runs:** `import TSVZ` 3.4 MB of its own in place of 4.8 on Python 3.14, 3.7 in place of 5.0 with
   a `.tsvz` store open. OpenSSL (4 MB more, which processes share) and the compression libraries are loaded only where they are used. A
   `TSVZed` of a `.tsv` file (4.5 MB in place of 5.0), a program that scrubs, or clears a `.tsvz`, a `TSVZClient` with no server and `tsvz serve`
-  still use OpenSSL.
+  still use OpenSSL. A program that calls `chroot()` imports before it what its stores will need there: `hashlib`, and `gzip`, `bz2` or `lzma` for a
+  compressed one.
 - **A second wheel, for macOS, without the command file `TSVZ`**, so that `pip`
   can upgrade and uninstall TSVZ there. The name `TSVZ` goes on working on a
   Mac's usual disk; on a case-sensitive volume it is gone: use `tsvz`. On the
