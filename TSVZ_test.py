@@ -32754,7 +32754,7 @@ def test_a_server_without_a_stderr_answers_all_the_same(tmp_path, how):
 	try:
 		assert _wait_for(lambda: TSVZ._serveLookup(p)[0] or proc.poll() is not None, 60) and proc.poll() is None
 		if not closed:
-			assert _wait_for(lambda: b'serving' in os.read(read, 1000), 60)
+			assert b'serving' in os.read(read, 1000)
 		os.close(read)
 		status, out, err = _run('set', p, 'b', '2')
 		assert (status, out) == (1, '') and 'No space left' in err
