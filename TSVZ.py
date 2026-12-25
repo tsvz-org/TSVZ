@@ -14,17 +14,20 @@ API: ``TSVZed``, ``TSVZedLite``, ``readTabularFile`` and friends.
 """
 import array
 import atexit
+import binascii
 import bisect
 import codecs
 import contextlib
 import errno
 import functools
+import importlib
 import io
 import itertools
 import operator
 import os
 import re
 import stat
+import struct
 import threading
 import _thread
 import time
@@ -32,6 +35,7 @@ import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
+# (binascii, importlib and struct are imported here, not where they are used: after a chroot() a program finds no library)
 RESOURCE_LIB_AVAILABLE = True
 try:
 	import resource
@@ -66,7 +70,6 @@ _CODECS = {
 
 def _codecModule(codec):
 	"""The module for ``codec`` (a suffix or a name): gzip, bz2, lzma or compression.zstd."""
-	import importlib
 	return importlib.import_module(_CODECS[_CODEC_NAMES.get(codec, codec)][0])
 
 def _openStreams(codec, f):
@@ -404,7 +407,8 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	else:
 		if len(delimiter) == 1 or '\\' not in delimiter:  # (as it is: decoded, any but an ASCII one became other characters, 5.29)
 			return delimiter
-		return codecs.decode(delimiter.encode('latin-1', 'backslashreplace'), 'unicode_escape')
+		# (not by the codec's name: the registry would load a module for it, and after a chroot() none is found)
+		return codecs.unicode_escape_decode(delimiter.encode('latin-1', 'backslashreplace'))[0]
 
 #: The exit has let go of every store (_closeStreamsToDaemons): from here on a daemon thread stays out of the streams (_say).
 _daemonsOut = False
@@ -1572,7 +1576,6 @@ def _ofdLock(f, kind, start=0, length=0):
 	"""Set a shared (``fcntl.F_RDLCK``), exclusive (``fcntl.F_WRLCK``) or no (``fcntl.F_UNLCK``) lock owned by the
 	open file description on ``length`` bytes from ``start`` (0: to the end, whatever it grows to), waiting for it.
 	Returns False when the kernel lacks such locks (EINVAL: before Linux 3.15, or a file system without them)."""
-	import struct
 	# struct flock: l_type, l_whence, l_start, l_len, l_pid (0 for these locks); trailing padding added.
 	request = struct.pack('@hhqqi', kind, os.SEEK_SET, start, length, 0) + b'\0' * 8
 	try:
@@ -4323,8 +4326,7 @@ class _Crc32(object):
 		self.value = 0
 
 	def update(self, data):
-		import binascii  # (not zlib, which a Python may lack: a plain file is read all the same)
-		self.value = binascii.crc32(data, self.value)
+		self.value = binascii.crc32(data, self.value)  # (not zlib, which a Python may lack: a plain file is read all the same)
 
 	def digest(self):
 		return self.value
@@ -11550,7 +11552,7 @@ def _serveLookup(store):
 	if not address.startswith('unix:'):
 		return None, '{} names {}, which is not a Unix-domain socket'.format(path, address)
 	if 'x-delimiter' in fields:  # written with backslash escapes, so that a TAB or NUL is no control character
-		fields['x-delimiter'] = codecs.decode(fields['x-delimiter'], 'unicode_escape')
+		fields['x-delimiter'] = codecs.unicode_escape_decode(fields['x-delimiter'])[0]
 	fields['owner'] = getattr(st, 'st_uid', None)
 	return fields, None
 
@@ -11634,7 +11636,6 @@ class _ServeConnection(object):
 				raise
 		peer = getattr(socket, 'SO_PEERCRED', None)
 		if peer is not None and owner is not None:
-			import struct
 			uid = struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, peer, struct.calcsize('3i')))[1]
 			if uid != owner:
 				sock.close()
