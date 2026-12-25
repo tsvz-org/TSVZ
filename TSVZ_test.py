@@ -11138,11 +11138,11 @@ def test_tsvzed_legacy_row_set_while_another_process_append_is_read_keeps_the_fi
 	_append_external(p, b'y\t8\n')
 	real = TSVZ._legacyReadLoop
 
-	def readLoop(file, fileName, *args):
+	def readLoop(file, fileName, *args, **kwargs):
 		if fileName == '':  # the read of what another process appended
 			monkeypatch.setattr(TSVZ, '_legacyReadLoop', real)
 			t['x'] = ['x', '9']
-		return real(file, fileName, *args)
+		return real(file, fileName, *args, **kwargs)
 
 	monkeypatch.setattr(TSVZ, '_legacyReadLoop', readLoop)
 	t.checkExternalChanges()
@@ -11562,7 +11562,7 @@ def test_tsvzed_legacy_read_that_fails_keeps_set_defaults_reading_the_next_chang
 	t = _stopped(p, header='key\tval\tx')
 	t.setDefaults(['NEW', 'NEWX'])
 
-	def failing(*args):
+	def failing(*args, **kwargs):
 		raise OSError(errno.EIO, 'Input/output error')
 
 	monkeypatch.setattr(TSVZ, '_legacyReadLoop', failing)
@@ -33187,7 +33187,8 @@ def test_a_lite_fills_a_row_with_the_defaults_that_hold_where_it_stands(tmp_path
 		del t['#_defaults_#']
 		t['eve'] = ['eve', '', 'e']
 		held = dict((key, t[key]) for key in t)
-	assert held == TSVZ.readTabularFile(p) == dict(rows, ann=['ann', 'Anne', rows['ann'][2]], eve=['eve', '', 'e'])
+	# (a cell that is empty as it is set takes the defaults then in effect, as in every class)
+	assert held == TSVZ.readTabularFile(p) == dict(rows, ann=['ann', 'Anne', rows['ann'][2] or 'admin'], eve=['eve', '', 'e'])
 
 
 def test_a_lite_reads_random_files_with_defaults_as_a_whole_read_does(tmp_path):
