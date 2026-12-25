@@ -29,6 +29,7 @@ setup(
     url='https://github.com/tsvz-org/TSVZ',  # URL to the project’s homepage
     # The mixed-case command is a script file and not an entry point: pip 9 (stock on EL7 and EL8) reads entry_points.txt with a
     # parser that folds case, so two commands that differ only in case make it fail to upgrade or uninstall the package.
+    # The wheel for macOS, made from the plain one when a release is built, leaves it out: there it is the same file as tsvz.
     scripts=['scripts/TSVZ'],
     entry_points={
         'console_scripts': [

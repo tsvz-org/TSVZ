@@ -1124,6 +1124,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1025, 2026-12-22, not the user's words. To undo, the user says: "TSVZ must support a Python
   without the global lock".
 
+### On a Mac, `pip` stops at an upgrade from, or an uninstall of, 5.27 and earlier
+- Kind: known limitation
+- What the operator sees: on a Mac's usual disk both end with `No such file or directory: .../bin/tsvz`, with pip 26.3 and later on every run; an older pip has removed the file by then, and a second run goes through. Remove the file if it is still there and run the same command again; with `pipx`, uninstall and install; `uv` upgrades as it is. From 5.28 on both go through with pip 21.0 and later, which takes the macOS wheel.
+- Why: those releases install `tsvz` and `TSVZ`, one file on such a disk, and pip's list of the installed files names it twice. Nothing in a new release can change the list of the installed one.
+- Revisit when: pip takes such names for one, or never.
+- Approved: chief's decision C1250, 2026-12-24 (not the user's words); C1263 of the same day, a second wheel for macOS, left this part of it.
+
 ### pip 9 cannot upgrade from or uninstall 5.5 and earlier
 - Kind: known limitation
 - What the operator sees: With pip 9, the pip of EL7 and EL8 (`pip3 --version`), upgrading from 5.5 (5.05) or earlier and `pip3 uninstall TSVZ` of those releases stop with `configparser.DuplicateOptionError: ... option 'tsvz' in section 'console_scripts' already exists`, and nothing changes: the installed release keeps working. Run `pip3 install -U pip` once, then upgrade or uninstall. With `--user` the same happens, except that `pip3 install --user -U TSVZ` with no version does not stop: it installs the new release, which works, and leaves the old release's metadata behind. `pip3 list` then shows the old release after `pip3 uninstall TSVZ`, and the next uninstall stops with that error. To avoid this, run `pip3 install --user -U pip` once first. If it has already happened, run that, run `pip3 uninstall TSVZ` until it says TSVZ is not installed, and install again.
@@ -1348,3 +1355,35 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone keeps comment headers and writes without naming them, or reads such a file with 5.4 or earlier.
 - Approved: 1: chief's decision C1201, 2026-12-24, not the user's words. To undo, the user says: "take a comment on line 1 for the header".
   2: chief's decision C1205, 2026-12-24, not the user's words. To undo, the user says: "pad rows to the comment's width". Asked for: no.
+
+### A signal handler that waits for a store's file, while the thread it interrupted holds it, waits for ever
+- Kind: known limitation
+- What the operator sees: a program's signal handler writes to a store, closes a `TSVZed` of it, or waits for a thread or a program that
+  writes to it, while the main thread, which it interrupted, holds that file's lock: the program hangs until SIGKILL, and other programs'
+  writes to that store wait too. The lock is held while an append, a scrub, a clear or a rewrite writes, not while a scrub or a clear of a
+  `.tsvz` reads, and through each read of a `.tsv`-family file. With a signal forced ten times a second: a handler that closes its store hung 3
+  of 852 runs of a scrub and 5 of 120 of a clear (5.27: 3 and 6). The way out: set a flag in the handler and write in the program's loop, or
+  make every scrub, clear and append of that store, and every read of a `.tsv`-family file, on a thread other than the main one, where
+  handlers run.
+- Why: a rewrite cannot be left half done.
+- Revisit when: a program meets it.
+- Approved: chief's decision C1344, 2026-12-25, not the user's words. To undo, the user says: "the write of each scrub and clear in a thread of its own".
+
+### A program that takes no lock can lose a row to a scrub, or make it give up
+- Kind: known limitation
+- What the operator sees: a shell's `>>`, or a copy or a `>` over the store, writes while a `scrub`, or a `clear` of a `.tsvz`, runs. What
+  comes while the file is read is kept. A row written in the very instant in which the file is written or cut is lost, with no message (in
+  tests of 10 MB beside 20 rows a second: 1 row in 137 scrubs, and none in 137 after a last change to the code). In a compressed `.tsv`-family
+  file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
+  rows): what was written behind that place can no longer be read, and the next scrub drops it (on a Mac beside `gzip -c >>` 100 times a second
+  twice in 200 scrubs, then never in 56). Where that program writes
+  during each of three tries, the scrub gives up, exit 1 (`kept changing`), nothing written: at 20 MB beside 100 rows a second 46 of 50,
+  beside 20 a second none (5.27 gave up in all, and lost no row). A copy over the store that stands still meanwhile, or stands exactly at a
+  line's end, goes on behind the cut: mostly that leaves a run of zero bytes, which a default read passes over, and rows are lost where the
+  scrub makes the file longer, as with a `.tsvz` that has no `#_version_#` line yet (one scrub during each slow copy: with rows of mixed
+  length 1 of 86 copies lost rows, with rows all 16 bytes long, in such a `.tsvz`, 14 of 30, two or three rows each; 5.27 none and 1). A
+  `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
+  store's place with `mv`.
+- Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
+- Revisit when: somebody loses a row so.
+- Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)".

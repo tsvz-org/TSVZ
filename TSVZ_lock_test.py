@@ -4,7 +4,9 @@ other POSIX systems). Separate from TSVZ_test.py so the macOS CI job runs exactl
 
 Children run with ``sys.executable``; a child that waits for a release file gives up after 30 s."""
 import errno
+import gzip
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -1306,7 +1308,7 @@ def test_a_store_commit_and_an_append_in_another_thread_write_one_header(tmp_pat
 	try:
 		open(p, 'wb').close()  # emptied (a rewrite cut short, another writer): the next append writes the header first
 		t.externalFileUpdateTime = TSVZ.getFileUpdateTimeNs(p)
-		t._known = TSVZ._KNOWN_NOTHING
+		t._known = TSVZ._knownNothing()
 		t.memoryOnly = True
 		t['a'] = ['a', '1']
 		t.memoryOnly = False
@@ -1525,3 +1527,452 @@ def test_a_compacting_rewrite_on_the_lockf_fallback_holds_its_lock_while_it_writ
 	assert seen and set(seen) == {'busy'}, seen
 	assert _other(p, 'lockf') == 'free'
 	assert TSVZ.readTabularFile(p, header='id\tv')['k0001'] == ['k0001', 'again']
+
+
+# ---------------------------------------------------------------------------
+# 5.28: what other programs append while a scrub or a clear reads goes behind what it writes, so it gets through beside one that keeps writing
+# ---------------------------------------------------------------------------
+APPEND_ONE = r'''
+T.appendLinesTabularFile(ARGS[0], [[ARGS[1], 'x']], header='id\tv', verifyHeader=False)
+'''
+
+
+def _busy(tmp_path, suffix, damaged=False):
+	"""A store of 20 rows, each there twice; ``damaged``: with a corrupt gzip member among them."""
+	p = str(tmp_path / ('b' + suffix))
+	head = b'' if 'tsvz' in suffix else b'id\tv\n'
+	parts = [head + b''.join(b'k%02d\told\n' % i for i in range(20)), b''.join(b'k%02d\tnew\n' % i for i in range(20))]
+	if suffix.endswith('.gz'):
+		parts = [gzip.compress(part) for part in parts]
+		if damaged:
+			parts.insert(1, b'\x1f\x8b\x08\x00' + b'\xff' * 40)
+	with open(p, 'wb') as f:
+		f.write(b''.join(parts))
+	return p
+
+
+def _overtaken(monkeypatch, write, times=99):
+	"""``write(i)`` runs to its end in a thread of its own after each of the first ``times`` reads of a scrub or a clear in this thread.
+	Returns a list with one item a read."""
+	reads = []
+
+	def after(real):
+		def read(*args, **kwargs):
+			result = real(*args, **kwargs)
+			if threading.current_thread() is threading.main_thread():  # (not a store's own reads)
+				reads.append(1)
+				if len(reads) <= times:
+					thread = threading.Thread(target=write, args=(len(reads) - 1,))
+					thread.daemon = True
+					thread.start()
+					assert _done_within(thread, 60), 'the read keeps a writer waiting'
+			return result
+		return read
+	for name in ('_specLoad', '_legacyScrubRead'):
+		monkeypatch.setattr(TSVZ, name, after(getattr(TSVZ, name)))
+	return reads
+
+
+def _maintain(p, operation):
+	"""Whether the scrub or clear of ``p`` was done."""
+	if operation == 'clear':
+		return TSVZ._specClear(p)[0]
+	return (TSVZ._specScrub(p) if TSVZ._isSpecPath(p) else TSVZ._legacyScrub(p, header='id\tv'))[1]
+
+
+def _text(p):
+	with TSVZ.openFileAsCompressed(p, 'rb') as f:
+		return f.read()
+
+
+def _copies(tmp_path):
+	return [str(tmp_path / name) for name in os.listdir(str(tmp_path)) if '.damaged-' in name]
+
+
+NEW = b''.join(b'k%02d\tnew\n' % i for i in range(20))
+MAINTAINED = [('scrub', '.tsvz'), ('scrub', '.tsvz.gz'), ('scrub', '.tsv'), ('scrub', '.tsv.gz'), ('clear', '.tsvz'), ('clear', '.tsvz.gz')]
+
+
+@pytest.mark.parametrize('writer', ['process', 'thread', 'store', 'no lock'])
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_a_scrub_or_clear_gets_through_beside_a_program_that_writes_during_its_read(tmp_path, monkeypatch, kind, operation, suffix, writer):
+	p = _busy(tmp_path, suffix)
+	t = TSVZ.TSVZed(p, header='' if 'tsvz' in suffix else 'id\tv', verbose=False) if writer == 'store' else None
+
+	def write(i):
+		if writer == 'process':
+			child = _child(APPEND_ONE, p, 'o%d' % i, kind=kind)
+			assert child.communicate() and child.returncode == 0
+		elif writer == 'thread':
+			TSVZ.appendLinesTabularFile(p, [['o%d' % i, 'x']], header='id\tv', verifyHeader=False)
+		elif writer == 'no lock':
+			with open(p, 'ab') as f:
+				f.write(gzip.compress(b'o%d\tx\n' % i) if suffix.endswith('.gz') else b'o%d\tx\n' % i)
+		else:
+			t['o%d' % i] = ['o%d' % i, 'x']
+			t.commitAppendToFile()
+	reads = _overtaken(monkeypatch, write)
+	try:
+		assert _maintain(p, operation) is True and len(reads) == 1
+	finally:
+		if t is not None:
+			t.close()
+	head = b'' if operation == 'clear' else b'#_version_#\t1\n' + NEW if 'tsvz' in suffix else b'id\tv\n' + NEW
+	assert _text(p) == head + b'o0\tx\n'
+
+
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_it_gets_through_where_only_lockf_locks_work(tmp_path, monkeypatch, operation, suffix):
+	# (a lockf lock goes with any close of the file in this process: what was appended since the look before the lock is read through the
+	# locked file itself)
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'lockf')
+	p = _busy(tmp_path, suffix)
+	reads, real, held = _overtaken(monkeypatch, lambda i: TSVZ.appendLinesTabularFile(p, [['o', 'x']], header='id\tv', verifyHeader=False)), TSVZ._readAfter, []
+
+	def after(*args):
+		result = real(*args)
+		held.append(_other(p, 'lockf'))
+		if len(held) == 1:
+			TSVZ.appendLinesTabularFile(p, [['q', 'x']], header='id\tv', verifyHeader=False)
+		return result
+	monkeypatch.setattr(TSVZ, '_readAfter', after)
+	assert _maintain(p, operation) is True and len(reads) == 1 and held == ['free', 'busy']
+	assert _text(p).endswith((b'' if operation == 'clear' else NEW) + b'o\tx\nq\tx\n')
+
+
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_the_lock_is_held_for_the_write_alone(tmp_path, monkeypatch, kind, operation, suffix):
+	# (what was read is compared with the file before it is locked: under the lock again only where another row has come since)
+	p = _busy(tmp_path, suffix)
+	reads = _overtaken(monkeypatch, lambda i: TSVZ.appendLinesTabularFile(p, [['o', 'x']], header='id\tv', verifyHeader=False))
+	real, held = TSVZ._readAfter, []
+	monkeypatch.setattr(TSVZ, '_readAfter', lambda *args: held.append(bool(TSVZ._heldHere())) or real(*args))
+	assert _maintain(p, operation) is True and len(reads) == 1 and held == [False]
+
+
+def _any_file(rnd, spec, lines):
+	"""Lines of a store as programs and people leave them: values, deletions, defaults, comments, empty lines, markers."""
+	out = []
+	for _ in range(lines):
+		out.append(rnd.choice([rnd.choice('abc') + ''.join('\t' + rnd.choice(['', '1', 'x y', 'w ', '<sep>']) for _ in range(rnd.randrange(4))) for _ in range(6)] + [
+			'#note', '', '#_defaults_#' + '\tD' * rnd.randrange(3)] + (['#_strip_trailing_whites_#\t' + rnd.choice(['true', 'false']), '#_fill_empty_with_default_#\ttrue',
+																		'#_checksum_crc32_#\t00000000', '#_version_#\t1'] if spec else [])))
+	return ''.join(line + '\n' for line in out).encode()
+
+
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_the_file_is_as_when_the_rows_come_right_after_the_scrub(tmp_path, monkeypatch, operation, suffix):
+	# The rule that a row carried over reads as it did is the one for any row appended after a rewrite (spec §19.4 for a .tsvz store; the
+	# compaction keeps the lines a reader's column count comes from, for a .tsv file), so there is no kind of line to look for in it.
+	rnd = random.Random(7)
+	real, late, p = {name: getattr(TSVZ, name) for name in ('_specLoad', '_legacyScrubRead')}, [], str(tmp_path / ('s' + suffix))
+
+	def write(data):
+		with open(p, 'ab') as f:
+			f.write(gzip.compress(data) if suffix.endswith('.gz') else data)
+
+	def after(real):
+		def read(*args, **kwargs):
+			result = real(*args, **kwargs)
+			write(late.pop())  # (a second read fails here)
+			return result
+		return read
+	for _ in range(200):
+		begin, more, results = _any_file(rnd, 'tsvz' in suffix, rnd.randrange(1, 9)), _any_file(rnd, 'tsvz' in suffix, rnd.randrange(1, 4)), []
+		for during in (True, False):
+			open(p, 'wb').close()
+			write(begin)
+			late[:] = [more]
+			for name in real:
+				monkeypatch.setattr(TSVZ, name, after(real[name]) if during else real[name])
+			assert _maintain(p, operation) is True
+			if not during:
+				write(more)
+			results.append(_text(p))
+		assert results[0] == results[1], (begin, more)
+
+
+@pytest.mark.parametrize('goes_on, text', [(b'\no\tx\n', b'id\tv\na\t1\nb\t2\no\tx\n'), (b'3\no\tx\n', b'id\tv\na\t1\nb\t23\no\tx\n')])
+def test_a_last_line_without_a_newline_that_another_program_ends_or_goes_on_with(tmp_path, monkeypatch, goes_on, text):
+	p = str(tmp_path / 's.tsv')
+	with open(p, 'wb') as f:
+		f.write(b'id\tv\na\t0\na\t1\nb\t2')
+
+	def write(i):
+		with open(p, 'ab') as f:
+			f.write(goes_on)
+	reads = _overtaken(monkeypatch, write, times=1)
+	assert _maintain(p, 'scrub') is True and len(reads) == (1 if goes_on.startswith(b'\n') else 2)
+	assert _text(p) == text
+
+
+@pytest.mark.parametrize('operation, suffix', [case for case in MAINTAINED if not case[1].endswith('.gz')])
+def test_a_line_that_another_program_is_in_the_middle_of_is_not_split(tmp_path, monkeypatch, operation, suffix):
+	# (a copy over the file, `cp` or `scp`, goes on where it was: its line, cut there, was lost with the bytes behind it)
+	p = _busy(tmp_path, suffix)
+	pieces = [b'o\tx\np', b'\tx\n']
+
+	def write(i):
+		with open(p, 'ab') as f:
+			f.write(pieces[i])
+	reads = _overtaken(monkeypatch, write, times=2)
+	assert _maintain(p, operation) is True and len(reads) == (2 if 'tsvz' in suffix else 3)
+	assert _text(p) == (b'p\tx\n' if operation == 'clear' else (b'#_version_#\t1\n' if 'tsvz' in suffix else b'id\tv\n') + NEW + b'o\tx\np\tx\n')
+
+
+def test_a_line_that_another_program_begins_after_the_look_before_the_lock_is_not_split(tmp_path, monkeypatch):
+	p = _busy(tmp_path, '.tsvz')
+
+	def write(data):
+		with open(p, 'ab') as f:
+			f.write(data)
+	reads, real, looks = _overtaken(monkeypatch, lambda i: write([b'o\tx\n', b'\tx\n'][i]), times=2), TSVZ._readAfter, []
+
+	def after(*args):
+		result = real(*args)
+		looks.append(1)
+		if len(looks) == 1:
+			write(b'p')
+		return result
+	monkeypatch.setattr(TSVZ, '_readAfter', after)
+	assert _maintain(p, 'scrub') is True and len(reads) == 2
+	assert _text(p) == b'#_version_#\t1\n' + NEW + b'o\tx\np\tx\n'
+
+
+@pytest.mark.parametrize('operation, suffix', [case for case in MAINTAINED if case[1].endswith('.gz')])
+def test_a_member_that_another_program_is_in_the_middle_of_is_not_split(tmp_path, monkeypatch, operation, suffix):
+	# (the same copy over a compressed file: the member was lost)
+	p = _busy(tmp_path, suffix)
+	member = gzip.compress(b'o\tx\np\tx\n')
+
+	def write(i):
+		with open(p, 'ab') as f:
+			f.write([member[:15], member[15:]][i])
+	reads = _overtaken(monkeypatch, write, times=2)
+	assert _maintain(p, operation) is True and len(reads) == 3
+	assert _text(p) == (b'' if operation == 'clear' else (b'#_version_#\t1\n' if 'tsvz' in suffix else b'id\tv\n') + NEW + b'o\tx\np\tx\n')
+
+
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_a_file_that_is_written_over_with_the_bytes_it_holds_is_read_again(tmp_path, monkeypatch, capfd, operation, suffix):
+	# (`scp` of a newer version of the file does so before it comes to the new rows. It does not cut the file first, and goes on where it was, which was
+	# then behind the end of what the scrub left)
+	p = _busy(tmp_path, suffix)
+	with open(p, 'rb') as f:
+		data = f.read()
+
+	def write(i):
+		with open(p, 'r+b') as f:
+			f.write(data[:50])
+		os.utime(p, (i, i))  # (a time of its own, by a coarse clock too)
+	reads = _overtaken(monkeypatch, write)
+	assert _maintain(p, operation) is False and len(reads) == 3
+	out, err = capfd.readouterr()
+	with open(p, 'rb') as f:
+		assert 'kept changing' in out + err and f.read() == data
+
+
+def test_a_signal_handler_that_raises_as_the_read_is_compared_ends_the_scrub(tmp_path, monkeypatch):
+	# (a TimeoutError is an OSError too, and was taken for a file that cannot be looked at: the scrub went on)
+	p = _busy(tmp_path, '.tsvz')
+	_overtaken(monkeypatch, lambda i: TSVZ.appendLinesTabularFile(p, [['o', 'x']]))
+	real, looks = TSVZ._readAfter, []
+
+	def after(*args):
+		looks.append(1)
+		if len(looks) == 1:
+			raise TimeoutError
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_readAfter', after)
+	with pytest.raises(TimeoutError):
+		_maintain(p, 'scrub')
+	assert b'\told\n' in _text(p)
+
+
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_a_store_that_is_rewritten_during_every_read_is_given_up_with_nothing_written(tmp_path, monkeypatch, capfd, operation, suffix):
+	p = _busy(tmp_path, suffix)
+	pack = gzip.compress if suffix.endswith('.gz') else bytes
+
+	def write(i):
+		with open(p, 'wb') as f:
+			f.write(pack(b'id%d\tv\nz\t1\nz\t2\n' % i))
+		os.utime(p, (i, i))  # (as large as the one before, and before Linux 6.13 within the same tick of the clock: it would pass for that one)
+	reads = _overtaken(monkeypatch, write)
+	assert _maintain(p, operation) is False and len(reads) == 3
+	out, err = capfd.readouterr()
+	assert 'kept changing' in out + err and _text(p) == b'id2\tv\nz\t1\nz\t2\n'
+
+
+def test_a_scrub_beside_a_writer_keeps_one_copy_of_a_damaged_part_with_what_was_written_meanwhile(tmp_path, monkeypatch, kind):
+	p = _busy(tmp_path, '.tsvz.gz', damaged=True)
+	reads = _overtaken(monkeypatch, lambda i: TSVZ.appendLinesTabularFile(p, [['o%d' % i, 'x']]))
+	assert _maintain(p, 'scrub') is True and len(reads) == 1
+	(copy,) = _copies(tmp_path)
+	with open(copy, 'rb') as f:
+		data = f.read()
+	assert b'\xff' * 40 in data and data.endswith(gzip.compress(b'o0\tx\n', 1)[10:])  # (from 10 on: a member's head has its time)
+	assert _text(p) == b'#_version_#\t1\n' + NEW + b'o0\tx\n'
+
+
+def test_a_damaged_file_moved_over_the_one_that_was_read_is_kept(tmp_path, monkeypatch, kind):
+	p = _busy(tmp_path, '.tsvz.gz', damaged=True)
+	(tmp_path / 'new').mkdir()
+	new = _busy(tmp_path / 'new', '.tsvz.gz', damaged=True)
+	with open(new, 'rb') as f:
+		data = gzip.compress(b'n\t1\n') + f.read()
+	with open(new, 'wb') as f:
+		f.write(data)
+	reads = _overtaken(monkeypatch, lambda i: os.rename(new, p), times=1)
+	assert _maintain(p, 'scrub') is True and len(reads) == 2
+	(copy,) = _copies(tmp_path)
+	with open(copy, 'rb') as f:
+		assert f.read() == data
+	assert _text(p) == b'#_version_#\t1\nn\t1\n' + NEW
+
+
+@pytest.mark.parametrize('times', [1, 99])
+@pytest.mark.parametrize('operation, suffix', MAINTAINED)
+def test_a_row_that_a_program_with_no_lock_appends_while_the_file_is_written_is_not_cut_off(tmp_path, monkeypatch, capfd, operation, suffix, times):
+	# (up to 5.27 the scrub gave up beside a program that does so all the time, as its rows come during the reads too: it must not lose them now)
+	p = _busy(tmp_path, suffix)
+	with open(p, 'rb') as f:
+		before = f.read()
+	real, rows, pack = TSVZ._writeFrom0, [], gzip.compress if suffix.endswith('.gz') else bytes
+
+	def write(fd, data):
+		real(fd, data)
+		if len(rows) < times:
+			rows.append(pack(b'o%d\tx\n' % len(rows)))
+			with open(p, 'ab') as f:
+				f.write(rows[-1])
+	monkeypatch.setattr(TSVZ, '_writeFrom0', write)
+	assert _maintain(p, operation) is (times == 1)
+	if times == 1:
+		assert _text(p) == (b'' if 'tsvz' in suffix else b'id\tv\n') + (b'' if operation == 'clear' else b'#_version_#\t1\n' * ('tsvz' in suffix) + NEW + b'o0\tx\n')
+	else:
+		out, err = capfd.readouterr()
+		assert 'kept changing' in out + err and len(rows) == 3
+		with open(p, 'rb') as f:
+			assert f.read() == before + b''.join(rows)
+
+
+def test_a_row_that_a_program_with_no_lock_appends_before_the_file_grows_is_not_written_over(tmp_path, monkeypatch):
+	# (a first scrub adds the version line: a file with nothing to drop grows over what comes behind it)
+	p = str(tmp_path / 's.tsvz')
+	with open(p, 'wb') as f:
+		f.write(NEW)
+	real, reads = TSVZ._readFrom0, []
+
+	def read(*args):
+		data = real(*args)
+		reads.append(1)
+		if len(reads) == 1:
+			with open(p, 'ab') as f:
+				f.write(b'o\tx\n')
+		return data
+	monkeypatch.setattr(TSVZ, '_readFrom0', read)
+	assert _maintain(p, 'scrub') is True and len(reads) == 2
+	assert _text(p) == b'#_version_#\t1\n' + NEW + b'o\tx\n'
+
+
+def test_old_bytes_that_cannot_be_put_back_behind_such_a_row_are_an_error(tmp_path, monkeypatch):
+	# (else the next try would take the half restored file for the store, and make it so)
+	p = _busy(tmp_path, '.tsvz')
+	real, calls = TSVZ._writeAll, []
+
+	def write(fd, data):
+		calls.append(1)
+		if len(calls) > 1:
+			raise OSError(errno.EIO, 'Input/output error')
+		real(fd, data)
+		with open(p, 'ab') as f:
+			f.write(b'o\tx\n')
+	monkeypatch.setattr(TSVZ, '_writeAll', write)
+	with pytest.raises(OSError, match='the part is damaged') as raised:
+		_maintain(p, 'scrub')
+	assert raised.value.errno == errno.EIO and len(calls) == 2
+
+
+# (a scrub of a .tsvz file in which nobody has begun a store writes nothing, and so reads once)
+@pytest.mark.parametrize('operation, suffix, times, text', [
+	('scrub', '.tsv', 2, b'id\tv\na\t2\n'), ('scrub', '.tsvz', 1, b'#id\tv\na\t1\na\t2\n'), ('clear', '.tsvz', 2, b'#id\tv\n')])
+def test_a_file_that_is_empty_as_it_is_read_and_then_written_anew_is_read_again(tmp_path, monkeypatch, operation, suffix, times, text):
+	# (every file begins with the nothing that was read: its header would go behind what the scrub writes, and be a row; a clear would leave all of it)
+	p, name = _busy(tmp_path, suffix), '_specLoad' if 'tsvz' in suffix else '_legacyScrubRead'
+	real, reads = getattr(TSVZ, name), []
+
+	def read(*args, **kwargs):
+		reads.append(1)
+		if len(reads) == 1:
+			open(p, 'wb').close()
+		result = real(*args, **kwargs)
+		if len(reads) == 1:
+			with open(p, 'wb') as f:
+				f.write((b'#' if 'tsvz' in suffix else b'') + b'id\tv\na\t1\na\t2\n')
+		return result
+	monkeypatch.setattr(TSVZ, name, read)
+	assert _maintain(p, operation) is True and len(reads) == times
+	assert _text(p) == text
+
+
+def test_a_store_reads_the_rows_that_its_clear_left(tmp_path, monkeypatch, kind):
+	# (the clear knows nothing of them: it must not say that memory holds what the file does)
+	p = _busy(tmp_path, '.tsvz')
+	t = TSVZ.TSVZed(p, verbose=False)
+	real, wrote = TSVZ._specLoad, []
+
+	def load(*args, **kwargs):
+		result = real(*args, **kwargs)
+		if not wrote:
+			wrote.append(1)
+			TSVZ.appendLinesTabularFile(p, [['o', 'x']])
+		return result
+	monkeypatch.setattr(TSVZ, '_specLoad', load)
+	try:
+		t.clear()
+		end = time.time() + 60
+		while list(t) != ['o'] and time.time() < end:
+			time.sleep(0.01)
+		assert dict(t) == {'o': ['o', 'x']}
+	finally:
+		t.close()
+
+
+@pytest.mark.skipif(not hasattr(signal, 'setitimer'), reason='needs a signal')
+# (inside the read only of a .tsvz store: a read of a .tsv-family file holds the READ lock, which keeps an append out where locks are flock's)
+@pytest.mark.parametrize('operation, suffix, inside', [case + (False,) for case in MAINTAINED] + [case + (True,) for case in MAINTAINED if 'tsvz' in case[1]])
+def test_a_signal_handler_that_waits_for_a_writer_does_not_wait_for_the_read_it_interrupted(tmp_path, monkeypatch, kind, operation, suffix, inside):
+	# A handler runs in the thread it interrupted. While that thread reads for a scrub it holds nothing that a writer waits for: a program
+	# whose handler ends its writer thread, or closes its store, ends. (A first build of 5.28 read again under the lock, and hung here.)
+	p = _busy(tmp_path, suffix)
+	header = '' if 'tsvz' in suffix else 'id\tv'
+	t = TSVZ.TSVZed(p, header=header, verbose=False)
+	ended, sent, real = [], [], TSVZ._decodeLine
+
+	def line(*args):
+		if inside and not sent and threading.current_thread() is threading.main_thread():
+			sent.append(1)
+			os.kill(os.getpid(), signal.SIGUSR1)
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_decodeLine', line)
+
+	def handler(*args):
+		writer = threading.Thread(target=TSVZ.appendLinesTabularFile, args=(p, [['w', 'x']]), kwargs={'header': header, 'verifyHeader': False})
+		writer.daemon = True
+		writer.start()
+		ended.append(_done_within(writer, 60))
+		if ended[-1]:  # (else the close would wait for ever too)
+			t['h'] = ['h', 'x']
+			t.close()
+	reads = _overtaken(monkeypatch, lambda i: inside or os.kill(os.getpid(), signal.SIGUSR1))
+	was = signal.signal(signal.SIGUSR1, handler)
+	try:
+		assert _maintain(p, operation) is True
+	finally:
+		signal.signal(signal.SIGUSR1, was)
+		if ended == [True]:
+			t.close()
+	assert ended == [True] and len(reads) == 1
+	if not (inside and operation == 'clear'):  # (such a clear may have read the rows)
+		assert _text(p).endswith((b'' if operation == 'clear' else NEW) + b'w\tx\nh\tx\n')
