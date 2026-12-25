@@ -511,11 +511,11 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 - **A `.tsv`-family file that is removed while it is scrubbed stays removed.** 5.27 made it again, with its header alone.
 - **`t.dirty` is true also where another program appends two lines of a new key at once to a `.tsv`-family file that a `TSVZed` follows**, so
   `rewrite_interval` compacts it. Only a store opened after that saw it.
-- **A program takes less memory for as long as it runs:** `import TSVZ` 3.4 MB of its own in place of 4.8 on Python 3.14, 3.7 in place of 5.0 with
-  a `.tsvz` store open. OpenSSL (4 MB more, which processes share) and the compression libraries are loaded only where they are used. A
+- **A program takes less memory for as long as it runs:** 3.7 MB of its own in place of 5.0 with a `.tsvz` store open, on Python 3.14.
+  OpenSSL (4 MB more, which processes share) and the compression libraries are loaded only where they are used. A
   `TSVZed` of a `.tsv` file (4.5 MB in place of 5.0), a program that scrubs, or clears a `.tsvz`, a `TSVZClient` with no server and `tsvz serve`
-  still use OpenSSL. A program that calls `chroot()` imports before it what its stores will need there: `hashlib`, and `gzip`, `bz2` or `lzma` for a
-  compressed one.
+  still use OpenSSL. A program that calls `chroot()` imports before it what its stores will need there: `hashlib`;
+  for a compressed one `gzip`, `bz2`, `lzma` or `compression.zstd`; for a `TSVZClient` `socket`.
 - **A second wheel, for macOS, without the command file `TSVZ`**, so that `pip`
   can upgrade and uninstall TSVZ there. The name `TSVZ` goes on working on a
   Mac's usual disk; on a case-sensitive volume it is gone: use `tsvz`. On the

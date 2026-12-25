@@ -27149,38 +27149,45 @@ def test_a_store_of_a_relative_path_goes_on_after_setuid_or_chroot(tmp_path, kin
 
 @pytest.mark.skipif(os.name != 'posix' or os.geteuid() != 0, reason='root: chroot()')
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'tsvz.gz'])
-@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite'])
-def test_a_store_that_is_first_used_after_a_chroot_needs_no_module_that_readme_does_not_name(tmp_path, kind, ext):
-	# README names hashlib and the codecs, for a program to import before it; whatever else is loaded late is not there any more. As
-	# 5.28 was built, a reload did not find binascii, and struct and importlib were never there for a store first used so.
+@pytest.mark.parametrize('kind', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+@pytest.mark.parametrize('opened', ['before', 'after'])
+def test_a_store_that_is_first_used_after_a_chroot_needs_no_module_that_readme_does_not_name(tmp_path, kind, opened, ext):
+	# README names hashlib, the codecs and, for a client, socket, for a program to import before it; whatever else is loaded late is not there
+	# any more. As 5.28 was built, a reload did not find binascii; struct, importlib and the codec of the delimiter's escapes were never there
+	# for a store first used, or first opened, so.
 	name = 'rel.' + ext
 	open(str(tmp_path / name), 'wb').close()
 	script = '''if True:
 	import contextlib, io, linecache, os, sys, traceback  # (for the test itself)
-	import hashlib
+	import hashlib, socket
 	if sys.argv[3].endswith('.gz'):
 		import gzip
 	sys.path.insert(0, sys.argv[1])
 	import TSVZ
-	kind, name = sys.argv[2:]
+	kind, name, opened = sys.argv[2:]
 	if sys.version_info < (3, 7):
 		import ctypes  # (as in the test above)
 		ctypes.CDLL('libgcc_s.so.1')
+		sys.modules.pop('struct', None)  # (ctypes loads it: TSVZ must have it by itself)
 	said = io.StringIO()
 	with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-		t = getattr(TSVZ, kind)(name)
+		if opened == 'before':
+			t = getattr(TSVZ, kind)(name)
 		os.chroot('.')
 		os.chdir('/')
+		if opened == 'after':
+			t = getattr(TSVZ, kind)(name)
 		t['b'] = ['b', 'B']
 		if kind == 'TSVZed':
 			t.commitAppendToFile()
-		t.reload()
+		if kind != 'TSVZClient':
+			t.reload()
 		TSVZ.scrubTabularFile(name)
 		rows = sorted(TSVZ.readTabularFile(name, verbose=False))
 		t.close()
 	assert rows == ['b'], said.getvalue()
 '''
-	r = subprocess.run([sys.executable, '-c', script, HERE, kind, name], cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+	r = subprocess.run([sys.executable, '-c', script, HERE, kind, name, opened], cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 					   universal_newlines=True, timeout=60)
 	assert r.returncode == 0, r.stderr
 

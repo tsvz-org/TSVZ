@@ -35,7 +35,7 @@ import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
-# (binascii, importlib and struct are imported here, though few stores need them at once: after a chroot() a program finds no library)
+# (binascii, importlib and struct are imported here, not where they are used: after a chroot() a program finds no library)
 RESOURCE_LIB_AVAILABLE = True
 try:
 	import resource
@@ -404,7 +404,7 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	elif delimiter == 'null':
 		return '\0'
 	else:
-		return delimiter.encode().decode('unicode_escape')
+		return codecs.unicode_escape_decode(delimiter.encode())[0]  # (not by the codec's name: the registry would load a module for it)
 
 #: The exit has let go of every store (_closeStreamsToDaemons): from here on a daemon thread stays out of the streams (_say).
 _daemonsOut = False
@@ -11423,7 +11423,7 @@ def _serveLookup(store):
 	if not address.startswith('unix:'):
 		return None, '{} names {}, which is not a Unix-domain socket'.format(path, address)
 	if 'x-delimiter' in fields:  # written with backslash escapes, so that a TAB or NUL is no control character
-		fields['x-delimiter'] = codecs.decode(fields['x-delimiter'], 'unicode_escape')
+		fields['x-delimiter'] = codecs.unicode_escape_decode(fields['x-delimiter'])[0]
 	fields['owner'] = getattr(st, 'st_uid', None)
 	return fields, None
 
