@@ -32267,3 +32267,104 @@ def test_a_store_that_nobody_closes_is_rewritten_at_the_exit_by_the_call_registe
 						  universal_newlines=True, timeout=60)
 	assert done.returncode == status and 'TSVZ warning' not in done.stderr and b'b\t1\n' not in _bytes(p), done.stderr
 	assert TSVZ.readTabularFile(p, header='id\tv', verbose=False) == {'a': ['a', 'x'], 'b': ['b', '2']}
+
+
+# --------------------------------------------------------------------------
+# 5.29: the number 0 is a value; None alone is an empty cell
+# --------------------------------------------------------------------------
+_ZEROS = [(0, '0'), (0.0, '0.0'), (False, 'False'), (None, '')]
+
+
+def _open_class(cls, p, **given):
+	if cls == 'TSVZed':
+		return TSVZ.TSVZed(p, verbose=False, append_check_delay=60, **given)
+	return TSVZ.TSVZedLite(p, **given) if cls == 'TSVZedLite' else TSVZ.TSVZClient(p)
+
+
+@pytest.mark.parametrize('zero, text', _ZEROS, ids=repr)
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_cell_that_is_the_number_0_is_stored_in_every_class(tmp_path, ext, cls, zero, text):
+	# It was stored as an empty cell, and in a .tsv file of two columns that deleted the row.
+	p, header = str(tmp_path / ('s.' + ext)), b'#id\tv\n'
+	_touch(p, header + b'n\t7\n')
+	t = _open_class(cls, p)
+	t['n'] = ['n', zero]
+	held = t.get('n')
+	t.close()
+	gone = ext == 'tsv' and not text
+	assert held == (None if gone else ['n', text])
+	assert _bytes(p) == header + b'n\t7\n' + ('n\t{}\n'.format(text)).encode()
+	assert TSVZ.readTabularFile(p) == ({} if gone else {'n': ['n', text]})
+
+
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_row_whose_key_is_the_number_0_has_each_value_in_its_column(tmp_path, ext, cls):
+	# (['0', '', 'x'] for rank 0, where rank 1 gave ['1', 'x'])
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, b'#rank\tv\n')
+	t = _open_class(cls, p)
+	for rank in (0, 1):
+		t[rank] = [rank, 'x']
+		assert t[rank] == [str(rank), 'x']
+	t.close()
+	assert _bytes(p) == b'#rank\tv\n0\tx\n1\tx\n'
+
+
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_0_does_not_take_the_columns_default_and_is_one_itself(tmp_path, ext, cls):
+	p = str(tmp_path / ('s.' + ext))
+	t = _open_class(cls, p, header='id\tv\tw', defaults=['#_defaults_#', 10, 0])
+	assert t.defaults == ['#_defaults_#', '10', '0']
+	t['a'] = ['a', 0, None]
+	t['b'] = ['b', None, 5]
+	assert dict(t.items()) == {'a': ['a', '0', '0'], 'b': ['b', '10', '5']}
+	t.setDefaults(['#_defaults_#', 0, None])
+	t['c'] = ['c', None, 'x']
+	assert t['c'] == ['c', '0', 'x']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw')['a'] == ['a', '0', '0']
+
+
+def test_a_clients_default_of_0_is_written(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'')
+	with TSVZ.TSVZClient(p) as c:
+		c.setDefaults(['#_defaults_#', 0, None, False])
+	assert _bytes(p) == b'#_defaults_#\t0\t\tFalse\n'
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_the_one_shot_calls_keep_a_key_a_cell_and_a_default_of_0(tmp_path, ext):
+	# (a dict's key 0 went into the .tsv file as an empty one, which no reader shows, and was a TypeError for a .tsvz; so was a key 1 there)
+	p = str(tmp_path / ('s.' + ext))
+	TSVZ.appendLinesTabularFile(p, {0: ['ok'], 1: ['1', 'ok'], 2: [2, 0]}, createIfNotExist=True)
+	TSVZ.appendTabularFile(p, [False, 0])
+	assert _bytes(p) == b'0\tok\n1\tok\n2\t0\nFalse\t0\n'
+	_append_external(p, b'e\t\tx\n')
+	rows = TSVZ.readTabularFile(p, defaults=['#_defaults_#', 0], strict=False)
+	assert rows['0'] == ['0', 'ok'] and rows['e'] == ['e', '' if ext == 'tsvz' else '0', 'x']
+
+
+def test_a_row_changed_in_place_to_0_is_written_by_a_rewrite(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\nb\t2\n')
+	with TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60) as t:
+		t['a'][1] = 0
+		assert t.mapToFile() is not False
+	assert TSVZ.readTabularFile(p, header='id\tv') == {'a': ['a', '0'], 'b': ['b', '2']}
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_set_made_again_alone_keeps_a_0(tmp_path, monkeypatch, ext):
+	p = str(tmp_path / ('s.' + ext))
+	t = TSVZ.TSVZed(p, header='id\tv\tw', verbose=False, append_check_delay=60)
+	sections = _a_section_after_every_gate(monkeypatch, most=1)
+	t._memLock.gate = None  # (the set takes a gate of its own, and is made again)
+	t[0] = [0, 0, None]
+	monkeypatch.undo()
+	assert sections and t[0] == ['0', '0', '']
+	t.close()
+	assert TSVZ.readTabularFile(p, header='id\tv\tw') == {'0': ['0', '0', '']}

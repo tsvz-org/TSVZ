@@ -2280,7 +2280,7 @@ def _sanitize(data,delimiter = ...):
 	if isinstance(data,str):
 		return pattern.sub(repl, data)
 	else:
-		return [pattern.sub(repl,str(segment)) if segment else '' for segment in data]
+		return [pattern.sub(repl,str(segment)) if segment or segment not in (None, '') else '' for segment in data]  # (0 is a value)
 
 def _unsanitize(data,delimiter = ...):
 	if not data:
@@ -2834,22 +2834,13 @@ def _legacyRows(linesToAppend, delimiter):
 	formatedLines = []
 	for line in linesToAppend:
 		if isinstance(linesToAppend,dict):
-			key = line
-			line = linesToAppend[key]
+			key = line if isinstance(line,str) else _cellText(line)  # (as a set takes it: 0 is a key too)
+			line = linesToAppend[line]
 		if isinstance(line,str):
 			line = line.split(delimiter)
 		elif line:
-			# Build a new list rather than mutating the caller's list in place.
-			newLine = []
-			for item in line:
-				if isinstance(item,str):
-					newLine.append(item)
-				else:
-					try:
-						newLine.append(str(item).rstrip())
-					except Exception as e:
-						newLine.append(str(e))
-			line = newLine
+			# A new list, not the caller's changed in place.
+			line = [item if isinstance(item,str) else _cellText(item) for item in line]
 		if isinstance(linesToAppend,dict):
 			if (not line or line[0] != key):
 				line = [key]+line
@@ -4302,7 +4293,7 @@ def _normalizeDefaults(defaults, delimiter):
 			defaults = list(defaults)
 		except Exception:
 			return [DEFAULTS_INDICATOR_KEY]
-	defaults = [str(s).rstrip() if s else '' for s in defaults]
+	defaults = _textCells(defaults)
 	if not any(defaults):
 		return [DEFAULTS_INDICATOR_KEY]
 	if defaults[0] != DEFAULTS_INDICATOR_KEY:
@@ -4312,12 +4303,18 @@ def _normalizeDefaults(defaults, delimiter):
 
 def _readerDefaults(defaults, delimiter):
 	"""The ``defaults=`` of a legacy reader or scrub as the list it works on, the caller's never: text as TSVZed takes it
-	(_normalizeDefaults), a sequence copied as it is. The first cell of a sequence stands in the key's column whatever
-	it holds, as in every reader from 3.39 (``['', 'X']`` fills cell 1), where TSVZed puts #_defaults_# in front of one
-	that does not begin with it."""
+	(_normalizeDefaults), a sequence as a copy of text cells (5.29: a default of 0 fills cells too). The first cell of a sequence stands
+	in the key's column whatever it holds, as in every reader from 3.39 (``['', 'X']`` fills cell 1), where TSVZed puts
+	#_defaults_# in front of one that does not begin with it."""
 	if isinstance(defaults, str):
 		return _normalizeDefaults(defaults, delimiter)
-	return list(defaults) if defaults and defaults is not ... else []
+	return ['' if cell is None else str(cell) for cell in defaults] if defaults and defaults is not ... else []
+
+
+def _textCells(cells):
+	"""``cells`` as a set keeps them: text, right-stripped, and an empty cell for None alone. The number 0 and False are values (5.29).
+	A list and no call for each cell: every set comes through here."""
+	return ['' if cell is None else str(cell).rstrip() for cell in cells]
 
 
 def _cellText(item):
@@ -5269,7 +5266,7 @@ def _setCells(key, value, delimiter, nameKey):
 	key = given.rstrip()
 	if isinstance(value, str):
 		value = value.split(delimiter)
-	cells = [str(s).rstrip() if s else '' for s in value]
+	cells = _textCells(value)
 	if not cells or cells[0] != key:
 		cells = [key] + cells
 	if key != given:
@@ -5813,8 +5810,8 @@ def _specAppendLinesTabularFile(fileName, linesToAppend, teeLogger=None, header=
 		records = []
 		for line in linesToAppend:
 			if isinstance(linesToAppend, dict):
-				key = line
-				line = linesToAppend[key]
+				key = line if isinstance(line, str) else _cellText(line)
+				line = linesToAppend[line]
 			if isinstance(line, str):
 				line = line.split(delimiter)
 			elif line:
@@ -7124,7 +7121,7 @@ class TSVZed(OrderedDict):
 		seen, texts = (), ()
 		while True:
 			known, now = dict(zip(map(id, seen), texts)), given[:]  # (id: ``seen`` still holds the cells)
-			texts = now if isinstance(now, str) else [known[id(s)] if id(s) in known else str(s) if s else '' for s in now]
+			texts = now if isinstance(now, str) else [known[id(s)] if id(s) in known else '' if s is None else str(s) for s in now]
 			seen = now
 			if not self._alone(TSVZed.__setitem__, key, texts, given, seen):
 				return
@@ -7183,7 +7180,7 @@ class TSVZed(OrderedDict):
 			value = value.split(self.delimiter)
 		# sanitize the value
 		emptied = [bool(s) and not str(s).rstrip() for s in value] if load else None
-		value = [str(s).rstrip() if s else '' for s in value]
+		value = _textCells(value)
 		# the first field in value should be the key
 		# add it if it is not there
 		if not value or value[0] != key:
@@ -12274,7 +12271,7 @@ class TSVZClient(MutableMapping):
 		"""Write ``defaults`` as the store's ``#_defaults_#`` marker (as ``TSVZed.setDefaults``)."""
 		if isinstance(defaults, str):
 			defaults = defaults.split(self.delimiter)
-		cells = [str(cell).rstrip() if cell else '' for cell in (defaults or [])]
+		cells = _textCells(defaults or [])
 		if not cells or cells[0] != DEFAULTS_INDICATOR_KEY:
 			cells = [DEFAULTS_INDICATOR_KEY] + cells
 		self._request(['set'] + self._fields(cells), write=True)

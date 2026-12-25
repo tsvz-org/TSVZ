@@ -1355,3 +1355,14 @@ entries go last, in the same commit as the change:
   time); naming `mapToFile()` as the call (it can write over what another program changed).
 - Lesson: before an option goes, the code that still obeys it says which call takes its place, once a program, and each such call is run
   beside the option first: what the option did on the side (rows saved at the exit) is what its users lose.
+
+## 2026-12-25 TSVZ 5.29: the number 0 is a value
+- Changed: a cell, a key or a default given as the number 0 or as `False` is stored as its text, `0` or `False`, in a `TSVZed`, a `TSVZedLite`, a
+  `TSVZClient` and by the one-shot calls. `None` alone is an empty cell. A default given to a one-shot read as a number fills cells as text, as in the
+  file. The key of a dict given to `appendLinesTabularFile()` is taken as text before it is compared with the first cell of its row.
+- Why we had to change: `t[host] = [host, 0]`, an exit status, deleted the host from a `.tsv` file of two columns, with one warning a store for the
+  first key only; elsewhere the cell was empty or took the default. `t[0] = [0, 'x']` had its value one column off, where `t[1]` was right.
+- Original design was wrong because: 3.39 asked `if s` where it meant "is there a cell". Truth is the wrong question for a value that comes from
+  the program: 0 and `False` are as much there as 1 and `True` are.
+- What stays: an append writes the text `None` for a `None`, where a set stores an empty cell, as in 3.39.
+- Lesson: whether a value is missing is asked of the one value that means missing (`is None`), never of its truth; test every setter with 0 and False.

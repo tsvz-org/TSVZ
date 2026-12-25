@@ -486,6 +486,11 @@ damaged file, as asked, and warns.
 
 The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 
+- **The number 0 is stored as `0`**, and `False` as `False`, in a row (`t[host] = [host, 0]`), as a key and as a default. Up to 5.28 a set
+  stored an empty cell: that deleted the row in a `.tsv`-family file of two columns, and took the column's default where it has one. If a
+  program of yours stores numbers, look for rows that are missing, or empty, where a 0 belongs. `None` is an empty cell, as before.
+- **A dict given to `appendLinesTabularFile()` may have numbers for keys**, for a `.tsvz` store too (a `TypeError` before). In a `.tsv` file
+  the key 0 was written as an empty one, which no reader shows, and `{1: ['1', 'ok']}` as `1<TAB>1<TAB>ok`; it is `1<TAB>ok` now.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
   standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
