@@ -13548,7 +13548,7 @@ def test_legacy_scrub_of_a_gz_file_whose_first_line_cannot_be_decoded_does_not_r
 	else:
 		data = gzip.compress(b'id\tv\n' + b''.join(b'k%d\tv\n' % i for i in range(2000)))[:200] + gzip.compress(b'z\t9\n')
 	_touch(p, data)
-	assert TSVZ.scrubTabularFile(p, header=header) == {}
+	assert TSVZ.scrubTabularFile(p, header=header) == ({} if name == 'plain-text' else {'z': ['z', '9']})  # (behind the cut member: from 5.31)
 	assert any('compressed stream is damaged' in w for w in _tsvz_warnings(capsys))
 
 
