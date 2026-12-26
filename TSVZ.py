@@ -5796,6 +5796,12 @@ def _specBackupPart(path, fd, teeLogger=None):
 	return backup
 
 
+#: The ordinals from here on are times (spec §17.6: the seconds since 1970 in hexadecimal, from 2020 on, or a UUIDv7), as a program gives them that
+#: begins a part. One below is a number that a person typed: a backup beside its store (`cp jobs.tsvz jobs.tsvz.1`, `.20261224`).
+_TIME_ORDINALS = 0x5e0be100
+_saidNumbered = set()  # the stores of which _specAppendTo has said that their rows go to such a part
+
+
 def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4), and return what _appendStamped does,
 	which also takes a function for ``payload`` (called at each look, so more than once: what it gives must follow from that look alone).
@@ -5808,6 +5814,11 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 	member (spec §16.6).
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
+	name = _parsePartName(path)
+	if name.ordinal is not None and name.ordinal < _TIME_ORDINALS and name.store not in _saidNumbered:
+		_saidNumbered.add(name.store)
+		reporter.note('numbered', None, 'rows are written to {0}, which is a part of the store {1} by its name (spec §17). If it is a backup, do not remove it: '
+					  'it holds what is written from now on (README, "Backups"). Name the next one {1}.bak'.format(path, name.store))
 	lock, end = _pathLock(path), None  # (end: where the last look found the part to end within a line)
 	while True:
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
@@ -5815,7 +5826,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 				_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
 				_lockFile(f, mode=_APPEND)
 				try:
-					return _appendStamped(f, payload, _parsePartName(path).codec, header, end, reporter, fsync, memberSize)
+					return _appendStamped(f, payload, name.codec, header, end, reporter, fsync, memberSize)
 				finally:
 					try:
 						_seekRawStart(f)

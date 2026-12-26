@@ -34190,3 +34190,26 @@ def test_two_first_parts_or_a_folder_are_no_part_0(tmp_path, capsys):
 	os.remove(p + '.1')  # (with no numbered part the other file is another store, as before)
 	os.remove(p + '.xz')
 	assert not os.path.exists(p) and _run('read', p)[0] == 1
+
+
+# --------------------------------------------------------------------------
+# 5.31: a backup whose name makes it a part of the store is named, once a program
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('name,says', [('1', True), ('20261224', True), ('2.gz', True), ('bak', False), ('5e0be100', False),
+									   ('0192a3b4c5d67e8f9a0b1c2d3e4f5061', False)])
+def test_rows_that_go_to_a_numbered_backup_are_said_once(tmp_path, monkeypatch, capsys, name, says):
+	# (`cp jobs.tsvz jobs.tsvz.1`: every later row goes to the copy, and `rm` of it loses them)
+	p, backup = str(tmp_path / 'jobs.tsvz'), str(tmp_path / ('jobs.tsvz.' + name))
+	monkeypatch.setattr(TSVZ, '_saidNumbered', set())
+	TSVZ.appendTabularFile(p, ['a', '1'], createIfNotExist=True, verbose=False)
+	_touch(backup, _member(backup, _bytes(p)))
+	capsys.readouterr()
+	for row in (['b', '1'], ['c', '1']):
+		TSVZ.appendTabularFile(p, row, verbose=False)
+	t = _stopped(p, header='')
+	t['d'] = ['d', '1']
+	t.commitAppendToFile()
+	t.close()
+	err = capsys.readouterr().err
+	assert (err.count(backup), err.count(p + '.bak')) == ((1, 1) if says else (0, 0)), err
+	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c', 'd']
