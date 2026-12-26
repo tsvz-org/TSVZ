@@ -33834,6 +33834,23 @@ def test_a_rewrite_is_synced_before_the_file_is_cut(tmp_path, ext):
 	assert re.match('w+sw+sw+ts$', steps), steps
 
 
+def test_a_rewrite_holds_few_copies_of_a_large_text(tmp_path):
+	# (a scrub of a 28 MB file took 1.6 times the memory of 5.30's: seven copies of the text at once beside the one the caller holds)
+	import tracemalloc
+	p = str(tmp_path / 's.tsv')
+	rows = b''.join(b'key%05d\t%s\n' % (i, b'x' * 80) for i in range(20000))
+	new = b'id\tv\n' + rows
+	_touch(p, b'id\tv\nkey00000\told\n' + rows)
+	says = TSVZ._legacySays(['#_defaults_#'], 2, '\t', 'utf8')
+	tracemalloc.start()
+	try:
+		assert TSVZ._specRewriteInPlace(p, new, says=says, headed=True)[0]
+		peak = tracemalloc.get_traced_memory()[1]
+	finally:
+		tracemalloc.stop()
+	assert _bytes(p) == new and peak < 3.5 * len(new), peak / len(new)  # (the copy, what takes its place, and a quarter of one for the rest)
+
+
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 def test_a_rewrite_of_what_is_there_or_goes_on_behind_it_writes_no_more_than_that(tmp_path, ext):
 	p = str(tmp_path / ('s' + ext))

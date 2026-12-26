@@ -862,10 +862,14 @@ def _readAt(fd, at, length):
 	return b''.join(chunks)
 
 
-def _placeholder(length, delimiter, head=b''):
-	"""``length`` bytes: the whole lines ``head``, then one line without its newline that every reader passes over (a marker that none knows, spec
-	§12.3: a comment could be taken for the header)."""
-	return (head + b'#_rewriting_#' + delimiter).ljust(length, b'#')[:length]
+def _placeholder(length, delimiter, head=b'', last=b''):
+	"""``length`` bytes and then ``last``: the whole lines ``head``, then one line without its newline that every reader passes over (a marker that none knows,
+	spec §12.3: a comment could be taken for the header). Made in one piece, as it can be the size of the whole file."""
+	line = bytearray(b'#') * (length + len(last))
+	start = (head + b'#_rewriting_#' + delimiter)[:length]
+	line[:len(start)] = start
+	line[length:] = last
+	return line
 
 
 def _hidden(copy, delimiter, lead=b''):
@@ -889,11 +893,10 @@ def _layOver(fd, at, text, delimiter, head=0, over=False):
 	"""Write the whole lines ``text`` at ``at`` so that no piece of a line is left wherever a kill cuts it: first one line as long, behind the first
 	``head`` bytes of the text, that every reader passes over, then the text over that (_fillIn). ``over``: where an old line may go on behind the
 	text, which becomes a part of that line, one byte more of it written over, and is passed over too."""
-	whole = text + b'#' if over else text
-	if at // _PAGE == (at + len(whole) - 1) // _PAGE:  # (a small one goes in whole)
-		_writeAt(fd, at, whole)
-	else:
-		_writeAt(fd, at, _placeholder(len(text), delimiter, text[:head])[:len(whole) - 1] + (b'#' if over else b'\n'))
+	if at // _PAGE == (at + len(text) + over - 1) // _PAGE:  # (a small one goes in whole)
+		_writeAt(fd, at, text + b'#' if over else text)
+	else:  # (as long as the text: ``over``, and one byte more, else the last is its end of line)
+		_writeAt(fd, at, _placeholder(len(text) - (not over), delimiter, text[:head], b'#' if over else b'\n'))
 		_fillIn(fd, at, text)
 
 
@@ -901,12 +904,12 @@ def _inPages(text, says):
 	"""The whole lines ``text`` with empty lines between them, so that no line that fits in a page goes over the end of one: whichever pages of it are
 	there, in the file or on the disk, they hold whole lines. Where the text says how its rows are read (_SAYS), each page says it first,
 	beginning with ``says``, what a reader takes before the first of those lines: its rows then read as they do in the text. b'': nothing is said."""
-	pages, at = [], 0
+	pages, at, view = [], 0, memoryview(text)  # (slices of it are joined once: no copy of each)
 	says = b'\n' + says if says and _SAYS.search(text) else b''  # (as long as the page before it is not there, a page's first line is a part of what is)
 	while at < len(text):
 		room = _PAGE * (1 + 2 * len(says) // _PAGE) - len(says)
 		end = text.rfind(b'\n', at, at + room) + 1 or text.index(b'\n', at) + 1
-		pages += says, text[at:end], b'\n' * (-(len(says) + end - at) % _PAGE)
+		pages += says, view[at:end], b'\n' * (-(len(says) + end - at) % _PAGE)
 		if says:
 			says += b''.join(line.group() for line in _SAYS.finditer(text, at, end))
 		at = end
@@ -927,15 +930,18 @@ def _behind(fd, codec, first):
 
 
 def _pieces(chunks, codec=None, memberSize=None):
-	"""The text that ``chunks`` give, whole lines each, as a file compressed in ``codec`` holds it: the lines up to the first that is no comment or empty (line 1
-	alone, mostly), then the rest. (A member of its own goes over the start of the old file in one page and is whole there: a reader finds the header, and takes the
-	column count from there and not from what comes to stand behind it.) Each chunk is let go of as the next is made."""
-	pack = functools.partial(_compressBytes, codec, memberSize=memberSize) if codec else bytes
+	"""The text that ``chunks`` give, whole lines each, as a file compressed in ``codec`` holds it; as they are where it is not compressed (no copy of a large one
+	is made). Else the lines up to the first that is no comment or empty (line 1 alone, mostly) make the first piece. (A member of its own goes over the start of
+	the old file in one page and is whole there: a reader finds the header, and takes the column count from there and not from what comes to stand behind it.)
+	Each chunk is let go of as the next is made."""
 	chunks = iter(chunks)
+	if not codec:
+		return chunks
+	pack = functools.partial(_compressBytes, codec, memberSize=memberSize)
 	text = next(chunks, None)
 	if text is None:
 		return iter(())
-	head = codec and re.match(br'(?:(?:#(?!_)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n', text[:_PAGE])  # (a marker line ends them too)
+	head = re.match(br'(?:(?:#(?!_)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n', text[:_PAGE])  # (a marker line ends them too)
 	line = head.end() if head else text.find(b'\n') + 1
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
@@ -962,7 +968,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	at = 0
 	for piece in itertools.chain((first,), pieces):
 		part = min(len(piece), size - at)
-		if _readAt(fd, at, part) != piece[:part] or codec and 0 < part < len(piece):
+		old = _readAt(fd, at, part)
+		if len(old) < part or not piece.startswith(old) or codec and 0 < part < len(piece):  # (no slice: a piece can be the whole text)
 			break
 		at, piece = at + part, piece[part:]
 		if piece:
@@ -983,8 +990,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			os.ftruncate(fd, size)
 			raise
 	elif piece or os.fstat(fd).st_size > size:
-		text = b''.join(itertools.chain((_readAt(fd, 0, at), piece), pieces))
-		same, ends = _behind(fd, codec, first) if codec else (False, True)
+		old = None  # (let go of: of a large file every copy of its text counts)
+		text = b''.join(itertools.chain((_readAt(fd, 0, at), piece) if at else (piece,), pieces))  # (one piece alone is it, not a copy)
+		if not codec:
+			first = text[:text.find(b'\n') + 1]
+		same, ends = _behind(fd, codec, first) if codec else (len(first) <= size and _readAt(fd, 0, len(first)) == first, True)
 		known = len(first) if headed or same or at >= len(first) else 0
 		if says and known:  # (what stands there is not in the copy: where it says how rows are read, the copy says it again)
 			says += b''.join(line.group() for line in _SAYS.finditer(_decodeMembers(codec, first)[0] if codec else first))
@@ -1001,9 +1011,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			if says and key and key[:1] != b'#':  # (at one column a lone key is a row)
 				# Where line 1 is a row whose key was deleted and set again, its deletion line stays, for the order. Behind the old text it says nothing
 				# new, and it would delete the key where a power cut takes its page and not that of the line further on.
-				lines = b'\n' + copy
-				last = lines.rfind(b'\n' + key + delimiter) + 1
-				copy = (re.sub(br'\n%s(?:%s)*(?=\n)' % (re.escape(key), re.escape(delimiter)), b'', lines[:last]) + lines[last:])[1:]
+				last = copy.rfind(b'\n' + key + delimiter) + 1
+				dead = re.compile(br'^%s(?:%s)*\n' % (re.escape(key), re.escape(delimiter)), re.M)
+				if dead.search(copy, 0, last):  # (looked for first: the copy is not made anew for nothing)
+					copy = dead.sub(b'', copy[:last]) + copy[last:]
 			copy = _inPages(copy, says)
 			lead = max(at - size, 0) + 3 * _PAGE  # (more line ends than go in front of it, mostly: one write, with nothing left to make by then)
 			line = memoryview(_hidden(copy, delimiter, b'\n' * lead))
