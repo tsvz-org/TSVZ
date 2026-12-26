@@ -1864,6 +1864,11 @@ def _locksAfterFork():
 			os.close(null)
 
 
+#: What a lock call fails with on a file system that has no locks at all. Not ENOLCK: it has them, and none is free (or, on NFS, no lock daemon answers).
+_NO_LOCKS = frozenset(getattr(errno, name) for name in ('ENOSYS', 'ENOTSUP', 'EOPNOTSUPP') if hasattr(errno, name))
+_saidNoLocks = []  # _lockFile's warning, once it was given
+
+
 def _lockFile(f, mode=_REWRITE):
 	"""Lock the open file ``f`` for ``mode`` (_READ, _APPEND, _REWRITE), waiting for it; True when it is locked.
 
@@ -1881,7 +1886,8 @@ def _lockFile(f, mode=_REWRITE):
 	A writer's lock the kernel or file system refuses falls back to lockf, which
 	closing any descriptor of the file in this process drops; a READ is then
 	not taken (a shared lockf would replace this process's own write lock), nor
-	when its lock fails in any way: False, and the read goes on unlocked.
+	when its lock fails in any way: False, and the read goes on unlocked. Where the file
+	system has no locks at all (_NO_LOCKS) an append goes on so too, with one warning a program; a rewrite raises.
 	Windows: msvcrt for writers (from the raw position: see _seekRawStart),
 	nothing for READ. Unlock with _unlockFile, before the file is closed.
 	"""
@@ -1929,7 +1935,7 @@ def _lockFile(f, mode=_REWRITE):
 				return False
 			fcntl.lockf(f, fcntl.LOCK_EX)
 			entry[0] = 'lockf'
-	except BaseException:
+	except BaseException as e:
 		if _HELD.get(fd) is entry:
 			del _HELD[fd]
 		if kind == 'ofd':
@@ -1937,7 +1943,13 @@ def _lockFile(f, mode=_REWRITE):
 				_ofdLock(f, fcntl.F_UNLCK)  # a Ctrl-C in a later step: the bytes taken before it (byte 1, the gate)
 			except BaseException:
 				pass
-		raise
+		if mode != _APPEND or getattr(e, 'errno', None) not in _NO_LOCKS:
+			raise
+		if not _saidNoLocks:
+			_saidNoLocks.append(f.name)
+			_warn('TSVZ warning: {}: its file system has no locks ({}; a Lustre mount without "flock"?): rows are appended without one, and what other programs '
+				  'write there at the same time can be lost'.format(f.name, e))
+		return False
 	return True
 
 

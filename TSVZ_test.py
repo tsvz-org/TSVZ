@@ -34213,3 +34213,44 @@ def test_rows_that_go_to_a_numbered_backup_are_said_once(tmp_path, monkeypatch, 
 	err = capsys.readouterr().err
 	assert (err.count(backup), err.count(p + '.bak')) == ((1, 1) if says else (0, 0)), err
 	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['a', 'b', 'c', 'd']
+
+
+# --------------------------------------------------------------------------
+# 5.31: an append where the file system has no locks
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(os.name != 'posix', reason='fcntl locks')
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+@pytest.mark.parametrize('error', ['ENOSYS', 'EOPNOTSUPP', 'ENOLCK'])
+def test_an_append_goes_on_where_the_file_system_has_no_locks(tmp_path, monkeypatch, capsys, ext, error):
+	# (a Lustre mount without flock, by its manual; no real one was at hand. ENOLCK is a lock daemon that does not answer, or no lock free)
+	import fcntl
+	p, number, real = str(tmp_path / ('s' + ext)), getattr(errno, error), fcntl.fcntl
+	_touch(p, b'a\t0\na\t1\n')
+
+	def refuse(*args):
+		raise OSError(number, os.strerror(number))
+	monkeypatch.setattr(fcntl, 'fcntl', lambda fd, command, *args: refuse() if command in (TSVZ._OFD_COMMANDS or ()) else real(fd, command, *args))
+	monkeypatch.setattr(fcntl, 'lockf', refuse)
+	monkeypatch.setattr(fcntl, 'flock', refuse)
+	monkeypatch.setattr(TSVZ, '_saidNoLocks', [])
+	if error == 'ENOLCK':
+		with pytest.raises(OSError):
+			TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
+		assert _bytes(p) == b'a\t0\na\t1\n'
+		return
+	TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
+	assert _run('set', p, 'c', '3')[0] == 0
+	t = _stopped(p, header='')
+	t['d'] = ['d', '4']
+	t.commitAppendToFile()
+	t.close()
+	assert capsys.readouterr().err.count('no locks') == 1 and TSVZ._HELD == {}
+	want = {'a': ['a', '1'], 'b': ['b', '2'], 'c': ['c', '3'], 'd': ['d', '4']}
+	assert TSVZ.readTabularFile(p, verbose=False) == want
+	before = _bytes(p)
+	with pytest.raises(OSError):  # (a rewrite could cut off what another program appends)
+		TSVZ.scrubTabularFile(p, verbose=False)
+	assert _bytes(p) == before
+	new = str(tmp_path / ('new' + ext))
+	TSVZ.appendTabularFile(new, ['a', '1'], createIfNotExist=True, verbose=False)
+	assert TSVZ.readTabularFile(new, verbose=False) == {'a': ['a', '1']}
