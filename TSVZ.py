@@ -1075,8 +1075,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		# A program that writes at places of its own (a copy over the file, `cp`) goes on where it was, at the old end. Where it has done so meanwhile
 		# nothing is cut: empty lines (padding) go over what is behind the text, and over the first copy from its end, as far as it is still there.
 		blank, i = b'\0' if codec else b'\n', max(stop - begin, 0)
-		mark = copy[i:i + _PAGE] if codec else blank + copy[:_PAGE]
-		if _readAt(fd, begin + i - (not codec), len(mark)) != mark:
+		# (and of the line ends written in front of the copy what the text has not come over, with its one byte more: such a program writes there first)
+		gap = 0 if codec else begin - max(stop + 1, landed)
+		mark = copy[i:i + _PAGE] if codec else blank * gap + copy[:_PAGE]
+		if _readAt(fd, begin + i - gap, len(mark)) != mark:
 			if at <= began:
 				_writeAt(fd, at, blank * (began - at) + behind)
 			for i in range((len(copy) - 1) // _PAGE * _PAGE, -1, -_PAGE):
