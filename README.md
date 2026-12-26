@@ -1123,8 +1123,8 @@ What changes:
   the first open, in a one-shot read or in a rewrite was taken for what it said, and a `TSVZedLite` did not keep its rows through
   one. Three parts of that stay, as known limitations:
   [an I/O error as a `.tsv` rewrite reads the file](docs/limitations.md#a-disk-that-gives-a-read-error-can-cost-a-tsv-file-the-lines-that-memory-does-not-hold),
-  [a store of several parts whose directory cannot be listed](docs/limitations.md#a-tsvz-store-of-several-parts-in-a-directory-that-cannot-be-listed-is-its-named-file-alone)
-  and [one with an earlier part that cannot be read](docs/limitations.md#a-part-before-the-last-that-cannot-be-read-is-left-out-of-a-tsvz-store).
+  [a store of several parts whose directory cannot be listed](docs/limitations.md#a-tsvz-store-of-several-parts-can-lose-or-hide-rows)
+  and [one with an earlier part that cannot be read](docs/limitations.md#a-tsvz-store-of-several-parts-can-lose-or-hide-rows).
 
 ## Upgrading to 5.20 from 5.19
 
@@ -1228,7 +1228,7 @@ What changes:
     and [one line that a compaction can keep](docs/limitations.md#a-compaction-can-keep-a-strict-readers-first-line-of-a-key-where-no-other-key-competes-for-its-place);
   - not new, and written down now:
     [a row changed in place and not set](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change),
-    and [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-commit-can-still-land-below-a-part-another-process-has-just-begun).
+    and [a row committed below a `.tsvz` part that another program has begun and the store has not found yet](docs/limitations.md#a-tsvz-store-of-several-parts-can-lose-or-hide-rows).
 - **Planned for 5.21** at 5.20's release: [Upgrading to 5.21](#upgrading-to-521-from-520) says what came and what did not.
 
 ## Upgrading to 5.19 from 5.18
@@ -2330,7 +2330,7 @@ writes.
   and an append. A move follows another process's change to the file first, so the rows it
   appends again do not undo it; a write that lands between the move and its commit (one
   tick) can still lose, as any queued line can
-  ([limits](docs/limitations.md#a-write-by-another-process-between-a-move_to_end-and-its-commit-can-be-lost)).
+  ([limits](docs/limitations.md#another-processs-write-can-lose-to-a-move-or-a-one-column-delete-that-waits-for-its-commit)).
 - **Rows wider than the file's column count are read whole.** `readTabularFile` (also
   `lastLineOnly`), `read_last_valid_line`, `TSVZed`, `TSVZedLite`, `tsvz read`/`get` and
   their table output, and `tsvz serve`: a row is padded to the column count as before,
@@ -2478,10 +2478,7 @@ writes.
 - **Known limitations of one-column files and moves** (each has an entry in
   [docs/limitations.md](docs/limitations.md)):
   - a delete in a one-column file can undo another process's write that lands just
-    before it ([entry](docs/limitations.md#a-one-column-delete-can-undo-another-processs-write-that-lands-just-before-it));
-  - deleting many keys of a big one-column file rewrites it once per commit, about 1 s
-    at 100,000 keys
-    ([entry](docs/limitations.md#deleting-many-keys-of-a-big-one-column-file-rewrites-it-once-per-commit));
+    before it ([entry](docs/limitations.md#another-processs-write-can-lose-to-a-move-or-a-one-column-delete-that-waits-for-its-commit));
   - a store emptied at one column and then given a wider row first loses the lone keys
     after it: `t['x']=['x','1']; t['y']=['y']` reopens without `y`
     ([entry](docs/limitations.md#a-store-emptied-at-one-column-then-given-a-wider-row-first-loses-the-lone-keys-after-it));
@@ -2489,7 +2486,8 @@ writes.
     ([entry](docs/limitations.md#repeated-move_to_end-of-a-row-read-before-the-defaults-grows-the-file));
   - a wider row that a move writes again is lost to 3.39 to 5.4 strict readers
     ([entry](docs/limitations.md#a-wider-row-that-a-move-writes-again-is-lost-to-old-strict-readers));
-  - a one-column delete rewrites the whole file
+  - a one-column delete rewrites the whole file, about 1 s at 100,000 keys; a `TSVZed` does so
+    once per commit, and one `tsvz delete` once for all its keys
     ([entry](docs/limitations.md#a-one-column-delete-rewrites-the-whole-file));
   - a file of lone keys does not widen to a wider header or defaults: every key stays, and a
     store given such defaults reads none of them
