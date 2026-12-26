@@ -364,8 +364,8 @@ One caught while it closes a compressed file's writer can lose the rows written 
 hold ([known](docs/limitations.md#a-ctrl-c-caught-while-release_file_obj-closes-a-compressed-holds-codec-writer-loses-what-was-written-through-it)).)
 A store with no background thread (after `close()`, or in a child that `fork()` made)
 writes in the thread that asks, one call at a time, so a Ctrl-C in its `rewrite()`,
-`mapToFile()` or `hardMapToFile()` can leave a `.tsv`-family file damaged and a
-compressed one unreadable, until the next rewrite makes it again from memory
+`mapToFile()` or `hardMapToFile()` can leave a
+compressed `.tsv`-family file unreadable, until the next rewrite makes it again from memory
 ([known](docs/limitations.md#a-write-after-close-or-in-a-forked-child-can-be-cut-by-a-ctrl-c)).
 A Ctrl-C in a store's `clear()` there can leave memory empty and the file full until a
 `reload()`
@@ -400,12 +400,10 @@ the parent writes the file too (5.16), and takes none of its parent's duties to 
 or settings that assume one writer (5.17): the parent's failed writes are the parent's to
 try again, and `rewrite_on_exit` and `rewrite_interval` read `False` and `0` in the
 child, so its close and exit only append. To have a child compact the file, call
-`rewrite(force=True)` in the child before it closes the store. That call is also
-how a child mends a file that the parent's failed rewrite left damaged, where the parent
-ends without a rewrite getting through (a daemon's fork), if it appended nothing after the
-damage. A store opened after the fork does not mend it: it reads only what the damaged file
-still yields, of a compressed one mostly nothing. By default the child's close no longer
-makes the file again, as 5.16's did, and a compressed file stays unreadable ([known](docs/limitations.md#after-a-parents-failed-rewrite-a-forked-child-no-longer-mends-the-file)).
+`rewrite(force=True)` in the child before it closes the store. After a failed
+rewrite of the parent's the child's close only appends too, where 5.16's made the file again: the file says every
+row that it held (5.31), but in rare cases, which that call in the child mends
+([known](docs/limitations.md#after-a-parents-failed-rewrite-a-forked-child-no-longer-mends-the-file)).
 One that ends by `os._exit`, as `multiprocessing`'s children do, writes only what it
 commits or closes. A parent that ends by `os._exit` (a daemon's fork) does not write what
 it had queued, so commit before forking a child that outlives its parent.
@@ -467,10 +465,16 @@ monitoring on, `rewrite(force=True)` instead follows any change as the backgroun
 does before it writes, so a row changed in place and not set (`t['a'][1] = 'X'`)
 [can be lost there](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change).
 
-A rewrite writes over the file and then cuts it to its new length, so a reader never
-meets it emptied. One that fails part way (a full disk, an I/O error), or that cannot
-make again a file that was removed, leaves the file damaged: the new bytes it wrote,
-then the old ones after them. Memory then holds the only good copy, as it does when
+A rewrite (a store's, a scrub, a delete in a file of one column, a clear) writes the new text
+behind the old one and syncs it, then writes it over the old one, and then cuts the file. Every
+reader takes a key's last line, so a kill or a power cut at any point loses no row, in a `.tsv` and
+in a `.tsvz` file, and leaves nothing to mend: the file is only longer until its next rewrite
+(5.31; up to 5.30 rows could be lost, or two mixed). A power cut can leave a row too many, made of
+the pieces of two lines. A rewrite needs room for the new text a second time. Without that room it
+writes over the old text at once, and a cut can then lose rows.
+
+One that fails (a full disk, an I/O error), or that cannot make again a file that was removed,
+leaves memory to count as the good copy, whatever the file holds, as it does when
 the store appends after damage another writer left that it cannot make the file again
 over yet (that rewrite failed, or waits out a failed one's back-off). Until a rewrite gets through, the file is not
 reloaded over memory; the background writer still appends the rows set meanwhile, and

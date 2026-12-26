@@ -1450,3 +1450,16 @@ entries go last, in the same commit as the change:
 - Lesson: a mend of what a program writes, or of how it splits what it reads, meets the files that every release before it left: write them with the real
   release, and put them through each call that writes a file again. A read that finds no row in a file that has lines is a fault of the read
   until shown otherwise.
+
+## 2026-12-26 TSVZ 5.31: a rewrite puts its text behind the old one first
+- Changed: a rewrite in place (a store's, a scrub, a clear, a delete in a file of one column) writes the new text behind the old one and syncs it, writes it over
+  the old one and syncs that, and then cuts the file. The parts that reserved space, remembered the overwritten bytes and put them back are gone.
+- Why we had to change: the new text went over the old one. A row that had grown since its first line moved the rows behind it over their own only copy, and
+  where a kill or a power cut stopped the write they were gone, in a `.tsv` and in a `.tsvz` file: a scrub cut at the end of a page lost rows at most of them.
+- Original design was wrong because: the order of 2026-10-29 (write over, then cut) looked at a reader beside a rewrite, never at the file that a dead rewrite leaves;
+  and its undo was code that a kill does not run.
+- Not taken: a journal beside the file (older readers see the damage, and one left behind can undo an edit), and a new file with a rename (whoever has the old
+  one open goes on writing to it; owner, links and access lists go).
+- Lesson: change a file so that it is right at every step, to readers that know nothing of the change: what needs a repair needs somebody who comes to make it. Here
+  the format already had the means, as a key's last line counts. To test it, record the writes, build what the file holds at each end of a page and between any
+  two calls, and read every one of those with every reader; look at the order of the syncs too (a disk can take the cut before the text).

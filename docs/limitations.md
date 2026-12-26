@@ -15,7 +15,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     `tsvz scrub` and `tsvz clear` from 3.39 to 5.0, `TSVZedLite` before 5.1, and other tools. A 5.3 reader can meet
     such a file empty (an empty store) or half written (a compressed one then usually reads as damage and is read
     again under the lock; a plain one does not);
-  - the reader is TSVZ 5.2 or older, or tsvz-rs: it takes no lock and can see a 5.3 rewrite part way, as before.
+  - the reader is TSVZ 5.2 or older, or tsvz-rs: it takes no lock and can see a 5.3 rewrite part way, as before (but a 5.31
+    rewrite of a file that is not compressed says every row at each step, to it too).
     Restarting the program on 5.3 ends it;
   - where only `lockf` works (on Linux, a kernel or file system that refuses open file description locks: a kernel
     before 3.15, or a RHEL/CentOS 7 kernel older than 3.10.0-704, i.e. 7.0 to 7.4's own: the backport is in
@@ -99,16 +100,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a program that exits while a `TSVZed` rewrites a `.tsv`-family file waits for the write;
   a Ctrl-C then prints "TSVZ: the write to X is being finished; Ctrl-C again to abandon it". A second Ctrl-C ends
-  the program at once and cuts the rewrite where it is: a plain file is left with the rows not yet rewritten
-  padded or duplicated, a compressed file can be left unreadable, and memory, the good copy, goes with the
-  process. A `kill -9` or a power cut during any in-place rewrite does the same (spec §19.8: an in-place rewrite
-  is not crash-atomic).
+  the program at once and cuts the rewrite where it is, and memory, the good copy, goes with the process. From 5.31
+  a file that is not compressed then still says every row that it held, and is only longer until its next rewrite;
+  what was set since the last append can be missing. Where the disk had no room for the text a second time, rows can
+  be lost, or two mixed, as up to 5.30. A compressed file can be left unreadable. A `kill -9` or a power cut during a
+  rewrite does the same.
 - Why: an operator who presses Ctrl-C twice wants out now, and an exit that refuses it blocks a clear intent.
   Writing a temporary file and renaming it over the store would survive it, but was rejected for the reasons in
   f329717 (mode, owner, links and other processes' writes lost).
 - Revisit when: someone loses a store this way.
 - Approved: 2026-10-24, the user chose "One writer thread (Recommended)", whose description said "At exit the
-  program finishes a write in progress, and a second Ctrl-C abandons it."
+  program finishes a write in progress, and a second Ctrl-C abandons it." Narrowed in 5.31.
 
 ### A commit after close(), or in a forked child, that is cut just after its write writes its rows twice
 - Kind: known limitation
@@ -161,12 +163,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `TSVZed` has no writer thread once it is closed, nor in a child that `fork()` made, so
   a `rewrite()`, `mapToFile()` or `hardMapToFile()` called there runs in the caller's thread, as in 4.9. A Ctrl-C
-  during it can leave a `.tsv`-family file damaged, a compressed one unreadable; if the program goes on, the next
-  rewrite makes it again from memory under the merge rule.
+  during it can leave a compressed `.tsv`-family file unreadable; if the program goes on, the next rewrite makes it again
+  from memory under the merge rule. From 5.31 a file that is not compressed says each of its rows wherever the write is cut,
+  but where the disk had no room for the text a second time.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)".
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31.
 
 ### A Ctrl-C in a store's clear() after close(), or in a forked child, can leave memory empty and the file full
 - Kind: known limitation
@@ -329,46 +332,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### After a parent's failed rewrite, a forked child no longer mends the file
 - Kind: known limitation
-- What the operator sees: a store's rewrite fails part way (a full disk, an I/O error) and leaves the file damaged, with
-  memory the only good copy. The program forks, and the parent ends without getting a rewrite through (a daemon's
-  `os._exit`, a kill). The child sets a row and ends by `close()` or its normal exit.
-  - 5.16: the child's close took the parent's failed rewrite to try again and made the file from its memory: all 9 rows
-    of the probe read right, in 6 of 6 `.tsv.gz` cases.
-  - 5.17: the child only appends after the damage (where the parent appended nothing after it: see the bullet that
-    starts "Where the parent appended after the damage"), so a `.tsv.gz` file stays damaged, every read stops at the
-    damage, and none of the 9 rows reads right, the child's own included, in 4 of 6 cases (close or exit, with or without
-    `rewrite_on_exit` given to the parent's store). The other 2 are a child that sets `rewrite_on_exit` again, which
-    mends the file as before. A plain `.tsv` read right in both builds in the probe. (The 5.17 final review's
-    `daemon.py`, Python 3.14 and 3.6.)
-  - With the parent alive and its rewrite getting through, 5.17 keeps the child's row in 6 of 6 cases (`.tsv` and
-    `.tsv.gz`), where 5.16 lost it in 6 of 6 (`alive.py`): the parent, still damaged, took the child's remake for a change
-    it could not merge and wrote over it.
-  - Where the parent appended after the damage (the same setup, the parent setting `p2` and committing after the fork,
-    before the child goes on), the child's exit does not only append. The damaged file is another writer's change to it:
-    the child's exit reads the file, which reads as empty (the first member does not decode), and makes the file again
-    from that read, so what the read did not get goes. That is the README's documented rule for another writer's damage;
-    the child now takes the parent for another writer. The child's memory held `a` to `h` and its own `c2` at its exit
-    hook (9 rows); the file ends with `c2` alone, and `a` to `h` are gone, and the parent's `p2` with them. Setting
-    `rewrite_on_exit` again gives the same, and a header only (25 bytes) where it ends by `close()`. 5.16 the same or
-    worse, header only on close:
-
-    | Child, `.tsv.gz`, the parent appended `p2` after the damage | 5.16 | 5.17 |
-    |---|---|---|
-    | Sets `rewrite_on_exit` again, ends by close | header only (25 bytes) | header only (25 bytes) |
-    | Sets `rewrite_on_exit` again, ends by exit | `c2` alone | `c2` alone |
-    | As forked, ends by exit | `c2` alone | `c2` alone |
-    | As forked, ends by close | header only (25 bytes) | the damage kept (199 bytes), still unreadable |
-
-    (The 5.17 re-review's `daemon_p2.py`, Python 3.14; a plain `.tsv` read right in every case.)
-  - To have a child mend the file, call `rewrite(force=True)` in the child (the README's advice to a daemon; up to 5.28 it was to set
-    `rewrite_on_exit` again there, which a later version will ignore). Opening the
-    store after the fork mends nothing: it reads what the damaged file still yields.
-    The call, as that setting did, mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
-    row the parent appended after it, that setting's rewrite left it reading as empty (close) or as the child's row alone
-    (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14), and the call, made after the child
-    had committed its row, a header alone (25 bytes) either way (5.29, the same variant). A plain `.tsv` read right in each.
-  - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):
-    a change that ends it fails there, and this entry changes with it.
+- What the operator sees: a store's rewrite fails (a full disk, an I/O error), the program forks, and the parent ends without getting
+  one through (a daemon's `os._exit`, a kill). The child's `close()` or normal exit only appends its own rows; 5.16's made the file
+  again from its memory. From 5.31 the file then says every row that it held, as a rewrite puts its text behind the old one before it
+  writes over that. It can still be damaged where the disk had no room for the text a second time and an I/O error came as it was
+  written over the old one, or where a parent on 5.30 or older failed: of a compressed file a read then gets mostly nothing.
+- The way out: call `rewrite(force=True)` in the child (up to 5.28: set `rewrite_on_exit` again there). It mends a compressed file
+  only where the parent appended nothing after the damage. Opening the store after the fork mends nothing.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
   (Recommended)"): the parent writes the file too, and a child that took the failed rewrite to try again made the parent
   overwrite the child's rows. The child cannot tell a parent that will mend the file from one that will not.
@@ -376,9 +346,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the two are designed together.
 - Approved: 2026-11-11, the user chose "Known limitation (Recommended)" on the 5.17 final review's question: after a
   parent's failed rewrite, a forked child no longer mends the file; the README and its upgrade note say so, with the
-  workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". (What the widening added: the
-  bullet "Where the parent appended after the damage", the as-forked exit case, and the reach of the workaround in the
-  bullet after it.)
+  workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". Narrowed in 5.31, which ends
+  the cases that it added.
 
 ### A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's
 - Kind: known limitation
