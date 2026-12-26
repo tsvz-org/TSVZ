@@ -351,7 +351,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's
 - Kind: known limitation
-- What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store makes the
+- What the operator sees: another writer leaves damage in a `.tsv.gz` file. The store makes the
   file again from memory, and that fails part way (a full disk), and the program then forks. The child sets a row, and its
   commit or close makes the whole file again from its own memory.
   - A parent that still lives takes that for a change it cannot merge ("Overwriting external changes") and writes its own
@@ -514,43 +514,29 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A multi-member compressed rewrite killed inside a later member's write can bring old rows back
 - Kind: known limitation
-- What the operator sees: a whole rewrite of a compressed `.tsv` file of several members (more than 1 MiB of
-  text) that is killed (kill -9, OOM, power loss) inside the write of its second or a later member leaves its
-  new members, that member cut short, and then the old file's bytes from there on. A read takes the cut member
-  for a killed append: it leaves it out and reads the old members after it, so rows come back as they were
-  before the rewrite, deleted keys included, and the next write of a `TSVZed` that read it keeps them. In probe
-  runs of 40 random cuts after the first member: gz 7, bz2 2, xz 5, zst 12. A rewrite killed inside its first
-  member stops the read (5.4), as 5.3 did.
-- Why: decoding cannot tell a killed append from a killed rewrite: both leave a member cut short followed by
-  members that decode. Rewrites write over the file in place (so a reader never meets it emptied), which is
-  what leaves the old bytes behind.
-- Revisit when: someone loses rows or sees deleted keys back after a crash during a rewrite; for example with
-  an end-of-stream check for bz2/xz, or a rewrite that cannot leave old members behind it.
-- Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)".
+- What the operator sees: a rewrite of a compressed `.tsv`-family file **by 5.30 or older** that was killed (kill -9, no memory, a power cut) leaves some
+  of its new members and then the old file's bytes from there on. A read leaves out the member at that place, with a warning, and reads the old
+  members after it, so rows can come back as they were before the rewrite, deleted keys included; the next write of a `TSVZed` that read them keeps
+  them (and a copy of the file). In six rewrites of 160,000 keys, each cut at a random place, 136,773 keys on average read right and 4 with an old
+  value; 5.29, which stopped reading at damage other than a cut member, read 110,081 right. A rewrite by 5.31 that is cut says all its rows.
+- Why: decoding cannot tell what a killed rewrite left from a member that was damaged otherwise, behind which the members are good.
+- Revisit when: somebody meets such a file.
+- Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left.
 
 ### Appends that do not read the store first land after damage, where reads do not reach them
 - Kind: known limitation
-- What the operator sees: once a compressed `.tsv` file holds damage that is not a later member cut short
-  (bytes that do not decode, a member that fails its check, a first member cut short), every read stops there
-  (L5). A running `TSVZed` makes the file again from memory at its next write, so
-  its rows stay readable (not while that rewrite fails or is refused: see the README's fault tolerance), but a
-  one-shot `tsvz set`, `appendTabularFile()`, a `TSVZedLite` or a `TSVZed` opened with
-  `monitor_external_changes=False` (for damage that lands after it loaded the file; from 5.16 not in a child that
-  `fork()` made, which follows the file: the suite's test from 5.17) appends without reading the file first, so its rows land
-  after the damage, where no read reaches them, and the next `TSVZed` or scrub that makes the file again drops
-  them. 4.9 to 5.3 do the same, also after a later member cut short (a writer
-  killed mid-append), which from 5.4 reads are no longer stopped by: it is left out and the members after it
-  are read. A first member cut short still stops reads. A `TSVZed` that did read the file can meet the same:
-  a writer that takes no lock (TSVZ before 5.1, another tool) and dies mid-write in the moment between the
-  store's locked read and its append leaves damage the store did not see, and its rows land after it (2 of 400
-  stress trials).
+- What the operator sees: once the first member of a compressed `.tsv`-family file is damaged, every read stops there (L5). A running `TSVZed` makes the
+  file again from memory at its next write, so its rows stay readable (not while that rewrite fails or is refused: see the README's fault tolerance),
+  but a one-shot `tsvz set`, `appendTabularFile()`, a `TSVZedLite` or a `TSVZed` opened with `monitor_external_changes=False` (for damage that lands
+  after it loaded the file; from 5.16 not in a child that `fork()` made) appends without reading the file first. Its rows land after the damage,
+  where no read reaches them, and the next `TSVZed` or scrub that makes the file again drops them (from 5.31 a copy of the file, `.damaged-<time>`,
+  holds them still). A `TSVZed` that did read the file can meet the same: a writer that takes no lock (TSVZ before 5.1, another tool) and dies while
+  it writes the first member leaves damage that the store did not see.
 - Why: covering them would make every such append read the whole file first; today `tsvz set` is one append.
-  A writer that takes no lock cannot be waited for.
 - Revisit when: someone mixes one-shot appends with crashing writers on one compressed file.
 - Approved: 2026-10-29, the user chose "Known limitation (Recommended)"; 2026-11-04, "Add one line to the entry
-  (Recommended)" for a writer that takes no lock and dies between a `TSVZed`'s locked read and its append. Narrowed in
-  5.16: a forked child's store follows the file whatever `monitor_external_changes` says (the user chose "Hotfix 5.16
-  with M", 2026-11-11).
+  (Recommended)" for a writer that takes no lock. Narrowed in 5.16 for a forked child (the user chose "Hotfix 5.16 with M", 2026-11-11), and in 5.31 to
+  damage in the first member: up to 5.30 any damage but a later member cut short stopped the read.
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation

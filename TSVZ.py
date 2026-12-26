@@ -94,10 +94,6 @@ def _streamDamage(e):
 	return 'compressed stream is damaged ({}: {}); read up to the damage'.format(type(e).__name__, e)
 
 
-#: How many times _checkedMembers moves the end of a cut member on to the next magic bytes (see there).
-_CUT_EXTENSIONS = 8
-
-
 def _skipZeros(src):
 	"""Skip the zero bytes at the current offset of ``src`` (a ``_PartBytes``): xz stream padding."""
 	while True:
@@ -126,28 +122,20 @@ def _checkedMembers(f, codec, damage, first=True):
 	the codec begins (its magic bytes: gzip 1F 8B 08, bzip2 'BZh', xz FD '7zXZ' 00, zstd 28 B5 2F FD), as spec
 	§16.6 has them.
 
-	- The first member of the file damaged stops the reading there, as a codec's reader does: nothing is read. A
-	  whole rewrite killed part way leaves its new first member cut short and then the old file's bytes, its old
+	- The first member of the file damaged stops the reading there: nothing is read. A rewrite by 5.30 or older that was killed part way
+	  leaves its new first member cut short and then the old file's bytes, its old
 	  members among them, which hold rows as they were (deleted keys too); a killed append can leave it only to a
 	  file that held nothing. (``first``: False where ``f`` holds only what follows other bytes of the file.)
-	- A later member whose bytes, decoded on their own, merely end before the member does, is a member cut short:
-	  what a killed append leaves, whose rows its writer was never told were saved. It is left out whole and
-	  reading goes on at the next member. A rewrite killed inside a later member's write leaves the same shape, and
-	  the old members after it are then read: decoding cannot tell the two apart (docs/limitations.md).
-	- Magic bytes inside a cut member's own compressed bytes (about one in 2^24 a byte for gzip) end it early: when
-	  what begins there is damaged too and its own bytes do not decode as cut short, the cut member's bytes are
-	  taken to the magic bytes after it, and they must still decode as cut short (at most _CUT_EXTENSIONS times in
-	  a row). A damaged member's own bytes are tried first: two killed appends in a row are two cut members.
-	- Any other damage (bytes that do not decode, a member that fails its check) stops the reading there, as a
-	  codec's reader does: what follows is not read.
+	- A later member that is damaged is left out whole, and reading goes on at the next one, as in a .tsvz part: one cut short (what a killed append
+	  leaves, whose rows its writer was never told were saved), or bytes that do not decode or fail their check. A rewrite that was killed leaves the
+	  same shape. From 5.31 all its rows are read behind that (_writeText); one of an older version brings back rows as they were
+	  (docs/limitations.md).
 
 	A zstd frame written without a content checksum (TSVZ always writes one, spec §16.8) is complete once it
 	decodes to its end.
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
-	cut = None  # where the member cut short just left out begins, while no member has been read after it
-	extended = 0
 	while True:
 		if name == 'xz':
 			_skipZeros(src)
@@ -155,39 +143,21 @@ def _checkedMembers(f, codec, damage, first=True):
 		if status == 'none':
 			return
 		if status == 'complete':
-			first, cut, extended = False, None, 0
+			first = False
 			if output:
 				yield output
 			continue
 		if first:
 			damage.append('the first member is cut short or does not decode ({}): reading stopped there; a scrub '
-						  '(tsvz scrub, scrubTabularFile) makes the file again, as an empty store with its header'.format(
+						  '(tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header'.format(
 				error or 'it ends before the member does'))
 			return
 		following = _nextMemberStart(f, codec, start + 1)
-		if following is None:  # the last member: nothing after it to read
-			damage.append('the member at byte {} is cut short: left out'.format(start) if status == 'short' else
-						  'the bytes at byte {} do not decode ({}): left out'.format(start, error))
-			return
-		cutShort, size, error = _cutShortTo(f, codec, start, following)
-		if cutShort:
-			damage.append('the member at byte {} is cut short: left out, the rest is read'.format(start))
-			cut, extended = start, 0
-		elif cut is not None and extended < _CUT_EXTENSIONS and _cutShortTo(f, codec, cut, following)[0]:
-			extended += 1  # magic bytes inside the cut member before: its bytes run on to the next magic
-		else:
-			damage.append('the {} bytes at byte {} do not decode ({}): reading stopped there'.format(size, start, error))
+		damage.append('the member at byte {} is cut short or its bytes do not decode ({}): left out{}'.format(
+			start, error or 'it ends before the member does', '' if following is None else ', the rest is read'))
+		if following is None:
 			return
 		src.seek(following)
-
-
-def _cutShortTo(f, codec, begin, end):
-	"""``(cutShort, size, error)``: whether the bytes of ``f`` from ``begin`` to ``end``, decoded on their own (spec
-	§16.6 rule 2; gzip zero padding that ends them left out), merely end before their member does."""
-	f.seek(begin)
-	raw = f.read(end - begin)
-	cutShort, _, error = _decodeAlone(_gzipUnpad(raw) if _CODEC_NAMES[codec] == 'gzip' else raw, codec)
-	return cutShort, len(raw), error
 
 
 def _firstLineIn(f, codec):
@@ -4205,12 +4175,12 @@ class _RawTap(object):
 def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic, encoding, strict, delimiter, defaults,
 					 correctColumnNum):
 	"""The one read of a scrub attempt: the legacy file read into ``taskDic`` exactly as readTabularFile reads it (the
-	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W, known)``, every
+	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W, known, damaged)``, every
 	line that read took (bytes, without the newline, _linesFromOlder; nothing past damage it stopped at), the column count it ended
 	with and the bytes it read, as _readAfter takes them (None for a compressed file that does not end with a whole member and
-	line). ``header`` is formatted and ``delimiter`` resolved."""
+	line), and whether damaged bytes were left out. ``header`` is formatted and ``delimiter`` resolved."""
 	reporter = _Reporter(fileName, teeLogger)
-	raw, width, known = [], correctColumnNum, None
+	raw, width, known, damaged = [], correctColumnNum, None, False
 	codec = _fileCodec(fileName)
 	try:
 		with _readLock(fileName), open(fileName, 'rb') as src:
@@ -4229,9 +4199,10 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 							time.sleep(_HOLD_STILL)
 					elif end == tap.tell() and len(file.raw.damage) == file.raw.noted:  # (as _ServeStore._loadLegacy)
 						known = (None, None), hashed.size, hashed.digest
+		damaged = reporter.has('damaged')
 	finally:
 		reporter.flush()
-	return _linesFromOlder(raw, delimiter, encoding), width, known
+	return _linesFromOlder(raw, delimiter, encoding), width, known, damaged
 
 
 def _linesKnown(raw):
@@ -4280,7 +4251,7 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 		stamp = _specFileStamp(fileName)
 		if stamp is None:
 			continue  # (gone as it was looked at: with no stamp the rewrite would look for no change)
-		raw, width, known = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
+		raw, width, known, damaged = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
 											 dlm, list(givenDefaults), correctColumnNum)
 		line0 = raw[0].decode(enc, errors='replace').rstrip('\r\n') if raw else None
 		matched = consumed and line0 is not None and _headerMatches(formatted, line0, dlm)
@@ -4297,7 +4268,8 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 			lines.insert(0, _encodeRow(_sanitize(formatted,delimiter=dlm),dlm,encoding,errors,what='header'))
 		payload = b''.join(line + b'\n' for line in lines)
 		if _specFileStamp(fileName) is None or _legacyReplace(fileName, [], False, encoding, dlm, errors, payload, any(formatted), expect=stamp,
-				known=known, says=_legacySays(givenDefaults, width, dlm, encoding)) is None:
+				known=known, says=_legacySays(givenDefaults, width, dlm, encoding),
+				keep=(lambda fd: _specBackupPart(fileName, fd, teeLogger)) if damaged else None) is None:
 			continue  # another program removed or rewrote the file after the read
 		if verbose:
 			__teePrintOrNot(f"Cleared {fileName}",teeLogger=teeLogger)
@@ -5760,39 +5732,27 @@ def _fsyncDirectory(path):
 			raise  # some network and FUSE file systems do not sync directories, and a write-only one cannot be opened
 
 
-def _hasAcl(fd):
-	"""Whether the open file ``fd`` has an access control list."""
-	try:
-		return bool(os.getxattr(fd, 'system.posix_acl_access'))
-	except (AttributeError, OSError):  # (none, or not on this system or file system)
-		return False
+def _specBackupPart(path, fd, teeLogger=None):
+	"""Copy the bytes of the file ``path``, open as ``fd`` and locked by the rewrite that overwrites them, to a new
+	``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken), sync it and say so.
 
-
-def _specBackupPart(path, fd, reporter):
-	"""Copy the bytes of the part ``path``, open as ``fd`` and locked by the rewrite that overwrites them, to a new
-	``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken) and sync it.
-
-	For a rewrite that drops damaged members (spec §16.6). Raises OSError when
-	the copy cannot be made; a partial copy is removed.
+	For a rewrite that drops, or replaces, what a read could not take (spec §16.6), of a part or of a .tsv-family file. The copy is its
+	owner's alone, whoever may read the file. Raises OSError when it cannot be made; a partial copy is removed.
 	"""
 	first = backup = '{}.damaged-{}'.format(path, time.strftime('%Y%m%dT%H%M%S'))
-	# No more readable than the part, and its owner's alone where the part has an access control list; writable by its owner only, never
-	# setuid, setgid, sticky or executable (the umask still applies on top).
-	st = os.fstat(fd)
-	mode = st.st_mode & (0o600 if _hasAcl(fd) else 0o644)
 	suffix = 0
 	while True:
 		try:
 			# never overwrite an earlier backup; O_BINARY: no newline translation on Windows
-			flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
-			copy = os.fdopen(os.open(backup, flags, mode), 'wb')
+			copy = os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600), 'wb')
 			break
 		except FileExistsError:
 			suffix += 1
 			backup = '{}.{}'.format(first, suffix)
 	try:
 		with copy:
-			_matchOwner(copy.fileno(), st)
+			with contextlib.suppress(AttributeError, OSError):  # (only root may; Windows has none)
+				os.fchown(copy.fileno(), os.fstat(fd).st_uid, -1)
 			os.lseek(fd, 0, os.SEEK_SET)
 			copy.writelines(iter(functools.partial(os.read, fd, 1 << 20), b''))
 			copy.flush()
@@ -5800,8 +5760,8 @@ def _specBackupPart(path, fd, reporter):
 	except BaseException:
 		os.remove(backup)  # a partial copy is no backup
 		raise
-	_fsyncDirectory(backup)  # the new name is durable before the part is rewritten
-	reporter.note('backup', None, 'kept the bytes of {}, whose damaged members are not rewritten, in {}'.format(path, backup))
+	_fsyncDirectory(backup)  # the new name is durable before the file is rewritten
+	_warn('TSVZ warning: {}: what cannot be read there is not written again: kept its bytes in {}'.format(path, backup), teeLogger)
 	return backup
 
 
@@ -5870,22 +5830,6 @@ def _specSnapshot(fileName):
 	"""Return ``(parts, stamp)`` before a read: ``stamp`` is the single part's ``_specStamp``, else None."""
 	parts, _ = _storeParts(fileName)
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
-
-
-def _matchOwner(fd, st):
-	"""Give a new copy the owner and group of the file ``st`` describes. Where that is not allowed,
-	a copy left in another group loses its group bits, so no one reads it who could not read the file."""
-	if not hasattr(os, 'fchown'):
-		return
-	for uid in (st.st_uid, -1):
-		try:
-			os.fchown(fd, uid, st.st_gid)
-			return
-		except OSError:
-			pass
-	created = os.fstat(fd)
-	if created.st_gid != st.st_gid:
-		os.fchmod(fd, created.st_mode & 0o7707)  # what the umask left, without the group bits
 
 
 def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False):
@@ -6371,12 +6315,12 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 
 			def keep(fd):
 				try:
-					return _specBackupPart(load.parts[0], fd, reporter)
+					return _specBackupPart(load.parts[0], fd, teeLogger)
 				except OSError as e:
 					attempt.note('refused', None, 'scrub skipped: could not keep a copy of the damaged part ({}); nothing was written'.format(e))
 			# (damaged data is not in what is written, or only unverified, spec §4.10, §16.6: the original bytes are kept)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),
-									   expect=stamp, memberSize=state.memberSize, known=info.known, keep=keep if info.lost or info.damaged else None,
+									   expect=stamp, memberSize=state.memberSize, known=info.known, keep=keep if info.lost or info.damaged or attempt.has('utf8') or attempt.has('checksum') else None,
 									   says=_encodeText('#_strip_trailing_whites_#\n#_fill_empty_with_default_#\n{}\n'.format(
 										   _specFormatRecord(initial, delimiter, marker=True)), 'utf-8', 'replace'))
 			if done is None:
@@ -8547,6 +8491,8 @@ memoryOnly:{self.memoryOnly}
 						break
 					# A writer that takes no lock appended while the rows were taken: taken in too, and taken again.
 					header = lines = None
+				if self._remake and not (snapshot or self._damaged):  # (memory holds what a read took: the rest goes)
+					_specBackupPart(self._fileName, f.fileno(), self.teeLogger)
 				started = True
 				self.dirty = self._damaged = True
 				f.seek(0)

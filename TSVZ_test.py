@@ -1860,75 +1860,23 @@ def test_cli_every_reading_operation_fails_after_a_stop(tmp_path):
 		assert (status, got) == (1, out), args
 
 
-def _backup_mode(tmp_path, p):
-	"""The mode of the <part>.damaged-<time> copy that a scrub of ``p`` makes, under umask 022."""
-	umask = os.umask(0o022)
-	try:
-		assert _run('scrub', p)[0] == 1
-	finally:
-		os.umask(umask)
-	backup = [n for n in os.listdir(str(tmp_path)) if n.startswith('s.tsvz.damaged-')][0]
-	return os.stat(str(tmp_path / backup)).st_mode & 0o7777
-
-
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX permission bits')
 @pytest.mark.parametrize('part_mode', [0o600, 0o640, 0o6777])
-def test_a_backup_copy_is_never_more_open_than_its_part(tmp_path, part_mode):
-	# The <part>.damaged-<time> copy holds the part's data: readable only by whoever could read the
-	# part, writable only by its owner, and never setuid, setgid, sticky or executable.
+@pytest.mark.parametrize('umask', [0o022, 0])
+def test_a_backup_copy_is_its_owners_alone(tmp_path, part_mode, umask):
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
 	os.chmod(p, part_mode)
-	mode = _backup_mode(tmp_path, p)
-	assert mode == part_mode & 0o644, '%o' % mode
-
-
-@pytest.mark.skipif(not hasattr(os, 'setxattr'), reason='access control lists')
-def test_a_backup_copy_of_a_part_with_an_access_control_list_is_its_owners_alone(tmp_path):
-	import struct
-	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
-	entries = [(1, 6, -1), (2, 4, 33), (4, 4, -1), (16, 4, -1), (32, 0, -1)]  # (owner, user 33, group, mask, others)
+	if not os.geteuid():  # (a copy that root makes of alice's part is alice's)
+		os.chown(p, 12345, 23456)
+	before = os.umask(umask)
 	try:
-		os.setxattr(p, 'system.posix_acl_access', struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries))
-	except OSError:
-		pytest.skip('no access control lists here')
-	assert _backup_mode(tmp_path, p) == 0o600 and os.stat(p).st_mode & 0o777 == 0o640
-
-
-@pytest.mark.skipif(getattr(os, 'geteuid', lambda: -1)() != 0, reason='needs root to give the part another owner')
-def test_a_backup_copy_belongs_to_the_owner_and_group_of_its_part(tmp_path):
-	# A copy root makes of alice's part stays alice's, in the part's group, not root's.
-	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
-	os.chown(p, 12345, 23456)
-	os.chmod(p, 0o640)
-	assert _run('scrub', p)[0] == 1
-	backup = [n for n in os.listdir(str(tmp_path)) if n.startswith('s.tsvz.damaged-')][0]
+		assert _run('scrub', p)[0] == 1
+	finally:
+		os.umask(before)
+	backup, = [n for n in os.listdir(str(tmp_path)) if n.startswith('s.tsvz.damaged-')]
 	st = os.stat(str(tmp_path / backup))
-	assert (st.st_uid, st.st_gid) == (12345, 23456)
-
-
-@pytest.mark.skipif(not hasattr(os, 'fchown'), reason='POSIX owners')
-def test_a_backup_copy_left_in_another_group_loses_its_group_bits(tmp_path, monkeypatch):
-	# Where the copy cannot be given the part's group, that group's members must not read it.
-	p = str(tmp_path / 'copy')
-	_touch(p)
-	os.chmod(p, 0o640)
-	part = os.stat(p)
-	stranger = os.stat_result((part.st_mode, 0, 0, 0, part.st_uid, part.st_gid + 1) + tuple(part)[6:])
-
-	def refuse(*args):
-		raise PermissionError(errno.EPERM, 'not permitted')
-	monkeypatch.setattr(os, 'fchown', refuse)
-	for created in (0o640, 0o600):  # 0o600: what a umask of 077 leaves; it must not be widened
-		os.chmod(p, created)
-		fd = os.open(p, os.O_RDONLY)
-		try:
-			TSVZ._matchOwner(fd, stranger)
-		finally:
-			os.close(fd)
-		assert os.stat(p).st_mode & 0o777 == 0o600, '%o' % created
+	assert (st.st_mode & 0o7777, st.st_uid) == (0o600, os.stat(p).st_uid), '%o' % st.st_mode
 
 
 @pytest.mark.skipif(not hasattr(os, 'posix_fallocate'), reason='needs posix_fallocate and RLIMIT_FSIZE')
@@ -11293,29 +11241,6 @@ def test_tsvzed_legacy_append_landing_right_after_the_store_s_own_write_is_still
 	assert dict(t) == {'a': ['a', '1'], 'b': ['b', '1'], 'ext': ['ext', 'B']} == _back(p)
 
 
-@pytest.mark.parametrize('suffix', ['tsv.bz2', 'tsv.xz'])
-@pytest.mark.parametrize('rows', [200, 3000])  # what the cut leaves after the new streams: under the codec's 8 KiB read, and over it
-def test_tsvzed_legacy_bz2_xz_rewrite_cut_short_leaves_no_old_rows(tmp_path, capsys, suffix, rows):
-	# A whole rewrite writes over the file and cuts it at the end. One that stopped before the cut (kill -9, a power
-	# cut) left the new streams and then the old file's tail, which BZ2File and LZMAFile take for the end of the file,
-	# silently: a store knew only what they read, and read the old members in the tail as another process's append,
-	# writing old values and deleted keys back into the file. It is damage, noted as gzip's is.
-	p = str(tmp_path / ('torn.' + suffix))
-	codec = suffix.rpartition('.')[2]
-	rng = random.Random(rows)
-	_touch(p, TSVZ._compressBytes(codec, b'key\tval\n' + b''.join(b'k%d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(rows)), memberSize=4096))
-	new = TSVZ._compressBytes(codec, b'key\tval\n' + b''.join(b'k%d\tNEW\n' % i for i in range(1, rows, 2)))
-	assert len(new) < os.path.getsize(p)
-	with open(p, 'r+b') as f:
-		f.write(new)
-	t = TSVZ.TSVZed(p, header='key\tval', append_check_delay=0.001, verbose=False)  # rewrite_on_load: written whole
-	time.sleep(0.05)  # background ticks
-	t.close()
-	back = _back(p)
-	assert len(back) == rows // 2 and all(v == ['k' + k[1:], 'NEW'] for k, v in back.items())
-	assert 'compressed stream is damaged' in capsys.readouterr().err
-
-
 def test_tsvzed_legacy_defaults_set_in_memory_survive_the_store_own_append(tmp_path, capsys):
 	# setDefaults() made the store forget the bytes it knew, so its own next append was taken for another process's
 	# change: the file was read whole and memory's defaults went back to the file's.
@@ -14177,9 +14102,9 @@ def test_members_a_gzip_member_whose_crc_fails_is_not_used(tmp_path, capsys):
 	p = str(tmp_path / 'g.tsv.gz')
 	_touch(p, _member('tsv.gz', b'key\tval\nk0\tv0\n') + bad + _member('tsv.gz', b'z\t9\n'))
 	data, warnings = _read_quiet(p, capsys)
-	# Not a member cut short: reading stops there, as before (it may be the old bytes a whole rewrite cut short left).
-	assert data == {'k0': ['k0', 'v0']}
-	assert len(warnings) == 1 and 'do not decode' in warnings[0] and 'stopped' in warnings[0], warnings
+	# It is left out, and the reading goes on (5.31).
+	assert data == {'k0': ['k0', 'v0'], 'z': ['z', '9']}
+	assert len(warnings) == 1 and 'do not decode' in warnings[0] and 'the rest is read' in warnings[0], warnings
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
@@ -14203,16 +14128,16 @@ def test_members_trailing_garbage_is_reported_and_the_members_before_it_read(tmp
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-def test_members_reading_stops_at_the_old_bytes_a_cut_whole_rewrite_left(tmp_path, capsys, suffix):
-	# A rewrite writes over the file from offset 0; one killed part way leaves its new members, then the old bytes
-	# from the middle of an old member on, then old members, which hold rows as they were. Those are not read: the
-	# damaged bytes are not a member cut short, so reading stops there, as before.
+def test_members_the_old_ones_that_a_cut_rewrite_of_5_30_left_are_read(tmp_path, capsys, suffix):
+	# Up to 5.30 a rewrite wrote over the file from offset 0; one killed part way left its new members, then the old bytes
+	# from the middle of an old member on, then old members, which hold rows as they were. No reader can tell that from a
+	# damaged member, behind which it reads on (5.31; docs/limitations.md). A rewrite by 5.31 leaves all its rows behind that.
 	old = _member(suffix, b'key\tval\n' + b''.join(b'k%d\told\n' % i for i in range(3000))) + _member(suffix, b'gone\tback\n')
 	new = _member(suffix, b'key\tval\nk0\tnew\n')
 	p = str(tmp_path / ('g.' + suffix))
 	_touch(p, new + old[len(new) + 40:])
 	data, warnings = _read_quiet(p, capsys)
-	assert data == {'k0': ['k0', 'new']} and len(warnings) == 1 and 'stopped' in warnings[0], (data, warnings)
+	assert data == {'k0': ['k0', 'new'], 'gone': ['gone', 'back']} and len(warnings) == 1 and 'left out' in warnings[0], (data, warnings)
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
@@ -16485,13 +16410,13 @@ def test_rewrite_on_load_compacts_a_clean_file(tmp_path):
 
 
 def _damaged_gz(p):
-	"""A .tsv.gz whose later rows no read reaches: a whole member, then bytes that do not decode, then a whole member."""
+	"""A .tsv.gz with damage in its middle: a whole member, then bytes that do not decode, then a whole member."""
 	_touch(p, gzip.compress(b'a\t1\n') + b'\x1f\x8b\x08garbage' + gzip.compress(b'b\t2\n'))
 
 
 @pytest.mark.parametrize('option', ['rewrite_on_exit', 'rewrite_on_load'])
 def test_an_automatic_rewrite_leaves_damage_alone_when_no_row_went_after_it(tmp_path, option):
-	# Only memory's rows would be left of the file, and the bytes past the damage hold rows no read reached. A store with
+	# Only memory's rows would be left of the file, and the damaged bytes can hold rows that no read reached. A store with
 	# nothing to add does not make that choice for the program: only an explicit call does.
 	p = str(tmp_path / 'r.tsv.gz')
 	_damaged_gz(p)
@@ -16508,7 +16433,7 @@ def test_rewrite_force_makes_a_file_with_damage_again_as_mapToFile_does(tmp_path
 	t = TSVZ.TSVZed(p, verbose=False)
 	assert t._remake and t.rewrite(force=True) is True
 	t.close()
-	assert gzip.decompress(_bytes(p)) == b'a\t1\n'
+	assert gzip.decompress(_bytes(p)) == b'a\t1\nb\t2\n'
 
 
 # --------------------------------------------------------------------------
@@ -28238,8 +28163,8 @@ NO_MEMORY = [MemoryError(), zlib.error('Error -4 while decompressing data'),
 
 
 @pytest.mark.parametrize('error', NO_MEMORY, ids=['python', 'zlib', 'zstd'])
-@pytest.mark.parametrize('where', ['a member', 'a cut member'])
-@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsvz.bz2'])
+@pytest.mark.parametrize('suffix,where', [(suffix, 'a member') for suffix in ('tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsvz.bz2')]
+						 + [('tsvz.gz', 'a cut member'), ('tsvz.bz2', 'a cut member')])  # (a cut one's own bytes are decoded in a .tsvz part only)
 def test_no_memory_to_decompress_is_no_damage(tmp_path, monkeypatch, suffix, where, error):
 	# The decompressor's lack of memory counted as a corrupt member: memory got fewer rows, which a TSVZed then wrote over the
 	# file (5.20).
@@ -34058,3 +33983,123 @@ def test_two_old_keys_that_hold_the_delimiter_themselves_keep_their_rows(tmp_pat
 	TSVZ.appendTabularFile(p, [key, '3', 'y'], strict=False, **given)
 	_written_again(p, call, **given)
 	assert _bytes(p).count(b'\n') == 3 and TSVZ.readTabularFile(p, strict=False, **given)[key] == [key, '3', 'y']
+
+
+# --------------------------------------------------------------------------
+# 5.31: a .tsv-family file is read on behind a damaged member, and kept before it is written anew
+# --------------------------------------------------------------------------
+def _damaged_member(suffix, at=0):
+	"""``(data, rows)``: a file of three members, of which the one at ``at`` does not decode, and the rows of those that a read gives."""
+	texts = [b'key\tval\na\t1\n', b'b\t2\nc\t3\n', b'c\t4\nd\t5\n']
+	members = [_member(suffix, text) for text in texts]
+	bad = members[at]
+	members[at] = bad[:len(bad) // 2] + bytes(255 - byte for byte in bad[len(bad) // 2:-4]) + bad[-4:]
+	if not at:
+		return b''.join(members), {}
+	rows = [line.split(b'\t') for i, text in enumerate(texts) if i != at for line in text.splitlines()[not i:]]
+	return b''.join(members), {row[0].decode(): [cell.decode() for cell in row] for row in rows}
+
+
+def _kept_copies(p):
+	"""What the copies beside ``p`` hold, each of which is its owner's alone."""
+	folder = os.path.dirname(p)
+	names = sorted(name for name in os.listdir(folder) if name.startswith(os.path.basename(p) + '.damaged-'))
+	assert all(os.name != 'posix' or os.stat(os.path.join(folder, name)).st_mode & 0o7777 == 0o600 for name in names)
+	return [_bytes(os.path.join(folder, name)) for name in names]
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('at', [1, 2])
+def test_a_read_goes_on_behind_a_damaged_member(tmp_path, capsys, suffix, at):
+	# (it stopped there unless the member was cut short, and the rows behind it were not shown)
+	p = str(tmp_path / ('s.' + suffix))
+	data, want = _damaged_member(suffix, at)
+	_touch(p, data)
+	got, warnings = _read_quiet(p, capsys)
+	assert got == want and len(warnings) == 1 and 'left out' in warnings[0] and 'stopped' not in warnings[0], warnings
+	assert ('the rest is read' in warnings[0]) == (at == 1), warnings
+	with TSVZ.TSVZedLite(p, header='key\tval') as lite:
+		assert {key: list(lite[key]) for key in lite} == want
+	t = _stopped(p)
+	assert {key: list(row) for key, row in t.items()} == want
+	t.close()
+	assert _bytes(p) == data and _kept_copies(p) == []  # (a program that only reads leaves it as it is)
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('at', [0, 1])
+@pytest.mark.parametrize('how', ['scrub', 'set', 'rewrite', 'clear'])
+def test_a_damaged_compressed_file_is_kept_before_it_is_written_anew(tmp_path, capsys, suffix, at, how):
+	# (one flipped byte in the first member, and a scrub or one set left the header alone, with exit 0 and no copy)
+	p = str(tmp_path / ('s.' + suffix))
+	data, want = _damaged_member(suffix, at)
+	_touch(p, data)
+	if how == 'scrub':
+		TSVZ.scrubTabularFile(p, header='key\tval')
+	else:
+		t = _stopped(p)
+		if how == 'set':
+			t['new'] = ['new', '1']
+			want['new'] = ['new', '1']
+			t.commitAppendToFile()
+		elif how == 'clear':
+			t.clear()
+			want = {}
+		else:
+			t.rewrite(force=True)
+		t.close()
+	assert _back(p) == want
+	assert _kept_copies(p) == ([data] if how != 'clear' else [])  # (a clear drops the rows on purpose)
+	assert ('.damaged-' in capsys.readouterr().err) == (how != 'clear')
+	assert _read_quiet(p, capsys) == (want, [])
+
+
+def test_a_damaged_compressed_file_is_kept_once_however_often_its_rewrite_fails(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsv.gz')
+	data, want = _damaged_member('tsv.gz', 1)
+	_touch(p, data)
+	t = _stopped(p)
+	real, fails = TSVZ._writeText, [1, 1, 1]
+
+	def write(*args, **kwargs):
+		if fails:
+			fails.pop()
+			raise OSError(errno.EIO, 'injected')
+		return real(*args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_writeText', write)
+	t['new'] = ['new', '1']
+	for _ in range(4):
+		t.hardMapToFile()
+	assert not fails and _back(p) == dict(want, new=['new', '1']) and len(_kept_copies(p)) == 1
+
+
+@pytest.mark.parametrize('how', ['scrub', 'set'])
+def test_a_damaged_compressed_file_that_cannot_be_kept_is_not_written_anew(tmp_path, monkeypatch, capsys, how):
+	p = str(tmp_path / 's.tsv.gz')
+	data, want = _damaged_member('tsv.gz', 1)
+	_touch(p, data)
+
+	def no_room(*args):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	monkeypatch.setattr(TSVZ, '_specBackupPart', no_room)
+	if how == 'scrub':
+		assert _run('scrub', p)[0] == 1
+		assert _bytes(p) == data
+		return
+	t = _stopped(p)
+	t['new'] = ['new', '1']
+	t.commitAppendToFile()
+	t.close()
+	assert _bytes(p).startswith(data) and _back(p) == dict(want, new=['new', '1'])  # (the row went behind it, and is read)
+	assert 'No space left' in ''.join(capsys.readouterr())
+
+
+@pytest.mark.parametrize('line', [b'b\tM\xfcller\n', b'#_checksum_sha256_#\nb\t2\n#_checksum_sha256_#\t' + b'0' * 64 + b'\n'], ids=['utf8', 'checksum'])
+def test_a_scrub_of_a_tsvz_file_keeps_the_bytes_that_it_replaces(tmp_path, line):
+	# (what is not UTF-8 is written again as U+FFFD, and a checksum that did not hold is one that does no more)
+	p, q = str(tmp_path / 's.tsvz'), str(tmp_path / 'whole.tsvz')
+	data = b'#_version_#\t1\na\t0\na\t1\n' + line
+	_touch(p, data)
+	_touch(q, b'#_version_#\t1\na\t0\na\t1\n')
+	assert TSVZ._specScrub(p)[1] is True and TSVZ._specScrub(q)[1] is True
+	assert _kept_copies(p) == [data] and _kept_copies(q) == []

@@ -1463,3 +1463,14 @@ entries go last, in the same commit as the change:
 - Lesson: change a file so that it is right at every step, to readers that know nothing of the change: what needs a repair needs somebody who comes to make it. Here
   the format already had the means, as a key's last line counts. To test it, record the writes, build what the file holds at each end of a page and between any
   two calls, and read every one of those with every reader; look at the order of the syncs too (a disk can take the cut before the text).
+
+## 2026-12-26 TSVZ 5.31: a damaged compressed file is read on, and kept before it is written anew
+- Changed: a read of a compressed `.tsv`-family file leaves out a damaged member after the first and goes on behind it, as a `.tsvz` read does; up to 5.30 it
+  stopped there unless the member was merely cut short. A scrub of such a file, and a rewrite by a store whose read met damage, first keep a copy of it,
+  `<file>.damaged-<time>`, and so does a scrub of a `.tsvz` file that replaces bytes that are not UTF-8 or a checksum that did not hold. Every such copy is
+  its owner's alone (mode 0600); it had the part's mode.
+- Why we had to change: one flipped byte hid every row behind it, and the next scrub, or one set, wrote the file without them, with exit 0 and no copy.
+- Original design was wrong because: the read stopped so that the old rows that a killed rewrite leaves behind its new ones did not come back. It guarded against a
+  file that our own rewrite made by hiding the good rows of every file with other damage; and the rewrite after it wrote what the read had taken, not what was there.
+- Lesson: a program that writes a file anew from what a read took keeps the bytes that the read could not take first. And where a guard is there because another
+  part of ours leaves a bad state, end that state and take the guard out.

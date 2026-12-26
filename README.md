@@ -303,7 +303,8 @@ compressed member or a zero-filled line (a member cut short by a crash keeps
 the whole lines it decoded; a corrupt member or a zero-filled line is
 recovered, skipped or stops the read, as the store's `#_on_corruption_#` says,
 `recover` by default, spec §4.9, §4.10, §16.6; a scrub that rewrites such a
-part keeps the original as `<part>.damaged-<time>`), a part before the last that
+part, or replaces invalid UTF-8 or a wrong checksum, keeps the original as
+`<part>.damaged-<time>`, which its owner alone can read), a part before the last that
 an I/O or permission error keeps from being read, and a delimiter or encoding
 argument that conflicts with the extension. A store that cannot be read (no
 permission, an I/O error, no file descriptor free) is not one of them: opening or
@@ -426,24 +427,24 @@ memory, as if it had made the call after the fork.
 A file another process removed is made
 again from memory by the store's next write, an append included; while that rewrite
 fails or is refused, the rows are appended to a new file there, and memory keeps all of
-them for the rewrite that gets through. A compressed file is read member by member, and a
+them for the rewrite that gets through.
+
+A compressed file is read member by member, and a
 member's rows are used only once it passes its codec's check (the gzip CRC-32 and length,
-the bzip2 CRCs, the xz check, the zstd content checksum TSVZ writes): a member after the
-first cut short, as a writer killed mid-append leaves it, is left out whole and the
-members after it are read; a first member cut short and any other damage (bytes that do
-not decode, a member that fails its check) stop the read there (L5). A rewrite of a
-multi-member file killed inside a later member's write can make a read take its old
-members back ([docs/limitations.md](docs/limitations.md)). A
+the bzip2 CRCs, the xz check, the zstd content checksum TSVZ writes). A member after the
+first that is damaged, or cut short as a writer killed mid-append leaves it, is left out
+whole and the members after it are read (5.31; up to 5.30 other damage than a cut one
+stopped the read there; what a killed rewrite by one of those left can [bring old rows back](docs/limitations.md#a-multi-member-compressed-rewrite-killed-inside-a-later-members-write-can-bring-old-rows-back)). Damage in the first member stops the read (L5). A
 compressed file another writer left damaged is made again too: what the read did not get
-goes, the damaged member and, after damage that stops the read, everything after it (rows
-appended there would be read by no one). While that
-rewrite fails, the rows are appended after the damage and memory keeps them for the
+goes, and a copy of the file as it was is kept first, `<file>.damaged-<time>`, which its owner
+alone can read (5.31; a scrub keeps one too). While that
+rewrite fails, or no copy can be made, the rows are appended after the damage and memory keeps them for the
 next rewrite that gets through; while it is refused (a row changed in place to text
 the encoding cannot hold), they are appended after it as in 4.9, and the next read
-drops them. Either way `close()` tries the rewrite once more, whatever
+of a file whose first member is damaged drops them. Either way `close()` tries the rewrite once more, whatever
 `rewrite_on_exit` says. Appends that do not read the store first (`tsvz set`,
 `appendTabularFile`, `TSVZedLite`, and a `TSVZed` with `monitor_external_changes=False`
-for damage that lands after it loaded the file) still land after damage that stops the
+for damage that lands after it loaded the file) still land after damage in the first member, which stops the
 read ([docs/limitations.md](docs/limitations.md)).
 
 It knows the size and SHA-256 of the bytes it last read or wrote. When another process
@@ -550,8 +551,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   | `rewrite_interval=N` | `if t.dirty: t.rewrite(force=True)` after the open, and in a long-running program now and then, say once a day |
 
   - Without `rewrite_on_exit` or its call, a row changed in place and not set is lost at the end of the program.
-  - Where the open warns of a damaged compressed file that `reading stopped there`, copy the file first: the options leave it as it is until
-    a row is set, but the call drops what lies behind the damage.
+  - Where the open warns of a damaged compressed file, copy the file first (5.31 does that itself): the options leave it as it is until
+    a row is set, but the call drops what could not be read.
   - Do not call `mapToFile()` instead where another program writes to the file too: it can write over
     [that program's changes](#fault-tolerance).
   - A forked child has none of the three. Where yours sets `rewrite_on_exit` again, make the call at its end, before its `close()`, and not
@@ -593,7 +594,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   stops at the next request (that request may fail), and its log says so. `tsvz stop` exits 0 on a store that the server may only read, if
   it wrote nothing.
 - A closed or full standard error no longer stops a command or leaves a server's client unanswered.
-- The `.damaged-` copy that a scrub makes of a part with an access control list is readable by its owner alone.
+- The `.damaged-` copy that a scrub makes of a part with an access control list is readable by its owner alone. (From 5.31 every one is.)
 - On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0,
   writes with `sync=True` do not raise, and a `TSVZed` of a `.tsvz` store does not append its rows again at every tick.
 - `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads a
@@ -2718,7 +2719,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L2 | Setting a row whose values are all empty deletes it in memory too (it already meant delete on disk), with a warning. |
 | L3 | `TSVZedLite` on a compressed file keeps rows in memory; 3.39 read compressed bytes as text. Rows held in memory (also `#` keys) are returned directly. |
 | L4 | New warnings on stderr (invalid encoding, lines dropped by `strict`); data unchanged. |
-| L5 | A damaged compressed file is read up to the damage instead of raising; from 5.4 a member cut short after the first is left out and the members after it are read (a damaged first member stops the read). |
+| L5 | A damaged compressed file no longer raises: a damaged member is left out and the members after it are read (from 5.4 one cut short, from 5.31 any). Damage in the first member stops the read. |
 | L6 | `mapToFile` no longer glues a row it adds at the end of the file to the next one. |
 | L7 | `TSVZed`'s `in` and `get` find a key as `t[key]` does (L28). 3.39 matched them exactly, so `'x ' in t` was false while `t['x ']` read `x`, and `t.setdefault('x ', …)` overwrote `x`. |
 | L8 | Appending (`TSVZed`, `TSVZedLite`, `appendTabularFile`, `appendLinesTabularFile`) to an existing empty file (no byte, or a compressed file holding only empty streams) writes the store's header first, as creating the file does; 3.39 wrote the rows alone (a read then took the first one for the header), and `appendTabularFile` with `strict` refused the file. |
