@@ -814,6 +814,21 @@ def _writeAt(fd, at, data):
 	_writeAll(fd, data)
 
 
+def _writeAtEnd(fd, end, data):
+	"""Write ``data`` behind the file, which a look found ``end`` bytes long, and not over what a program that takes no lock has appended since: with O_APPEND
+	(Windows has no way to set it on an open file: there it goes where the file is seen to end just before). Returns where ``data`` begins."""
+	if os.name == 'posix':
+		flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+		fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
+		try:
+			_writeAt(fd, end, data)
+		finally:
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+	else:
+		_writeAt(fd, os.fstat(fd).st_size, data)
+	return os.lseek(fd, 0, os.SEEK_CUR) - len(data)
+
+
 def _readAt(fd, at, length):
 	"""Up to ``length`` bytes from the offset ``at`` of the file (unbuffered)."""
 	chunks = []
@@ -834,11 +849,12 @@ def _placeholder(length, delimiter, head=b''):
 	return (head + b'#_rewriting_#' + delimiter).ljust(length, b'#')[:length]
 
 
-def _hidden(copy, delimiter):
-	"""What stands in the place of ``copy`` (_inPages) until it is there: _placeholder, that ends a line at each end of a page where ``copy`` does. Where
-	a kill cuts this write the file ends there, and what a shell's `>>` appends then would else be a part of that line."""
+def _hidden(copy, delimiter, lead=b''):
+	"""``lead``, and then what stands in the place of ``copy`` (_inPages) until it is there: _placeholder, that ends a line at each end of a page where ``copy``
+	does. Where a kill cuts this write the file ends there, and what a shell's `>>` appends then would else be a part of that line."""
 	page = _placeholder(_PAGE, delimiter)
-	return b''.join(page[:-1] + b'\n' if copy[at - 1:at] == b'\n' else page for at in range(_PAGE, len(copy) + 1, _PAGE))
+	ended = page[:-1] + b'\n'
+	return b''.join(itertools.chain((lead,), (ended if copy[at - 1:at] == b'\n' else page for at in range(_PAGE, len(copy) + 1, _PAGE))))
 
 
 def _fillIn(fd, at, text):
@@ -970,9 +986,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				last = lines.rfind(b'\n' + key + delimiter) + 1
 				copy = (re.sub(br'\n%s(?:%s)*(?=\n)' % (re.escape(key), re.escape(delimiter)), b'', lines[:last]) + lines[last:])[1:]
 			copy = _inPages(copy, says)
-			lead = b'\n' * (max(at - size, 0) + 2 * _PAGE)  # (more than goes in front of it, mostly: one write, with nothing left to make by then)
-			line = memoryview(lead + _hidden(copy, delimiter))
-		# From this look to the first write is a moment only: what a program with no lock appends just then is written over.
+			lead = max(at - size, 0) + 3 * _PAGE  # (more line ends than go in front of it, mostly: one write, with nothing left to make by then)
+			line = memoryview(_hidden(copy, delimiter, b'\n' * lead))
 		end = os.fstat(fd).st_size
 		behind += _readAt(fd, began + len(behind), end - began - len(behind))
 		if wholeLines and end > size and (torn or not behind.endswith(b'\n')):
@@ -981,22 +996,29 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		stop = at + len(late)
 		try:
 			if codec and copy:
-				begin = end
+				begin, past = end, end + len(copy)
 				_lookForRoom(fd, len(copy))
 				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
 				_fillIn(fd, begin, copy)
 			elif copy:
 				whole = began + behind.rfind(b'\n') + 1  # (a line that is not whole is put aside)
-				begin = -(-max(end, whole + 1, stop + 2) // _PAGE) * _PAGE
-				_lookForRoom(fd, begin + len(copy) - end)
-				gap = min(begin - whole, len(lead))
-				if begin - whole > gap:
-					_writeAt(fd, whole, b'\n' * (begin - whole - gap))
-				_writeAt(fd, begin - gap, line[len(lead) - gap:])
+				begin = (1 - (-max(end, whole + 1, stop + 2) // _PAGE)) * _PAGE  # (a page further than it need be: room for what is below)
+				gap = begin - end
+				_lookForRoom(fd, gap + len(copy))
+				if end > whole:
+					_writeAt(fd, whole, b'\n' * (end - whole))
+				# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it.
+				landed = _writeAtEnd(fd, end, line[lead - gap:] if gap <= lead else b'\n' * (gap - lead) + line)
+				line, past = None, landed + gap + len(copy)
+				if landed > end:  # (such a row came: it is one more behind the text, and the copy goes to the first whole page that leaves it there)
+					more = _readAt(fd, end, landed - end)
+					behind, late, stop, end = behind + more, late + more, stop + len(more), landed
+					begin = -(-max(landed + 1, stop + 2) // _PAGE) * _PAGE
+					_fillIn(fd, begin, _hidden(copy, delimiter))  # (whole pages of what was written for it)
 				_fillIn(fd, begin, copy)
 			if copy:
 				_fsync(fd)
-				end, copied = begin + len(copy), True
+				end, copied = past, True
 		except BaseException as e:
 			_writeAt(fd, began, behind)
 			os.ftruncate(fd, end)
@@ -1036,11 +1058,13 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			return True, at, True
 	if end > stop:
 		_writeAt(fd, 0, _readAt(fd, 0, 1))  # (as it is there: an append that has waited for a write goes before this one)
-		more = _readAt(fd, end, os.fstat(fd).st_size - end)
-		if more:
+		while True:  # (moved up until the file has stopped growing: what comes between the last look and the cut is cut off)
+			more = _readAt(fd, end, os.fstat(fd).st_size - end)
+			if not more:
+				break
 			_writeAt(fd, stop, more)
-			late += more
-		os.ftruncate(fd, stop + len(more))
+			late, end, stop = late + more, end + len(more), stop + len(more)
+		os.ftruncate(fd, stop)
 	_fsync(fd)
 	return True, at, bool(late)
 

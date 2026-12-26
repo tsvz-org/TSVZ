@@ -33871,7 +33871,25 @@ def test_a_row_that_a_program_with_no_lock_appends_as_a_store_rewrites_its_file_
 		t.close()
 
 
-def test_a_rewrite_with_no_room_for_the_text_twice_is_made_all_the_same(tmp_path):
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+@pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, TSVZ.clearTabularFile], ids=['scrub', 'clear'])
+def test_rows_that_a_program_with_no_lock_appends_as_a_scrub_writes_stay(tmp_path, monkeypatch, ext, change):
+	# (a row that came between the look at the file's size and the first write was written over, and one that came as such rows were moved up was cut off)
+	p = str(tmp_path / ('s' + ext))
+	_touch(p, b'#' * (ext == '.tsvz') + b'id\tv\n' + _both(_ROWS))
+	real, late = TSVZ._writeAll, []
+
+	def write(fd, data):
+		if len(late) < 2 or len(late) == 2 and late[1] in bytes(data):  # before its first write, before its next, and as it moves such a row up
+			late.append(b'late%d\tx\n' % len(late))
+			_append_external(p, late[-1])
+		real(fd, data)
+	monkeypatch.setattr(TSVZ, '_writeAll', write)
+	change(p)
+	monkeypatch.undo()
+	got = TSVZ.readTabularFile(p)
+	assert len(late) == 3 and [got.get('late%d' % i) for i in range(3)] == [['late%d' % i, 'x'] for i in range(3)]
+	assert b'#_rewriting_#' not in _bytes(p) and len(set(got) - {'id'}) == 3 + (0 if change is TSVZ.clearTabularFile else 200)
 	# (over the old text at once, as before 5.31; one that has no room either leaves the file as it was)
 	p = str(tmp_path / 's.tsv')
 	code = '\n'.join([
