@@ -106,7 +106,7 @@ def _skipZeros(src):
 			return
 
 
-def _checkedMembers(f, codec, damage, first=True):
+def _checkedMembers(f, codec, damage):
 	"""Yield the text of each member (gzip member, bzip2 or xz stream, zstd frame) of ``codec`` in the open binary
 	file ``f`` (at offset 0; it is seeked) once that member has decoded to its end and passed its check, and append
 	to ``damage`` a note for each member left out.
@@ -122,20 +122,18 @@ def _checkedMembers(f, codec, damage, first=True):
 	the codec begins (its magic bytes: gzip 1F 8B 08, bzip2 'BZh', xz FD '7zXZ' 00, zstd 28 B5 2F FD), as spec
 	§16.6 has them.
 
-	- The first member of the file damaged stops the reading there: nothing is read. A rewrite by 5.30 or older that was killed part way
-	  leaves its new first member cut short and then the old file's bytes, its old
-	  members among them, which hold rows as they were (deleted keys too); a killed append can leave it only to a
-	  file that held nothing. (``first``: False where ``f`` holds only what follows other bytes of the file.)
-	- A later member that is damaged is left out whole, and reading goes on at the next one, as in a .tsvz part: one cut short (what a killed append
-	  leaves, whose rows its writer was never told were saved), or bytes that do not decode or fail their check. A rewrite that was killed leaves the
-	  same shape. From 5.31 all its rows are read behind that (_writeText); one of an older version brings back rows as they were
-	  (docs/limitations.md).
+	It is left out whole, the file's first too, and reading goes on at the next one, as in a .tsvz part: one cut short (what a killed append leaves,
+	whose rows its writer was never told were saved), or bytes that do not decode or fail their check. A rewrite that was killed leaves the same
+	shape. From 5.31 all its rows are read behind that (_writeText); one of an older version brings back rows as they were (docs/limitations.md).
+	(Up to 5.30 a damaged first member stopped the read: nothing was read.) Line 1 goes with the first: an empty line stands for it, as in a file
+	that has no header, so that a reader given one takes no row for it.
 
 	A zstd frame written without a content checksum (TSVZ always writes one, spec §16.8) is complete once it
 	decodes to its end.
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
+	given = lost = False
 	while True:
 		if name == 'xz':
 			_skipZeros(src)
@@ -143,15 +141,13 @@ def _checkedMembers(f, codec, damage, first=True):
 		if status == 'none':
 			return
 		if status == 'complete':
-			first = False
 			if output:
+				if lost and not given:
+					yield b'\n'
+				given = True
 				yield output
 			continue
-		if first:
-			damage.append('the first member is cut short or does not decode ({}): reading stopped there; a scrub '
-						  '(tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header'.format(
-				error or 'it ends before the member does'))
-			return
+		lost = True
 		following = _nextMemberStart(f, codec, start + 1)
 		damage.append('the member at byte {} is cut short or its bytes do not decode ({}): left out{}'.format(
 			start, error or 'it ends before the member does', '' if following is None else ', the rest is read'))
@@ -164,7 +160,7 @@ def _firstLineIn(f, codec):
 	"""Line 1 (bytes, with its newline) of the members of ``codec`` in the open binary file ``f`` (at offset 0; it is
 	seeked), as _checkedMembers reads it, without holding the first member: it is decoded in pieces and only line 1
 	of it kept, and handed over once the member has passed its check, so a header check of a file another tool
-	compressed whole costs its decoding, not its text in memory. When the first member does not end line 1 (or
+	compressed whole costs its decoding, not its text in memory. b'' where line 1 was in a damaged member. When the first member does not end line 1 (or
 	is damaged), the members are read as _openStreams reads them (raising _DamagedStream at the end)."""
 	src = _PartBytes(f, block=1 << 16)
 	decompressor = None
@@ -193,7 +189,8 @@ def _firstLineIn(f, codec):
 	f.seek(0)
 	stream = _openStreams(codec, f)
 	try:
-		return stream.readline()
+		line = stream.readline()
+		return b'' if stream.headless else line
 	finally:
 		stream.close()
 
@@ -240,6 +237,7 @@ class _MemberStream(io.RawIOBase):
 
 	def _restart(self):
 		self.damage = []
+		self.headless = False  # line 1 was in a member that was left out: an empty line stands for it
 		self.noted = 0  # the notes in ``damage`` as the last member was handed out: at the end all of them, when that one was whole
 		self._members = _checkedMembers(self.f, self.codec, self.damage)
 		self._out = memoryview(b'')
@@ -257,6 +255,7 @@ class _MemberStream(io.RawIOBase):
 			if output is None:
 				return 0
 			self._out, self.noted = memoryview(output), len(self.damage)
+			self.headless = self.headless or not self._pos and self.noted > 0
 		n = min(len(b), len(self._out))
 		b[:n] = self._out[:n]
 		self._out = self._out[n:]
@@ -297,6 +296,10 @@ class _MemberReader(io.BufferedReader):
 	would return nothing at the end of the text, when a member was left out: every member that passed its check
 	has been read by then, so a read that takes the error for damage has missed none of them. A read() of the rest
 	(no size) returns it all, and raises only when called again."""
+
+	@property
+	def headless(self):
+		return self.raw.headless
 
 	def _end(self, data, size):
 		if not data and size != 0 and self.raw.damage:
@@ -780,13 +783,13 @@ def _readAfter(f, known):
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n'
 
 
-def _decodeMembers(codec, data, first=True):
+def _decodeMembers(codec, data):
 	"""``(text, damage)``: what ``data`` (members or frames of ``codec`` one after another, such as what other
 	processes appended to a legacy file after a damage) holds, read as a compressed legacy file is read
-	(_checkedMembers, ``first`` too: the members that pass their check), and a note for each place it is damaged (an
+	(_checkedMembers: the members that pass their check), and a note for each place it is damaged (an
 	empty list when it is not)."""
 	damage = []
-	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage, first)), damage
+	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage)), damage
 
 # What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL ("fd is
 # bound to a special file which does not support synchronization"), ENOTSUP / EOPNOTSUPP (some FUSE and network
@@ -3048,12 +3051,13 @@ def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, 
 	wider = _legacyExtendsHeader(header, line, delimiter) if widening and raw else 0
 	if wider:
 		return (wider if correctColumnNum == -1 else correctColumnNum), 1
+	# A line 1 that was in a damaged member (``headless``) is taken for this header: nothing in the file says otherwise.
 	# A file that holds nothing (no byte, or only empty compressed streams) is an empty store with this header, as
 	# an append to it takes it (it writes the header first): not a header mismatch.
 	if said is not None and raw and said[0] == line:
 		matches = _headerMatches(header, line, delimiter)  # (said already for this line)
 	else:
-		matches = not raw or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter)
+		matches = not raw or getattr(file, 'headless', False) or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter)
 		if said is not None and not matches:
 			said[0] = line
 	if matches and correctColumnNum == -1:
@@ -3288,7 +3292,8 @@ def _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeade
 			line = first
 		else:
 			line = _legacyFirstLine(fileName, encoding, teeLogger)
-		if _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
+		# (no line 1 in a file that holds something: it was in a damaged member, and is taken for the header, as the reads take it)
+		if assume is None and not line or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
 			correctColumnNum = len(header)
 			if verbose:
 				__teePrintOrNot(f"correctColumnNum: {correctColumnNum}",teeLogger=teeLogger)
@@ -3300,6 +3305,7 @@ def _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeade
 def _legacyFirstLine(fileName, encoding, teeLogger):
 	"""The first line of the legacy file ``fileName`` (which exists) as text; '' for a file that holds nothing: no byte,
 	or, compressed, only empty streams (a 0-byte .bz2 or .xz is no stream to read, as _fileHoldsNothing's readers know).
+	Also for a compressed file whose line 1 was in a damaged member (_firstLineIn).
 	Read under the READ lock (_readLock), as every read is: a header check runs before the append takes its lock, and
 	met part way, another process's rewrite would read as a damaged first member, or as half its line 1."""
 	with _readLock(fileName):
@@ -4286,6 +4292,10 @@ class _RawTap(object):
 			self._lines = iter(self.f)
 		return self._keep(next(self._lines))
 
+	@property
+	def headless(self):
+		return getattr(self.f, 'headless', False)
+
 	def tell(self):
 		return self.f.tell()
 
@@ -4308,6 +4318,8 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 				raw = tap.raw
 				start = _legacyReadHeader(tap, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter,
 										  correctColumnNum, encoding, reporter)
+				if tap.headless and any(header) and verifyHeader:  # (the damaged member held it: the scrub puts it back)
+					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
 				if start is not None:
 					width, end, _ = _legacyReadLoop(tap, fileName, taskDic, start[0], start[1], strict, delimiter, defaults, False,
 													encoding, reporter)
@@ -8789,7 +8801,7 @@ memoryOnly:{self.memoryOnly}
 		damage = None
 		try:  # what it notes is reported however it ends
 			if codec:
-				rest, damage = _decodeMembers(codec, rest, first=not size)
+				rest, damage = _decodeMembers(codec, rest)
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
@@ -10979,7 +10991,7 @@ class _ServeStore(object):
 								raise
 							reporter.note('damaged', None, _streamDamage(e))
 							return
-						if raw and any(self._legacyHeader(raw.decode('utf8', errors='replace'), log)):
+						if raw and any(self._legacyHeader(None if getattr(f, 'headless', False) else raw.decode('utf8', errors='replace'), log)):
 							self.width, self.lineNo = len(self.header), 1  # the header: not a row
 						elif raw:
 							self._apply(raw, reporter)  # line 1 is a row
