@@ -9809,7 +9809,7 @@ class TSVZedLite(MutableMapping):
 	column serving as the key. The class maintains an in-memory index of file positions for efficient
 	random access while keeping the actual data on disk.
 	TSVZedLite is designed for light memory footprint and forgoes some features from TSVZed, Notably,
-	- Does not support simultaneous multi-process access.
+	- Does not support simultaneous multi-process access, but for reads in children that fork() made (5.32).
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
@@ -9834,7 +9834,8 @@ class TSVZedLite(MutableMapping):
 	- The application can tolerate the lack of concurrency control. (single process access only)
 	- Underlying file system is fast and can do constant time random seek (e.g., SSD).
 
-	Note: It is possible to load a custom dict like object for indexes (like TSVZed or pre-built dict)
+	Note: It is possible to load a custom dict like object for indexes (a pre-built dict, or another mapping
+	that keeps an int as its value; a TSVZed keeps rows)
 	to avoid reading the entire data file to load the indexes at startup. 
 	Index consistency is not enforced in this case.
 	Will raise error if mismatch happen (only checkes key exist in file) and strict mode is enabled.
@@ -10622,8 +10623,8 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
-		Changes in one will affect the other.
-		There is likely very little reason to copy a TSVZedLite instance unless you are immadiately then calling switchFile() on it.
+		Changes in one will affect the other, and a switchFile() of one leaves the other without its file and its rows:
+		for another file, open a new TSVZedLite.
 		""")
 		return new
 

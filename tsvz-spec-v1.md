@@ -1436,11 +1436,16 @@ start while another process holds that lock. It never writes through a symbolic
 link or into a file it did not create: it takes over a stale pointer file by
 locking it, removing it and creating a new one exclusively. Its pointer file is
 never writable by users other than its owner, and it removes the file when it
-stops cleanly.
+stops cleanly. Before it takes a request it looks whether the file at its pointer
+file's path is still the one it holds: where that was removed or replaced, or the
+store's directory renamed, it MUST NOT answer the request, and it stops, as it would
+go on with whatever is at the old path now.
 
 21.2.4 A client MUST NOT use a pointer file that:
 
-- is not a regular file;
+- is not a regular file, or has a second name (a hard link);
+- no process holds locked (§21.2.3): its handler was killed, or it is a copy, whose
+  address is that of the original store's handler;
 - is owned by a user other than the client's user and the store's owner, or may
   be written by users other than its owner;
 - does not begin with `tsvz-handler<TAB>1`, or has control characters in a value;
@@ -1450,7 +1455,9 @@ stops cleanly.
 - or whose handler does not accept a connection.
 
 A client SHOULD warn when it ignores a pointer file for one of these reasons. Such
-a pointer is stale until a handler obtains the lock and replaces it.
+a pointer is stale until a handler obtains the lock and replaces it. A client looks
+whether the lock is held by asking for a shared one without waiting, which it lets
+go of at once; so a handler that finds only such a lock as it starts tries again.
 
 ### 21.3 Transport
 
@@ -1793,10 +1800,10 @@ A handler (§21), driven from the shell:
 
 ```
 $ tsvz serve people.tsvz &
-tsvz: serving people.tsvz at unix:/run/user/1000/tsvz-k3x9/s (pid 41234)
+tsvz: serving people.tsvz at unix:/tmp/tsvz-k3x9/s (pid 41234)
 $ tsvz get people.tsvz alice              # answered by the handler
 alice	Alice	30
-$ printf 'get\talice\nlen\n' | socat - UNIX-CONNECT:/run/user/1000/tsvz-k3x9/s
+$ printf 'get\talice\nlen\n' | socat - UNIX-CONNECT:/tmp/tsvz-k3x9/s
 alice	Alice	30
 #0
 2
