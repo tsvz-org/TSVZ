@@ -799,6 +799,15 @@ _SAYS = re.compile(br'^[\xef\xbb\xbf\0]*#_(?:defaults|strip_trailing_whites|fill
 _HEAD = re.compile(br'(?:(?:#(?!_defaults_#)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n')
 
 
+def _lookForRoom(fd, length):
+	"""Raise ENOSPC where the file system of the open file says that it has no ``length`` bytes free. A write finds that out only once it has taken all that
+	there is, and what other programs write there just then fails. (A quota shows in the write alone.)"""
+	look = getattr(os, 'fstatvfs', None)  # (Windows has none)
+	room = look and look(fd)
+	if room and room.f_blocks and room.f_bavail * room.f_frsize < length:  # (some network and FUSE file systems count nothing)
+		raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+
 def _writeAt(fd, at, data):
 	"""Write ``data`` at the offset ``at`` of the file (unbuffered)."""
 	os.lseek(fd, at, os.SEEK_SET)
@@ -823,6 +832,13 @@ def _placeholder(length, delimiter, head=b''):
 	"""``length`` bytes: the whole lines ``head``, then one line without its newline that every reader passes over (a marker that none knows, spec
 	§12.3: a comment could be taken for the header)."""
 	return (head + b'#_rewriting_#' + delimiter).ljust(length, b'#')[:length]
+
+
+def _hidden(copy, delimiter):
+	"""What stands in the place of ``copy`` (_inPages) until it is there: _placeholder, that ends a line at each end of a page where ``copy`` does. Where
+	a kill cuts this write the file ends there, and what a shell's `>>` appends then would else be a part of that line."""
+	page = _placeholder(_PAGE, delimiter)
+	return b''.join(page[:-1] + b'\n' if copy[at - 1:at] == b'\n' else page for at in range(_PAGE, len(copy) + 1, _PAGE))
 
 
 def _fillIn(fd, at, text):
@@ -860,6 +876,19 @@ def _inPages(text, says):
 			says += b''.join(line.group() for line in _SAYS.finditer(text, at, end))
 		at = end
 	return b''.join(pages)
+
+
+def _behind(fd, codec, first):
+	"""How a copy goes behind the text of the open file, compressed in ``codec``: whether line 1 there is that of the member ``first``, whatever
+	program compressed it, and whether that text ends a line (_endsLine)."""
+	with open(fd, 'rb', closefd=False) as f:
+		f.seek(0)
+		try:
+			same = _firstLineIn(f, codec) == _decodeMembers(codec, first)[0]
+		except Exception as e:  # (its first member is damaged: it has no text)
+			_raiseNoMemory(e)
+			same = False
+		return same, _endsLine(f, codec, os.fstat(fd).st_size)
 
 
 def _pieces(chunks, codec=None, memberSize=None):
@@ -918,11 +947,15 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			raise
 	elif piece or os.fstat(fd).st_size > size:
 		text = b''.join(itertools.chain((_readAt(fd, 0, at), piece), pieces))
-		known = len(first) if headed or at >= len(first) else 0
+		same, ends = _behind(fd, codec, first) if codec else (False, True)
+		known = len(first) if headed or same or at >= len(first) else 0
 		at, began = len(text), size - torn
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
 		copy = text[known:] + (behind if codec else behind[torn:behind.rfind(b'\n') + 1])
 		if codec and copy:
+			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text), codec, []))) else b''  # (as _inPages has it)
+			lead = _compressBytes(codec, b'\n' + said) if said or not ends else b''
+			copy = lead + copy
 			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)
 		elif copy:
 			key = first[:-1].split(delimiter)[0]
@@ -934,7 +967,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				copy = (re.sub(br'\n%s(?:%s)*(?=\n)' % (re.escape(key), re.escape(delimiter)), b'', lines[:last]) + lines[last:])[1:]
 			copy = _inPages(copy, says)
 			lead = b'\n' * (max(at - size, 0) + 2 * _PAGE)  # (more than goes in front of it, mostly: one write, with nothing left to make by then)
-			line = memoryview(lead + _placeholder(len(copy) - 1, delimiter) + b'\n')
+			line = memoryview(lead + _hidden(copy, delimiter))
 		# From this look to the first write is a moment only: what a program with no lock appends just then is written over.
 		end = os.fstat(fd).st_size
 		behind += _readAt(fd, began + len(behind), end - began - len(behind))
@@ -945,10 +978,13 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		try:
 			if codec and copy:
 				begin = end
+				_lookForRoom(fd, len(copy))
+				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
 				_fillIn(fd, begin, copy)
 			elif copy:
 				whole = began + behind.rfind(b'\n') + 1  # (a line that is not whole is put aside)
 				begin = -(-max(end, whole + 1, stop + 2) // _PAGE) * _PAGE
+				_lookForRoom(fd, begin + len(copy) - end)
 				gap = min(begin - whole, len(lead))
 				if begin - whole > gap:
 					_writeAt(fd, whole, b'\n' * (begin - whole - gap))
@@ -3297,9 +3333,9 @@ def _legacyBeginsBlankIn(f, encoding, delimiter):
 		f.seek(0)
 
 def _legacySays(given, width, delimiter, encoding):
-	"""The lines that say the defaults ``given`` anew, a reader's own, to one that has met others in the file (_inPages): the bare one, which takes them off, and
-	their own, as wide as the file's rows. b'' at one column, where a bare one is a row."""
-	lines = [] if width == 1 else [[DEFAULTS_INDICATOR_KEY]]
+	"""The lines that say the defaults ``given`` anew, a reader's own, to one that has met others in the file (_inPages): the empty one, which takes them off, and
+	their own, each as wide as the file's rows (a reader can take its column count from it). b'' at one column, where such a line is a row."""
+	lines = [] if width == 1 else [_fitRow([DEFAULTS_INDICATOR_KEY], width)]
 	if lines and any(given[1:]):
 		lines.append(_fitRow([DEFAULTS_INDICATOR_KEY] + list(given[1:]), width))
 	return b''.join(_encodeRow(_sanitize(line,delimiter=delimiter),delimiter,encoding,'replace') + b'\n' for line in lines)
@@ -8532,7 +8568,7 @@ memoryOnly:{self.memoryOnly}
 				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
 				end = _writeLines(f, header, lines, size, codec=codec, headed=self.verifyHeader and any(self.header),
 								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
-								  says=_legacySays(self._givenDefaults, self.correctColumnNum, self.delimiter, self.encoding))
+								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding))  # (as its next start reads)
 				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)
 				self._damaged = self._remake = False
 				self.dirty = self.deSynced = False

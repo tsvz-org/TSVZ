@@ -1098,15 +1098,16 @@ part (§18.6), and the file itself is kept (§18.7). Unlike §19.2, an in-place
 rewrite is not atomic. A producer SHOULD therefore build the complete new content
 before modifying the file, then, with an `fsync` after each step, append it to the
 part, write it from offset 0, and truncate. The last record of a key counts (§3.3),
-so the part says every live record wherever a crash stops this, and is only longer
-until it is compacted again. The appended copy has to read behind the old content as
-it reads alone: where it changes marker state, the state is stated again. And no
-piece of a record may stand in the part meanwhile: a crash can end a write at any
-page boundary, so a producer can first fill the place of the new content with one
-line of an unrecognized marker (§12.3), then write the content over that line, its
-last page first. (In a compressed part zero bytes take the place of that line, behind
-the first member, and the first line of the content is a member of its own.) A
-producer that has no room for the content twice MAY write it from
+so the part says every live record wherever a crash stops this, though perhaps not in
+their order (§3.4), and is only longer until it is compacted again. The appended copy
+has to read behind the old content as it reads alone: where that content does not end
+a line the copy begins with `\n`, and where it changes marker state, the state is
+stated again. And no piece of a record may stand in the part meanwhile: a crash can
+end a write at any page boundary, so a producer can first fill the place of the new
+content with one line of an unrecognized marker (§12.3), then write the content over
+that line, its last page first. (In a compressed part zero bytes take the place of
+that line, behind the first member, and the first line of the content is a member of
+its own.) A producer that has no room for the content twice MAY write it from
 offset 0 at once; a crash can then damage the part.
 A part in which any `#_version_#` line declares a version higher than the
 producer implements **MUST NOT** be compacted (§19.4) or cleared in place: the

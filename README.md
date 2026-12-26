@@ -471,10 +471,11 @@ does before it writes, so a row changed in place and not set (`t['a'][1] = 'X'`)
 A rewrite (a store's, a scrub, a delete in a file of one column, a clear) writes the new text
 behind the old one and syncs it, then writes it over the old one, and then cuts the file. Every
 reader takes a key's last line, so a kill or a power cut at any point loses no row, in a `.tsv` and
-in a `.tsvz` file, and leaves nothing to mend: the file is only longer until its next rewrite
-(5.31; up to 5.30 rows could be lost, or two mixed). In a compressed `.tsv`-family file a reader of 5.30 or
+in a `.tsvz` file, and leaves nothing to mend: the file is only longer until its next rewrite,
+and its rows can stand in another order (5.31; up to 5.30 rows could be lost, or two mixed). In a compressed `.tsv`-family file a reader of 5.30 or
 older stops at such a place: read it with 5.31. A power cut can leave a row too many, made of
-the pieces of two lines. A rewrite needs room for the new text a second time. Without that room it
+the pieces of two lines. A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, and lines
+that begin with `#_rewriting_#`; `tsvz read` gives each row once. A rewrite needs room for the new text a second time. Without that room it
 writes over the old text at once, and a cut can then lose rows.
 
 One that fails (a full disk, an I/O error), or that cannot make again a file that was removed,

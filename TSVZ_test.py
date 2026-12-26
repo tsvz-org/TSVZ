@@ -33673,6 +33673,12 @@ def _made_anew(p, **given):
 		t.rewrite(force=True)
 
 
+def _under_new_defaults(p, **given):
+	with TSVZ.TSVZed(p, verbose=False, append_check_delay=60, **given) as t:
+		t.setDefaults(['#_defaults_#', 'N', 'N'])
+		t.rewrite(force=True)
+
+
 def _both(rows, more=b''):
 	"""``rows``, and each of them again with another value."""
 	return rows + more + rows.replace(b'v', b'w')
@@ -33690,6 +33696,7 @@ _CUT_REWRITES = {
 	'no-last-line-end': ('.tsv', lambda rows: b'id\tv\n' + _both(rows)[:-1], TSVZ.scrubTabularFile, 'id\tv'),
 	'defaults': ('.tsv', dict(defaults='top'), _changed_in_place, 'id\tv\tw'),
 	'defaults-set-later': ('.tsv', dict(defaults='late'), TSVZ.scrubTabularFile, 'id\tv\tw'),
+	'defaults-that-the-program-sets': ('.tsv', dict(), _under_new_defaults, 'id\tv\tw'),
 	'one-column': ('.tsv', lambda rows: rows.replace(b'\tv', b'-'), lambda p, header: TSVZ.TSVZedLite(p).__delitem__('key7-7'), ''),
 	'clear': ('.tsv', lambda rows: b'id\tv\tw\n' + rows, lambda p, header: TSVZ.clearTabularFile(p, header=header), 'id\tnew'),
 	'a-header-put-first': ('.tsv', dict(header=False), lambda p, header: TSVZ.scrubTabularFile(p, header='id\tv\tw', verifyHeader=False), ''),
@@ -33738,6 +33745,7 @@ def test_a_rewrite_that_is_cut_says_every_row(tmp_path, monkeypatch, capsys, nam
 		ends.append([_reads_as(module, p, header, strict) for module, strict in readers])
 	states = list(_states(begin, made, page))
 	assert len(states) >= (3 if 'clear' in name else 10)
+	assert all(state.endswith(b'\n') for state in states)  # (what a shell's `>>` appends next is a line of its own)
 	for state in states if len(states) < 80 else random.Random(1).sample(states, 80):
 		_touch(p, state)
 		for n, (module, strict) in enumerate(readers):
@@ -33752,17 +33760,26 @@ def test_a_rewrite_that_is_cut_says_every_row(tmp_path, monkeypatch, capsys, nam
 
 
 @pytest.mark.parametrize('suffix', ALL_SUFFIXES[1:4] + ['tsvz.gz'])
-def test_the_first_copy_of_a_compressed_rewrite_adds_no_row(tmp_path, suffix):
-	# (behind the old text, where line 1 would be a row)
+@pytest.mark.parametrize('given', ['id\tv\tw', ''], ids=['header-given', 'as-the-command'])
+@pytest.mark.parametrize('ended', [True, False], ids=['', 'no-last-line-end'])
+@pytest.mark.parametrize('defaults', [None, 'late'], ids=['', 'defaults'])
+def test_the_first_copy_of_a_compressed_rewrite_adds_no_row(tmp_path, suffix, given, ended, defaults):
+	# (behind the old text, where line 1 would be a row, to a reader that is given the header too where the scrub was not; and the copy's first line would go on
+	# a last one that has no end, and its rows would read under the defaults that the old text ends with)
 	p = str(tmp_path / ('s.' + suffix))
-	begin = b'#' * ('tsvz' in suffix) + _set_again(random.Random(531), rows=30, sets=300)
+	begin = b'#' * ('tsvz' in suffix) + _set_again(random.Random(531), rows=30, sets=300, defaults=defaults).replace(b'\n', b'\nearly\t1\t\n', 1)
 	_touch(p, _compressedAs(suffix, begin))
+	begin += b'' if ended else next(iter(TSVZ.readTabularFile(p, header='id\tv\tw'))).encode() + b'\tlast\tw'
+	begin = _compressedAs(suffix, begin)
+	_touch(p, begin)
 	before = TSVZ.readTabularFile(p, header='id\tv\tw')
 	with _writes_of(p) as made:
-		TSVZ.scrubTabularFile(p, header='id\tv\tw')
-	assert [done[0] for done in made][:2] == ['w', 's'] and made[0][1] == len(_compressedAs(suffix, begin))
-	new = _bytes(p)
-	_touch(p, _compressedAs(suffix, begin) + made[0][2])
+		TSVZ.scrubTabularFile(p, header=given)
+	new, held = _bytes(p), begin
+	for done in made[:made.index(('s',))]:
+		held = _after(held, done)
+	assert held.startswith(begin) and len(held) > len(new)
+	_touch(p, held)
 	assert TSVZ.readTabularFile(p, header='id\tv\tw') == before
 	_touch(p, new)
 	assert TSVZ.readTabularFile(p, header='id\tv\tw') == before
@@ -33856,6 +33873,20 @@ def test_a_rewrite_with_no_room_for_the_text_twice_is_made_all_the_same(tmp_path
 		pytest.skip('needs RLIMIT_FSIZE')
 	done = subprocess.run([sys.executable, '-c', code, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 	assert done.stdout.split() == ['made', 'True'] * 4 + ['refused', 'True'], (done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
+@pytest.mark.parametrize('blocks, free, twice', [(9, 0, False), (1 << 20, 1 << 20, True), (0, 0, True)], ids=['full', 'room', 'counts-nothing'])
+def test_a_rewrite_does_not_fill_the_disk_up_to_find_that_there_is_no_room(tmp_path, monkeypatch, ext, blocks, free, twice):
+	# (what other programs wrote there meanwhile failed)
+	p = str(tmp_path / ('s' + ext))
+	_touch(p, gzip.compress(_both(_ROWS)) if ext.endswith('.gz') else _both(_ROWS))
+	size = os.path.getsize(p)
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=blocks, f_bavail=free, f_frsize=4096), raising=False)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p)
+	assert (max(done[1] + len(done[2]) for done in made if done[0] == 'w') > size) is twice
+	assert TSVZ.readTabularFile(p) == {'key%d' % i: ['key%d' % i, 'w%d' % i] for i in range(200)}
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.csv', '.tsvz'])
