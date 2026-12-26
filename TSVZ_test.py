@@ -34254,3 +34254,94 @@ def test_an_append_goes_on_where_the_file_system_has_no_locks(tmp_path, monkeypa
 	new = str(tmp_path / ('new' + ext))
 	TSVZ.appendTabularFile(new, ['a', '1'], createIfNotExist=True, verbose=False)
 	assert TSVZ.readTabularFile(new, verbose=False) == {'a': ['a', '1']}
+
+
+# --------------------------------------------------------------------------
+# 5.31: small ones
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('name,want', [('a.csv.1', ','), ('a.csv.1.gz', ','), ('a.psv.1.rotated', '|'), ('A.CSV.GZ', ','), ('a.nsv.0f', '\0'),
+									   ('a.tsv.1', '\t'), ('a.csv.bak', '\t'), ('a.txt', '\t'), ('.csv', ','), ('', '\t'), (None, '\t')])
+def test_a_rotated_file_has_the_delimiter_of_its_name(name, want):
+	# (`a.csv.1` was read with a tab: each line one key)
+	assert TSVZ.get_delimiter(file_name=name) == want
+
+
+def test_a_rotated_csv_file_is_read_and_written_with_commas(tmp_path, capsys):
+	p = str(tmp_path / 'a.csv.1')
+	_touch(p, b'a,1\n')
+	TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
+	assert _bytes(p) == b'a,1\nb,2\n' and TSVZ.readTabularFile(p, verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}
+	assert 'does not end with' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+def test_a_file_that_cannot_be_made_says_why(tmp_path, capsys, ext):
+	p = str(tmp_path / 'none' / ('s' + ext))
+	for call in (lambda: TSVZ.appendTabularFile(p, ['a', '1'], createIfNotExist=True, strict=True), lambda: TSVZ.clearTabularFile(p)):
+		with pytest.raises(FileNotFoundError, match='No such file or directory'):
+			call()
+	assert 'catastrophic' not in ''.join(capsys.readouterr())
+	for operation in (['set', p, 'a', '1'], ['clear', p]):
+		status, _, err = _run(*operation)
+		assert status == 1 and 'No such file or directory' in err + ''.join(capsys.readouterr()), (operation, err)
+
+
+def test_a_byte_order_mark_before_a_marker_line_hides_no_header(tmp_path):
+	# (the header line was compared with the marker behind the mark: a strict append failed)
+	p = str(tmp_path / 's.tsvz')
+	for text in (b'\xef\xbb\xbf#_version_#\t1\n#id\tv\na\t1\n', b'\xef\xbb\xbf#id\tv\na\t1\n'):
+		_touch(p, text)
+		TSVZ.appendTabularFile(p, ['b', '2'], header='id\tv', strict=True, verbose=False)
+		assert _bytes(p) == text + b'b\t2\n'
+		assert TSVZ.readTabularFile(p, header='id\tv', strict=True, verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}
+
+
+@pytest.mark.parametrize('redirect', ['2>&-', '2>/dev/full'])
+def test_a_warning_never_goes_to_standard_output(tmp_path, redirect):
+	# (a program whose standard error is closed or full got the warnings among its rows)
+	if not os.path.exists('/dev/full'):
+		pytest.skip('no /dev/full')
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\xff\n')
+	program = 'import sys, TSVZ\nfor row in TSVZ.readTabularFile(sys.argv[1], verbose=False).values(): print(len(row))\nTSVZ.eprint("no")'
+	done = subprocess.run(['sh', '-c', 'exec "$@" ' + redirect, 'sh', sys.executable, '-c', program, p], stdout=subprocess.PIPE,
+						  env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(TSVZ.__file__))))
+	assert done.stdout == b'2\n'
+
+
+@pytest.mark.parametrize('suffix', ALL_SUFFIXES)
+def test_the_last_line_alone_is_never_the_header(tmp_path, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'id\tv\n'))
+	assert not TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, verbose=False)
+	_touch(p, _member(suffix, b'id\tv\n' + b'a\t1\n' * 700 + b'b\t2\n'))
+	assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, verbose=False) == ['b', '2']
+	assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, storeOffset=True, verbose=False) == 5 + 4 * 700
+
+
+def test_the_last_line_alone_is_put_together_a_few_times_only(tmp_path, monkeypatch):
+	# (a line of 4 MiB was joined 4,096 times, 3.8 s of a read that takes 0.03 s whole)
+	p, reads = str(tmp_path / 's.tsv'), []
+	row = b'b\t' + b'x' * (4 << 20)
+	_touch(p, b'id\tv\na\t1\n' + row + b'\n')
+	real = TSVZ.openFileAsCompressed
+
+	class Counted(object):
+		def __init__(self, f):
+			self.f = f
+
+		def __getattr__(self, name):
+			return getattr(self.f, name)
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *exc):
+			self.f.close()
+
+		def read(self, *args):
+			reads.append(args)
+			return self.f.read(*args)
+	monkeypatch.setattr(TSVZ, 'openFileAsCompressed', lambda *args, **kwargs: Counted(real(*args, **kwargs)))
+	assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, verbose=False) == ['b', row[2:].decode()]
+	assert 0 < len(reads) < 20

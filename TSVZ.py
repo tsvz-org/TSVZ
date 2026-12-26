@@ -344,26 +344,7 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	str: The resolved delimiter.
 	"""
 	if delimiter is ...:
-		if not file_name:
-			# Nothing to infer from; fall back to the module default.
-			return DEFAULT_DELIMITER
-		name = _parsePartName(file_name)
-		if name.ext in STRICT_EXTENSIONS:
-			return _EXTENSION_DELIMITERS[name.ext]
-		# Ignore a trailing compression extension so 'data.csv.gz' still
-		# infers ',' rather than the tab fallback.
-		lowerName = file_name.lower()
-		base, _, ext = lowerName.rpartition('.')
-		if ext in COMPRESSED_FILE_EXTENSIONS:
-			lowerName = base
-		if lowerName.endswith('.csv'):
-			return ','
-		elif lowerName.endswith('.nsv'):
-			return '\0'
-		elif lowerName.endswith('.psv'):
-			return '|'
-		else:
-			return '\t'
+		return _EXTENSION_DELIMITERS.get(_parsePartName(file_name or '').ext, DEFAULT_DELIMITER)  # ('data.csv.gz' and a rotated 'data.csv.1' too)
 	elif not delimiter:  # (a .csv file that a program wrote so holds tabs: read by its name, none of its rows would be found)
 		return DEFAULT_DELIMITER
 	elif delimiter == 'comma':
@@ -473,16 +454,9 @@ def _printOrDrop(*args, **kwargs):
 
 
 def eprint(*args, **kwargs):
-	def write():
-		try:
-			if 'file' in kwargs:
-				print(*args, **kwargs)
-			else:
-				print(*args, file=sys.stderr, **kwargs)
-		except Exception as e:
-			_printOrDrop(f"Error: Cannot print to stderr: {e}")
-			_printOrDrop(*args, **kwargs)
-	_say(write, ' '.join(str(arg) for arg in args))
+	stream = kwargs.setdefault('file', sys.stderr)
+	if stream is not None:  # (None where the program was started with it closed: print() would take standard output for it, which is the program's)
+		_say(lambda: _printOrDrop(*args, **kwargs), ' '.join(str(arg) for arg in args))
 
 def _codecWriteOptions(codec, compressLevel):
 	"""The keyword arguments ``codec``'s ``open()`` and ``compress()`` take to write at ``compressLevel``."""
@@ -2399,7 +2373,7 @@ def _processLine(line,taskDic,correctColumnNum,strict = True,delimiter = ...,def
 
 def _read_last_valid_line_forward(fileName, taskDic, correctColumnNum, verbose=False, teeLogger=None,
 								  strict=False, encoding='utf8', delimiter=...,
-								  defaults=None, storeOffset=False):
+								  defaults=None, storeOffset=False, begin=0):
 	"""
 	Forward, single-pass variant of read_last_valid_line for compressed files.
 
@@ -2425,7 +2399,7 @@ def _read_last_valid_line_forward(fileName, taskDic, correctColumnNum, verbose=F
 					break
 				if not line:
 					break
-				if not line.strip():
+				if offset < begin or not line.strip():
 					continue
 				correctColumnNum, lineCache = _processLine(
 					line=line.decode(encoding=encoding, errors='replace'),
@@ -2444,7 +2418,7 @@ def _read_last_valid_line_forward(fileName, taskDic, correctColumnNum, verbose=F
 	return last_valid
 
 def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, teeLogger=None, strict=False,
-						 encoding = 'utf8',delimiter = ...,defaults = ...,storeOffset = False	):
+						 encoding = 'utf8',delimiter = ...,defaults = ...,storeOffset = False, begin = 0):
 	"""
 	Reads the last valid line from a file.
 
@@ -2459,6 +2433,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 		delimiter (str, optional): The delimiter used in the file. Defaults to None.
 		defaults (list, optional): The default values to use for missing columns. Defaults to [].
 		storeOffset (bool, optional): Instead of storing the data in taskDic, store the offset of each line. Defaults to False.
+		begin (int, optional): Where the first row begins, behind the header (the offset in the text). Defaults to 0.
 
 	Returns:
 		list: The last valid line as a list of strings, or an empty list if no valid line is found.
@@ -2479,7 +2454,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 		return _read_last_valid_line_forward(
 			fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger,
 			strict=strict, encoding=encoding, delimiter=delimiter, defaults=defaults,
-			storeOffset=storeOffset)
+			storeOffset=storeOffset, begin=begin)
 	with _readLock(fileName), openFileAsCompressed(fileName, 'rb',encoding=encoding, teeLogger=teeLogger) as file:
 		file.seek(0, os.SEEK_END)
 		file_size = file.tell()
@@ -2487,9 +2462,9 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 		position = file_size
 		processedSize = 0
 
-		while position > 0:
+		while position > begin:
 			# Read chunks from the end of the file
-			read_size = min(chunk_size, position)
+			read_size = min(chunk_size, position - begin)
 			position -= read_size
 			file.seek(position)
 			chunk = file.read(read_size)
@@ -2503,9 +2478,9 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 			# When more of the file remains to the left, lines[0] may be an
 			# incomplete line; defer it (it is carried into the next chunk via
 			# `buffer = lines[0]` below) so it is counted/processed exactly once.
-			# Only when we have reached the start of the file (position == 0) is
+			# Only when we have reached the first line (position == begin) is
 			# lines[0] a complete line that must be processed here.
-			lowest = 1 if position > 0 else 0
+			lowest = 1 if position > begin else 0
 			# Process lines from the last to the first
 			for i in range(len(lines) - 1, lowest - 1, -1):
 				processedSize += len(lines[i]) + 1  # +1 for the newline character
@@ -2529,6 +2504,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 			
 			# Keep the last (possibly incomplete) line in buffer for the next read
 			buffer = lines[0]
+			chunk_size *= 2  # (a line can be of any length: it is put together some twenty times at 1 GB, not a million times)
 
 	# Return empty list if no valid line found
 	if storeOffset:
@@ -2771,17 +2747,10 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 	bool: True if the file exists, False otherwise.
 	"""
 	delimiter = get_delimiter(delimiter, file_name=fileName)
-	remainingFileName, _ ,extenstionName = fileName.lower().rpartition('.')
-	if extenstionName in COMPRESSED_FILE_EXTENSIONS:
-		remainingFileName, _ ,extenstionName = remainingFileName.rpartition('.')
-	if delimiter and delimiter == '\t' and not extenstionName == 'tsv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .tsv','warning',teeLogger=teeLogger)
-	elif delimiter and delimiter == ',' and not extenstionName == 'csv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .csv','warning',teeLogger=teeLogger)
-	elif delimiter and delimiter == '\0' and not extenstionName == 'nsv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .nsv','warning',teeLogger=teeLogger)
-	elif delimiter and delimiter == '|' and not extenstionName == 'psv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .psv','warning',teeLogger=teeLogger)
+	ext = _parsePartName(fileName).ext
+	for name in ('tsv', 'csv', 'nsv', 'psv'):
+		if delimiter == _EXTENSION_DELIMITERS[name] and ext != name:
+			__teePrintOrNot(f'Warning: Filename {fileName} does not end with .{name}','warning',teeLogger=teeLogger)
 	if _noFile(fileName):
 		if createIfNotExist:
 			# Encode first: a header that cannot be written must not leave an empty file behind.
@@ -2789,7 +2758,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 											 teeLogger=teeLogger,
 											 delimiter=delimiter,
 											 ),delimiter=delimiter),delimiter,encoding,errors,what='header')
-			lock = _pathLock(fileName)
+			lock, reason = _pathLock(fileName), 'a directory, or a link that leads nowhere, has that name'
 			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 				codec = _fileCodec(fileName)
 				data = _compressBytes(codec, headerBytes + b'\n') if codec else headerBytes + b'\n'  # before: no gap
@@ -2810,14 +2779,14 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 				if os.path.exists(fileName) and not os.path.isdir(fileName):
 					_refuseNoFile(fileName)  # (raises for a FIFO or a socket: no writer's file)
 					return True  # another writer made it meanwhile (not a directory, nor a link that leads nowhere)
-			except Exception:
-				pass
+			except Exception as e:
+				reason = str(e) or type(e).__name__
 			except BaseException:
 				lock.letGo()
 				raise
-			__teePrintOrNot('Failed to create '+fileName,'error',teeLogger=teeLogger)
+			__teePrintOrNot('Failed to create {}: {}'.format(fileName, reason),'error',teeLogger=teeLogger)
 			if strict:
-				raise FileNotFoundError("Failed to create file")
+				raise FileNotFoundError('Failed to create {}: {}'.format(fileName, reason))
 			return False
 		elif strict:
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
@@ -2929,7 +2898,7 @@ def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, ver
 				return taskDic, -1
 			correctColumnNum, lineNo = start
 			if lastLineOnly:
-				return read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter, defaults=defaults,storeOffset=storeOffset), correctColumnNum
+				return read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter, defaults=defaults,storeOffset=storeOffset, begin=file.tell()), correctColumnNum
 			correctColumnNum = _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, delimiter, defaults,
 											   storeOffset, encoding, reporter, waits=True)[0]
 	finally:
@@ -3281,8 +3250,7 @@ def clearTabularFile(fileName,teeLogger = None,header = '',verifyHeader = False,
 		return
 	delimiter = get_delimiter(delimiter,file_name=fileName)
 	header = _formatHeader(header,verbose = verbose,teeLogger = teeLogger,delimiter=delimiter)
-	if not _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = teeLogger,header = header,encoding = encoding,strict = False,delimiter=delimiter,errors = errors):
-		raise FileNotFoundError("Something catastrophic happened! File still not found after creation")
+	_verifyFileExistence(fileName,createIfNotExist = True,teeLogger = teeLogger,header = header,encoding = encoding,strict = True,delimiter=delimiter,errors = errors)
 	kept = _legacyKeptHeader(fileName, header, verifyHeader, verbose, teeLogger, encoding, strict, delimiter)
 	# With no header the file keeps the empty first line that stands for it, as 3.39 and 5.0 left it (a reader given a
 	# header the file lacks takes that line for it, rather than a row).
@@ -5722,10 +5690,10 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 		if strict:
 			raise
 		return False
-	except Exception:
-		__teePrintOrNot('Failed to create '+fileName,'error',teeLogger=teeLogger)
+	except Exception as e:
+		__teePrintOrNot('Failed to create {}: {}'.format(fileName, e),'error',teeLogger=teeLogger)
 		if strict:
-			raise FileNotFoundError("Failed to create file")
+			raise FileNotFoundError('Failed to create {}: {}'.format(fileName, e))
 		return False
 	return True
 
@@ -6081,7 +6049,7 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 		lines = _specFirstLines(parts[0])
 		try:
 			for raw in lines:
-				text = _decodeLine(raw, reporter, None)
+				text = _decodeLine(raw, reporter, None).lstrip('\ufeff')  # (a byte order mark, as an editor leaves, spec §4.7)
 				if text.strip() and not _MARKER_RE.match(text.split(delimiter, 1)[0]):
 					line = text
 					break
@@ -6191,8 +6159,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 		if name.ordinal is not None or name.rotated:
 			reporter.note('fragment', None, 'clear skipped: {} names one part of a multi-part store; clear the store path instead; nothing was written'.format(fileName))
 			return False, None
-		if not _specEnsureStore(fileName, True, header, [DEFAULTS_INDICATOR_KEY], False, teeLogger, delimiter, errors):
-			raise FileNotFoundError("Something catastrophic happened! File still not found after creation")
+		_specEnsureStore(fileName, True, header, [DEFAULTS_INDICATOR_KEY], True, teeLogger, delimiter, errors)
 		headerChecked = False
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
