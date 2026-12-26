@@ -109,7 +109,7 @@ Prototype +118 −136. In this order, if time gets short:
 
 **Entries:**
 - "takes an appended member..." narrows to older versions and other tools.
-- "Appends that do not read..." narrows to a damaged first block.
+- "Appends that do not read..." ends (the user, 2026-12-26, QT54: a damaged first block is read on behind too).
 - "multi-member rewrite killed..." gets the figures above.
 
 README L1, L5 and the fault-tolerance text follow.
