@@ -14346,8 +14346,8 @@ def test_members_a_cut_last_member_after_a_cut_one_is_noted(tmp_path, capsys, su
 		assert data == {'k0': ['k0', 'v0']} and len(warnings) == 1 and warnings[0].count('cut short') == 2, (trial, warnings)
 
 
-def test_members_an_append_to_a_file_whose_first_member_is_cut_says_what_fixes_it(tmp_path):
-	data = _member('tsv.gz', b'key\tval\nk0\tv0\n')[:-5] + _member('tsv.gz', b'z1\t9\n')
+def test_members_an_append_to_a_file_that_holds_a_cut_member_alone_says_what_fixes_it(tmp_path):
+	data = _member('tsv.gz', b'key\tval\nk0\tv0\n')[:-5]
 	p = str(tmp_path / 'g.tsv.gz')
 	_touch(p, data)
 	with pytest.raises(Exception) as caught:

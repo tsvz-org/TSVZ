@@ -150,7 +150,8 @@ def _checkedMembers(f, codec, damage):
 		lost = True
 		following = _nextMemberStart(f, codec, start + 1)
 		damage.append('the member at byte {} is cut short or its bytes do not decode ({}): left out{}'.format(
-			start, error or 'it ends before the member does', '' if following is None else ', the rest is read'))
+			start, error or 'it ends before the member does', ', the rest is read' if following is not None else '' if given else
+			'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header'))
 		if following is None:
 			return
 		src.seek(following)
