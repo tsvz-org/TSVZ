@@ -5498,8 +5498,8 @@ def test_engine_clear_scrub_verify_and_parts(tmp_path, engines):
 	_touch(m + '.1', b'#_checksum_crc32_#\nb\t2\n#_checksum_crc32_#\t00000000\n')
 	store = engines(m)
 	assert store.scrub(None) is False  # 4.1 refuses to compact a multi-part store
-	mismatches, readable = store.verify(None)
-	assert readable and [entry[:3] for entry in mismatches] == [(m + '.1', 3, 'crc32')]
+	mismatches, readable, damaged = store.verify(None)
+	assert readable and not damaged and [entry[:3] for entry in mismatches] == [(m + '.1', 3, 'crc32')]
 	assert store.partRows(None) == [['0', '', m, ''], ['1', '1', m + '.1', 'active']]
 
 
@@ -34873,3 +34873,65 @@ def test_a_marker_set_in_a_tsvz_store_is_stripped_as_before(tmp_path):
 		t['#_member_size_#'] = '4096\n'
 		t['a'] = ['a', '', '1']
 	assert _bytes(p) == b'#_defaults_#\tx\ty\n#_member_size_#\t4096\na\t\t1\n'
+
+
+# --------------------------------------------------------------------------
+# 5.32: tsvz verify exits 1 where the read met damage
+# --------------------------------------------------------------------------
+def _corrupt(suffix, data):
+	"""A member of ``data`` that fails its codec's check."""
+	member = bytearray(_member(suffix, data))
+	member[-6 if suffix.endswith('gz') else len(member) // 2] ^= 0xff
+	return bytes(member)
+
+
+@pytest.mark.parametrize('name,data,status', [
+	('a.tsvz.gz', lambda: gzip.compress(b'a\t1\n') + _corrupt('tsvz.gz', b'b\t2\n') + gzip.compress(b'c\t3\n'), 1),
+	('b.tsvz.gz', lambda: gzip.compress(b'a\t1\n') + gzip.compress(b'b\t2\n')[:-6], 1),
+	('c.tsvz', lambda: b'a\t1\n\0\0\0\0\nb\t2\n', 1),
+	('d.tsv.gz', lambda: gzip.compress(b'a\t1\n') + _corrupt('tsv.gz', b'b\t2\n') + gzip.compress(b'c\t3\n'), 1),
+	('e.tsv.xz', lambda: _member('tsv.xz', b'a\t1\n') + _member('tsv.xz', b'b\t2\n')[:-6], 1),
+	('f.tsv.bz2', lambda: _corrupt('tsv.bz2', b'a\t1\n'), 1),
+	# (no damage: a line that is not committed yet, bytes that are no UTF-8, whole members, and a loose file that is not compressed)
+	('g.tsvz', lambda: b'a\t1\nb', 0),
+	('h.tsvz', lambda: b'a\t1\xff\n', 0),
+	('i.tsvz.gz', lambda: gzip.compress(b'a\t1\n') + gzip.compress(b''), 0),
+	('j.tsv.gz', lambda: gzip.compress(b'a\t1\n') + gzip.compress(b'b\t2\xff'), 0),
+	('k.tsv', lambda: b'a\t1\n\0\0\0\n', 0)])
+def test_verify_exits_1_where_the_read_met_damage(tmp_path, name, data, status):
+	# (`tsvz -q verify s.tsvz.gz || alert` never alerted: the rows that could not be read were passed over with exit code 0)
+	p = str(tmp_path / name)
+	_touch(p, data())
+	was = _bytes(p)
+	err = 'tsvz: {}: the store holds damaged data, which reads pass over\n'.format(p) if status else ''
+	assert _run('-q', 'verify', p) == (status, '', err)
+	assert _run('verify', p)[2].endswith(err) and _bytes(p) == was
+	store = TSVZ._ServeStore(p)
+	assert TSVZ._serveRespond(store, 'verify')[-1].split('\t')[0] == '#{}'.format(status)  # (as a server answers)
+	store.close()
+
+
+def test_verify_of_a_damaged_store_goes_on_saying_which_digest_does_not_match(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_checksum_crc32_#\na\t1\n\0\0\0\n#_checksum_crc32_#\t00000000\n')
+	status, out, err = _run('-q', 'verify', p)
+	assert status == 4 and out.startswith(p + '\t4\tcrc32\t00000000\t') and not err
+
+
+def test_a_verify_that_met_an_io_error_leaves_the_next_read_of_a_server_whole(tmp_path, monkeypatch, engines):
+	p = str(tmp_path / 's.tsv.gz')
+	_touch(p, gzip.compress(b'a\t1\nb\t2\n'))
+	store, real = engines(p), TSVZ._legacyReadLoop
+
+	def fails(*args, **kwargs):
+		raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_legacyReadLoop', fails)
+	assert store.verify(None) == ([], False, False)
+	monkeypatch.setattr(TSVZ, '_legacyReadLoop', real)
+	assert store.read(None) == [['a', '1'], ['b', '2']]
+
+
+def test_verify_of_a_store_that_stops_at_damage_says_that_it_could_not_read_all(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0\0\nb\t2\n')
+	assert _run('-q', 'verify', p) == (1, '', 'tsvz: {}: could not read every part of the store\n'.format(p))

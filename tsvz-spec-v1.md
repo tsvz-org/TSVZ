@@ -1255,11 +1255,16 @@ store as a part at the `STORE` path. `read`, `get`, `scrub`, `verify`, `parts`,
 `has`, `len`, `keys`, `pop` and `popitem` on a missing store MUST NOT create it and
 MUST exit with status 1.
 
-20.2.3 `verify` of a store that contains no `#_checksum_<algo>_#` markers succeeds.
+20.2.3 `verify` of a store that contains no `#_checksum_<algo>_#` markers succeeds,
+unless it holds damaged data. Where no digest differs and the replay met damaged
+data (§4.10, a compressed member cut short included, §16.6), whatever the
+corruption policy, `verify` exits with status 1. An uncommitted tail (§4.3) and
+bytes that are not UTF-8 are no damage to it.
 
 20.2.4 **Loose variants.** Every operation is available for the loose extensions
 (§5.2); their data semantics are implementation-defined. On a loose file, `verify`
-has nothing to check and `parts` lists the file itself.
+has no digest to check, and exits with status 1 where a compressed one holds a
+damaged member; `parts` lists the file itself.
 
 20.2.5 `pop`, `popitem` and `setdefault` read and then write, and so can `delete`
 (§20.2.7). A tool that performs a `pop`, `popitem` or `setdefault` on the files
@@ -1345,7 +1350,7 @@ to standard error. The text of diagnostics is implementation-defined.
 | Status | Meaning |
 |---|---|
 | 0 | The operation completed. Tolerance warnings may have been printed. |
-| 1 | The operation failed or was refused, or its read stopped at damaged data (§4.10), a `scrub` that rewrote such a store included. When `clear` or `scrub` is refused, nothing was written. |
+| 1 | The operation failed or was refused, or its read stopped at damaged data (§4.10), a `scrub` that rewrote such a store included, or `verify` met damaged data (§20.2.3). When `clear` or `scrub` is refused, nothing was written. |
 | 2 | Usage error: invalid arguments, unknown operation, unknown option. |
 | 3 | `get`: at least one requested key is missing. |
 | 4 | `verify`: at least one checksum mismatch. |
@@ -1535,7 +1540,7 @@ writer (§18.6).
 21.8.5 The handler's state is what a conformant reader returns for the store's
 files at that moment. When a part cannot be read, or the read stops at damaged
 data (§4.10), `read`, `get`, `has`, `len`, `keys` and `verify` answer with status
-1 and still return what could be read.
+1 and still return what could be read. `verify` answers so for any damage (§20.2.3).
 
 ### 21.9 Acknowledgement
 

@@ -1496,3 +1496,12 @@ entries go last, in the same commit as the change:
   the default. The new format can say both, and only the command was built to it.
 - Lesson: what a program reads and hands back unchanged comes out as it went in. A set normalises by the rule that the format's own reader applies, in the same function, and by no other; a default is
   for what was left out, never for what was given empty.
+
+## 2026-12-26 TSVZ 5.32: tsvz verify exits 1 where its read met damage
+- Changed: `tsvz verify` exits 1, with one line that `-q` keeps, where no digest differs and its read met damaged data: zero bytes in a line, or a compressed member that
+  is cut short or fails its check, in a compressed `.tsv`-family file too. The specification says so (§20.2.3, §20.6).
+- Why we had to change: `tsvz -q verify s.tsvz.gz || alert` never alerted. The rows of a damaged block were passed over with a warning, which `-q` drops, and exit code 0
+  (the user, 2026-12-25: "Exit 1 on damage (Recommended)").
+- Original design was wrong because: `verify` answered the question "does a digest differ" where its caller asks "is this store sound". A read may go on behind damage; a check
+  that saw it has its answer.
+- Lesson: the exit code of a check stands for everything the check saw. What only a warning says, no script hears.

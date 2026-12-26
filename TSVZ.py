@@ -11234,17 +11234,21 @@ class _ServeStore(object):
 			return list(self.data)
 
 	def verify(self, log):
-		"""Checksum mismatches (spec §15) and whether every part could be read."""
+		"""Checksum mismatches (spec §15), whether every part could be read, and whether that read met damaged data (§4.10). A loose file has
+		no checksums; of a compressed one the members have their own."""
 		with self.lock:
 			self.writer.barrier()
-			if not self.spec:
-				return [], True
-			reporter = _Reporter(self.path, log)
+			reporter, mismatches = _Reporter(self.path, log), []
 			try:
-				mismatches = _specVerify(self.path, self.delimiter, reporter)
-				return mismatches, not reporter.incomplete()
+				if self.spec:
+					mismatches = _specVerify(self.path, self.delimiter, reporter)
+				elif _isCompressedFile(self.path):
+					self._loadLegacy(reporter, log)
+				return mismatches, not reporter.incomplete(), reporter.has('damaged') or reporter.has('zero-fill')
 			finally:
 				reporter.flush()
+				if not self.spec:
+					self.parts = None  # (what that read made of the view is not taken over: the next request reads it, as reload() does)
 
 	def partRows(self, log):
 		with self.lock:
@@ -11713,9 +11717,11 @@ def _serveDispatch(store, line, bulk, log):
 						   'was read, and the original part was kept as a .damaged- copy')
 		return (0, [], '') if done else (1, [], '{} refused; nothing was written'.format(operation))
 	if operation == 'verify':
-		mismatches, readable = store.verify(log)
+		mismatches, readable, damaged = store.verify(log)
 		rows = [[str(field) for field in entry] for entry in mismatches]
-		return (1 if not readable else 4 if rows else 0), rows, '' if readable else _SERVE_UNREADABLE
+		if readable and (rows or not damaged):
+			return (4 if rows else 0), rows, ''
+		return 1, rows, 'the store holds damaged data, which reads pass over' if readable else _SERVE_UNREADABLE
 	if operation == 'parts':
 		return 0, store.partRows(log), ''
 	store.flush()  # stop, the one operation left (spec §21.9.3): a store that cannot be synced is answered with status 1
@@ -12848,6 +12854,7 @@ operations:
                                markers, a .tsv the --x-header it is given
   scrub STORE                  compact the store in place (archival maintenance)
   verify STORE                 check #_checksum_*_# segments (exit 4 on a mismatch)
+                               and look for damaged data (exit 1)
   parts STORE                  list the parts of a multi-part store
   has STORE KEY                exit 0 if KEY is live, 3 if not
   len STORE                    print the number of live keys
