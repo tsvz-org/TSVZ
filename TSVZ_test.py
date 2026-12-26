@@ -1859,40 +1859,40 @@ def test_cli_every_reading_operation_fails_after_a_stop(tmp_path):
 		assert (status, got) == (1, out), args
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='POSIX permission bits')
-@pytest.mark.parametrize('part_mode', [0o600, 0o6777])
-def test_a_backup_copy_is_never_more_open_than_its_part(tmp_path, part_mode):
-	# The <part>.damaged-<time> copy holds the part's data: readable only by whoever could read the
-	# part, writable only by its owner, and never setuid, setgid, sticky or executable.
-	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
-	os.chmod(p, part_mode)
-	assert _run('scrub', p)[0] == 1
-	backup = [n for n in os.listdir(str(tmp_path)) if n.startswith('s.tsvz.damaged-')][0]
-	mode = os.stat(str(tmp_path / backup)).st_mode & 0o7777
-	assert mode & ~(part_mode & 0o644) == 0, '%o' % mode
-
-
-@pytest.mark.skipif(not hasattr(os, 'setxattr'), reason='access control lists')
-@pytest.mark.parametrize('group, left', [(0, 0o600), (4, 0o640)], ids=['its group may not read it', 'its group may'])
-def test_a_backup_copy_is_readable_by_the_parts_group_where_the_part_is(tmp_path, group, left):
-	# (with an access control list the group bits of a file's mode are the most that anyone the list names may do)
-	import struct
-	p = str(tmp_path / 's.tsvz')
-	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
-	entries = [(1, 6, -1), (2, 4, 33), (4, group, -1), (16, 4, -1), (32, 0, -1)]  # (owner, user 33, group, mask, others)
-	try:
-		os.setxattr(p, 'system.posix_acl_access', struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries))
-	except OSError:
-		pytest.skip('no access control lists here')
-	assert os.stat(p).st_mode & 0o777 == 0o640
+def _backup_mode(tmp_path, p):
+	"""The mode of the <part>.damaged-<time> copy that a scrub of ``p`` makes, under umask 022."""
 	umask = os.umask(0o022)
 	try:
 		assert _run('scrub', p)[0] == 1
 	finally:
 		os.umask(umask)
 	backup = [n for n in os.listdir(str(tmp_path)) if n.startswith('s.tsvz.damaged-')][0]
-	assert os.stat(str(tmp_path / backup)).st_mode & 0o7777 == left and os.stat(p).st_mode & 0o777 == 0o640
+	return os.stat(str(tmp_path / backup)).st_mode & 0o7777
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX permission bits')
+@pytest.mark.parametrize('part_mode', [0o600, 0o640, 0o6777])
+def test_a_backup_copy_is_never_more_open_than_its_part(tmp_path, part_mode):
+	# The <part>.damaged-<time> copy holds the part's data: readable only by whoever could read the
+	# part, writable only by its owner, and never setuid, setgid, sticky or executable.
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
+	os.chmod(p, part_mode)
+	mode = _backup_mode(tmp_path, p)
+	assert mode == part_mode & 0o644, '%o' % mode
+
+
+@pytest.mark.skipif(not hasattr(os, 'setxattr'), reason='access control lists')
+def test_a_backup_copy_of_a_part_with_an_access_control_list_is_its_owners_alone(tmp_path):
+	import struct
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_on_corruption_#\tstop\na\t1\n\0\0c\t3\n')
+	entries = [(1, 6, -1), (2, 4, 33), (4, 4, -1), (16, 4, -1), (32, 0, -1)]  # (owner, user 33, group, mask, others)
+	try:
+		os.setxattr(p, 'system.posix_acl_access', struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries))
+	except OSError:
+		pytest.skip('no access control lists here')
+	assert _backup_mode(tmp_path, p) == 0o600 and os.stat(p).st_mode & 0o777 == 0o640
 
 
 @pytest.mark.skipif(getattr(os, 'geteuid', lambda: -1)() != 0, reason='needs root to give the part another owner')
@@ -19151,11 +19151,28 @@ class _InterruptedStore(object):
 	def _atExit(self):
 		raise KeyboardInterrupt
 
-	def _finish(self):
-		raise KeyboardInterrupt
 
-	def _workerRuns(self):
-		return True
+@pytest.mark.parametrize('ends', [KeyboardInterrupt, SystemExit])
+def test_a_signal_at_the_exit_that_cuts_a_lites_close_leaves_no_row_unwritten(tmp_path, monkeypatch, capsys, ends):
+	# (the Lite has no writer thread: asked for it, the exit failed there and gave up every other store)
+	p, cuts = str(tmp_path / 's.tsv'), [ends]
+	_touch(p, b'id\tv\na\t1\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_exit=True)
+	t['a'][1] = '2'  # (changed in place: the exit alone writes it)
+	lite = TSVZ.TSVZedLite(str(tmp_path / 'l.tsv'), header='id\tv')
+	real = lite.fileObj
+
+	class Cut(object):
+		def close(self):
+			real.close()
+			if cuts:
+				raise cuts.pop()
+	lite.fileObj = Cut()
+	monkeypatch.setattr(TSVZ, '_LIVE_STORES', {id(t): t, id(lite): lite})  # (the last made is stopped first)
+	monkeypatch.setattr(TSVZ, '_daemonsOut', False)
+	monkeypatch.setattr(TSVZ, '_daemonsPrinting', set())
+	TSVZ._stopLiveStores()
+	assert not cuts and _bytes(p).endswith(b'\na\t2\n') and 'being finished' in capsys.readouterr().err
 
 
 def test_a_ctrl_c_that_abandons_a_write_at_exit_still_shuts_the_door(capsys, monkeypatch):
@@ -32324,7 +32341,7 @@ def test_the_first_store_given_an_automatic_rewrite_says_which_call_to_make(tmp_
 	assert out == '' and (err == '') == (log is not None)
 	said = log.said if log is not None else err.splitlines()
 	assert len(said) == 1 and said[0].startswith('TSVZ warning: %s: %s=%r ' % (tmp_path / 's0.tsv', name, value))
-	assert 'call rewrite(force=True) %s instead' % when in said[0]
+	assert 'call rewrite(force=True) %s instead, but copy a damaged compressed file first' % when in said[0]
 
 
 def test_a_store_given_no_automatic_rewrite_says_nothing_of_them(tmp_path, monkeypatch, capsys):
@@ -32730,8 +32747,8 @@ def test_a_compaction_keeps_the_rows_of_keys_that_differ_only_in_bytes_that_are_
 
 @pytest.mark.parametrize('how', ['scrub', 'rewrite'])
 def test_a_compaction_makes_one_line_of_a_key_whose_lines_have_the_same_bytes(tmp_path, how):
-	# (a name decoded with errors='replace' holds a real U+FFFD, and one cp1252 name alone reads as such a one: one key in every encoding.
-	# With all of its lines kept, a store that updates it grew at each update, for good)
+	# (a name decoded with errors='replace' holds a real U+FFFD, and one cp1252 name alone reads as such a one: one key. With all of its
+	# lines kept, a store that updates it grew at each update, for good)
 	p, name = str(tmp_path / 's.tsv'), 'caf\ufffd.mp3'
 	content = 'id\tv\n{0}\t1\nM\xfcller\t1\n{0}\t2\n{0}\t3\nM\xfcller\t2\ngone\ufffd\t1\ngone\ufffd\t\n'.format(name)
 	_touch(p, b''.join(line.encode('cp1252' if '\xfc' in line else 'utf8') for line in content.splitlines(True)))
@@ -33148,6 +33165,7 @@ _A_SIGNAL_AT_A_FORKED_CHILDS_EXIT = r"""
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
 import TSVZ
+signal.signal(signal.SIGINT, signal.default_int_handler)  # (a suite started in the background hands it on as ignored)
 signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
 t = TSVZ.TSVZed(sys.argv[2], header='id\tv', verbose=False, append_check_delay=60)
 pid = os.fork()
@@ -33343,7 +33361,7 @@ def test_a_clients_new_defaults_take_the_place_of_the_old_ones(tmp_path, served,
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
 @pytest.mark.parametrize('how', ['server', 'files'])
-@pytest.mark.parametrize('given', [['x'], ['#_defaults_#', 'P', 'Q']], ids=['one', 'two'])
+@pytest.mark.parametrize('given', [['x'], ['#_defaults_#', 'P', 'Q'], ['', 'Q']], ids=['one', 'two', 'an empty one'])
 def test_a_clients_defaults_are_no_row_of_a_one_column_file(tmp_path, served, given, how):
 	# (a line that resets them would be one)
 	p = str(tmp_path / 's.tsv')

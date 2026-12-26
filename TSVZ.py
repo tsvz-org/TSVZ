@@ -1529,7 +1529,8 @@ def _rewriteOption(name, when):
 		elif name not in _saidRewrites:
 			_saidRewrites.add(name)
 			_warn(f'TSVZ warning: {store._fileName}: {name}={value!r} works as before, but a later version will ignore it, in every store: '
-				  f'call rewrite(force=True) {when} instead (see "Upgrading to 5.29" in TSVZ\'s README; said once)', store.teeLogger)
+				  f'call rewrite(force=True) {when} instead, but copy a damaged compressed file first (see "Upgrading to 5.29" in TSVZ\'s README; '
+				  'said once)', store.teeLogger)
 	return property(lambda store: store.__dict__[name], put)
 
 
@@ -2740,7 +2741,7 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 				raise
 			reporter.note('damaged', None, _streamDamage(e))
 			break
-		if waits and not _isCompressedFile(fileName):
+		if waits and not line.endswith(b'\n') and not _isCompressedFile(fileName):  # (the line's end first: the look at the name took a tenth of a read)
 			line = _lineWhole(file, line)
 		lineNo += 1
 		try:
@@ -3203,7 +3204,7 @@ def _legacyLineKind(text, width, strictActive, delimiter):
 
 def _legacySeveralKeys(raw, delimiter, encoding):
 	"""The names among the keys of the legacy lines ``raw`` that stand for several keys: each holds U+FFFD, for bytes that are no text in this
-	encoding, and its lines differ in the key's bytes. (Lines with the same bytes there are one key's in every encoding.)"""
+	encoding, and its lines differ in the key's bytes. (Lines with the same bytes there are one key's.)"""
 	found, several = {}, set()
 	for line in raw:
 		text = line.decode(encoding, errors='replace')
@@ -5464,15 +5465,12 @@ def _fsyncDirectory(path):
 			raise  # some network and FUSE file systems do not sync directories, and a write-only one cannot be opened
 
 
-def _listedGroup(fd):
-	"""What the access control list of the open file ``fd`` lets the file's own group do, as the group bits of a mode; all of them where it has
-	no list. With one, those bits of its mode are the most that anyone it names may do."""
+def _hasAcl(fd):
+	"""Whether the open file ``fd`` has an access control list."""
 	try:
-		entries = os.getxattr(fd, 'system.posix_acl_access')[4:]
+		return bool(os.getxattr(fd, 'system.posix_acl_access'))
 	except (AttributeError, OSError):  # (none, or not on this system or file system)
-		return 0o070
-	# (eight bytes for each entry: whose it is, 4 for the group, and its rights, two bytes each)
-	return next(((entries[i + 2] & 7) << 3 for i in range(0, len(entries) - 7, 8) if entries[i:i + 2] == b'\4\0'), 0o070)
+		return False
 
 
 def _specBackupPart(path, fd, reporter):
@@ -5483,10 +5481,10 @@ def _specBackupPart(path, fd, reporter):
 	the copy cannot be made; a partial copy is removed.
 	"""
 	first = backup = '{}.damaged-{}'.format(path, time.strftime('%Y%m%dT%H%M%S'))
-	# Readable by whoever could read the part, its group where that could, writable by its owner only, never setuid,
-	# setgid, sticky or executable (the umask still applies on top).
+	# No more readable than the part, and its owner's alone where the part has an access control list; writable by its owner only, never
+	# setuid, setgid, sticky or executable (the umask still applies on top).
 	st = os.fstat(fd)
-	mode = st.st_mode & 0o644 & (0o604 | _listedGroup(fd))
+	mode = st.st_mode & (0o600 if _hasAcl(fd) else 0o644)
 	suffix = 0
 	while True:
 		try:
@@ -6419,8 +6417,10 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 			try:
 				_exitArmed = True
 				for store in reversed(list(_LIVE_STORES.values())):  # the last made first, as atexit runs its own
-					if store is cut and store._workerRuns():  # (a forked child's has no writer thread: its stop is made anew, 5.29)
-						store._finish()  # (the store whose stop the first Ctrl-C cut: what is queued and under way, finished)
+					if store is cut and isinstance(store, TSVZed) and store._workerRuns():
+						# (the store whose stop the first Ctrl-C cut: what is queued and under way, finished. One with no writer thread, a
+						# TSVZedLite or a forked child's, is stopped anew, 5.29)
+						store._finish()
 					else:
 						cut = store
 						store._atExit()
@@ -6628,7 +6628,7 @@ class TSVZed(OrderedDict):
 		If True, rewrites (compacts) the file when loading, dirty or not (5.6). 5.5 turned the default off (3.39 to 5.4: on).
 		The three automatic rewrites (rewrite_on_load, rewrite_on_exit, rewrite_interval) are to go: a later version will ignore them,
 		and the first store that is given one says so (5.29). Call rewrite(force=True) instead: after the open, before close(), or now
-		and then where ``dirty`` is True.
+		and then where ``dirty`` is True. (Copy a damaged compressed file first: the call drops what lies behind the damage, which they leave.)
 	rewrite_on_exit : bool, default=False
 		If True, rewrites the entire file when closing/exiting, dirty or not (5.6). In a child that fork() made it is False
 		(5.17): the parent writes the file too, so the child's close and exit only append; call rewrite(force=True) there to have the
@@ -10304,7 +10304,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.fileObj.close()
 		return self
 
-	_atExit = _finish = close  # what _stopLiveStores does with a store left open at exit
+	_atExit = close  # what _stopLiveStores does with a store left open at exit
 
 	def _afterFork(self):
 		pass  # (no queue and no thread: nothing a forked child inherits needs a reset, _storesAfterFork)
@@ -12406,7 +12406,8 @@ class TSVZClient(MutableMapping):
 		cells = _textCells(defaults or [])
 		if not cells or cells[0] != DEFAULTS_INDICATOR_KEY:
 			cells = [DEFAULTS_INDICATOR_KEY] + cells
-		if self._spec or '' not in cells[1:] or not any(cells[1:]):
+		if (self._spec or '' not in cells[1:] or not any(cells[1:])
+				or _legacyWidthNow(self._fileName, (), False, 'utf8', self.delimiter) == 1):  # (where the reset below would be a row)
 			self._request(['set'] + self._fields(cells), write=True)
 		else:  # (a cell that a loose file's defaults line leaves empty is the one before it: a reset as wide goes first, 5.29)
 			reset = cells[:1] + [''] * (len(cells) - 1)

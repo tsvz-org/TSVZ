@@ -216,7 +216,7 @@ status stay the same.
   SIGTERM, `--x-idle-timeout S` seconds without connections, or (5.29) the first
   request after its store's folder is renamed or its `STORE.serve` is removed. It then finishes
   the requests it has taken, writes and `fsync`s everything and removes
-  `STORE.serve`. A `scrub` or `clear` under way is waited for, since a cut one
+  `STORE.serve` (in a renamed folder it stays). A `scrub` or `clear` under way is waited for, since a cut one
   can leave the store half rewritten: give it time before a SIGKILL (systemd's
   `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
   a Ctrl-C ends the wait for the requests; a write that another process's lock or
@@ -495,27 +495,29 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 **Check your programs and files**
 
 - **A program that stores 0 or `False` and tests `if row[1]:` now takes the other branch, without a word.** They are stored as `0` and
-  `False`, in a row, as a key and as a default, and read back as text, which is true. Up to 5.28 a set stored them empty: the default
-  filled in, or a `.tsv`-family row with nothing else was deleted. Look for rows that are missing, or empty, where a 0 belongs. `None` in a
-  set is still an empty cell. In `defaults=` of `readTabularFile` and `scrubTabularFile` a 0 or `False` now fills cells too, as text; other
-  numbers fill them as before. The keys of a dict given to `appendLinesTabularFile()` may be numbers.
+  `False`, in a row, as a key, as a default (in `defaults=` of `readTabularFile` and `scrubTabularFile` too) and as a marker's value
+  (`#_strip_trailing_whites_#` set to `False` is now off), and read back as text, which is true. Up to 5.28 a set stored them empty: the
+  default filled in, or a `.tsv`-family row with nothing else was deleted. Look for missing rows, and for cells that are empty or hold the
+  default, where a 0 belongs. `None` in a set is still an empty cell. `appendLinesTabularFile(f, {1: ['1', 'ok']})` writes `1<TAB>ok`, not
+  `1<TAB>1<TAB>ok`.
 - **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, so a file held another
-  delimiter and its rows came back under wrong keys: look at files that were written with one.
+  delimiter and its rows came back under wrong keys: look at files written with one.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
-  `.tsvz` store always has). For each of the three, the first store in a program that is given it says so once, to its `teeLogger` or on
-  standard error. Take the option out, and make the call yourself (a `.tsvz` store needs none):
+  `.tsvz` store always has). Each says so once a program. Take the option out, and make the call yourself:
 
   | Option | Call |
   |---|---|
   | `rewrite_on_load=True` | `t.rewrite(force=True)` after the open |
   | `rewrite_on_exit=True` | `t.rewrite(force=True)` before `t.close()`, or as the last line of the `with` block, in a `finally:` where an error or `sys.exit()` must not skip it; for a store that nobody closes, `atexit.register(t.rewrite, force=True)` after the open |
-  | `rewrite_interval=N` | `if t.dirty: t.rewrite(force=True)` after the open, and in a long-running program from time to time, say once a day |
+  | `rewrite_interval=N` | `if t.dirty: t.rewrite(force=True)` after the open, and in a long-running program now and then, say once a day |
 
   - Without `rewrite_on_exit` or its call, a row changed in place and not set is lost at the end of the program.
-  - Do not call `mapToFile()` instead where another program writes to the file too: it can write over that program's changes (see
-    [Fault tolerance](#fault-tolerance)).
-  - In a child that `fork()` made, call it at the child's end, before its `close()`, and not while the parent holds the file
-    (`get_file_obj()`) and waits for the child. An `atexit` call registered before the fork runs at the child's normal exit too.
+  - Where the open warns of a damaged compressed file that `reading stopped there`, copy the file first: the options leave it as it is until
+    a row is set, but the call drops what lies behind the damage.
+  - Do not call `mapToFile()` instead where another program writes to the file too: it can write over
+    [that program's changes](#fault-tolerance).
+  - A forked child has none of the three. Where yours sets `rewrite_on_exit` again, make the call at its end, before its `close()`, and not
+    while the parent holds the file (`get_file_obj()`) and waits for it. An `atexit` call registered before the fork runs there too.
 - **A copy of a served store's folder (`cp -r`, a snapshot, a restored backup) is a store of its own.** Commands and `TSVZClient`s on it went
   to the original's server: if you worked on one while the original was served, look at both. A `STORE.serve` that no server holds is no
   longer used; remove it to end the warning.
@@ -525,13 +527,13 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 **Rows that were lost, or came back**
 
 - A scrub or a rewrite of a `.tsv`-family file keeps every line of a key that holds U+FFFD, where the lines of that name differ in the key's
-  bytes: a cp1252 file read as UTF-8 made `Müller` and `Möller` one row. Give `encoding='cp1252'` to compact them.
+  bytes: a cp1252 file read as UTF-8 made `Müller` and `Möller` one row. `scrubTabularFile(f, encoding='cp1252')` compacts them (the command
+  cannot).
 - With `encoding='utf-8-sig'` a scrub brought deleted rows back, and a `TSVZed` that widened a file put U+FEFF at the end of values: look for
-  both. (Also mended: a delete in such a one-column file leaves it one column, and with `|` as the delimiter a GBK key is no longer cut
-  inside a character.)
+  both. (Also mended: a scrub with `encoding='gbk'` no longer cuts a `.psv` key inside a character.)
 - A one-column `.tsv`-family file that a `TSVZed` made again from memory could turn two-column, losing the rows that are a key alone.
-- A half-written line of a `.tsv`-family file is no longer taken for a row (by a following `TSVZed`, a read or an open): it is read on until
-  its line break, or until nothing has come for 0.01 s. A read or a follow of a file with no last line break takes 10 ms longer.
+- A half-written line of an uncompressed `.tsv`-family file is no longer taken for a row by a following `TSVZed`, an open or a whole read: it
+  is read on until its line break, or until nothing has come for 0.01 s. Where the last line has no line break, each takes 10 ms longer.
 - A `sys.exit()` from a signal handler during the program's exit dropped unwritten rows. The first such signal is now waited out, as a first
   Ctrl-C is; a second abandons them.
 - An older copy of the same size put back over the file of a running `TSVZed` (`cp -p`, `rsync`) was not seen in a `.tsv`-family file, and
@@ -553,11 +555,11 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   stops at the next request (that request may fail), and its log says so. `tsvz stop` exits 0 on a store that the server may only read, if
   it wrote nothing.
 - A closed or full standard error no longer stops a command or leaves a server's client unanswered.
-- On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0, and
-  writes with `sync=True` no longer raise or repeat.
-- `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads an
-  input that does not block to its end. A `TSVZedLite`'s `switchFile()` to a file of another kind takes that file's delimiter, unless it was
-  given one.
+- On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0,
+  writes with `sync=True` do not raise, and a `TSVZed` of a `.tsvz` store does not append its rows again at every tick.
+- `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads a
+  non-blocking input to its end. A `TSVZedLite`'s `switchFile()` to a file of another kind takes that file's delimiter, unless it was given
+  one.
 
 ## Upgrading to 5.28 from 5.27
 

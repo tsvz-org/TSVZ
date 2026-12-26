@@ -1358,7 +1358,8 @@ entries go last, in the same commit as the change:
   store, as a `.tsvz` store says it (a program that opens a thousand stores, or one for each request, would say the same thing each
   time); naming `mapToFile()` as the call (it can write over what another program changed).
 - Lesson: before an option goes, the code that still obeys it says which call takes its place, once a program, and each such call is run
-  beside the option first: what the option did on the side (rows saved at the exit) is what its users lose.
+  beside the option first, over a damaged file too: what the option did on the side (rows saved at the exit) and what it left alone (what
+  lies behind the damage of a compressed file, which the call drops) are what its users lose.
 
 ## 2026-12-25 TSVZ 5.29: the number 0 is a value
 - Changed: a cell, a key or a default given as the number 0 or as `False` is stored as its text, `0` or `False`, in a `TSVZed`, a `TSVZedLite`, a
@@ -1410,7 +1411,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-25 TSVZ 5.29: a compaction keeps every line of a key that is no text
 - Changed: a compaction of a `.tsv`-family file (a scrub, a `TSVZed`'s rewrite) keeps each line of a key that holds U+FFFD, in its place, where the
-  lines of that name differ in the key's bytes. Lines with the same bytes are one key's in every encoding, and are compacted.
+  lines of that name differ in the key's bytes. Lines with the same bytes are one key's, and are compacted.
 - Why we had to change: bytes that do not decode read as U+FFFD, so two keys that differ in those alone read as one key, whose last line took the place of
   its first. For a reader with the file's own encoding a row was gone, for good, and only the usual note on undecodable bytes was printed.
 - Original design was wrong because: it dropped what no reader given the same arguments needs, and a reading that had to replace bytes does not know what
