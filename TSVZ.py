@@ -8587,8 +8587,15 @@ memoryOnly:{self.memoryOnly}
 						break
 					# A writer that takes no lock appended while the rows were taken: taken in too, and taken again.
 					header = lines = None
-				if self._remake and not (snapshot or self._damaged):  # (memory holds what a read took: the rest goes)
-					_specBackupPart(self._fileName, f.fileno(), self.teeLogger)
+				if self._remake and not snapshot and size:  # (memory holds what a read took: the rest goes)
+					try:
+						_specBackupPart(self._fileName, f.fileno(), self.teeLogger)
+						self._remake, self._damaged = False, True  # (kept once: a try that fails from here on makes no second copy)
+					except OSError as e:
+						if not self._damaged:
+							raise
+						# A try at it has failed already and memory holds the only good copy: a folder that takes no new file would keep it damaged for good.
+						_warn(f'TSVZ warning: {self._fileName}: no copy of it could be kept ({e}); it is written all the same', self.teeLogger)
 				started = True
 				self.dirty = self._damaged = True
 				f.seek(0)

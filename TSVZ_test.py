@@ -34195,6 +34195,36 @@ def test_a_damaged_compressed_file_is_kept_once_however_often_its_rewrite_fails(
 	assert not fails and _back(p) == dict(want, new=['new', '1']) and len(_kept_copies(p)) == 1
 
 
+@pytest.mark.parametrize('fails', [1, 10], ids=['once', 'always'])
+def test_a_store_that_could_not_keep_a_damaged_file_tries_again_before_it_writes_it(tmp_path, monkeypatch, capsys, fails):
+	# (after one failed try the file was written without the member that would not decode, with no copy and no word of it)
+	p = str(tmp_path / 's.tsv.gz')
+	data, want = _damaged_member('tsv.gz', 1)
+	_touch(p, data)
+	real, left = TSVZ._specBackupPart, [fails]
+
+	def keep(*args):
+		if left[0]:
+			left[0] -= 1
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_specBackupPart', keep)
+	t = _stopped(p)
+	t['new'] = ['new', '1']
+	t.commitAppendToFile()
+	for _ in range(2):
+		t.hardMapToFile()
+	t.close()
+	want['new'] = ['new', '1']
+	assert _back(p) == want and not _bytes(p).startswith(data)
+	err = capsys.readouterr().err
+	if fails == 1:
+		(copy,) = _kept_copies(p)
+		assert copy.startswith(data) and 'no copy of it could be kept' not in err
+	else:  # (a folder that takes no new file: written all the same, and said so)
+		assert _kept_copies(p) == [] and 'no copy of it could be kept' in err
+
+
 @pytest.mark.parametrize('how', ['scrub', 'set'])
 def test_a_damaged_compressed_file_that_cannot_be_kept_is_not_written_anew(tmp_path, monkeypatch, capsys, how):
 	p = str(tmp_path / 's.tsv.gz')
