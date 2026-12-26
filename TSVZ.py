@@ -7205,12 +7205,21 @@ class TSVZed(OrderedDict):
 		self._workerDone = _Flag()  # set as the writer thread ends (_workerRuns)
 		self._workerPid = os.getpid()
 		self.appendThread  = threading.Thread(target=self._appendWorker,daemon=True)
-		self.appendThread.start()
 		_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
+		began = False
 		try:
+			self.appendThread.start()
+			began = True
 			self.load()
-		except Exception:
-			self._finish()  # it did not load: nothing of it is written at exit
+		except BaseException as e:
+			if not began:
+				self._workerDone.set()  # (no thread can start, at a limit: none is waited for)
+			if isinstance(e, Exception):
+				self._finish()  # it did not load: nothing of it is written at exit
+			else:
+				# A Ctrl-C: as at the exit, which waits for a write under way (rewrite_on_load), not for a load that waits for another program's lock.
+				self.rewrite_on_exit = False
+				self._atExit()
 			raise
 		self._constructed = True
 
