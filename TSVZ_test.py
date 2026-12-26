@@ -34147,3 +34147,46 @@ def test_an_append_looks_at_the_last_64_kb_of_a_compressed_file(tmp_path, suffix
 	with TSVZ.openFileAsCompressed(p, 'rb') as f:
 		assert f.read() == big + b'\nnew0\tv\nnew1\tv\n'
 	assert len(TSVZ.readTabularFile(p, verbose=False)) == 9002
+
+
+# --------------------------------------------------------------------------
+# 5.31: a part 0 under another compression
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('named,there', [('s.tsvz', 's.tsvz.gz'), ('s.tsvz.gz', 's.tsvz'), ('s.tsvz', 's.tsvz.bz2')])
+def test_a_first_part_that_was_compressed_beside_numbered_parts_is_read(tmp_path, capsys, named, there):
+	# (`gzip s.tsvz`, once its rows go to numbered parts: every row in it was gone from each read, and from a running store)
+	p, first = str(tmp_path / named), str(tmp_path / there)
+	_touch(p, _member(named, b'a\t1\nb\t2\n'))
+	_touch(str(tmp_path / 's.tsvz.1'), b'b\t3\nc\t4\n')
+	want = {'a': ['a', '1'], 'b': ['b', '3'], 'c': ['c', '4']}
+	t, c = _stopped(p, header=''), TSVZ.TSVZClient(p)
+	assert dict(t) == want == TSVZ.readTabularFile(p, verbose=False)
+	os.remove(p)
+	_touch(first, _member(there, b'a\t1\nb\t2\n'))
+	t.checkExternalChanges()
+	assert dict(t) == want == {key: list(c[key]) for key in c} == TSVZ.readTabularFile(p, verbose=False)
+	t.close()
+	c.close()
+	with TSVZ.TSVZedLite(p, verbose=False) as lite:
+		assert {key: list(lite[key]) for key in lite} == want
+	status, out, err = _run('parts', p)
+	assert status == 0 and [line.split('\t')[2] for line in out.splitlines()] == [first, str(tmp_path / 's.tsvz.1')]
+	capsys.readouterr()
+	TSVZ.appendTabularFile(p, ['d', '5'], verbose=False)  # (to the last part, as ever)
+	assert _bytes(str(tmp_path / 's.tsvz.1')).endswith(b'd\t5\n') and not os.path.exists(p)
+	assert 'only the named file' not in ''.join(capsys.readouterr())
+
+
+def test_two_first_parts_or_a_folder_are_no_part_0(tmp_path, capsys):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p + '.1', b'b\t3\n')
+	os.mkdir(p + '.gz')
+	assert TSVZ.readTabularFile(p, verbose=False) == {'b': ['b', '3']}  # (a folder is no part)
+	capsys.readouterr()
+	for ext in ('.bz2', '.xz'):  # (which of them is it?)
+		_touch(p + ext, _member(ext, b'a\t1\n'))
+	assert TSVZ.readTabularFile(p, verbose=False) == {'b': ['b', '3']}
+	assert 'only the named file is part 0' in capsys.readouterr().err
+	os.remove(p + '.1')  # (with no numbered part the other file is another store, as before)
+	os.remove(p + '.xz')
+	assert not os.path.exists(p) and _run('read', p)[0] == 1

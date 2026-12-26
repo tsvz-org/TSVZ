@@ -377,6 +377,10 @@ def store_parts(store):
 		if os.path.isfile(os.path.join(directory, name)):  # (§17.2: a directory is no part)
 			numbered.append((int(match.group(1), 16), name))
 	parts = [store] if os.path.isfile(store) else []
+	if not parts and numbered:  # (§20.1.3: the one unnumbered file that is there under another compression suffix)
+		others = [os.path.join(directory, name) for name in names if split_codec(name)[0] == os.path.basename(base)]
+		parts = [path for path in others if os.path.isfile(path)]
+		parts = parts if len(parts) == 1 else []
 	return parts + [os.path.join(directory, name) for _, name in sorted(numbered)]
 
 

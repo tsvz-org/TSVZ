@@ -5283,7 +5283,8 @@ def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
 	``parts`` lists existing parts in replay order: the unnumbered file (part
-	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
+	0; beside numbered parts, where the named one is gone, the one that is there under another compression) first, then ``<store>.<hex>`` parts by
+	integer ordinal; ``.rotated``
 	parts are excluded, and so is what is no file (a directory, a FIFO), a
 	symbolic link counting as what it points to. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
@@ -5305,7 +5306,7 @@ def _storeParts(path, reporter=None):
 		entries = []
 		if reporter is not None and e.errno in _OWN_ERRORS:
 			reporter.failure(e, 'could not list the directory of {} ({}): parts may be missing'.format(path, e))
-	numbered = []
+	numbered, others = [], []  # (others: the unnumbered file under another compression)
 	for entry in entries:
 		if entry == own or not (entry == base or entry.startswith(base + '.')):
 			continue
@@ -5313,8 +5314,7 @@ def _storeParts(path, reporter=None):
 		if not part.ext or part.store != base or part.rotated:
 			continue
 		if part.ordinal is None:
-			if reporter is not None:
-				reporter.note('part0-ambiguous', None, 'ignored {} beside {}: only the named file is part 0'.format(entry, own))
+			others.append(entry)
 			continue
 		try:
 			if not stat.S_ISREG(os.stat(os.path.join(directory, entry)).st_mode):
@@ -5328,6 +5328,13 @@ def _storeParts(path, reporter=None):
 			if numbered[i][0] == numbered[i - 1][0]:
 				reporter.note('ordinal-tie', None, 'parts {} and {} share an ordinal; ordered by name'.format(numbered[i - 1][1], numbered[i][1]))
 	parts = [path] if _fileThere(path, reporter, not numbered) else []
+	if not parts and numbered:
+		there = [entry for entry in others if _fileThere(os.path.join(directory, entry), None)]
+		if len(there) == 1:  # (compressed since, or unpacked: beside numbered parts it is part 0 all the same)
+			parts = [os.path.join(directory, there[0])]
+			others.remove(there[0])
+	for entry in others if reporter is not None else ():
+		reporter.note('part0-ambiguous', None, 'ignored {} beside {}: only the named file is part 0'.format(entry, own))
 	parts += [os.path.join(directory, entry) for _, entry in numbered]
 	return parts, (parts[-1] if numbered else path)
 

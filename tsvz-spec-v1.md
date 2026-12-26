@@ -1204,8 +1204,10 @@ consisting of exactly `-`, or of `-` followed by a digit or `.` (a negative
 number), is positional, not an option.
 
 20.1.3 `STORE` names a store as in §17.1: the path of the unnumbered file, whether
-or not that file exists alongside numbered parts. The behaviour when `STORE` names
-a single numbered or rotated part is implementation-defined.
+or not that file exists alongside numbered parts. Where it does not, and one
+unnumbered file with another compression suffix, or with none, is there beside
+them, that file is part 0 (§17.1). The behaviour when `STORE` names a single
+numbered or rotated part is implementation-defined.
 
 20.1.4 `ARG` values are literal strings. A tool MUST NOT interpret escape tokens
 (§13) in command-line arguments; it applies §13 encoding when it writes them.
