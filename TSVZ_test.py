@@ -34975,3 +34975,43 @@ def test_a_client_raises_for_a_key_that_a_loose_file_would_take_for_a_comment(tm
 		with pytest.raises(OSError, match='begins with #'):
 			write(client)
 	assert _bytes(p) == b'a\t1\n'
+
+
+def test_a_pop_whose_sync_fails_gives_its_row_also_where_the_store_asks_for_the_disk(tmp_path, monkeypatch, capsys):
+	# (it exited 1 without the row, which was out of the file: gone)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_write_ack_#\tdisk\na\t1\nb\t2\nc\t3\n')
+
+	def sync(fd):
+		raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_fsync', sync)
+	for argv, out in ((('pop', p, 'a'), 'a\t1\n'), (('popitem', p), 'c\t3\n')):
+		status, printed, err = _run('-q', *argv)
+		assert (status, printed) == (0, out) and 'fsync failed' in err, argv
+	with TSVZ.TSVZClient(p, sync=True) as client:
+		assert client.pop('b') == ['b', '2'] and 'fsync failed' in capsys.readouterr().err
+		with pytest.raises(OSError, match='Input/output error'):
+			client['d'] = ['d', '4']
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['d']
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_command_whose_sync_fails_exits_1(tmp_path, monkeypatch, ext):
+	# (it exited 0; with -q nothing was said either)
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, b'a\t1\nb\t2\nc\t3\n')
+
+	def sync(fd):
+		raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_fsync', sync)
+	for argv, out in ((('set', p, 'd', '4'), ''), (('append', p, 'e', '5'), ''), (('delete', p, 'a'), ''), (('setdefault', p, 'f', '6'), 'f\t6\n')):
+		status, printed, err = _run('-q', *argv)
+		assert (status, printed) == (1, out) and 'fsync failed' in err and 'Input/output error' in err, argv
+	# (a popped row is printed, the only copy of it: a script that took the pop for failed would drop it)
+	for argv, out in ((('pop', p, 'b'), 'b\t2\n'), (('popitem', p), 'f\t6\n')):
+		status, printed, err = _run('-q', *argv)
+		assert (status, printed) == (0, out) and 'fsync failed' in err, argv
+	for argv in (('get', p, 'c'), ('setdefault', p, 'c', '9')):  # (nothing is written)
+		assert _run('-q', *argv) == (0, 'c\t3\n', '')
+	assert _run('read', p)[1] == 'c\t3\nd\t4\ne\t5\n'

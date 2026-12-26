@@ -1505,3 +1505,13 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: `verify` answered the question "does a digest differ" where its caller asks "is this store sound". A read may go on behind damage; a check
   that saw it has its answer.
 - Lesson: the exit code of a check stands for everything the check saw. What only a warning says, no script hears.
+
+## 2026-12-26 TSVZ 5.32: a write that no read would give back, or that the disk did not sync, has failed
+- Changed: `tsvz set`, `append` and `setdefault`, a server and a `TSVZClient` refuse a key that begins with `#` for a `.tsv`-family file (exit 1, `OSError`), before the file is made, as
+  tsvz-rs does. A command on the files whose sync fails exits 1, but for `pop` and `popitem`: they print the row, its only copy, with exit 0 and the error, where a store with
+  `#_write_ack_#` `disk` had them exit 1 without it.
+- Why we had to change: `tsvz set jobs.tsv '#general' 5` exited 0 and wrote a comment, which no `get` finds. And after an I/O error at the sync the command
+  exited 0, and with `-q` said nothing.
+- Original design was wrong because: a write counted as done once the bytes were handed over, whatever a reader makes of them; and the sync came after the answer.
+- Lesson: the exit code of a write promises that a read gives it back: refuse what the format takes for something else, and answer after the last step that can fail. Where the
+  answer itself is the only copy of a thing, hand it over and say the failure beside it.

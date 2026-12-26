@@ -2300,7 +2300,11 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		if written is not None:
 			written.append(data)
 		if fsync:
-			_fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
+			try:
+				_fsync(fd)
+			except OSError as e:
+				e.unsynced = True  # (all of it was written, and is read: a sync that fails leaves it)
+				raise
 	finally:
 		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program: _specWrite)
 			f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
@@ -10741,6 +10745,7 @@ class _ServeWriter(object):
 		self.unsynced = False
 		self.closing = False
 		self.failing = None  # the last write error, until a batch is written again
+		self.syncError = None  # of the sync at the close
 		self.thread = threading.Thread(target=self._run, name='tsvz-writer')
 		self.thread.daemon = True
 		self.thread.start()
@@ -10844,7 +10849,8 @@ class _ServeWriter(object):
 			try:
 				self.store._fsync()
 			except Exception as e:
-				_warn('TSVZ error: {}: fsync failed: {}'.format(self.store.path, e), self.store.teeLogger)
+				self.syncError = e
+				_warn('TSVZ error: {}: fsync failed: {}'.format(self.store.path, e), self.store.teeLogger, 'error')
 
 
 class _ServeStore(object):
@@ -11405,7 +11411,12 @@ class _ServeStore(object):
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
 		def append():
-			self._append(payload, durable)
+			try:
+				self._append(payload, durable)
+			except OSError as e:
+				if not (drops and getattr(e, 'unsynced', False)):
+					raise
+				_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')  # (a pop's row is out of the file: its answer is its only copy)
 			if rows:  # (as after a batch of the writer's own)
 				self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
 				if self._durable(sync) and not durable:  # (what was just followed asks for it)
@@ -13346,10 +13357,12 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 			return _cliSetdefaultLookup(args, delimiter, logger, stdout, request)
 		written = ['--x-written'] if operation in ('set', 'append', 'delete') else []  # a failed write fails
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
-		return _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
-							 header=store.header if any(store.header) else None)
+		status = _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
+							   header=store.header if any(store.header) else None)
 	finally:
 		store.close()
+	# (a write that may not outlast a power cut has failed, but for a pop's: its row is printed, and a script that took it for failed would drop it)
+	return 1 if store.writer.syncError and operation not in ('pop', 'popitem') else status
 
 
 def _cliServe(args, delimiter, logger, stdin, stdout):
