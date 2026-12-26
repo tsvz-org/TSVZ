@@ -34721,3 +34721,76 @@ def test_a_tsvz_store_that_cannot_write_follows_its_file(tmp_path, monkeypatch, 
 	monkeypatch.setattr(TSVZ, '_specAppendPayload', real)
 	t.close()
 	assert _bytes(p).endswith(b'web1\tgone\n#_defaults_#\tnone\nown\tx\n')
+
+
+# --------------------------------------------------------------------------
+# 5.32: a rewrite beside the program's own threads
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('call', ['rewrite', 'clear'])
+@pytest.mark.parametrize('change,dirty', [
+	(None, False),
+	(lambda t: t.pop('a', None), True),
+	(lambda t: t.__setitem__('a', ['a', '9']), True),
+	(lambda t: t.__setitem__('new', ['new', '1']), False)])
+def test_a_store_is_dirty_after_a_rewrite_where_a_row_changed_meanwhile(tmp_path, monkeypatch, change, dirty, call):
+	# (the rewrite took the flag off when it ended, and the line of a row deleted meanwhile, which comes behind the rows it wrote, waited in
+	# the file for the next deletion)
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	for key in 'aab':
+		t[key] = [key, str(len(t))]
+	t['b'] = ['b', '7']
+	assert t.dirty is True
+	real = TSVZ._writeLines
+
+	def write(*args, **kwargs):
+		if change:
+			change(t)
+		return real(*args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_writeLines', write)
+	t.rewrite(force=True) if call == 'rewrite' else t.clear()
+	monkeypatch.setattr(TSVZ, '_writeLines', real)
+	assert t.dirty is (dirty and call == 'rewrite')  # (memory holds none of the rows after a clear: a row set then is a new one)
+	t.commitAppendToFile()
+	if t.dirty:
+		assert t.rewrite(force=True) is True
+	assert t.dirty is False
+	rows = {key: list(row) for key, row in t.items()}
+	t.close()
+	assert sorted(_bytes(p).decode().split('\n')[1:-1]) == sorted(map('\t'.join, rows.values()))  # (one line for each row, and none for another)
+
+
+def test_a_refused_rewrite_leaves_the_store_dirty(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	for value in '12':
+		t['a'] = ['a', value]
+	t['a'][1] = '\udcff'  # (changed in place: the rewrite meets it)
+	assert t.rewrite(force=True) is False and t.dirty is True
+	t['a'] = ['a', '3']
+	assert t.rewrite(force=True) is True and t.dirty is False
+	t.close()
+
+
+@pytest.mark.parametrize('queued', [False, True])
+def test_a_daemon_thread_begins_no_rewrite_once_the_exit_is_done_with_the_store(tmp_path, queued):
+	# (the end of the program does not wait for such a thread, and cut its rewrite: 14 of 750 exits of a small program that rewrote all the time)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\n' if queued else b'id\tv\na\t1\na\t2\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	if queued:
+		t['a'] = ['a', '2']
+	t._atExit()
+	assert t._letGo is not queued  # (one with something to write is stopped, once it is written)
+	made = []
+	_in_a_daemon_thread(lambda: made.append(t.rewrite(force=True)))
+	assert made == [False] and _bytes(p) == b'id\tv\na\t1\na\t2\n'
+
+	def sets():
+		t['b'] = ['b', '3']
+		t.commitAppendToFile()
+	_in_a_daemon_thread(sets)
+	assert _bytes(p) == b'id\tv\na\t1\na\t2\nb\t3\n'
+	assert t.rewrite(force=True) is True  # (another exit handler's, in the main thread, which the end waits for)
+	assert _bytes(p) == b'id\tv\na\t2\nb\t3\n'
+	t.close()

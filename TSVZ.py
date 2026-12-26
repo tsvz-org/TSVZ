@@ -7906,6 +7906,7 @@ class TSVZed(OrderedDict):
 		def emptied():
 			lines = []
 			with self._memLock:
+				self._dirty = self._dirty and 'listed'  # (as _snapshotForRewrite)
 				if dropRows or not self:
 					OrderedDict.clear(self)
 					self.appendQueue.clear()
@@ -8209,14 +8210,15 @@ memoryOnly:{self.memoryOnly}
 		return (self._unseen or self.externalFileUpdateTime != _updateTimeNs(st)  # (earlier: an older copy put in its place, 5.29)
 				or (self._known is not None and st.st_size != self._known[1]))
 
-	# dirty's two halves: _dirty, this store changed or deleted a row the file holds, or a write of its own failed; _twice, a read
+	# dirty's two halves: _dirty, this store changed or deleted a row the file holds, or a write of its own failed ('listed' for True while a
+	# rewrite writes all that made it so); _twice, a read
 	# found a key a second time in a file that is whole. A read alone is a reason to write for rewrite_interval only (5.27): a store
 	# that sets nothing follows another program's change and leaves a damaged file as it is, whatever its file holds.
 	_twice = False
 
 	@property
 	def dirty(self):
-		return self._dirty or self._twice
+		return bool(self._dirty or self._twice)
 
 	@dirty.setter
 	def dirty(self, value):
@@ -8431,9 +8433,11 @@ memoryOnly:{self.memoryOnly}
 		raw = self._fileLines(f)
 		remade = raw is None
 		# (the queue, memory in its order and the defaults: listed in one C call, so that a change is in all of them or in
-		# none, as _StoreLock says)
-		queued, held, want = next(zip(map(list, (self.appendQueue,)), map(dict, map(OrderedDict.items, (self,))),
-									  map(list, map(getattr, (self,), ('defaults',)))))
+		# none, as _StoreLock says; in a section, so that one that is in none makes _dirty True after this)
+		with self._memLock:
+			queued, held, want = next(zip(map(list, (self.appendQueue,)), map(dict, map(OrderedDict.items, (self,))),
+										  map(list, map(getattr, (self,), ('defaults',)))))
+			self._dirty = self._dirty and 'listed'
 		dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
 		if remade:
 			raw, queuedLines = self._remadeLines(f), ()
@@ -8585,8 +8589,9 @@ memoryOnly:{self.memoryOnly}
 				or (known[0][1] is not None and _fileIdentity(st) != known[0]))
 
 	def _writeFile(self, sync=True, snapshot=None, commit=False):
-		"""_writeFileStarted, unless the exit has let go of the store (False: nothing is written)."""
-		if not self._startWrite():
+		"""_writeFileStarted, unless the exit has let go of the store (False: nothing is written). Nor does a daemon thread of the program's
+		begin a rewrite once the exit is done with the store: nothing would wait for it, and the interpreter's end would cut it."""
+		if self._exiting and not self._workerRuns() and threading.current_thread().daemon or not self._startWrite():
 			return False
 		try:
 			return self._writeFileStarted(sync, snapshot, commit)
@@ -8649,8 +8654,7 @@ memoryOnly:{self.memoryOnly}
 							raise
 						# A try at it has failed already and memory holds the only good copy: a folder that takes no new file would keep it damaged for good.
 						_warn(f'TSVZ warning: {self._fileName}: no copy of it could be kept ({e}); it is written all the same', self.teeLogger)
-				started = True
-				self.dirty = self._damaged = True
+				started = self._damaged = True
 				f.seek(0)
 				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every
 				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
@@ -8658,8 +8662,8 @@ memoryOnly:{self.memoryOnly}
 								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
 								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding))  # (as its next start reads)
 				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)
-				self._damaged = self._remake = False
-				self.dirty = self.deSynced = False
+				self._damaged = self._remake = self.deSynced = False
+				self.dirty = self._dirty is True  # (by a row deleted or set again since the lines were listed: its line comes behind them)
 				# (in one C call: a Ctrl-C caught here, after close(), leaves all of them queued, or none)
 				deque(itertools.islice(iter(self.appendQueue.popleft, None), len(queued)), maxlen=0)
 				if getattr(lines, 'widened', False) or not self:
@@ -9198,7 +9202,7 @@ memoryOnly:{self.memoryOnly}
 		"""True while the writer thread runs and takes jobs: until the end of _appendWorker, not Thread.is_alive() (on
 		Python 3.9 to 3.12 a KeyboardInterrupt in Thread.join() marks a running thread stopped); False in a forked
 		child, and once the exit has let go of the store (_letGo): then every write runs in the thread that asks for
-		it, which the interpreter waits for, and nothing waits for the writer thread, which may wait to read."""
+		it (the interpreter waits for it, but for a daemon thread: _writeFile), and nothing waits for the writer thread, which may wait to read."""
 		return not self._letGo and not self._workerDone.is_set() and self._workerPid == os.getpid()
 
 	def _unattended(self):
@@ -9210,7 +9214,7 @@ memoryOnly:{self.memoryOnly}
 	def _startWrite(self):
 		"""Note a write job or a write starting, so the exit waits for it (_atExit); False, and nothing noted, on the
 		writer thread once the exit has let go of the store (_unattended). A write another thread asks for after that
-		runs in that thread (_workerRuns) and is written. It takes _memLock and shuts no gate, as _endWrite does: nothing
+		runs in that thread (_workerRuns) and is written, but for a daemon thread's rewrite (_writeFile). It takes _memLock and shuts no gate, as _endWrite does: nothing
 		a change is made from changes here, and a gate shut at every commit would have changes made again (_StoreLock)."""
 		lock = self._memLock
 		_SectionLock.__enter__(lock)
