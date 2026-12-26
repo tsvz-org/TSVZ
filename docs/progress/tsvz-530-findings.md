@@ -185,7 +185,7 @@ What two readings of 5.27 and 5.28 found and 5.29 has no room for (2026-12-24 an
 ### tsvz delete of #_defaults_# can make a one-column .tsv file grow a row
 - Kind: deferred
 - What the operator sees: `tsvz delete F '#_defaults_#'` on a one-column file writes a bare `#_defaults_#` line, which reads as a row.
-- Why: 5.29 mends this for the store classes, not for the command. Found on 5.27.
+- Why: 5.29 mends it for `setDefaults()` alone: at one column the store classes' `del t['#_defaults_#']` writes that row too (run, 2026-12-25). Found on 5.27.
 - Revisit when: 5.30.
 
 ### Output onto a full disk exits 120
@@ -262,3 +262,5 @@ What two readings of 5.27 and 5.28 found and 5.29 has no room for (2026-12-24 an
 - Why: the look is a `stat` by name, which NFS caches. Found on 5.28 (read; not run on NFS).
 - Revisit when: 5.30.
 - A `scrub` of a loose file with keys that are not UTF-8 can change what a reader sees that is given a header of its own: a line that it keeps becomes the first keyed one behind line 1, which sets that reader's column count (12 of 5,000 random files; found beside tsvz-rs, which keeps the line that protects it, 2026-12-25).
+- A `TSVZedLite` whose `close()` fails at the end of the program (a full disk quota) gives up the stores that are still to be closed (run on 5.28 and 5.29, 2026-12-25).
+- A `TSVZClient`'s new defaults that are shorter than the old ones leave the old ones' tail (read, 2026-12-25).
