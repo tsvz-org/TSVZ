@@ -1998,7 +1998,7 @@ def test_a_write_that_fails_for_want_of_a_descriptor_does_not_end_the_writer_thr
 		'soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)',
 		'resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))',
 		't["a"] = ["a", "1"]',
-		'failed = until(lambda: t._writeFailing)',
+		'failed = until(lambda: "append" in t._failures)',
 		'time.sleep(0.1)  # (the handler has run)',
 		'resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))',
 		't["b"] = ["b", "2"]',
@@ -3493,22 +3493,24 @@ def test_tsvzed_spec_clear_keeps_markers_queued_before_it(tmp_path):
 	assert open(p, 'rb').read() == b'#id\tv\n#_defaults_#\tD\nb\tD\n'
 
 
-def test_tsvzed_spec_keeps_queue_when_writes_fail(tmp_path, capsys):
-	d = tmp_path / 'sub'
-	d.mkdir()
-	p = str(d / 'f.tsvz')
+def test_tsvzed_spec_keeps_queue_when_writes_fail(tmp_path, capsys, monkeypatch):
+	p = str(tmp_path / 'f.tsvz')
 	t = TSVZ.TSVZed(p, append_check_delay=0.01)
-	t._activePath = str(d / 'missing-dir' / 'f.tsvz')  # every write now fails
+	real = TSVZ._specAppendPayload
+
+	def full(*args, **kwargs):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	monkeypatch.setattr(TSVZ, '_specAppendPayload', full)
 	t['a'] = ['a', '1']
-	assert _wait_for(lambda: t._writeFailing, 30)  # (a write has failed)
+	assert _wait_for(lambda: 'append' in t._failures, 30)  # (a write has failed)
 	assert len(t.appendQueue) == 1
 	assert open(p, 'rb').read() == b''
-	t._activePath = p
-	assert _wait_for(lambda: not t.appendQueue)
+	monkeypatch.setattr(TSVZ, '_specAppendPayload', real)
+	assert _wait_for(lambda: not t.appendQueue, 30)
 	t.close()
 	assert open(p, 'rb').read() == b'a\t1\n'
 	out = capsys.readouterr()
-	assert out.out.count('will retry') == 1 and 'writes recovered' in out.err
+	assert out.out.count('Failed to write') == 1 and 'writes recovered' in out.err
 
 
 def test_two_tsvzed_handles_on_one_tsvz_file(tmp_path):
@@ -3586,7 +3588,7 @@ def test_tsvzed_spec_width_matches_a_reload(tmp_path):
 	assert mem == dict(TSVZ.TSVZed(p, defaults=['X']))
 
 
-def test_tsvzed_spec_sync_keeps_memory_while_writes_fail(tmp_path):
+def test_tsvzed_spec_sync_follows_the_file_and_keeps_its_own_rows_while_writes_fail(tmp_path):
 	d = tmp_path / 'sub'
 	d.mkdir()
 	p = str(d / 'f.tsvz')
@@ -3600,10 +3602,12 @@ def test_tsvzed_spec_sync_keeps_memory_while_writes_fail(tmp_path):
 	assert not t.appendThread.is_alive()
 	t._activePath = str(d / 'nodir' / 'f.tsvz')
 	t['a'] = ['a', '1']
+	_touch(p, b'b\t2\n')
 	t.deSynced = True
-	assert t._specSync(True) is False
-	assert t['a'] == ['a', '1'] and t.deSynced
-	t._activePath = p
+	assert t._specSync(True) is True
+	assert t == {'b': ['b', '2'], 'a': ['a', '1']} and len(t.appendQueue) == 1
+	t.commitAppendToFile()
+	assert _bytes(p) == b'b\t2\na\t1\n'
 	t.close()
 
 
@@ -34661,3 +34665,59 @@ def test_a_signal_handler_that_closes_a_lite_inside_its_set_can_end_the_program(
 	monkeypatch.setattr(TSVZ, '_writeAll', write)
 	with pytest.raises(SystemExit):
 		lite['a'] = ['a', '1']
+
+
+# --------------------------------------------------------------------------
+# 5.32: a .tsvz store whose writes fail
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_rows_whose_sync_fails_are_written_again_only_after_a_wait(tmp_path, monkeypatch, ext):
+	# (a .tsvz store wrote them again at every look: 371 copies in 2 s, a .tsv one 7)
+	p, now, ticks, fails = str(tmp_path / ('s.' + ext)), [100.0], [0], [True]
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=0.001)
+	realSync, realCheck = TSVZ._fsync, t.checkExternalChanges
+
+	def sync(fd):
+		if fails[0]:
+			raise OSError(errno.EIO, 'Input/output error')
+		realSync(fd)
+
+	def check():
+		ticks[0] += 1
+		return realCheck()
+	monkeypatch.setattr(TSVZ, '_specClock', lambda: now[0])
+	monkeypatch.setattr(TSVZ, '_fsync', sync)
+	t.checkExternalChanges = check
+	t['a'] = ['a', '1']
+	assert _wait_for(lambda: 'append' in t._failures, 30)
+	begun = ticks[0]
+	assert _wait_for(lambda: ticks[0] > begun + 50, 60)
+	assert _bytes(p).count(b'a\t1\n') == 1 and len(t.appendQueue) == 1
+	fails[0] = False
+	now[0] += 1
+	assert _wait_for(lambda: not t.appendQueue, 30)
+	t.close()
+	assert _bytes(p).count(b'a\t1\n') == 2
+
+
+def test_a_tsvz_store_that_cannot_write_follows_its_file(tmp_path, monkeypatch, capsys):
+	# (one that may only read its file, opened with defaults=, which it cannot write there, never read another program's change)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#host\tstate\nweb1\tup\n')
+	real, tries = TSVZ._specAppendPayload, []
+
+	def refused(*args, **kwargs):
+		tries.append(args)
+		raise PermissionError(errno.EACCES, 'Permission denied', p)
+	monkeypatch.setattr(TSVZ, '_specAppendPayload', refused)
+	t = TSVZ.TSVZed(p, header='host\tstate', defaults=['none'], verbose=False, append_check_delay=0.001)
+	t['own'] = ['own', 'x']
+	assert _wait_for(lambda: tries, 30)
+	for state in ('down', 'up', 'gone'):
+		_append_store(p, 'web1\t{}\n'.format(state).encode())
+		assert _wait_for(lambda: t['web1'][1] == state, 60)
+	assert t['own'] == ['own', 'x'] and len(t.appendQueue) == 2
+	assert capsys.readouterr().out.count('Failed to write') == 1
+	monkeypatch.setattr(TSVZ, '_specAppendPayload', real)
+	t.close()
+	assert _bytes(p).endswith(b'web1\tgone\n#_defaults_#\tnone\nown\tx\n')

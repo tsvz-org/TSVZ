@@ -7176,7 +7176,7 @@ class TSVZed(OrderedDict):
 		self.memoryOnly = False
 		self.writeLock = threading.Lock()
 		self._memLock = _StoreLock()  # a section of the writer thread's holds it; a change passes its gate (a set, a delete)
-		self._failures = {}  # legacy writes that fail, by kind: when each is tried again, see _failed()
+		self._failures = {}  # writes that fail, by kind: when each is tried again, see _failed()
 		self._reported = {}  # and the failures of each kind reported since it last went through
 		self.shutdownEvent = _Flag()
 		if self._spec:
@@ -7184,7 +7184,6 @@ class TSVZed(OrderedDict):
 			self._parts = []
 			self._activePath = self._fileName
 			self._dirMtimeNs = _dirMtimeNs(fileName)
-			self._writeFailing = False
 			self._specTornAt = self._specTornWait = 0.0  # when a failed or torn read is made again (_specSync)
 			self._specBusyUntil = 0.0  # while rows are always queued, no read of another process's change begins before (_specSync)
 			self._specLoaded = False
@@ -7388,8 +7387,9 @@ class TSVZed(OrderedDict):
 		if reloadInternalFromFile:
 			try:
 				if commit:
-					self.commitAppendToFile()
-					if self.appendQueue and (self._writeFailing or _specClock() < self._specBusyUntil):
+					if not self._failing('append'):  # (else it stays queued: the store follows the file also where its writes fail)
+						self.commitAppendToFile()
+					if self.appendQueue and _specClock() < self._specBusyUntil:
 						return False  # keep the queue in memory, retry next tick
 				start = _specClock()
 				try:
@@ -7786,8 +7786,8 @@ class TSVZed(OrderedDict):
 	def _specCommit(self):
 		"""Append the queued records to the active part (design §5.4).
 
-		Records stay queued until the write succeeds; a failure is reported once
-		and retried on the next tick. Nothing raised here may reach the worker.
+		Records stay queued until the write succeeds; a failure is reported once, and the worker waits
+		before it tries again (_failed). Nothing raised here may reach the worker.
 		"""
 		# (nothing queued, or the exit let go of the store: no write starts that the interpreter's end could cut)
 		if not self.appendQueue or not self._startWrite():
@@ -7830,14 +7830,11 @@ class TSVZed(OrderedDict):
 			_, before, after = written
 			if before == self._specSeen:
 				self._specNoteSeen(after)  # else another writer changed the part first: the next check reloads
-			if self._writeFailing:
-				self._writeFailing = False
+			if 'append' in self._failures:
+				self._worked('append')
 				_warn(f'TSVZ warning: {self._fileName}: writes recovered', self.teeLogger)
 		except Exception as e:
-			if not self._writeFailing:
-				self._writeFailing = True
-				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {part}: {e}; will retry",'error')
-				self.__teePrintOrNot(_traceText(),'error')
+			self._failed('append', f"Failed to write at commitAppendToFile to {part}: {e}")
 			reporter.flush()
 			return False
 		reporter.flush()
@@ -8319,7 +8316,7 @@ memoryOnly:{self.memoryOnly}
 		self._refusalReported = False
 
 	def _failed(self, kind, message, trace=True, retry=True):
-		"""A legacy write of ``kind`` ('append', 'rewrite' or 'sync') failed: report ``message`` unless it was since that
+		"""A write of ``kind`` ('append', 'rewrite' or 'sync') failed: report ``message`` unless it was since that
 		kind last went through, and (``retry``) have the background writer wait before it tries that kind again, 0.1 s
 		doubling to a minute. ``retry=False``: the write goes on another way (mapToFile() falls back on
 		hardMapToFile()), which counts the try. True when it was reported.
@@ -8338,7 +8335,7 @@ memoryOnly:{self.memoryOnly}
 		return True
 
 	def _worked(self, kind):
-		"""A legacy write of ``kind`` went through: the next failure is reported, and retried soon."""
+		"""A write of ``kind`` went through: the next failure is reported, and retried soon."""
 		self._failures.pop(kind, None)
 		self._reported.pop(kind, None)
 
@@ -9284,7 +9281,7 @@ memoryOnly:{self.memoryOnly}
 				# Also to a file a failed rewrite damaged: the rewrite that makes it again merges them back as they
 				# are, in their order among another process's appends (the last writer wins). And what was queued before memoryOnly was
 				# set: written at the close, it would go over what another process has set since (5.29).
-				if self._spec or not self._failing('append'):
+				if not self._failing('append'):
 					self.commitAppendToFile()
 			except Exception as e:
 				self._failed('sync', f"Failed to write at sync() to {self._fileName}: {e}")
@@ -9589,8 +9586,6 @@ memoryOnly:{self.memoryOnly}
 		self._damaged = False
 		self._failures, self._reported = {}, {}  # (the parent's failed writes are the parent's to try again)
 		self._accepted()  # (and its refused rewrite's back-off)
-		if self._spec:
-			self._writeFailing = False  # (a failure the parent reported: the child's own is reported anew)
 		self.monitor_external_changes = True  # another process, the parent, writes this file: the child follows it
 		self.rewrite_on_exit, self.rewrite_interval = False, 0  # (compacting the file is the parent's, which writes it too)
 		self._forkReset = os.getpid()
