@@ -33947,3 +33947,84 @@ def test_a_page_holds_whole_lines_under_the_defaults_they_are_read_with():
 	# (defaults of a page and more take no more room than the rows do)
 	wide = b'#_defaults_#\n#_defaults_#\t' + b'D' * 5000 + b'\n'
 	assert len(TSVZ._inPages(b''.join(lines) + b'#_defaults_#\n', wide)) < 3 * len(b''.join(lines))
+
+
+# --------------------------------------------------------------------------
+# 5.31: a rewrite beside a program that takes no lock takes whole lines only
+# --------------------------------------------------------------------------
+def _as_it_waits(monkeypatch, *steps):
+	"""Another program, which takes no lock, does the next of ``steps`` each time that TSVZ waits to see whether a line goes on. Returns the list of the waits."""
+	waits, real, steps = [], time.sleep, list(steps)
+
+	def sleep(seconds):
+		if seconds == TSVZ._HOLD_STILL:
+			waits.append(1)
+			if steps:
+				steps.pop(0)()
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleep)
+	return waits
+
+
+@pytest.mark.parametrize('how', ['rewrite', 'mapToFile', 'hardMapToFile', 'clear', 'scrub'])
+def test_a_rewrite_waits_for_the_end_of_a_line_that_another_program_is_writing(tmp_path, monkeypatch, how):
+	# (it took the half as it stood: the row of its key had a part of its value or was deleted, and the rest was a line of its own)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t0\na\t1\nk\told\n')
+	t = _stopped(p, header='id\tv', verbose=False)
+
+	def rewrite():
+		if how == 'scrub':
+			TSVZ.scrubTabularFile(p, header='id\tv')
+		else:
+			getattr(t, how)(**({'force': True} if how == 'rewrite' else {}))
+	_append_external(p, b'j\t2\nk\t')
+	waits = _as_it_waits(monkeypatch, lambda: _append_external(p, b'ne'), lambda: _append_external(p, b'w\nl\t3\n'))
+	rewrite()
+	assert len(waits) == 2
+	if how == 'clear':
+		assert _bytes(p) == b'id\tv\n'
+		return
+	want = {'a': ['a', '1'], 'k': ['k', 'new'], 'j': ['j', '2'], 'l': ['l', '3']}
+	assert TSVZ.readTabularFile(p, header='id\tv') == want and (how == 'scrub' or dict(t) == want)
+	if how in ('rewrite', 'scrub'):  # (nobody goes on with this one: it is a row, as before. mapToFile() writes over one)
+		_append_external(p, b'made\tby hand')
+		rewrite()
+		assert len(waits) > 2 and _bytes(p).endswith(b'made\tby hand\n')
+
+
+def test_a_delete_in_a_file_of_one_column_waits_for_the_end_of_such_a_line(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'job1\njob2\njo')
+	waits = _as_it_waits(monkeypatch, lambda: _append_external(p, b'b3\n'))
+	assert _run('delete', p, 'job1')[0] == 0
+	assert waits and _bytes(p) == b'job2\njob3\n'
+
+
+@pytest.mark.parametrize('operation', ['scrub', 'clear'])
+def test_a_scrub_of_a_tsvz_file_waits_for_the_end_of_a_line_that_is_being_written(tmp_path, monkeypatch, operation):
+	# (the half was cut off as a line that was never committed, and the rest was a line of its own)
+	p, call = str(tmp_path / 's.tsvz'), {'scrub': TSVZ.scrubTabularFile, 'clear': TSVZ.clearTabularFile}[operation]
+	_touch(p, b'a\t0\na\t1\nk\tne')
+	waits = _as_it_waits(monkeypatch, lambda: _append_external(p, b'w\n'))
+	call(p)
+	assert waits and _bytes(p) == (b'#_version_#\t1\na\t1\nk\tnew\n' if operation == 'scrub' else b'')
+	_touch(p, b'a\t0\na\t1\nk\tne')  # (nobody goes on with this one, which a kill left)
+	call(p)
+	assert _bytes(p) == (b'#_version_#\t1\na\t1\n' if operation == 'scrub' else b'')
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+def test_a_scrub_reads_again_where_a_copy_over_the_file_comes_to_be_within_a_line(tmp_path, monkeypatch, ext):
+	# (`cp new.tsv s.tsv` goes on at its own place: a line whose first part is put behind the scrub's text is cut in two)
+	p, text = str(tmp_path / ('s' + ext)), b''.join(b'k%03d\t%05d\n' % (i % 300, i) for i in range(1200))
+	_touch(p, text[:6006])
+	real, steps = TSVZ._inPages, [6500, len(text)]  # (as the scrub makes its text: within a line at first)
+
+	def inPages(*args):
+		if steps:
+			_append_external(p, text[os.path.getsize(p):steps.pop(0)])
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_inPages', inPages)
+	assert (TSVZ._specScrub if ext == '.tsvz' else TSVZ._legacyScrub)(p)[1] is True
+	assert TSVZ.readTabularFile(p, strict=False) == {'k%03d' % (i % 300): ['k%03d' % (i % 300), '%05d' % i] for i in range(1200)}

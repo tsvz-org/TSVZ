@@ -99,9 +99,9 @@ tsvz -V
   single-part store in place (same inode). Rows that other programs append after
   its read stay, behind the rows it compacted; those programs wait while the file
   is written and, where rows keep coming, compared with what was read. If one
-  rewrites the store meanwhile, or writes to it with no lock (`>>`) just then, it is
-  read again (what such a program writes in the very instant of the rewrite can be
-  lost: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
+  rewrites the store meanwhile, or is within a line of a write with no lock (a copy over
+  the store), it is read again (what a program with no lock, a shell's `>>`, writes in the very instant
+  of the rewrite can be lost: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
   (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
@@ -2092,7 +2092,7 @@ The file formats are unchanged.
   writes, also with `monitor_external_changes=False` (which is for overwriting what the
   store changed itself: a row another process appended is kept, not deleted), and one given
   `createIfNotExist=False` makes no file where there is none (a row set makes it, as
-  before). A writer that takes no lock (a shell `>>`) can still lose rows to a rewrite
+  before). A writer that takes no lock (a shell `>>`) could still lose rows to a rewrite; from 5.31 hardly ever
   ([entry](docs/limitations.md#a-writer-with-no-lock-loses-rows-to-a-rewrite)): at 10 Hz on
   10k rows 229 of 1174 appended rows were lost.
 

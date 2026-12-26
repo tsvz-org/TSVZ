@@ -930,7 +930,7 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -943,6 +943,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	the text twice, it is written over the old one at once, as up to 5.30, or, longer than that and with no room either, not at all.
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
+	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
 	A compressed file has no line to pass over: its members are written forward, and a reader leaves one out that is cut (_checkedMembers).
 	"""
 	pieces = iter(pieces)
@@ -985,6 +986,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		# From this look to the first write is a moment only: what a program with no lock appends just then is written over.
 		end = os.fstat(fd).st_size
 		behind += _readAt(fd, began + len(behind), end - began - len(behind))
+		if wholeLines and end > size and (torn or not behind.endswith(b'\n')):
+			return None
 		late = behind[torn:]
 		stop = at + len(late)
 		try:
@@ -1070,6 +1073,22 @@ def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
 	if not written:
 		_fsync(f.fileno())  # (what an append before it wrote)
 	return end
+
+
+def _settled(f):
+	"""The size of the open file ``f`` once its last line has its end, or has stood still for _HOLD_STILL (then a program or an editor left it so): a program
+	that takes no lock may be writing it just now, and half a line is another row."""
+	size = f.seek(0, os.SEEK_END)
+	while size:
+		f.seek(size - 1)
+		if f.read(1) == b'\n':
+			break
+		time.sleep(_HOLD_STILL)
+		now = f.seek(0, os.SEEK_END)
+		if now == size:
+			break
+		size = now
+	return size
 
 
 def _closeUnflushed(f):
@@ -4201,6 +4220,8 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 													encoding, reporter)
 					if not hashed:
 						known = _linesKnown(raw)
+						if end < tap.tell():  # (its last line has no end: a program that takes no lock may be writing it just now. What it adds makes the scrub read again)
+							time.sleep(_HOLD_STILL)
 					elif end == tap.tell() and len(file.raw.damage) == file.raw.noted:  # (as _ServeStore._loadLegacy)
 						known = (None, None), hashed.size, hashed.digest
 	finally:
@@ -5917,13 +5938,19 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					if rest:
 						size, stamp = known[1], None
 					elif known and not codec and known[1] < size:  # (a .tsvz part ends within a line, which was never committed)
+						if _settled(f) > size:
+							return None  # (a program that takes no lock was writing it just now)
 						torn = size - known[1]
 					if build:
+						size = size if codec else _settled(f)
 						content = build(f)
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
-					written, _, more = _writeText(f.fileno(), size, pieces, codec, get_delimiter(file_name=path).encode(), says, headed, keep, torn)
+					done = _writeText(f.fileno(), size, pieces, codec, get_delimiter(file_name=path).encode(), says, headed, keep, torn, expect is not None and not codec)
+					if done is None:
+						return None
+					written, _, more = done
 					return written, stamp if not written else None if more else stamp and _specStamp(os.fstat(f.fileno()))
 				finally:
 					try:
@@ -8503,7 +8530,7 @@ memoryOnly:{self.memoryOnly}
 					removed()  # (since that look: this open made it)
 				codec = _fileCodec(self._fileName)
 				for attempt in range(3):
-					size = os.fstat(f.fileno()).st_size  # (what a program with no lock appends behind it stays)
+					size = os.fstat(f.fileno()).st_size if codec else _settled(f)  # (what a program with no lock appends behind it stays)
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
 					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
