@@ -1436,3 +1436,17 @@ entries go last, in the same commit as the change:
   (`timeout`, a shell) sends it twice within a moment: with 2 ms between the two, rows were lost in 17 of 40 runs, without a word.
 - Original design was wrong because: it named the exception of one signal where it meant "the program was told to end".
 - Lesson: code that must outlast a signal names every exception by which a handler ends a program, `SystemExit` with `KeyboardInterrupt`.
+
+## 2026-12-26 TSVZ 5.30: a file that an older version wrote with another text for its delimiter is read as meant
+- Changed: a line of a `.tsv`-family file that does not hold the delimiter, one outside ASCII, but what 5.28 or older wrote for it, is read as if the
+  delimiter stood there, by every reader, and written so by the next scrub or rewrite.
+- Why we had to change: 5.29 mended what a program writes for such a delimiter, and with it what it looks for. In the files that were there it found
+  no delimiter: each row was a key alone, which is a deletion, and a scrub or a rewrite wrote the header alone, with exit 0. 5.28's
+  library did not find the rows either that it had written itself (those of its command it did), but its scrub found and kept them.
+- Original design was wrong because: the mend was tested on files that it had written itself, and its README told people to put the old ones right by
+  hand. The entry of 5.29 on delimiters says that the files decide; that was asked of `delimiter=None` alone.
+- Not taken: every line that holds an older text is an older version's, and a row of our own that holds one gets a mark. It reads also the old rows with
+  the delimiter in a cell, but a mark in the file is a change of the format for every reader, for a case nobody has met.
+- Lesson: a mend of what a program writes, or of how it splits what it reads, meets the files that every release before it left: write them with the real
+  release, and put them through each call that writes a file again. A read that finds no row in a file that has lines is a fault of the read
+  until shown otherwise.
