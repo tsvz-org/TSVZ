@@ -590,6 +590,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   UTF-8. Give the scrub the file's encoding: `scrubTabularFile('f.csv', encoding='cp1252')`; the command has no option for it.
   To the command two such keys are one: `tsvz popitem` on a job list of one column in GBK prints one job and takes out every one whose name reads the
   same, with a warning, and `tsvz delete` does the same. There, use the library with `encoding=`.
+
+  From 5.31 a scrub or a rewrite of a file with a `#_defaults_#` line that is killed or cut between two of its writes can do it too: a program that
+  gives itself other defaults than the scrub's then reads some empty cells without its own default, or with the scrub's, and the next scrub keeps
+  that. No row is lost. Give every program of a file the same defaults.
 - Why: what is dead depends on the reader; keeping every line any reader could need would keep most of the lines a
   compaction exists to drop. For the delete: in that shape, a stand-in that keeps the count for the reader given H gives
   3.39's strict reader a row.
@@ -605,7 +609,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   in 5.11 (2026-11-09, the user chose "Widen it (Recommended)"): a line 5.10 kept only by its wrong model of 3.39's
   defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order. The paragraph
   on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again"); its last two sentences: chief's
-  decision C1489, 2026-12-26 (not the user's words; to undo: "an encoding option for the command").
+  decision C1489, 2026-12-26 (not the user's words; to undo: "an encoding option for the command"). The paragraph on a scrub that is cut (5.31): chief's
+  decision C1513, 2026-12-26 (not the user's words; to undo: "a marker line for the reader's own defaults").
 
 ### A stdout nobody reads can abort or hold the exit
 - Kind: known limitation
@@ -1341,6 +1346,43 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody loses a row so.
 - Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15
   of those 36, and a row that is appended as it writes its first copy stays.
+
+### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
+- Kind: known limitation
+- What the operator sees: a power cut, or a kill within an append of several pages, can leave the last line of a `.tsv`-family file cut. It is read as a
+  shortened row, or, cut before its first value, deletes its key. The way out: a `.tsvz` store, which drops such a line.
+- Why: only the missing line end tells it from a last line that somebody typed, which README promises to read.
+- Revisit when: somebody loses a row so.
+- Approved: chief's decision C1502, 2026-12-26, not the user's words. To undo, the user says: "a line without its end never deletes a key, in both tools".
+  Asked for: no.
+
+### A power cut in the moment of a rewrite can leave a row too many, or an older value
+- Kind: known limitation
+- What the operator sees, in a model of a disk that writes pages in any order (no real power cut was tried): a row too many, made of the pieces of two
+  lines; a row that was deleted before, back whole (5.30 the same); an older value in a file whose defaults were changed later; a row longer than 4 KB cut
+  short; zero bytes in the last row of a file with no last line end, which the strict reader of 3.39 leaves out. The way out: set or delete that row.
+- Why: a disk writes pages in any order, and a rewrite syncs three times already.
+- Revisit when: somebody finds such a row.
+- Approved: chief's decisions C1503 and, for the deleted row, C1514, 2026-12-26, not the user's words. To undo, the user says: "a fourth sync at each
+  rewrite". Asked for: no.
+
+### Without a header, a cut rewrite can bring deleted keys back where line 1 is empty and the first row is longer than 4 KB
+- Kind: known limitation
+- What the operator sees: a `.tsv`-family file of that shape, whose rewrite is killed at one certain moment, shows keys again that were deleted. 5.30 did not
+  do so to that file. The way out: give the file a header, or use a `.tsvz` store.
+- Why: a rewrite takes the number of columns from the first page of the file; to read on for the first row would cost every rewrite of such a file more.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1515, 2026-12-26, not the user's words. To undo, the user says: "read further for the first row". Asked for: no.
+
+### A compressed .tsvz store that stops at damage does not read what is appended after a killed rewrite
+- Kind: known limitation
+- What the operator sees: in a compressed store with `#_on_corruption_#` `stop`, after a scrub or a rewrite that was killed: rows appended since are not read,
+  reads end with exit code 1, and the next scrub moves those rows into the `.damaged-<time>` copy that it keeps. The way out: scrub at once after a kill, or
+  take the rows from that copy; or leave the policy at its default, `recover`, which reads on.
+- Why: `stop` says that nothing behind a damaged place counts, and a killed rewrite leaves such a place.
+- Revisit when: somebody uses `stop` with a compressed store and loses rows so.
+- Approved: chief's decision C1516, 2026-12-26, not the user's words. To undo, the user says: "a rewrite of such a store goes over the old text at once".
+  Asked for: no.
 
 ### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
 - Kind: deferred
