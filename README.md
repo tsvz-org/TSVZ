@@ -200,20 +200,23 @@ status stay the same.
   for 100 MB, so let programs that write often go through the server.
 - **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
   `memory`, the default), or after `fsync` (`#_write_ack_#` `disk`, or
-  `TSVZClient(..., sync=True)`). Reads always see acknowledged writes.
+  `TSVZClient(..., sync=True)`; where the file system cannot sync, once written).
+  Reads always see acknowledged writes.
 - **Access.** Only the user who started the server can connect (socket mode 0600).
   `--x-group G` or `--x-mode 0660` opens it on purpose. The server listens on a
   Unix-domain socket only; reaching it from other hosts is left to a separate
   adapter (for example TCP with TLS) that would relay to the socket.
-- **Trust.** Clients use `STORE.serve` only when it is a regular file owned by
-  them or by the store's owner, not writable by anyone else, naming a socket that
+- **Trust.** Clients use `STORE.serve` only while a server holds it (not one that a killed server
+  left, nor a copy of it), and only when it is a regular file owned by
+  them or by the store's owner, not writable by anyone else, with no second name (a hard link), naming a socket that
   belongs to that owner. Otherwise they warn and use the
   files. `serve` never writes through a symbolic link or into a file it did not
   create.
 - **Lifetime.** It runs in the foreground until `tsvz stop STORE`, SIGINT or
-  SIGTERM, or `--x-idle-timeout S` seconds without connections. It then finishes
+  SIGTERM, `--x-idle-timeout S` seconds without connections, or (5.29) the first
+  request after its store's folder is renamed or its `STORE.serve` is removed. It then finishes
   the requests it has taken, writes and `fsync`s everything and removes
-  `STORE.serve`. A `scrub` or `clear` under way is waited for, since a cut one
+  `STORE.serve` (in a renamed folder it stays). A `scrub` or `clear` under way is waited for, since a cut one
   can leave the store half rewritten: give it time before a SIGKILL (systemd's
   `TimeoutStopSec` is 90 s unless set). Once the server says that it waits,
   a Ctrl-C ends the wait for the requests; a write that another process's lock or
@@ -346,7 +349,8 @@ constructor's load hand it the job and wait, so a Ctrl-C stops the wait: a write
 thread has begun is finished, one it has not begun is not made (its rows stay queued
 for the next commit), and a load stops, leaving memory as it was (the call still
 raises `KeyboardInterrupt`). At exit a write in progress is
-finished: a Ctrl-C then says so and keeps waiting, and a second one abandons it. The
+finished: a Ctrl-C (or a `sys.exit()` from a signal handler, 5.29) then says so and keeps
+waiting, and a second one abandons it. The
 thread's own read of another process's change is not stopped, and the end of the program can
 wait for it on a big store
 ([known](docs/limitations.md#a-ctrl-c-while-the-writer-thread-reads-another-processs-change-waits-for-that-read)). A
@@ -395,8 +399,8 @@ normal exit. Its store follows the file whatever `monitor_external_changes` says
 the parent writes the file too (5.16), and takes none of its parent's duties to the file
 or settings that assume one writer (5.17): the parent's failed writes are the parent's to
 try again, and `rewrite_on_exit` and `rewrite_interval` read `False` and `0` in the
-child, so its close and exit only append. To have a child compact the file at its exit,
-set `rewrite_on_exit` again in the child, or open the store after the fork. Setting it is also
+child, so its close and exit only append. To have a child compact the file, call
+`rewrite(force=True)` in the child before it closes the store. That call is also
 how a child mends a file that the parent's failed rewrite left damaged, where the parent
 ends without a rewrite getting through (a daemon's fork), if it appended nothing after the
 damage. A store opened after the fork does not mend it: it reads only what the damaged file
@@ -408,8 +412,8 @@ it had queued, so commit before forking a child that outlives its parent.
 A child forked while its parent holds `get_file_obj()`, or whose ancestor held it at an
 earlier fork (5.17), writes nothing at its close or exit, since the parent may be waiting
 for it, and says so, even once both have let go of the file. Its `commitAppendToFile()`
-writes once the parent lets go, so a child that commits while its parent holds the file
-and waits for it waits for ever. Its
+and `rewrite(force=True)` write once the parent lets go, so a child that calls one while its
+parent holds the file and waits for it waits for ever. Its
 `move_to_end()`, and its `checkExternalChanges()` then `rewrite()`, follow a change to the
 file first (one since the child's store last read or wrote it; from 5.16 with
 `monitor_external_changes` off too), and wait for ever there as well where the parent's
@@ -483,6 +487,81 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+## Upgrading to 5.29 from 5.28
+
+The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
+
+**Check your programs and files**
+
+- **A program that stores 0 or `False` and tests `if row[1]:` now takes the other branch, without a word.** They are stored as `0` and
+  `False`, in a row, as a key, as a default (in `defaults=` of `readTabularFile` and `scrubTabularFile` too) and as a marker's value
+  (`#_strip_trailing_whites_#` set to `False` is now off), and read back as text, which is true. Up to 5.28 a set stored them empty: the
+  default filled in, or a `.tsv`-family row with nothing else was deleted. Look for missing rows, and for cells that are empty or hold the
+  default, where a 0 belongs. `None` in a set is still an empty cell. `appendLinesTabularFile(f, {1: ['1', 'ok']})` writes `1<TAB>ok`, not
+  `1<TAB>1<TAB>ok`.
+- **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, so a file held another
+  delimiter and its rows came back under wrong keys. A file that 5.28 wrote with one has stray characters before each delimiter (for `§` up to
+  three: `Ã`, U+0082, `Â`), and its keys go on ending in them: remove them in the file once.
+- **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
+  `.tsvz` store always has). Each says so once a program. Take the option out, and make the call yourself:
+
+  | Option | Call |
+  |---|---|
+  | `rewrite_on_load=True` | `t.rewrite(force=True)` after the open |
+  | `rewrite_on_exit=True` | `t.rewrite(force=True)` before `t.close()`, or as the last line of the `with` block, in a `finally:` where an error or `sys.exit()` must not skip it; for a store that nobody closes, `atexit.register(t.rewrite, force=True)` after the open |
+  | `rewrite_interval=N` | `if t.dirty: t.rewrite(force=True)` after the open, and in a long-running program now and then, say once a day |
+
+  - Without `rewrite_on_exit` or its call, a row changed in place and not set is lost at the end of the program.
+  - Where the open warns of a damaged compressed file that `reading stopped there`, copy the file first: the options leave it as it is until
+    a row is set, but the call drops what lies behind the damage.
+  - Do not call `mapToFile()` instead where another program writes to the file too: it can write over
+    [that program's changes](#fault-tolerance).
+  - A forked child has none of the three. Where yours sets `rewrite_on_exit` again, make the call at its end, before its `close()`, and not
+    while the parent holds the file (`get_file_obj()`) and waits for it. An `atexit` call registered before the fork runs there too.
+- **A copy of a served store's folder (`cp -r`, a snapshot, a restored backup) is a store of its own.** Commands and `TSVZClient`s on it went
+  to the original's server: if you worked on one while the original was served, look at both. A `STORE.serve` that no server holds is no
+  longer used; remove it to end the warning. (`tsvz` of tsvz-rs up to 0.2.12 still goes to the original's server: remove it for that too.)
+- **A `STORE.serve` with a second name (a hard link, as `cp -al` or a linking backup leaves) is not used:** work goes to the files, and
+  `tsvz stop` fails, until the other name is gone.
+
+**Rows that were lost, or came back**
+
+- A scrub or a rewrite of a `.tsv`-family file keeps every line of a key that holds U+FFFD, where the lines of that name differ in the key's
+  bytes: a cp1252 file read as UTF-8 made `Müller` and `Möller` one row. `scrubTabularFile(f, encoding='cp1252')` compacts them (the command
+  cannot; two cases are left: [docs/limitations.md](docs/limitations.md)).
+- With `encoding='utf-8-sig'` a scrub brought deleted rows back, and a `TSVZed` that widened a file put U+FEFF at the end of values: look for
+  both. (Also mended: a scrub with `encoding='gbk'` no longer cuts a `.psv` key inside a character.)
+- A one-column `.tsv`-family file that a `TSVZed` made again from memory could turn two-column, losing the rows that are a key alone.
+- A half-written line of an uncompressed `.tsv`-family file is no longer taken for a row by a following `TSVZed`, an open or a whole read: it
+  is read on until its line break, or until nothing has come for 0.01 s. Where the last line has no line break, each takes 10 ms longer.
+- A `sys.exit()` from a signal handler during the program's exit dropped unwritten rows. The first such signal is now waited out, as a first
+  Ctrl-C is; a second abandons them.
+- An older copy of the same size put back over the file of a running `TSVZed` (`cp -p`, `rsync`) was not seen in a `.tsv`-family file, and
+  the next `mapToFile()` wrote the store's own rows over it.
+- A store linked to a disk that was briefly away stayed empty in a server or a `TSVZClient`, and a `setdefault` then wrote over its rows.
+- A delete in a one-column file made just before `close()` could be left out. Rows set just before `t.memoryOnly = True` did not reach the
+  file; they do now (those set after it still do not). A `del` on a `.tsvz` `TSVZedLite` that failed and was tried again did nothing, and
+  the row came back.
+
+**Also mended**
+
+- Defaults: a scrub or `clear()` of a `.tsvz` store no longer brings back those you took off. In a `.tsv`-family file, new ones that leave a
+  cell empty replace the old (from a `TSVZClient` too, and at the next start of a program that was given others), a late `setDefaults()` no
+  longer grows the file at each rewrite, deleting them in a store without rows no longer makes it one column, and a `TSVZedLite` fills each
+  row with those that hold where it stands.
+- A `.tsvz` store takes the header it was made with also where that begins with `#` or holds `<` (it said `Header mismatch`).
+- `tsvz serve`: `--x-idle-timeout` counts from when it serves. It takes as many clients at once as the hard limit of open files allows
+  (`ulimit -Hn`), and no longer takes a whole core once there are more. After its folder is renamed, or its `STORE.serve` is removed, it
+  stops at the next request (that request may fail), and its log says so. `tsvz stop` exits 0 on a store that the server may only read, if
+  it wrote nothing.
+- A closed or full standard error no longer stops a command or leaves a server's client unanswered.
+- The `.damaged-` copy that a scrub makes of a part with an access control list is readable by its owner alone.
+- On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0,
+  writes with `sync=True` do not raise, and a `TSVZed` of a `.tsvz` store does not append its rows again at every tick.
+- `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads a
+  non-blocking input to its end. A `TSVZedLite`'s `switchFile()` to a file of another kind takes that file's delimiter, unless it was given
+  one.
 
 ## Upgrading to 5.28 from 5.27
 
@@ -2263,7 +2342,7 @@ writes.
 - **A late `setDefaults()` on a file whose first keyed line has one cell grows it at each
   rewrite** (a bare `#_defaults_#` or a lone key, and a row with an empty cell the defaults
   fill): 28 bytes per `hardMapToFile()` with one default. Reads do not change
-  ([entry](docs/limitations.md#a-late-setdefaults-on-a-file-whose-first-keyed-line-has-one-cell-grows-it-at-each-rewrite)).
+  (mended in 5.29).
 - **A header wider than the file's line 1 is not written into line 1** (5.4 widened it at a
   rewrite, and from 5.6 a rewrite does again, see
   [Upgrading to 5.6](#upgrading-to-56-from-55)). A program that adds a column to its header

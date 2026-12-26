@@ -1344,3 +1344,95 @@ entries go last, in the same commit as the change:
 - Why we had to change: `RECORD` lists `tsvz` and `TSVZ`, one file on a Mac. pip moves each listed file away before it installs or removes anything, and stops at the second name. Up to pip 26.2 the file was gone after that, and a second run went through; from 26.3 on pip puts it back, and no run goes through.
 - Original design was wrong because: it took two names for two files. That holds on Linux, but not on every disk of a system the package installs on.
 - Lesson: two installed names that differ only in case are one file on a disk that folds case. Where both must stay for Linux, give the other system a wheel with one of the two. The cure reaches only what is installed from it: each old install needs one removal by hand.
+## 2026-12-25 TSVZ 5.29: the automatic rewrites say which call to make
+- Changed: a `TSVZed` of a `.tsv`-family file that is given `rewrite_on_load`, `rewrite_on_exit` or `rewrite_interval`, as it is opened or as an
+  attribute later, says that a later version will ignore it and which call to make instead: once a process for each of the three, to the
+  store's `teeLogger`, else on standard error. They work as before. A `.tsvz` store says for itself that it ignores them, as before, and now
+  also when the attribute is set later. A forked child is told to call `rewrite(force=True)`, where it was told to set `rewrite_on_exit` again.
+- Why we had to change: the user wants rewrites to be calls. `rewrite_on_exit` also saves rows changed in place and not set, so a program
+  that is not told would lose them on the day the option stops working. And `rewrite_interval` never did what its text said (a minimum
+  time between full rewrites): it counts from the file's last write by any program, so a file that is written more often is never compacted.
+- Original design was wrong because: the options rewrite by themselves where a call says when, and so hid when a file is rewritten, and that a
+  store in memory and its file differ until then.
+- Not taken: a `DeprecationWarning` (hidden by default outside `__main__`, and with `-W error` the store would not open); a line for each
+  store, as a `.tsvz` store says it (a program that opens a thousand stores, or one for each request, would say the same thing each
+  time); naming `mapToFile()` as the call (it can write over what another program changed).
+- Lesson: before an option goes, the code that still obeys it says which call takes its place, once a program, and each such call is run
+  beside the option first, over a damaged file too: what the option did on the side (rows saved at the exit) and what it left alone (what
+  lies behind the damage of a compressed file, which the call drops) are what its users lose.
+
+## 2026-12-25 TSVZ 5.29: the number 0 is a value
+- Changed: a cell, a key or a default given as the number 0 or as `False` is stored as its text, `0` or `False`, in a `TSVZed`, a `TSVZedLite`, a
+  `TSVZClient` and by the one-shot calls. The key of a dict given to `appendLinesTabularFile()` is taken as text before it is compared with the first
+  cell of its row.
+- Why we had to change: `t[host] = [host, 0]`, an exit status, deleted the host from a `.tsv` file of two columns, with one warning a store for the
+  first key only; elsewhere the cell was empty or took the default. `t[0] = [0, 'x']` had its value one column off, where `t[1]` was right.
+- Original design was wrong because: 3.39 asked `if s` where it meant "is there a cell". Truth is the wrong question for a value that comes from
+  the program: 0 and `False` are as much there as 1 and `True` are.
+- What stays: a set stores an empty cell for `None`, and for what else is false and no number (`b''`, `[]`); an append writes the text `None` for a
+  `None`, as in 3.39. A default of 5 given to a one-shot read fills cells with the number 5, as before.
+- Not taken: `None` alone as the empty cell. It is the simpler rule, but `t[host] = [host, output]` with an empty `bytes` would then store the text `b''`,
+  where a program that worked finds an empty cell.
+- Lesson: whether a value is there is never asked of its truth: test every setter with 0 and False. And mend the values that were wrong, not every
+  value the old test took with them.
+
+## 2026-12-25 TSVZ 5.29: a client uses a pointer file only while a handler holds it
+- Changed: a `tsvz` command, `tsvz stop` and a `TSVZClient` connect to the handler that a pointer file names only while some process holds the
+  exclusive lock that a handler keeps on that file (spec §21.2.3). Where none does, they say so and work on the files (`stop` fails). The look comes once the client is
+  connected, so not at a stale file, whose lock a starting `serve` may just be taking; and since it takes a shared lock for a moment, a
+  `serve` that finds the file locked looks whether a shared lock goes beside it, and then tries again for up to 0.5 s.
+  A handler looks at each request whether its pointer file is still at its place, and stops where it is not.
+- Why we had to change: `cp -r` of a served store's folder copies the pointer file too, with its owner and mode. Every command on the copy was answered by
+  the original's handler, exit 0: a `clear` of the copy emptied the original. And a folder that was renamed took the held file along, while its
+  handler went on at the old name, where a new store may be.
+- Original design was wrong because: it checked who wrote the pointer file and whether the socket answers, and never whether the file is
+  still that handler's. The lock was there to say it; only `serve` and the wait for a handler that stops asked it.
+- Lesson: a file that says where a process is can be copied, restored or left behind. Whoever follows it asks for something that a copy cannot
+  have, such as a lock held on that very file, and not only whether its content looks right.
+
+## 2026-12-25 TSVZ 5.29: a store's first line is held against the header as it is written
+- Changed: a `.tsvz` store whose first line is what this module writes for the header given holds that header: `#id<TAB>v` for `['#id', 'v']`,
+  `#a<lt>b<TAB>v` for `['a<b', 'v']`. A line that holds the header's cells as they are given still does.
+- Why we had to change: such a store refused the header it was made with from its first line on. The writer puts no second # in front of a header that begins
+  with one, and escapes a <; the check took one # off the line, and compared it with the header as given.
+- Original design was wrong because: the writer and the check each had a rule of their own for one line, and no test read a store back with a header
+  that the writer changes.
+- Lesson: what a check expects is made by the writer's own function, never described a second time. Test it on values that the writer changes.
+
+## 2026-12-25 TSVZ 5.29: the bytes of a delimiter are those it has inside a line
+- Changed: a scrub, a widening and a one-column delete of a `.tsv`-family file make a delimiter's bytes as they stand inside a line, and cut a first cell where
+  the decoded text says it ends. 5.24 had done so for the padding of an append alone.
+- Why we had to change: with `encoding='utf-8-sig'`, `delimiter.encode(encoding)` is a byte order mark and a tab. Splitting on that found nothing: a dead key's
+  line stayed whole while its deletion went, and the row was back. Padding with it put U+FEFF at the end of every value in a widened file.
+- Original design was wrong because: it took `text.encode(e)` for a function of the text alone. Such codecs encode a whole text, with a beginning, and in
+  others a delimiter's byte is half of some character.
+- Lesson: encode a piece of a line as a piece of a line, in one helper; and when one place that met an encoding's quirk is mended, look for every other place
+  that makes the same bytes.
+
+## 2026-12-25 TSVZ 5.29: a compaction keeps every line of a key that is no text
+- Changed: a compaction of a `.tsv`-family file (a scrub, a `TSVZed`'s rewrite) keeps each line of a key that holds U+FFFD, in its place, where the
+  lines of that name differ in the key's bytes. Lines with the same bytes are one key's, and are compacted.
+- Why we had to change: bytes that do not decode read as U+FFFD, so two keys that differ in those alone read as one key, whose last line took the place of
+  its first. For a reader with the file's own encoding a row was gone, for good, and only the usual note on undecodable bytes was printed.
+- Original design was wrong because: it dropped what no reader given the same arguments needs, and a reading that had to replace bytes does not know what
+  the file holds.
+- Not taken: keys told apart by their bytes. A deletion that a program writes has U+FFFD itself (`EF BF BD`) and would then delete neither key: deleted rows
+  would come back.
+- Lesson: where a read had to replace what it could not decode, the file is worth more than the reading: write back only what was read whole, and leave the rest as it is.
+
+## 2026-12-25 TSVZ 5.29: a delimiter is the character given
+- Changed: `delimiter='§'` and `-d '§'` are used as they are; a text with a backslash is still decoded (`\t`).
+- Why we had to change: each pass through `get_delimiter()` read the UTF-8 bytes of a character outside ASCII as Latin-1, and the resolved
+  delimiter went through it again in seven inner places, so a row was joined with one text and split with another.
+- Original design was wrong because: a function that resolves an argument was called on its own result, and was not idempotent for every value.
+- Not taken: `None` and `''` as the delimiter that the file's name says, as the docstring had it. They were a tab in every version, so a `.csv` that a program
+  wrote so holds tabs, and none of its rows would be found. The docstring says a tab now.
+- Lesson: what resolves an argument gives its own result back unchanged, for every value it can give (test f(f(x)) == f(x) outside ASCII). And where
+  the text and the code differ on a form that files were written by, the files decide.
+
+## 2026-12-25 TSVZ 5.29: the first signal at the exit is waited out, also where its handler calls sys.exit()
+- Changed: a SIGTERM whose handler calls `sys.exit()`, during the program's exit, is taken as a first Ctrl-C there is: the stores' last writes go on, and a second one ends them.
+- Why we had to change: the exit's loop caught `KeyboardInterrupt` alone. The usual handler raises `SystemExit`, and a program that passes a signal on
+  (`timeout`, a shell) sends it twice within a moment: with 2 ms between the two, rows were lost in 17 of 40 runs, without a word.
+- Original design was wrong because: it named the exception of one signal where it meant "the program was told to end".
+- Lesson: code that must outlast a signal names every exception by which a handler ends a program, `SystemExit` with `KeyboardInterrupt`.

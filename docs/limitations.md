@@ -117,14 +117,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   signal handler's `sys.exit()`, that lands between the two leaves them queued, and the next commit writes them again (177
   of 1,301 steps of a `.tsvz` commit on 3.14, 157 of 1,245 of a loose one; 5.19: 195 and 175). The last copy wins, so every read is right, and the file is longer
   until its next rewrite (a `.tsvz` file until a scrub). The exception: where another process writes one of those keys
-  between the two copies, the older copy lands last.
+  between the two copies, the older copy lands last. From 5.29 a forked child's exit makes a cut commit again itself.
 - Why: kept queued until they are on disk, no row is lost to a cut (5.15). Telling whether the first copy is there needs a
   look at the file at every commit.
 - Revisit when: someone sees another process's write lost behind a repeated older copy.
 - Approved: 2026-11-10, the user chose "Approve as KL (Recommended)", and "Build it, skip extra copy (Recommended)" for a cut
   commit; widened 2026-11-12 to a handler's `sys.exit()` inside it: "Widen it (Recommended)". Narrowed in 5.20: a set, delete,
   pop or move is one step, so a handler that lands inside one has no line written twice (chief's decision C1003,
-  2026-12-22).
+  2026-12-22). The sentence on 5.29: chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again").
 
 ### A Ctrl-C while the writer thread reads another process's change waits for that read
 - Kind: known limitation
@@ -360,11 +360,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     | As forked, ends by close | header only (25 bytes) | the damage kept (199 bytes), still unreadable |
 
     (The 5.17 re-review's `daemon_p2.py`, Python 3.14; a plain `.tsv` read right in every case.)
-  - To have a child mend the file, set `rewrite_on_exit` again in the child (the README's advice to a daemon). Opening the
+  - To have a child mend the file, call `rewrite(force=True)` in the child (the README's advice to a daemon; up to 5.28 it was to set
+    `rewrite_on_exit` again there, which a later version will ignore). Opening the
     store after the fork mends nothing: it reads what the damaged file still yields.
-    Setting `rewrite_on_exit` mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
-    row the parent appended after it, the child's rewrite left it reading as empty (close) or as the child's row alone
-    (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14; a plain `.tsv` read right).
+    The call, as that setting did, mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
+    row the parent appended after it, that setting's rewrite left it reading as empty (close) or as the child's row alone
+    (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14), and the call, made after the child
+    had committed its row, a header alone (25 bytes) either way (5.29, the same variant). A plain `.tsv` read right in each.
   - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):
     a change that ends it fails there, and this entry changes with it.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
@@ -626,6 +628,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stand-in goes there (the command and every reader given no header read line 1's one column, and a stand-in would be a
   row to 3.39's strict reader), so a reader given H counts from the next keyed line and a cell can change for it:
   `id\na\t\n#_defaults_#\t\tQ\nb\t1\n`, H `id\tv`, delete `a`, and `b` goes from `[b, 1]` to `[b, 1, Q]` for that reader.
+
+  A reader given the file's own encoding can get a key's old value, a deleted key back, or lose a key, where the scrub or
+  rewrite read the file as UTF-8 (the command always does), in two cases: two keys that differ only in a no-break or wide
+  blank at the end (`bob`, `bob<0xA0>` in cp1252; in latin-1 also 0x85), and a `.psv` file in cp932, GBK or Big5, some of
+  whose characters hold the byte of `|`. Up to 5.28 it was so for any two keys that differ only in bytes that are not
+  UTF-8. Give the scrub the file's encoding: `scrubTabularFile('f.csv', encoding='cp1252')`; the command has no option for it.
 - Why: what is dead depends on the reader; keeping every line any reader could need would keep most of the lines a
   compaction exists to drop. For the delete: in that shape, a stand-in that keeps the count for the reader given H gives
   3.39's strict reader a row.
@@ -639,7 +647,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the stand-in rule leaves (no stand-in from a row with a value after a line 1 of one cell), which the 2026-11-07 approval
   covers. Narrowed in 5.10 (under a header line 1 does not hold, also kept for the readers that count from line 1). Widened
   in 5.11 (2026-11-09, the user chose "Widen it (Recommended)"): a line 5.10 kept only by its wrong model of 3.39's
-  defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order.
+  defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order. The paragraph
+  on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again").
 
 ### A stdout nobody reads can abort or hold the exit
 - Kind: known limitation
@@ -662,9 +671,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   header that line 1 holds (`readTabularFile(p)`, `tsvz read`, a `TSVZed` given no defaults), takes its column count
   from that line: one. The reader then shows a row named `#_defaults_#`; a strict read (`readTabularFile`'s default)
   drops every row of more than one cell, and a loose one shows them whole. Read with the defaults the file's
-  program uses (or its header) it reads right. Scrubs and rewrites keep such a file as it is. (A late `setDefaults()` on
-  such a file makes a rewrite grow it: see the entry after the move-growth one, "A late setDefaults() on a file whose
-  first keyed line has one cell grows it at each rewrite".) A delete of the file's first key (`K\n#_defaults_#\t\n`,
+  program uses (or its header) it reads right. Scrubs and rewrites keep such a file as it is. A delete of the
+  file's first key (`K\n#_defaults_#\t\n`,
   or `K\n<wider row>\n#_defaults_#\n`) takes that row, or the bare line with it, out of the read: the bare line was the
   row `#_defaults_#` at one column and is a reset at the width the file reads at after the delete. No key's row changes.
 - Why: the column count comes from the first keyed line in every version from 3.39, and old and new readers must
@@ -711,22 +719,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   file.
 - Revisit when: someone sees a file grow this way.
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
-
-### A late setDefaults() on a file whose first keyed line has one cell grows it at each rewrite
-- Kind: known limitation
-- What the operator sees: a program opens a `.tsv`-family file with no defaults, the file's first keyed line has one
-  cell (a bare `#_defaults_#`, or a lone key: `a\nb\t\n`), and the file has a row with an empty cell that the
-  defaults would fill. The program then calls `setDefaults()`. Each `hardMapToFile()` after that adds one more reset
-  and defaults pair, 28 bytes with one default `P`: 60, 88, 116, 144, 172 bytes over five rewrites of the bare-line
-  file, and 50 to 162 of `a\nb\t\n`. In a probe, 59 of 76 files of that shape grew and none of 3,124 others did.
-  Reads never changed across the rewrites. Defaults given to the constructor never grew (0 of 5,716). 5.4's size
-  stays flat, but after its rewrite a reopen does not match memory. Automatic rewrites are off by default, so it
-  takes a program that rewrites.
-- Why: the cause is not verified. It looks like the compaction keeping every `#_defaults_#` line, as in the
-  move-growth entry above.
-- Revisit when: a real store shows the growth.
-- Approved: 2026-11-05, the user chose "Known limitation (Recommended)" on the wider shape (a first keyed line of one
-  cell, not only a bare `#_defaults_#`).
 
 ### A wider row that a move writes again is lost to old strict readers
 - Kind: known limitation
@@ -1387,3 +1379,24 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
 - Revisit when: somebody loses a row so.
 - Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)".
+
+### A scrub or a rewrite can take a half-written line of a writer that uses no lock
+- Kind: deferred
+- What the operator sees: a program that appends without the lock (`>>`) is half way through a line while a `.tsv`-family file is scrubbed or
+  rewritten: the half is taken as it stands, so its key's row can be deleted, or keep part of its value.
+- Why: 5.29 mends the follower, the read and the open; the reads made under the lock still take the line. From the review of 5.29 (run; 5.28 the same).
+- Revisit when: 5.30.
+
+### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
+- Kind: deferred
+- What the operator sees: the server stops as it should, but `tsvz stop` exits 1 with "a scrub or clear under way can be half done".
+- Why: the server closes the connection unanswered and leaves the pointer file, which `stop` reads as a killed server. From the review of 5.29 (run; 5.28 says
+  the same).
+- Revisit when: 5.30.
+
+### tsvz-rs's scrub and clear drop the line that takes the defaults off
+- Kind: deferred
+- What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
+  empty cells with them again.
+- Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
+- Revisit when: 5.30.
