@@ -742,7 +742,11 @@ prior immutable parts to a later pass (§17.7). A writer that does not hold a
 compressed part open appends to it by writing a new compressed member holding the
 new records after the part's existing bytes: a gzip member, a bzip2 stream, an xz
 stream or a Zstandard frame. It does not rewrite the part (§3.1), and it need not
-check the part for damage first: a reader skips a damaged member (§16.6).
+check the part for damage first: a reader skips a damaged member (§16.6). Where the
+text before the new member does not end in `\n` (a part that another tool
+compressed), the member **MUST** begin with one: its first record would else be
+joined to that text. The last member alone shows it, and a writer that has not
+looked at that one begins with `\n` too: an empty line is ignored (§8.4).
 
 16.4.1 **Acknowledging records on disk.** A writer that holds a member open and
 acknowledges records once they are on disk (`#_write_ack_#` `disk`, §18) **MUST**

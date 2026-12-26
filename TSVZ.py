@@ -2070,6 +2070,28 @@ def _fileHoldsNothing(fileName):
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
+#: How many of the last bytes of a compressed file an append looks at (_endsLine): one read gives this many, and a member that an append wrote is some
+#: hundred bytes long.
+_LAST_MEMBER_MAX = 1 << 16
+
+
+def _endsLine(f, codec, size):
+	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins within its last _LAST_MEMBER_MAX
+	bytes, is whole, and ends in b'\\n' or holds nothing."""
+	f.seek(max(size - _LAST_MEMBER_MAX, 0))
+	tail = f.read(min(size, _LAST_MEMBER_MAX))
+	start = tail.rfind(_CODECS[_CODEC_NAMES[codec]][3])
+	if start < 0:
+		return False
+	decompressor = _newDecompressor(codec)
+	try:
+		text = decompressor.decompress(tail[start:])
+	except Exception as e:  # (damage, or a member's bytes that look like a beginning)
+		_raiseNoMemory(e)
+		return False
+	return decompressor.eof and text[-1:] in b'\n'
+
+
 def _writeAll(fd, data):
 	"""Write all of ``data`` where ``fd`` stands, unbuffered: os.write may take only part of it.
 
@@ -2103,7 +2125,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 
 	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
 	  legacy reader it is a record) or, in a spec part, cut off, as those bytes were never committed (spec §4.3), noted on
-	  ``reporter``; a compressed file's last line is not looked at. It is cut off only where ``tailPolicy`` is that same end, the file's
+	  ``reporter``; in a compressed file, of either kind, an empty line goes first where its text is not seen to end one (_endsLine). It is cut off only where ``tailPolicy`` is that same end, the file's
 	  size and where its last whole line ends, from a look before this one: else _EndsInLine is raised, and nothing changed;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
 	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for
@@ -2127,7 +2149,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	f.flush()
 	size = f.seek(0, os.SEEK_END)
 	prefix = b''
-	if size and payload and not codec:
+	if size and payload and codec:
+		prefix = b'' if _endsLine(f, codec, size) else b'\n'
+	elif size and payload:
 		f.seek(size - 1)
 		if f.read(1) != b'\n':
 			if tailPolicy == 'newline':

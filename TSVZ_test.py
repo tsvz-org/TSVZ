@@ -1302,8 +1302,8 @@ def test_spec_one_shot_append_after_a_cut_member_keeps_its_lines(tmp_path):
 	assert set(TSVZ.readTabularFile(p)) == {'a', 'b', 'c'}
 
 
-def test_spec_append_to_a_compressed_part_reads_none_of_it(tmp_path, monkeypatch):
-	# An append costs the same whatever the part's size: it does not read the part (spec §16.4).
+def test_spec_append_to_a_compressed_part_reads_no_more_than_its_end(tmp_path, monkeypatch):
+	# An append costs the same whatever the part's size: it looks at the last member alone (spec §16.4).
 	p = str(tmp_path / 'big.tsvz.gz')
 	_touch(p, gzip.compress(b''.join(b'k%d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(40000))))
 	read = []
@@ -1326,7 +1326,7 @@ def test_spec_append_to_a_compressed_part_reads_none_of_it(tmp_path, monkeypatch
 	monkeypatch.setattr(TSVZ, 'open', lambda *args, **kwargs: Counting(real_open(*args, **kwargs)), raising=False)
 	TSVZ.appendLinesTabularFile(p, [['new', 'v']])
 	monkeypatch.undo()
-	assert sum(read) == 0
+	assert 0 < sum(read) <= TSVZ._LAST_MEMBER_MAX < os.path.getsize(p)
 	assert TSVZ.readTabularFile(p)['new'] == ['new', 'v']
 
 def test_engine_writes_a_cut_members_lines_again(tmp_path):
@@ -30946,7 +30946,7 @@ def test_a_row_still_goes_into_a_file_whose_first_lines_do_not_decode(tmp_path, 
 	_touch(p, whole[:12] if damage == 'cut' else whole[:10] + b'\xff' * 9)
 	before = _bytes(p)
 	TSVZ.appendTabularFile(p, ['x', 'NEW'])
-	assert _bytes(p).startswith(before) and gzip.decompress(_bytes(p)[len(before):]) == b'x\tNEW\n'
+	assert _bytes(p).startswith(before) and gzip.decompress(_bytes(p)[len(before):]) == b'\nx\tNEW\n'  # (an empty line, as nobody can see how the text before it ends)
 
 
 def test_a_row_is_padded_as_its_encoding_has_it(tmp_path):
@@ -34103,3 +34103,47 @@ def test_a_scrub_of_a_tsvz_file_keeps_the_bytes_that_it_replaces(tmp_path, line)
 	_touch(q, b'#_version_#\t1\na\t0\na\t1\n')
 	assert TSVZ._specScrub(p)[1] is True and TSVZ._specScrub(q)[1] is True
 	assert _kept_copies(p) == [data] and _kept_copies(q) == []
+
+
+# --------------------------------------------------------------------------
+# 5.31: the first row behind a compressed text that does not end its line
+# --------------------------------------------------------------------------
+_UNENDED = {
+	'command': lambda p, row: _run('set', p, *row),
+	'library': lambda p, row: TSVZ.appendTabularFile(p, row),
+	'TSVZed': lambda p, row: _set_and_closed(TSVZ.TSVZed(p, verbose=False), row),
+	'TSVZedLite': lambda p, row: _set_and_closed(TSVZ.TSVZedLite(p, verbose=False), row),
+	'client': lambda p, row: _set_and_closed(TSVZ.TSVZClient(p), row),
+}
+
+
+def _set_and_closed(store, row):
+	store[row[0]] = row
+	store.close()
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz', 'tsvz.bz2', 'tsvz.xz'])
+@pytest.mark.parametrize('how', sorted(_UNENDED))
+def test_the_first_row_behind_a_compressed_text_with_no_last_newline_is_a_row(tmp_path, suffix, how):
+	# (`printf 'a\t1\nb\t2' | gzip`: the row went into the last cell of b, and was lost with exit 0)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\nb\t2'))
+	_UNENDED[how](p, ['a', '3'])
+	_UNENDED[how](p, ['c', '4'])
+	with TSVZ.openFileAsCompressed(p, 'rb') as f:
+		assert f.read() == b'a\t1\nb\t2\na\t3\nc\t4\n'
+	assert TSVZ.readTabularFile(p, verbose=False) == {'a': ['a', '3'], 'b': ['b', '2'], 'c': ['c', '4']}
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
+def test_an_append_looks_at_the_last_64_kb_of_a_compressed_file(tmp_path, suffix):
+	# (behind a longer member an empty line goes first, once, which is nothing to a reader)
+	p = str(tmp_path / ('s.' + suffix))
+	big = b''.join(b'k%05d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(9000))
+	_touch(p, _member(suffix, big))
+	assert os.path.getsize(p) > TSVZ._LAST_MEMBER_MAX
+	for n in range(2):
+		TSVZ.appendTabularFile(p, ['new%d' % n, 'v'])
+	with TSVZ.openFileAsCompressed(p, 'rb') as f:
+		assert f.read() == big + b'\nnew0\tv\nnew1\tv\n'
+	assert len(TSVZ.readTabularFile(p, verbose=False)) == 9002

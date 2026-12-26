@@ -1474,3 +1474,11 @@ entries go last, in the same commit as the change:
   file that our own rewrite made by hiding the good rows of every file with other damage; and the rewrite after it wrote what the read had taken, not what was there.
 - Lesson: a program that writes a file anew from what a read took keeps the bytes that the read could not take first. And where a guard is there because another
   part of ours leaves a bad state, end that state and take the guard out.
+
+## 2026-12-26 TSVZ 5.31: the first row behind a compressed text begins a line
+- Changed: an append to a compressed file, of either kind, looks at the last 64 KB of it, and begins with a newline where the text there is not seen to end in one
+  (`_endsLine`). It looked at the last line of a plain file alone. The specification says it too (§16.4).
+- Why we had to change: behind `printf 'a\t1' | gzip > s.tsv.gz` the first row went into the last cell of the line before it, and was lost with exit 0.
+- Original design was wrong because: it noted that a compressed file's last line "is not looked at", as that costs a read, and left out what that means for the row.
+- Lesson: what holds for the plain form of a file holds for its compressed form. A look that is left out there because it costs something is a loss that nobody is
+  told of; ask first whether the end alone answers it.
