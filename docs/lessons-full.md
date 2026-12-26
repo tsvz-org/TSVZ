@@ -1483,11 +1483,3 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it noted that a compressed file's last line "is not looked at", as that costs a read, and left out what that means for the row.
 - Lesson: what holds for the plain form of a file holds for its compressed form. A look that is left out there because it costs something is a loss that nobody is
   told of; ask first whether the end alone answers it.
-
-## 2026-12-26 TSVZ 5.31: a rotated file has the delimiter of its name
-- Changed: `get_delimiter(file_name='a.csv.1')` gives a comma (`a.psv.1` a pipe, `a.nsv.1` a NUL, behind `.gz` and `.rotated` too); it gave a tab. The warning that a
-  name does not end as its delimiter says asks the same function.
-- Why we had to change: each line of a rotated CSV file read as one key.
-- Original design was wrong because: the loose endings were looked for by a chain of their own, beside the function that takes the name of a part to pieces and
-  knows such a number.
-- Lesson: one function takes a name to pieces, and everything that asks something of a name asks it.

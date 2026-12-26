@@ -344,7 +344,26 @@ def get_delimiter(delimiter = ...,file_name = ''):
 	str: The resolved delimiter.
 	"""
 	if delimiter is ...:
-		return _EXTENSION_DELIMITERS.get(_parsePartName(file_name or '').ext, DEFAULT_DELIMITER)  # ('data.csv.gz' and a rotated 'data.csv.1' too)
+		if not file_name:
+			# Nothing to infer from; fall back to the module default.
+			return DEFAULT_DELIMITER
+		name = _parsePartName(file_name)
+		if name.ext in STRICT_EXTENSIONS:
+			return _EXTENSION_DELIMITERS[name.ext]
+		# Ignore a trailing compression extension so 'data.csv.gz' still
+		# infers ',' rather than the tab fallback.
+		lowerName = file_name.lower()
+		base, _, ext = lowerName.rpartition('.')
+		if ext in COMPRESSED_FILE_EXTENSIONS:
+			lowerName = base
+		if lowerName.endswith('.csv'):
+			return ','
+		elif lowerName.endswith('.nsv'):
+			return '\0'
+		elif lowerName.endswith('.psv'):
+			return '|'
+		else:
+			return '\t'
 	elif not delimiter:  # (a .csv file that a program wrote so holds tabs: read by its name, none of its rows would be found)
 		return DEFAULT_DELIMITER
 	elif delimiter == 'comma':
@@ -2129,17 +2148,22 @@ def _fileHoldsNothing(fileName):
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
-#: How many of the last bytes of a compressed file an append looks at (_endsLine): one read gives this many, and a member that an append wrote is some
-#: hundred bytes long.
+#: How many of the last bytes of a compressed file an append looks at first (_endsLine): one read gives this many, and a member that a few rows were
+#: appended as is some hundred bytes long. Many rows in one call make one of up to _DEFAULT_MEMBER_SIZE of text: where these bytes begin no member, it
+#: looks that much further.
 _LAST_MEMBER_MAX = 1 << 16
 
 
 def _endsLine(f, codec, size):
 	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins
-	within its last _LAST_MEMBER_MAX bytes, is whole, and ends in b'\\n' or holds nothing."""
-	f.seek(max(size - _LAST_MEMBER_MAX, 0))
-	tail = f.read(min(size, _LAST_MEMBER_MAX))
-	start = tail.rfind(_CODECS[_CODEC_NAMES[codec]][3])
+	within its last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes, is whole, and ends in b'\\n' or holds nothing. (An empty line that goes in front
+	of an append for nothing is one more line under a checksum of the program's own, spec §15.4.)"""
+	for look in (_LAST_MEMBER_MAX, _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE):
+		f.seek(max(size - look, 0))
+		tail = f.read(min(size, look))
+		start = tail.rfind(_CODECS[_CODEC_NAMES[codec]][3])
+		if start >= 0 or size <= look:
+			break
 	if start < 0:
 		return False
 	decompressor = _newDecompressor(codec)
@@ -2578,7 +2602,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 			
 			# Keep the last (possibly incomplete) line in buffer for the next read
 			buffer = lines[0]
-			chunk_size *= 2  # (a line can be of any length: it is put together some twenty times at 1 GB, not a million times)
+			chunk_size = max(1024, len(buffer))  # (a long line: twice as much each time, some twenty at 1 GB; lines that hold no row: 1 KiB at a time)
 
 	# Return empty list if no valid line found
 	if storeOffset:
@@ -5851,7 +5875,8 @@ def _specBackupPart(path, fd, teeLogger=None):
 
 
 #: The ordinals from here on are times (spec §17.6: the seconds since 1970 in hexadecimal, from 2020 on, or a UUIDv7), as a program gives them that
-#: begins a part. One below is a number that a person typed: a backup beside its store (`cp jobs.tsvz jobs.tsvz.1`, `.20261224`).
+#: begins a part. One below is a number that a person typed: a backup beside its store (`cp jobs.tsvz jobs.tsvz.1`, `.20261224`). So is one of 9 to 14
+#: decimal digits, a date or a time as a script gives it (`date +%s`, `date +%Y%m%d%H%M%S`): in hexadecimal a time has 8 digits, a UUIDv7 has 32.
 _TIME_ORDINALS = 0x5e0be100
 _saidNumbered = set()  # the stores of which _specAppendTo has said that their rows go to such a part
 
@@ -5869,7 +5894,8 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
 	name = _parsePartName(path)
-	if name.ordinal is not None and name.ordinal < _TIME_ORDINALS and name.store not in _saidNumbered:
+	digits = '' if name.ordinal is None else '%x' % name.ordinal  # (as the name has it, but for zeros in front)
+	if digits and (name.ordinal < _TIME_ORDINALS or 9 <= len(digits) <= 14 and digits.isdigit()) and name.store not in _saidNumbered:
 		_saidNumbered.add(name.store)
 		reporter.note('numbered', None, 'rows are written to {0}, which is a part of the store {1} by its name (spec §17). If it is a backup, do not remove it: '
 					  'it holds what is written from now on (README, "Backups"). Name the next one {1}.bak'.format(path, name.store))

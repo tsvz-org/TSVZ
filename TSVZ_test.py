@@ -34288,16 +34288,16 @@ def test_the_first_row_behind_a_compressed_text_with_no_last_newline_is_a_row(tm
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
-def test_an_append_looks_at_the_last_64_kb_of_a_compressed_file(tmp_path, suffix):
-	# (behind a longer member an empty line goes first, once, which is nothing to a reader)
+def test_an_append_behind_a_member_of_many_rows_puts_no_empty_line_first(tmp_path, suffix):
+	# (the member is longer than the 64 KiB looked at first. An empty line went first, which is one more line under a checksum that the program writes itself)
 	p = str(tmp_path / ('s.' + suffix))
 	big = b''.join(b'k%05d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(9000))
 	_touch(p, _member(suffix, big))
-	assert os.path.getsize(p) > TSVZ._LAST_MEMBER_MAX
+	assert TSVZ._LAST_MEMBER_MAX < os.path.getsize(p) < TSVZ._DEFAULT_MEMBER_SIZE
 	for n in range(2):
 		TSVZ.appendTabularFile(p, ['new%d' % n, 'v'])
 	with TSVZ.openFileAsCompressed(p, 'rb') as f:
-		assert f.read() == big + b'\nnew0\tv\nnew1\tv\n'
+		assert f.read() == big + b'new0\tv\nnew1\tv\n'
 	assert len(TSVZ.readTabularFile(p, verbose=False)) == 9002
 
 
@@ -34348,7 +34348,8 @@ def test_two_first_parts_or_a_folder_are_no_part_0(tmp_path, capsys):
 # 5.31: a backup whose name makes it a part of the store is named, once a program
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize('name,says', [('1', True), ('20261224', True), ('2.gz', True), ('bak', False), ('5e0be100', False),
-									   ('0192a3b4c5d67e8f9a0b1c2d3e4f5061', False)])
+									   ('0192a3b4c5d67e8f9a0b1c2d3e4f5061', False), ('1798000000', True), ('202612260930', True), ('20261226093000', True),
+									   ('69500000', False), ('19b0c5d2e8f', False)])
 def test_rows_that_go_to_a_numbered_backup_are_said_once(tmp_path, monkeypatch, capsys, name, says):
 	# (`cp jobs.tsvz jobs.tsvz.1`: every later row goes to the copy, and `rm` of it loses them)
 	p, backup = str(tmp_path / 'jobs.tsvz'), str(tmp_path / ('jobs.tsvz.' + name))
@@ -34411,19 +34412,19 @@ def test_an_append_goes_on_where_the_file_system_has_no_locks(tmp_path, monkeypa
 # --------------------------------------------------------------------------
 # 5.31: small ones
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize('name,want', [('a.csv.1', ','), ('a.csv.1.gz', ','), ('a.psv.1.rotated', '|'), ('A.CSV.GZ', ','), ('a.nsv.0f', '\0'),
-									   ('a.tsv.1', '\t'), ('a.csv.bak', '\t'), ('a.txt', '\t'), ('.csv', ','), ('', '\t'), (None, '\t')])
-def test_a_rotated_file_has_the_delimiter_of_its_name(name, want):
-	# (`a.csv.1` was read with a tab: each line one key)
+@pytest.mark.parametrize('name,want', [('results.csv.20261226', '\t'), ('x.csv.4711', '\t'), ('a.csv.1', '\t'), ('a.psv.1.rotated', '\t'), ('A.CSV.GZ', ','),
+									   ('a.csvz.1', ','), ('a.csv.bak', '\t'), ('a.txt', '\t'), ('.csv', ','), ('', '\t'), (None, '\t')])
+def test_a_name_with_something_behind_csv_is_read_with_tabs(name, want):
+	# (as every release before: a file that a program wrote by such a name holds tabs. The parts of a .csvz store have the store's comma)
 	assert TSVZ.get_delimiter(file_name=name) == want
 
 
-def test_a_rotated_csv_file_is_read_and_written_with_commas(tmp_path, capsys):
-	p = str(tmp_path / 'a.csv.1')
-	_touch(p, b'a,1\n')
+def test_a_file_written_by_a_name_with_a_date_behind_csv_is_still_found(tmp_path):
+	# (read with a comma, a set wrote a comma row into the file of tab rows, and a get did not find the key)
+	p = str(tmp_path / 'results.csv.20261226')
+	_touch(p, b'a\t1\n')
 	TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
-	assert _bytes(p) == b'a,1\nb,2\n' and TSVZ.readTabularFile(p, verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}
-	assert 'does not end with' not in ''.join(capsys.readouterr())
+	assert _bytes(p) == b'a\t1\nb\t2\n' and TSVZ.readTabularFile(p, verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
@@ -34469,6 +34470,20 @@ def test_the_last_line_alone_is_never_the_header(tmp_path, suffix):
 	_touch(p, _member(suffix, b'id\tv\n' + b'a\t1\n' * 700 + b'b\t2\n'))
 	assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, verbose=False) == ['b', '2']
 	assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, storeOffset=True, verbose=False) == 5 + 4 * 700
+
+
+def test_the_last_line_behind_many_lines_that_hold_no_row_takes_no_memory_for_them(tmp_path):
+	# (the piece read at a time doubled whatever it held: 128 MiB of empty lines took 894 MiB)
+	import tracemalloc
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'id\tv\na\t1\n' + b'\n' * (1 << 20))
+	tracemalloc.start()
+	try:
+		assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, verbose=False) == ['a', '1']
+		peak = tracemalloc.get_traced_memory()[1]
+	finally:
+		tracemalloc.stop()
+	assert peak < 1 << 20, peak
 
 
 def test_the_last_line_alone_is_put_together_a_few_times_only(tmp_path, monkeypatch):
