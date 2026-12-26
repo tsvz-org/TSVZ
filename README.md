@@ -435,21 +435,19 @@ them for the rewrite that gets through.
 
 A compressed file is read member by member, and a
 member's rows are used only once it passes its codec's check (the gzip CRC-32 and length,
-the bzip2 CRCs, the xz check, the zstd content checksum TSVZ writes). A member after the
-first that is damaged, or cut short as a writer killed mid-append leaves it, is left out
-whole and the members after it are read (5.31; up to 5.30 other damage than a cut one
-stopped the read there; what a killed rewrite by one of those left can [bring old rows back](docs/limitations.md#a-multi-member-compressed-rewrite-killed-inside-a-later-members-write-can-bring-old-rows-back)). Damage in the first member stops the read (L5). A
+the bzip2 CRCs, the xz check, the zstd content checksum TSVZ writes). A member
+that is damaged, or cut short as a writer killed mid-append leaves it, is left out
+whole and the members after it are read (5.31; up to 5.30 damage in the first member, or other than a cut one,
+stopped the read there; what a killed rewrite by one of those left can [bring old rows back](docs/limitations.md#a-compressed-rewrite-by-530-or-older-that-was-killed-can-bring-old-rows-back)).
+Where the header was in the damaged member, the one that the program gives stands for it, and the next rewrite or scrub writes it again. A
 compressed file another writer left damaged is made again too: what the read did not get
 goes, and a copy of the file as it was is kept first, `<file>.damaged-<time>`, which its owner
 alone can read (5.31; a scrub keeps one too). While that
-rewrite fails, or no copy can be made, the rows are appended after the damage and memory keeps them for the
-next rewrite that gets through; while it is refused (a row changed in place to text
-the encoding cannot hold), they are appended after it as in 4.9, and the next read
-of a file whose first member is damaged drops them. Either way `close()` tries the rewrite once more, whatever
-`rewrite_on_exit` says. Appends that do not read the store first (`tsvz set`,
-`appendTabularFile`, `TSVZedLite`, and a `TSVZed` with `monitor_external_changes=False`
-for damage that lands after it loaded the file) still land after damage in the first member, which stops the
-read ([docs/limitations.md](docs/limitations.md)).
+rewrite fails or is refused (a row changed in place to text the encoding cannot hold), or no copy can be made, the rows are appended after the
+damage, where 5.31 reads them, and memory keeps them for the
+next rewrite that gets through. `close()` tries the rewrite once more, whatever
+`rewrite_on_exit` says. (5.30 and older read nothing behind damage in the first member, so not what a program that does not read the
+store first, such as `tsvz set`, appended there.)
 
 It knows the size and SHA-256 of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
@@ -532,8 +530,9 @@ automatic rewrite or a delete in a file of one column that was cut could lose ro
   each scrub. A job that collects these copies must run as the file's owner. Remove them once you have looked at them. A scrub that cannot keep one (a folder
   that takes no new file) ends with exit code 1 and changes nothing, also for one byte that is not UTF-8 or a wrong checksum, where 5.30 went on. A `TSVZed`
   that cannot keep one refuses that rewrite, and at its next one writes the file without the copy, with a warning.
-- **A compressed `.tsv`-family file is read on behind a damaged member.** 5.30 stopped there, without the rows behind it, and the next scrub or set wrote the
-  file without them. Read files that a warning named again; damage in the first member still stops the read.
+- **A compressed `.tsv`-family file is read on behind damage.** 5.30 stopped there, without the rows behind it (none at all where the first block was damaged), and the next scrub or set wrote the
+  file without them. Read files that a warning named again. A program that gives its header reads such a file also where the header itself is gone; one that
+  gives none does not see that it is.
 - **Two shapes of files that a killed rewrite can still leave wrong:** a `.tsv` file without a header whose line 1 is empty and whose first row is longer than 4 KB
   can show deleted keys again, which 5.30 did not do ([known](docs/limitations.md#without-a-header-a-cut-rewrite-can-bring-deleted-keys-back-where-line-1-is-empty-and-the-first-row-is-longer-than-4-kb)):
   give it a header. A compressed `.tsvz` store that stops at damage does not read what is appended after the kill
@@ -2781,7 +2780,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | L2 | Setting a row whose values are all empty deletes it in memory too (it already meant delete on disk), with a warning. |
 | L3 | `TSVZedLite` on a compressed file keeps rows in memory; 3.39 read compressed bytes as text. Rows held in memory (also `#` keys) are returned directly. |
 | L4 | New warnings on stderr (invalid encoding, lines dropped by `strict`); data unchanged. |
-| L5 | A damaged compressed file no longer raises: a damaged member is left out and the members after it are read (from 5.4 one cut short, from 5.31 any). Damage in the first member stops the read. |
+| L5 | A damaged compressed file no longer raises: a damaged member is left out and the members after it are read (from 5.4 one cut short, from 5.31 any; up to 5.30 damage in the first member stopped the read). |
 | L6 | `mapToFile` no longer glues a row it adds at the end of the file to the next one. |
 | L7 | `TSVZed`'s `in` and `get` find a key as `t[key]` does (L28). 3.39 matched them exactly, so `'x ' in t` was false while `t['x ']` read `x`, and `t.setdefault('x ', …)` overwrote `x`. |
 | L8 | Appending (`TSVZed`, `TSVZedLite`, `appendTabularFile`, `appendLinesTabularFile`) to an existing empty file (no byte, or a compressed file holding only empty streams) writes the store's header first, as creating the file does; 3.39 wrote the rows alone (a read then took the first one for the header), and `appendTabularFile` with `strict` refused the file. |

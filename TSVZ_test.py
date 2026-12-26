@@ -14040,15 +14040,15 @@ def test_members_a_cut_last_member_is_left_out_whole(tmp_path, capsys, suffix):
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-def test_members_a_cut_first_member_stops_the_read(tmp_path, capsys, suffix):
-	# A whole rewrite killed part way leaves its first member cut short and then the old file's bytes: they are not
-	# read (old rows, deleted keys), so a cut first member stops the read, as a codec's reader does.
+@pytest.mark.parametrize('header', ['', 'key\tval'])
+def test_members_a_cut_first_member_is_left_out_and_the_rest_read(tmp_path, capsys, suffix, header):
+	# (it stopped the read up to 5.30, for the old rows that a rewrite of theirs leaves behind it when it is killed: 5.31 leaves none)
 	_, cut = _cutMember(suffix, 7)
 	p = str(tmp_path / ('g.' + suffix))
 	_touch(p, cut + _member(suffix, b'k1\tv1\n') + _member(suffix, b'k2\tv2\n'))
-	data, warnings = _read_quiet(p, capsys, header='')
-	assert data == {}
-	assert len(warnings) == 1 and 'first member' in warnings[0] and 'stopped' in warnings[0], warnings
+	data, warnings = _read_quiet(p, capsys, header=header)
+	assert data == {'k1': ['k1', 'v1'], 'k2': ['k2', 'v2']}
+	assert len(warnings) == 1 and 'left out, the rest is read' in warnings[0] and 'stopped' not in warnings[0], warnings
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
@@ -14211,9 +14211,9 @@ def _rewriteCut(suffix, rng, keys, appends, member=None):
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-def test_members_a_one_member_rewrite_killed_part_way_reads_no_old_row(tmp_path, capsys, suffix):
-	# 5.4's first build took the cut first member for a killed append and read the old members after it: deleted
-	# keys came back and old values won (gz 83 of 150 random cuts, bz2 124, xz 28, zst 148).
+def test_members_a_one_member_rewrite_by_5_30_killed_part_way_reads_the_rows_from_before_it(tmp_path, capsys, suffix):
+	# A known limitation (docs/limitations.md): the old members after the cut one are read, whole rows of the store as it was. Up to 5.30 nothing
+	# was read, as after any damage in the first member.
 	rng = random.Random(1234)
 	p = str(tmp_path / ('g.' + suffix))
 	tried = 0
@@ -14224,18 +14224,18 @@ def test_members_a_one_member_rewrite_killed_part_way_reads_no_old_row(tmp_path,
 		tried += 1
 		_touch(p, data)
 		read, warnings = _read_quiet(p, capsys, header='')
-		assert read == {} and len(warnings) == 1 and 'first member' in warnings[0], (tried, len(read), warnings)
+		assert read and all(row[1:] == ['old'] for row in read.values()) and len(warnings) == 1, (tried, len(read), warnings)
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-def test_members_a_multi_member_rewrite_killed_in_its_first_member_reads_no_old_row(tmp_path, capsys, suffix):
+def test_members_a_multi_member_rewrite_by_5_30_killed_in_its_first_member_reads_the_rows_from_before_it(tmp_path, capsys, suffix):
 	rng = random.Random(77)
 	p = str(tmp_path / ('g.' + suffix))
 	for _ in range(3):
 		data = _rewriteCut(suffix, rng, 160000, 3000, member=0)
 		_touch(p, data)
 		read, warnings = _read_quiet(p, capsys, header='')
-		assert read == {} and len(warnings) == 1 and 'first member' in warnings[0], (len(read), warnings)
+		assert len(read) > 50000 and all(row[1:] == ['old'] for row in read.values()) and len(warnings) == 1, (len(read), warnings)
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
@@ -14284,15 +14284,15 @@ def test_members_the_first_line_of_a_one_member_file_is_read_without_holding_the
 	assert TSVZ.readTabularFile(p, header='key\tval')['zz'] == ['zz', '1']
 
 
-def test_members_a_header_check_of_a_file_whose_first_member_is_cut_raises_and_writes_nothing(tmp_path):
-	# Its line 1 is not used unchecked (5.2's GzipFile handed a member cut in its trailer over, then appended).
+def test_members_an_append_with_a_header_to_a_file_whose_first_member_is_cut_is_read_back(tmp_path, capsys):
+	# (its line 1 is not used unchecked, 5.2's GzipFile handed it over; up to 5.30 this raised, as nothing behind the member was read)
 	first = _member('tsv.gz', b'key\tval\nk0\tv0\n')
 	data = first[:-5] + _member('tsv.gz', b'z1\t9\n')
 	p = str(tmp_path / 'g.tsv.gz')
 	_touch(p, data)
-	with pytest.raises(Exception) as caught:
-		TSVZ.appendTabularFile(p, ['n', '1'], header='key\tval')
-	assert 'first member' in str(caught.value) and _bytes(p) == data
+	TSVZ.appendTabularFile(p, ['n', '1'], header='key\tval')
+	assert _bytes(p).startswith(data) and TSVZ._decodeMembers('gzip', _bytes(p)[len(data):]) == (b'n\t1\n', [])  # (no header behind the damage)
+	assert _read_quiet(p, capsys)[0] == {'z1': ['z1', '9'], 'n': ['n', '1']}
 
 
 def test_members_xz_stream_padding_is_not_damage(tmp_path, capsys):
@@ -23264,10 +23264,10 @@ os._exit(0)
 @pytest.mark.parametrize('end', ['commit', 'close', 'exit'])
 @pytest.mark.parametrize('when', ['before', 'after'])
 def test_a_forked_childs_rows_are_readable_after_damage_another_writer_left_with_monitoring_off(tmp_path, when, end):
-	# docs/limitations.md, "Appends that do not read the store first land after damage": a TSVZed with
-	# monitor_external_changes=False appends without reading the file, so after damage every read stops at, its rows land
-	# where no read reaches them. A forked child's store follows the file whatever the setting says (5.16), so its commit
-	# finds the damage and makes the file again from memory: 5.15 lost c in all six cases.
+	# (up to 5.30, where a read stopped at damage in the first member, 5.15 lost c in all six cases) a TSVZed with
+	# monitor_external_changes=False appends without reading the file, so its rows land behind such damage,
+	# where 5.30 and older do not read them. A forked child's store follows the file whatever the setting says (5.16), so its commit
+	# finds the damage and makes the file again from memory.
 	p = str(tmp_path / 's.tsv.gz')
 	script = tmp_path / 'forked.py'
 	script.write_text(_FORKED_AFTER_DAMAGE)
@@ -28391,15 +28391,15 @@ def test_a_whole_write_keeps_a_row_appended_after_a_killed_writers_member(tmp_pa
 
 
 @pytest.mark.parametrize('suffix', [s for s in ALL_SUFFIXES if s != 'tsv'])
-def test_a_whole_write_takes_nothing_from_after_a_killed_rewrites_first_member(tmp_path, suffix):
-	# (a member cut short at the file's start is a killed whole rewrite's, and the file's old bytes follow it: read by no one)
+def test_a_whole_write_takes_what_follows_a_member_cut_short_in_an_empty_file(tmp_path, suffix):
+	# (up to 5.30 nothing behind it was read, for a rewrite of theirs that was killed)
 	p = str(tmp_path / ('s.' + suffix))
 	_touch(p)
 	t = _stopped(p, header='')
 	_append_external(p, _compressedAs(suffix, b'new\tN\n')[:-3] + _compressedAs(suffix, b'old\tO\n'))
 	t['a'] = ['a', 'A']
 	t.mapToFile()
-	assert list(t) == ['a'] == list(TSVZ.readTabularFile(p, verbose=False))
+	assert sorted(t) == ['a', 'old'] == sorted(TSVZ.readTabularFile(p, verbose=False))
 	t.close()
 
 
@@ -34136,8 +34136,6 @@ def _damaged_member(suffix, at=0):
 	members = [_member(suffix, text) for text in texts]
 	bad = members[at]
 	members[at] = bad[:len(bad) // 2] + bytes(255 - byte for byte in bad[len(bad) // 2:-4]) + bad[-4:]
-	if not at:
-		return b''.join(members), {}
 	rows = [line.split(b'\t') for i, text in enumerate(texts) if i != at for line in text.splitlines()[not i:]]
 	return b''.join(members), {row[0].decode(): [cell.decode() for cell in row] for row in rows}
 
@@ -34151,7 +34149,7 @@ def _kept_copies(p):
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-@pytest.mark.parametrize('at', [1, 2])
+@pytest.mark.parametrize('at', [0, 1, 2])
 def test_a_read_goes_on_behind_a_damaged_member(tmp_path, capsys, suffix, at):
 	# (it stopped there unless the member was cut short, and the rows behind it were not shown)
 	p = str(tmp_path / ('s.' + suffix))
@@ -34159,13 +34157,47 @@ def test_a_read_goes_on_behind_a_damaged_member(tmp_path, capsys, suffix, at):
 	_touch(p, data)
 	got, warnings = _read_quiet(p, capsys)
 	assert got == want and len(warnings) == 1 and 'left out' in warnings[0] and 'stopped' not in warnings[0], warnings
-	assert ('the rest is read' in warnings[0]) == (at == 1), warnings
+	assert ('the rest is read' in warnings[0]) == (at < 2), warnings
 	with TSVZ.TSVZedLite(p, header='key\tval') as lite:
 		assert {key: list(lite[key]) for key in lite} == want
 	t = _stopped(p)
 	assert {key: list(row) for key, row in t.items()} == want
 	t.close()
 	assert _bytes(p) == data and _kept_copies(p) == []  # (a program that only reads leaves it as it is)
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('strict', [False, True])
+def test_a_header_that_was_in_the_damaged_member_is_the_one_given(tmp_path, capsys, suffix, strict):
+	# (line 1 of what is read is a row then: without the empty line that stands for the header, a loose read took that row for it and a rewrite
+	# left it out, and a strict one raised "Header mismatch")
+	p = str(tmp_path / ('s.' + suffix))
+	data, want = _damaged_member(suffix, 0)
+	codec = suffix.rpartition('.')[2]
+	given = dict(header='key\tval', strict=strict)
+
+	def says(line, **kwargs):
+		"""That the file begins with ``line``, holds the rows of its good members and is not damaged."""
+		text, damage = TSVZ._decodeMembers(codec, _bytes(p))
+		assert text.startswith(line) and not damage
+		capsys.readouterr()  # (what the call before said)
+		assert _read_quiet(p, capsys, **given) == (dict(want, **kwargs), [])
+
+	_touch(p, data)
+	assert _read_quiet(p, capsys, **given)[0] == _read_quiet(p, capsys, header='')[0] == want
+	assert TSVZ.readTabularFile(p, lastLineOnly=True, verbose=False, **given) == ['d', '5']
+	TSVZ.scrubTabularFile(p, **given)
+	says(b'key\tval\n')
+	_touch(p, data)
+	TSVZ.appendTabularFile(p, ['new', '1'], **given)
+	assert _read_quiet(p, capsys, **given)[0] == dict(want, new=['new', '1'])
+	t = _stopped(p, **given)
+	t.rewrite(force=True)
+	t.close()
+	says(b'key\tval\n', new=['new', '1'])
+	_touch(p, data)
+	TSVZ.clearTabularFile(p, verifyHeader=True, **given)
+	assert TSVZ._decodeMembers(codec, _bytes(p)) == (b'key\tval\n', [])
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)

@@ -448,17 +448,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program writes rows through `get_file_obj()` of a compressed store (a codec's writer over the
   locked file) and catches a Ctrl-C that lands inside that writer's close in `release_file_obj()`, part way through. The rows
   of that hold are not in the file: a small member leaves nothing, and no warning; a larger one, or a text hold (whose
-  wrapper flushes the codec first), leaves a member cut short, which later reads skip with a warning. Where it is the file's
-  first member (a `'wb'` hold, or an empty file), reads stop at it and rows appended after it are not read. The locks are let
-  go of and nothing is written after the unlock, so the program can write the rows again (with `'wb'` after a cut first
-  member). Caught Ctrl-Cs in a tight loop of small `.tsv.gz` holds, 960 a run: 138 lost their row on Python 3.14 and 81 on
+  wrapper flushes the codec first), leaves a member cut short, which later reads skip with a warning. The locks are let
+  go of and nothing is written after the unlock, so the program can write the rows again.
+  Caught Ctrl-Cs in a tight loop of small `.tsv.gz` holds, 960 a run: 138 lost their row on Python 3.14 and 81 on
   3.11, as in 5.19.
   - From 5.20, on Python 3.11 and later, a Ctrl-C anywhere else in `release_file_obj()` after its entry still writes the
     rows under the lock: a plain file's hold, and a compressed one cut before its codec writer's close began (with gzip on
     Python 3.12.10, 3.13.3 and later, also one that lands as that close marks itself closed).
 - Why: a codec writer's close (`GzipFile`, `BZ2File`, `LZMAFile`, `ZstdFile`) that a Ctrl-C cut cannot be run again: it
-  marks itself closed whatever its writes did. Writing what it left would put a member cut short in the file, which reads
-  stop at where it is the file's first. Ending it needs a codec close of TSVZ's own, or the release on another thread, which
+  marks itself closed whatever its writes did. Writing what it left would put a member cut short in the file.
+  Ending it needs a codec close of TSVZ's own, or the release on another thread, which
   waited for ever where a signal handler let go of the file inside the program's own write.
 - Revisit when: someone writes through a compressed hold.
 - Approved: chief's decision, 2026-12-22 (C1041, widened by C1062), not the user's words. To undo, the user says: "TSVZ must
@@ -511,31 +510,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone keeps compressed stores written by another tool.
 - Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31, whose own appends to such a file begin a new line.
 
-### A multi-member compressed rewrite killed inside a later member's write can bring old rows back
+### A compressed rewrite by 5.30 or older that was killed can bring old rows back
 - Kind: known limitation
 - What the operator sees: a rewrite of a compressed `.tsv`-family file **by 5.30 or older** that was killed (kill -9, no memory, a power cut) leaves some
   of its new members and then the old file's bytes from there on. A read leaves out the member at that place, with a warning, and reads the old
-  members after it, so rows can come back as they were before the rewrite, deleted keys included; the next write of a `TSVZed` that read them keeps
-  them (and a copy of the file). In six rewrites of 160,000 keys, each cut at a random place, 136,773 keys on average read right and 4 with an old
-  value; 5.29, which stopped reading at damage other than a cut member, read 110,081 right. A rewrite by 5.31 that is cut says all its rows.
+  members after it. Rows then come back as they were before the rewrite, and so does a key whose delete was not in the file yet (a delete made just
+  before that rewrite, or a clear); the next write of a `TSVZed` that read them keeps them (and a copy of the file). In six rewrites of
+  160,000 keys, each cut at a random place, 136,773 keys on average read right and 4 with an old value. Cut in its first member, which in a small store is
+  the whole text: 150 `.tsv.gz` stores of 200 to 5,000 keys gave 54% of their keys, as they were before the rewrite, where 5.30 read none. A rewrite by
+  5.31 that is cut says all its rows.
 - Why: decoding cannot tell what a killed rewrite left from a member that was damaged otherwise, behind which the members are good.
 - Revisit when: somebody meets such a file.
-- Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left.
-
-### Appends that do not read the store first land after damage, where reads do not reach them
-- Kind: known limitation
-- What the operator sees: once the first member of a compressed `.tsv`-family file is damaged, every read stops there (L5). A running `TSVZed` makes the
-  file again from memory at its next write, so its rows stay readable (not while that rewrite fails or is refused: see the README's fault tolerance),
-  but a one-shot `tsvz set`, `appendTabularFile()`, a `TSVZedLite` or a `TSVZed` opened with `monitor_external_changes=False` (for damage that lands
-  after it loaded the file; from 5.16 not in a child that `fork()` made) appends without reading the file first. Its rows land after the damage,
-  where no read reaches them, and the next `TSVZed` or scrub that makes the file again drops them (from 5.31 a copy of the file, `.damaged-<time>`,
-  holds them still). A `TSVZed` that did read the file can meet the same: a writer that takes no lock (TSVZ before 5.1, another tool) and dies while
-  it writes the first member leaves damage that the store did not see.
-- Why: covering them would make every such append read the whole file first; today `tsvz set` is one append.
-- Revisit when: someone mixes one-shot appends with crashing writers on one compressed file.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)"; 2026-11-04, "Add one line to the entry
-  (Recommended)" for a writer that takes no lock. Narrowed in 5.16 for a forked child (the user chose "Hotfix 5.16 with M", 2026-11-11), and in 5.31 to
-  damage in the first member: up to 5.30 any damage but a later member cut short stopped the read.
+- Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left, and widened to the first member:
+  2026-12-26, the user chose "Read on (Recommended)", which reverses that pick.
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation

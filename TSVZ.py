@@ -10899,7 +10899,7 @@ class _ServeStore(object):
 	def _legacyHeader(self, line, log):
 		"""The header in effect for a loose file whose first line is ``line``: the one rule of ``--x-header``.
 
-		``line`` is None when the file is missing, holds nothing, or its first line cannot be read. With a header
+		``line`` is None when the file is missing, holds nothing, or its first line cannot be read or was in a damaged member. With a header
 		given, line 1 is the header when it is that header (``_isHeaderLine``: the same cells, each without the
 		whitespace around it), or when there is no line 1 yet (a write puts the header first). Otherwise 3.39's
 		"Header mismatch" is printed and strict raises (nothing is written); loose, the file has no header and line 1
