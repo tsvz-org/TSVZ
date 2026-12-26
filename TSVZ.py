@@ -5900,7 +5900,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 	between them: one look cannot tell what a killed writer left from a copy under way (`cp` over the store), whose next piece
 	would go behind the cut. No count of looks: another one follows only a change that another program made. Compressed: the
 	payload becomes new members of at most ``memberSize`` bytes (spec §16.7);
-	the part is not read or checked for damage, since readers handle a damaged
+	of the part only its end is read, to see that it ends a line (_endsLine), and it is not checked for damage, since readers handle a damaged
 	member (spec §16.6).
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
@@ -9316,7 +9316,7 @@ memoryOnly:{self.memoryOnly}
 		"""commitAppendToFile() for a legacy file, under writeLock and the file lock. The rows stay queued until they are
 		on disk (a merge keeps memory's row for a queued key). When the file held what _known says, what it appended
 		is known too and its time noted; else another process's change is still to be taken in (in a compressed file,
-		what it appended is first looked at for damage every read stops at: then the file is made again from memory)."""
+		what it appended is first looked at for damage: then the file is made again from memory)."""
 		if self._commitOnce() == 'remake':
 			self._commitOnce()  # the lock let go of: the file is made again from memory
 		return self
@@ -9358,7 +9358,7 @@ memoryOnly:{self.memoryOnly}
 		if missing or self._remakeDue() or (dropping and self._rewriteAllowed()):
 			# Removed (rm, a log rotation): memory is the only copy, so the file is made again from it, as a rewrite
 			# makes it, not begun with these rows alone (the next read would then drop every other row from memory).
-			# Damaged where every read stops (_remake): made again too; a rewrite refused, these rows are appended.
+			# Damaged (_remake): made again too; a rewrite refused, these rows are appended.
 			# A drop item says what no line can: the rewrite takes its key's lines out (and writes the queue).
 			if self._hardMapToFile(sync=self.monitor_external_changes if dropping and not missing else True, commit=True):
 				self._worked('append')
@@ -9388,9 +9388,10 @@ memoryOnly:{self.memoryOnly}
 					return self
 				known = None if self._changedSince(f) else self._known
 				if known is None and codec and not self._damaged and self.monitor_external_changes:
-					# Every read stops at damage in a compressed file (L5): rows appended after it would be read by no
-					# one. What another process appended after the bytes this store knows is looked at; damaged (or
-					# not after them), the file is read now, under the lock, and made again from memory (_remakeDue).
+					# Damage in the first member of a compressed file stops every read (L5): rows appended after it would be
+					# read by no one. (Behind a later damaged member a read goes on.) What another process appended after the
+					# bytes this store knows is looked at; damaged (or not after them), the file is read now, under the lock,
+					# and made again from memory (_remakeDue).
 					# With no damage the mark moves past what was looked at and what this commit writes (below), the
 					# change still unread (_unseen: the next read is whole), so the next commit looks only at what is
 					# appended after it, and at nothing where the file kept still. It looked from the old mark every
@@ -9411,7 +9412,7 @@ memoryOnly:{self.memoryOnly}
 						else:
 							looked = found[1]
 				if self._remake and not self._damaged and not self._refusalPending():
-					# Appended after damage every read stops at, the file not made again (that failed, or waits out its
+					# Appended after damage, the file not made again (that failed, or waits out its
 					# back-off): memory holds the only good copy, as after a rewrite that fails part way (the merge rule).
 					self.dirty = self.deSynced = True
 					self._damaged, self._unseen = True, False

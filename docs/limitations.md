@@ -931,7 +931,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
 - Revisit when: someone needs it.
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)". Narrowed in 5.31: up to 5.30 a rewrite lost every row that came while it ran, and could
-  take a half-written line for a whole one.
+  take a half-written line for a whole one (5.31 takes one so only where its writer stands still within it for 10 ms or more).
 
 ### A one-column delete rewrites the whole file
 - Kind: known limitation
@@ -1329,7 +1329,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
   rows): what was written behind that place can no longer be read, and the next scrub drops it (on a Mac beside `gzip -c >>` 100 times a second
   twice in 200 scrubs, then never in 56). Where that program is within a line
-  at each of three tries, as a copy over the store is, the scrub gives up, exit 1 (`kept changing`), nothing written. A copy over the store that
+  at each of three tries, and goes on with it within 10 ms, as a copy over the store does, the scrub gives up, exit 1 (`kept changing`), nothing written
+  (a line that stands still longer is taken for a whole one, as one edited by hand is). A copy over the store that
   stands still meanwhile, or stands exactly at a line's end, goes on behind the cut: mostly that leaves empty lines or a run of zero bytes, which
   a default read passes over, and rows are lost where the
   scrub makes the file longer, as with a `.tsvz` that has no `#_version_#` line yet (one scrub during each slow copy: with rows of mixed
@@ -1339,7 +1340,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
 - Revisit when: somebody loses a row so.
 - Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15
-  of those 36.
+  of those 36, and a row that is appended as it writes its first copy stays.
 
 ### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
 - Kind: deferred

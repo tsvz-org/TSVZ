@@ -29,7 +29,9 @@ pip install -e .          # editable, from this directory
 
 The delimiter follows the extension: tab, comma, NUL, pipe. A trailing
 compression suffix (`.gz`, `.bz2`, `.xz`, `.zst`) is allowed on both; `.zst`
-needs Python 3.14. For important or sensitive data, keep the part you write to
+needs Python 3.14. A `.csv`, `.nsv` or `.psv` name with something else behind it
+(`x.csv.1`, `results.csv.20261226`) is read with tabs: `-d comma` (`-d null`,
+`-d pipe`) gives the other. For important or sensitive data, keep the part you write to
 uncompressed and compress parts once they no longer change: a damaged
 compressed member can lose every record in it (spec §16.4.2).
 
@@ -505,8 +507,8 @@ fails. Mount it with `flock`, or let one program at a time write to a file there
 
 Name a copy of a store `STORE.bak`, or put it in another folder: `cp -p jobs.tsvz jobs.tsvz.bak`. A `.tsvz` name with a hexadecimal number behind it
 (`jobs.tsvz.1`, `jobs.tsvz.20261224`, `jobs.tsvz.2.gz`) is a part of the store ([spec §17](tsvz-spec-v1.md#17-multi-part-files)): it is read
-with the store, and the one with the highest number takes every later row. A write says so once a program where that is a number that a person
-gives (5.31).
+with the store, and the one with the highest number takes every later row. A write says so once a program where that is a number that a person or
+a script gives: a count, a date, `date +%s` (5.31).
 
 Where a copy has taken rows so, do not remove it: it holds every row since. Stop the programs that write to the store, `gunzip` the copy where it is
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
@@ -525,18 +527,19 @@ automatic rewrite or a delete in a file of one column that was cut could lose ro
   the file without the rest: upgrade all programs that use the file together.
 - **More `.damaged-<time>` copies, readable by the file's owner alone.** A scrub of a damaged compressed `.tsv`-family file keeps one now, a `TSVZed` that
   makes such a file again too, and a scrub of a `.tsvz` file that replaces invalid UTF-8 or a wrong checksum: a store that gets such bytes daily gets a copy at
-  each scrub. A job that collects these copies must run as the file's owner. Remove them once you have looked at them.
+  each scrub. A job that collects these copies must run as the file's owner. Remove them once you have looked at them. A scrub that cannot keep one (a folder
+  that takes no new file) ends with exit code 1 and changes nothing, also for one byte that is not UTF-8 or a wrong checksum, where 5.30 went on. A `TSVZed`
+  that cannot keep one refuses that rewrite, and at its next one writes the file without the copy, with a warning.
 - **A compressed `.tsv`-family file is read on behind a damaged member.** 5.30 stopped there, without the rows behind it, and the next scrub or set wrote the
   file without them. Read files that a warning named again; damage in the first member still stops the read.
-- **`x.csv.1`, `x.psv.1` and `x.nsv.1` (a rotated file) have the delimiter of their name.** They were read and written with a tab. For one that TSVZ itself wrote so,
-  give the tab: `-d tab`, `delimiter='tab'`.
 - **A backup named `jobs.tsvz.1` takes the store's rows,** as before. A write now says so: see [Backups](#backups).
 
 **Rows that were lost**
 
 - The first row behind a compressed text that does not end in a newline (`printf 'a\t1' | gzip`) was joined to its last line.
 - `gzip jobs.tsvz` beside numbered parts hid every row in it. It is read as the first part now.
-- A shell's `>>` beside a rewrite loses a row only in the very instant of a write, and no half of a line is taken for a whole one. A scrub gets through beside it.
+- A shell's `>>` beside a rewrite loses a row only in the very instant of a write or of the cut, and no half of a line is taken for a whole one unless its
+  writer stops within it for 10 ms or more. A scrub gets through beside it.
 - With `§`, or another delimiter from U+0080 to U+00BF, two old keys that hold it themselves keep their rows: [what to do first](#upgrading-to-530-from-529).
 
 **Also**
@@ -2813,7 +2816,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 | S10 | Files named `x.tsvz.<hex>` beside `x.tsvz` are read as parts of the store. |
 | S11 | `lastLineOnly` reads forward (slower on large files). |
 | S12 | `TSVZedLite.clear()` and `clear_file()` raise `OSError` when the clear is refused (a part could not be read, the path names one part of a store, or the store kept changing). Memory is reloaded from the unchanged store first; where that cannot be read, it stays as it was. For a part in a codec this Python lacks they raise `ImportError` (5.22). |
-| S13 | Compressed parts are written in members of at most 1 MiB of records (`#_member_size_#`), Zstandard frames with a checksum; an append never reads or repairs the part. |
+| S13 | Compressed parts are written in members of at most 1 MiB of records (`#_member_size_#`), Zstandard frames with a checksum; an append reads only the part's end, to see that it ends a line, and repairs nothing. |
 | S14 | A zero byte in a value is written `<NUL>`, and a raw zero byte in a record is read as zero-fill damage (spec §4.9): under the default `recover` only the bytes after it are read. **A value that 4.2 or 4.3 wrote with a raw zero byte therefore reads differently in 4.4.** Such values are rare; before upgrading, `grep -c -P '\x00' store.tsvz` (any `.tsvz`, `.csvz` or `.psvz` part) finds them. Stop 4.2 and 4.3 handlers before upgrading: they read `<NUL>` as text, as they read `<CR>`. |
 | S15 | A lookup (`t[key]`, `in`, `get`, `del`, `pop`, `setdefault`) takes the live key equal to the one given before the right-stripped one, so a key ending in whitespace (written while `#_strip_trailing_whites_#` was false) can be read and deleted by name (spec §20.2.7). Setting a key right-strips it, unless the live key it names is one no reader strips (`a<LF>`, or `a ` while stripping is off; 5.20); a `TSVZClient`'s set always right-strips it. |
 
