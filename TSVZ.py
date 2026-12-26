@@ -12645,13 +12645,15 @@ class TSVZClient(MutableMapping):
 		first of two _keyNames): there the handler is asked first which of them is live.
 		"""
 		key = str(key)
+		if not key:
+			return key, True  # (as in the other classes; a request with an empty KEY is a usage error)
 		try:
 			key.encode('utf-8')
 		except UnicodeEncodeError:
 			if self._errors == 'strict':
 				return key, True
 			key = self._encoded(key)
-		stripped = key.rstrip() or key  # (an empty KEY is a usage error)
+		stripped = key.rstrip() or key
 		if stripped != key and (self._spec or (delete and len(_keyNames(key, self.delimiter)) > 1)):
 			lines, status, _ = self._request(['get', _serveEncode(key)])
 			if status == 0 and lines:
@@ -12794,8 +12796,9 @@ class TSVZClient(MutableMapping):
 		cells = _textCells(defaults or [])
 		if not cells or cells[0] != DEFAULTS_INDICATOR_KEY:
 			cells = [DEFAULTS_INDICATOR_KEY] + cells
-		if (self._spec or '' not in cells[1:] or not any(cells[1:])
-				or _legacyWidthNow(self._fileName, (), False, 'utf8', self.delimiter) == 1):  # (where the reset below would be a row)
+		width = 1 if self._spec or not any(cells[1:]) else _legacyWidthNow(self._fileName, (), False, 'utf8', self.delimiter)
+		cells += [''] * (width - len(cells))  # (a loose file's column that they leave out has none)
+		if width == 1 or '' not in cells[1:]:  # (1: where the reset below would be a row)
 			self._request(['set'] + self._fields(cells), write=True)
 		else:  # (a cell that a loose file's defaults line leaves empty is the one before it: a reset as wide goes first, 5.29)
 			reset = cells[:1] + [''] * (len(cells) - 1)

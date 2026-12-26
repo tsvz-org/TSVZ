@@ -35105,3 +35105,38 @@ def test_stop_names_a_renamed_folder_where_the_handler_leaves_its_pointer_file(t
 		if proc.poll() is None:
 			proc.kill()
 			proc.communicate()
+
+
+# --------------------------------------------------------------------------
+# 5.32: a TSVZClient's empty key, and defaults of fewer cells
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_the_empty_key_is_a_missing_key_to_a_client_too(tmp_path, ext):
+	for cls in ('TSVZed', 'TSVZClient'):
+		p = str(tmp_path / (cls + '.' + ext))
+		_touch(p, b'a\t1\n')
+		t = getattr(TSVZ, cls)(p)
+		assert '' not in t and t.get('') is None and t.get('', 'none') == 'none' and t.pop('', 'none') == 'none'
+		del t['']
+		if ext == 'tsv':
+			with pytest.raises(KeyError):
+				t['']
+		else:
+			assert t[''][0] == ''  # (a missing key of a .tsvz store reads as the defaults)
+		with pytest.raises(KeyError):
+			t.pop('')
+		t.close()
+		assert _bytes(p) == b'a\t1\n'
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_defaults_of_fewer_cells_take_the_place_of_all_that_a_file_had(tmp_path, ext):
+	# (a client's left the .tsv file's own in the columns that they do not name)
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, (b'' if ext == 'tsv' else b'#') + b'id\ta\tb\tc\n#_defaults_#\tA\tB\tC\nr\t1\t2\t3\n')
+	with TSVZ.TSVZClient(p) as client:
+		client.setDefaults(['#_defaults_#', 'X'])
+		client['s'] = ['s', '1', '', '']
+	assert TSVZ.readTabularFile(p, verbose=False)['s'] == ['s', '1', '', '']
+	with TSVZ.TSVZed(p, verbose=False) as t:
+		assert t.defaults[:2] == ['#_defaults_#', 'X'] and not any(t.defaults[2:])
