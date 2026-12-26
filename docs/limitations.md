@@ -1400,3 +1400,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
 - Revisit when: 5.31.
+
+### Two old keys that hold a delimiter from U+0080 to U+00BF themselves lose a row at a scrub
+- Kind: deferred
+- What the operator sees: in a file that 5.28 or older wrote with such a delimiter (`§`), the keys `x§y` and `x§z` read as one, `x`, and a scrub or
+  a rewrite keeps the last of their rows, without a word. 5.28 kept both; 5.29 and 5.30 do not.
+- The way out: copy the file first; or stay at 5.28 for it.
+- Why: those versions left the delimiter inside a cell as it was, and beside a stray character it cannot be told from a real one.
+- Revisit when: 5.31, which is to keep both rows, or to stop before the write.
+- Noted: 2026-12-26, found by the build and the reviews of 5.30; a deferral (chief's decision C1484).
