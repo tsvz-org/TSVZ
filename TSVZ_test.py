@@ -33697,6 +33697,8 @@ _CUT_REWRITES = {
 	'defaults': ('.tsv', dict(defaults='top'), _changed_in_place, 'id\tv\tw'),
 	'defaults-set-later': ('.tsv', dict(defaults='late'), TSVZ.scrubTabularFile, 'id\tv\tw'),
 	'defaults-that-the-program-sets': ('.tsv', dict(), _under_new_defaults, 'id\tv\tw'),
+	'defaults-on-the-first-line': ('.tsv', lambda rows: b'#_defaults_#\tX\tY\n' + _both(rows.replace(b'\n', b'\t\n')) + b'#_defaults_#\tD\tQ\nlast\t\t\n',
+								   TSVZ.scrubTabularFile, ''),
 	'one-column': ('.tsv', lambda rows: rows.replace(b'\tv', b'-'), lambda p, header: TSVZ.TSVZedLite(p).__delitem__('key7-7'), ''),
 	'clear': ('.tsv', lambda rows: b'id\tv\tw\n' + rows, lambda p, header: TSVZ.clearTabularFile(p, header=header), 'id\tnew'),
 	'a-header-put-first': ('.tsv', dict(header=False), lambda p, header: TSVZ.scrubTabularFile(p, header='id\tv\tw', verifyHeader=False), ''),
@@ -33783,6 +33785,25 @@ def test_the_first_copy_of_a_compressed_rewrite_adds_no_row(tmp_path, suffix, gi
 	assert TSVZ.readTabularFile(p, header='id\tv\tw') == before
 	_touch(p, new)
 	assert TSVZ.readTabularFile(p, header='id\tv\tw') == before
+
+
+@pytest.mark.parametrize('suffix', ALL_SUFFIXES[1:4])
+def test_a_compressed_rewrite_of_a_file_that_begins_with_an_empty_line_brings_no_deleted_key_back(tmp_path, suffix):
+	# (as a TSVZed with no header makes it. The first member was that line alone: with what stood behind it gone, the column count came from the next line
+	# there, a delete's, and at one column a delete is a row)
+	p = str(tmp_path / ('s.' + suffix))
+	rnd = random.Random(531)
+	rows = [b'job%d\t%040x\t%040x\n' % (i, rnd.getrandbits(160), rnd.getrandbits(160)) for i in range(20)]
+	# (a member a line, as appends leave them: what comes to stand behind the new first member is a delete)
+	begin = b''.join(_compressedAs(suffix, line) for line in [b'\n', rows[0]] + [b'gone%d\n' % i for i in range(300)] + rows[1:])
+	_touch(p, begin)
+	before = TSVZ.readTabularFile(p)
+	assert len(before) == 20
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p)
+	for state in _states(begin, made, 4096):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p) == before
 
 
 def test_a_compressed_rewrite_that_grows_stands_whole_behind_where_it_is_to_end(tmp_path):

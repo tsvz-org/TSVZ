@@ -892,14 +892,16 @@ def _behind(fd, codec, first):
 
 
 def _pieces(chunks, codec=None, memberSize=None):
-	"""The text that ``chunks`` give, whole lines each, as a file compressed in ``codec`` holds it: line 1 alone, then the rest. (A member of its own goes over
-	the old line 1 in one page and is whole there, and a reader finds the header.) Each chunk is let go of as the next is made."""
+	"""The text that ``chunks`` give, whole lines each, as a file compressed in ``codec`` holds it: the lines up to the first that is no comment or empty (line 1
+	alone, mostly), then the rest. (A member of its own goes over the start of the old file in one page and is whole there: a reader finds the header, and takes the
+	column count from there and not from what comes to stand behind it.) Each chunk is let go of as the next is made."""
 	pack = functools.partial(_compressBytes, codec, memberSize=memberSize) if codec else bytes
 	chunks = iter(chunks)
 	text = next(chunks, None)
 	if text is None:
 		return iter(())
-	line = text.find(b'\n') + 1
+	head = codec and re.match(br'(?:(?:#(?!_)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n', text[:_PAGE])  # (a marker line ends them too)
+	line = head.end() if head else text.find(b'\n') + 1
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
@@ -949,6 +951,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		text = b''.join(itertools.chain((_readAt(fd, 0, at), piece), pieces))
 		same, ends = _behind(fd, codec, first) if codec else (False, True)
 		known = len(first) if headed or same or at >= len(first) else 0
+		if says and known:  # (what stands there is not in the copy: where it says how rows are read, the copy says it again)
+			says += b''.join(line.group() for line in _SAYS.finditer(_decodeMembers(codec, first)[0] if codec else first))
 		at, began = len(text), size - torn
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
 		copy = text[known:] + (behind if codec else behind[torn:behind.rfind(b'\n') + 1])
