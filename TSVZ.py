@@ -2302,7 +2302,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		if fsync:
 			_fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
 	finally:
-		f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
+		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program: _specWrite)
+			f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
 	return start if codec else start + len(prefix)
 
 
@@ -6685,8 +6686,8 @@ def _storesAfterFork():
 	"""In a child that fork() made, before any of its code runs: the in-process and file locks it inherits
 	(_locksAfterFork), each live store (_afterFork), and each TSVZClient (TSVZClient._afterFork, 5.18)."""
 	_locksAfterFork()
-	for store in list(_LIVE_STORES.values()):
-		store._afterFork()
+	for held in filter(None, [store._afterFork() for store in list(_LIVE_STORES.values())]):
+		_closeUnflushed(held)  # (once every TSVZedLite has a file of its own: a copy() shares it)
 	for client in list(_CLIENTS.values()):
 		client._afterFork()
 
@@ -10100,7 +10101,7 @@ class TSVZedLite(MutableMapping):
 			size = self._specAppendOwn(data, reporter, header)
 		finally:
 			try:
-				if self.fileObj is not None:
+				if self.fileObj is not None and not self.fileObj.closed:  # (closed: by a signal handler that ends the program, whose exit goes on)
 					self.fileObj.seek(0, os.SEEK_END)  # (drops what it had read ahead: the append may have been made through another descriptor)
 			finally:
 				reporter.flush()
@@ -10211,7 +10212,7 @@ class TSVZedLite(MutableMapping):
 			held.seek(0, os.SEEK_END)
 			return
 		if held is not None:
-			held.close()
+			self._letGoOf(held)
 
 	def positions(self):
 		return self.indexes.values()
@@ -10633,10 +10634,31 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.fileObj.close()
 		return self
 
-	_atExit = close  # what _stopLiveStores does with a store left open at exit
+	def _letGoOf(self, f):
+		"""Close ``f``, the file this Lite held, where no caller can do anything about an error (NFS tells of a full quota at the close): it is
+		said. Raised, it kept the exit from the other stores (_stopLiveStores), and a reload() from the index of the file it holds now."""
+		try:
+			f.close()
+		except OSError as e:
+			_warn('TSVZ error: {}: {}'.format(self._fileName, e), level='error')
+
+	def _atExit(self):
+		"""What _stopLiveStores does with a store left open at exit."""
+		if self.fileObj is not None:
+			self._letGoOf(self.fileObj)
 
 	def _afterFork(self):
-		pass  # (no queue and no thread: nothing a forked child inherits needs a reset, _storesAfterFork)
+		"""In a child that fork() made (_storesAfterFork): the file is opened anew, for a position of its own. A get seeks and then reads, and
+		the parent and its other children moved the one position they shared in between. Returns the file held until now, for the
+		hook to close; None where it stays (a file that cannot be opened, or another at its path: the offsets are the old one's)."""
+		held = self.fileObj
+		if isinstance(held, (io.BufferedRandom, io.BufferedReader)) and not held.closed:
+			with contextlib.suppress(OSError):
+				own = _openToAppend(self._activePath if self._spec else self._fileName)
+				if os.path.sameopenfile(own.fileno(), held.fileno()):
+					self.fileObj = own
+					return held
+				own.close()
 
 	def __exit__(self,exc_type,exc_value,traceback):
 		self.close()  # (None: an exception raised in the with block goes on to the caller, as TSVZed's)

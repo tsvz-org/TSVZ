@@ -34564,3 +34564,100 @@ def test_the_last_line_alone_is_put_together_a_few_times_only(tmp_path, monkeypa
 	monkeypatch.setattr(TSVZ, 'openFileAsCompressed', lambda *args, **kwargs: Counted(real(*args, **kwargs)))
 	assert TSVZ.readTabularFile(p, header='id\tv', lastLineOnly=True, verbose=False) == ['b', row[2:].decode()]
 	assert 0 < len(reads) < 20
+
+
+# --------------------------------------------------------------------------
+# 5.32: a TSVZedLite after a fork, and a close that fails
+# --------------------------------------------------------------------------
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')  # fork() in a process with threads: here on purpose
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork')
+@pytest.mark.parametrize('copied', [False, True])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_forked_childs_lite_reads_its_file_at_a_position_of_its_own(tmp_path, ext, copied):
+	# (parent and children moved one position between a get's seek and its read: in a pool of four 4 to 20% of the gets missed keys that are there)
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, b'a\t1\nb\t2\n')
+	lite = TSVZ.TSVZedLite(p)
+	stores = [lite, lite.copy()] if copied else [lite]
+	held = lite.fileObj.fileno()
+	os.lseek(held, 0, os.SEEK_SET)
+
+	def child():
+		for store in stores:
+			os.lseek(store.fileObj.fileno(), 4, os.SEEK_SET)
+		stores[-1]['c'] = ['c', '3']
+		return [[store[key] for key in 'cab'] for store in stores]
+	assert _in_a_forked_child(child) == [[['c', '3'], ['a', '1'], ['b', '2']]] * len(stores)
+	assert os.lseek(held, 0, os.SEEK_CUR) == 0
+	assert lite['b'] == ['b', '2'] and lite.reload()['c'] == ['c', '3']
+	lite.close()
+
+
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork')
+@pytest.mark.parametrize('now', ['another file', 'none'])
+def test_a_forked_childs_lite_stays_with_the_file_its_offsets_are_of(tmp_path, now):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\nb\t2\n')
+	lite = TSVZ.TSVZedLite(p)
+	_touch(p + '.new', b'a longer first row\t0\nb\t3\n')
+	os.rename(p + '.new' if now == 'another file' else p, p if now == 'another file' else p + '.old')
+	assert _in_a_forked_child(lambda: [lite['a'], lite['b']]) == [['a', '1'], ['b', '2']]
+	assert os.path.exists(p) == (now == 'another file')
+	lite.close()
+
+
+class _FailsToClose(object):
+	"""The open file ``f``, whose close closes it and tells of a full quota, as NFS does."""
+
+	def __init__(self, f):
+		self.f = f
+
+	def __getattr__(self, name):
+		return getattr(self.f, name)
+
+	def close(self):
+		self.f.close()
+		raise OSError(errno.EDQUOT, 'Disk quota exceeded')
+
+
+def test_a_lite_that_fails_to_close_at_the_exit_keeps_no_other_store_from_it(tmp_path, monkeypatch, capsys):
+	p = str(tmp_path / 's.tsv')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	t['a'] = ['a', '1']  # (the exit writes it)
+	lite = TSVZ.TSVZedLite(str(tmp_path / 'l.tsv'), header='id\tv')
+	lite.fileObj = _FailsToClose(lite.fileObj)
+	monkeypatch.setattr(TSVZ, '_LIVE_STORES', {id(t): t, id(lite): lite})  # (the last made is stopped first)
+	monkeypatch.setattr(TSVZ, '_daemonsOut', False)
+	monkeypatch.setattr(TSVZ, '_daemonsPrinting', set())
+	TSVZ._stopLiveStores()
+	assert _bytes(p) == b'id\tv\na\t1\n'
+	assert re.search(r'^TSVZ error: .*l\.tsv: .*Disk quota exceeded$', capsys.readouterr().err, re.M)
+
+
+def test_a_lites_reload_of_another_file_is_whole_though_the_old_one_fails_to_close(tmp_path, capsys):
+	# (it held the new file then, with the offsets of the old one)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\nb\t2\n')
+	lite = TSVZ.TSVZedLite(p)
+	lite.fileObj = _FailsToClose(lite.fileObj)
+	_touch(p + '.new', b'a longer first row\t0\na\t3\n')
+	os.rename(p + '.new', p)
+	assert lite.reload()['a'] == ['a', '3'] and 'b' not in lite
+	assert 'Disk quota exceeded' in capsys.readouterr().err
+	lite.close()
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_signal_handler_that_closes_a_lite_inside_its_set_can_end_the_program(tmp_path, monkeypatch, ext):
+	# (the set's clean-up raised "seek of closed file" in place of the handler's sys.exit(0): exit status 1)
+	p = str(tmp_path / ('s.' + ext))
+	lite, real = TSVZ.TSVZedLite(p), TSVZ._writeAll
+
+	def write(fd, data):
+		real(fd, data)
+		lite.close()
+		raise SystemExit(0)
+	monkeypatch.setattr(TSVZ, '_writeAll', write)
+	with pytest.raises(SystemExit):
+		lite['a'] = ['a', '1']
