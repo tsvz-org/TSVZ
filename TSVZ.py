@@ -11656,8 +11656,27 @@ def _serveDispatch(store, line, bulk, log):
 		raise _ServeUsage('a KEY must not be empty')
 	if operation in _SERVE_NEED_STORE and store.missing(log):
 		return 1, [], _SERVE_MISSING  # spec §20.2.2
-	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec and _noFile(store.path):
-		store._create()  # (removed since: made as a command makes it, with a line 1, or a key deleted would be that line, a row)
+	if operation in ('set', 'append', 'delete'):
+		if isBulk:
+			reporter = _Reporter('<request>', log)
+			try:
+				rows = _parseRecordLines(bulk or [], '\t', True, operation == 'delete', reporter)
+			finally:
+				reporter.flush()
+		elif operation == 'delete':
+			rows = [([key], bool(_MARKER_RE.match(field))) for key, field in zip(args, raw)]
+		else:
+			rows = [(args, bool(_MARKER_RE.match(raw[0])))]
+	elif operation == 'setdefault':
+		if _MARKER_RE.match(raw[0]):
+			raise _ServeUsage('setdefault takes a data KEY, not a marker')
+		rows = [(args, False)]
+	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec:
+		for cells, marker in rows:
+			if len(cells) > 1 and cells[0].startswith('#') and not cells[0].startswith(DEFAULTS_INDICATOR_KEY):  # (as a reader takes the line; tsvz-rs too)
+				return 1, [], 'the key {!r} begins with #: in a .tsv-family file its line is a comment, which no read gives; nothing was written'.format(cells[0])
+		if _noFile(store.path):
+			store._create()  # (made with a line 1, or a key deleted would be that line, a row)
 	if operation in ('read', 'get', 'has', 'len', 'keys'):
 		# The status is taken under the store lock the read ran under: another request's reload may change
 		# ``unreadable`` once the lock is free.
@@ -11677,18 +11696,7 @@ def _serveDispatch(store, line, bulk, log):
 				return 1, rows, _SERVE_UNREADABLE
 		return (3 if missing else 0), rows, ''
 	if operation in ('set', 'append', 'delete'):
-		keysOnly = operation == 'delete'
-		if isBulk:
-			reporter = _Reporter('<request>', log)
-			try:
-				rows = _parseRecordLines(bulk or [], '\t', True, keysOnly, reporter)
-			finally:
-				reporter.flush()
-		elif keysOnly:
-			rows = [([key], bool(_MARKER_RE.match(field))) for key, field in zip(args, raw)]
-		else:
-			rows = [(args, bool(_MARKER_RE.match(raw[0])))]
-		if not keysOnly:
+		if operation != 'delete':
 			store.write(rows, sync, log, written)
 		elif not store.delete(rows, sync, log, written):
 			return 1, [], _SERVE_UNREADABLE + '; nothing was written'
@@ -11704,8 +11712,6 @@ def _serveDispatch(store, line, bulk, log):
 			return 1, [], _SERVE_UNREADABLE
 		return (3, [], '') if row is None else (0, [row], '')
 	if operation == 'setdefault':
-		if _MARKER_RE.match(raw[0]):
-			raise _ServeUsage('setdefault takes a data KEY, not a marker')
 		row = store.setdefault(args, sync, log)
 		if row is _SERVE_PARTIAL:
 			return 1, [], _SERVE_UNREADABLE
@@ -13325,7 +13331,7 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 		bulk = _cliBulk(args, delimiter, logger, stdin)
 	store = _ServeStore(args.store, delimiter=delimiter, header=args.header, defaults=args.defaults,
 						strict=args.strict, teeLogger=logger, verbose=args.verbose,
-						create=not exists and operation != 'clear',  # clear creates the store itself
+						create=not exists and operation != 'clear' and _isSpecPath(args.store),  # (clear creates it itself; a loose file: _serveDispatch)
 						createDefaults=None if operation == 'setdefault' else [], lazy=True)
 
 	def request(line, bulk=None):
