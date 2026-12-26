@@ -34028,3 +34028,33 @@ def test_a_scrub_reads_again_where_a_copy_over_the_file_comes_to_be_within_a_lin
 	monkeypatch.setattr(TSVZ, '_inPages', inPages)
 	assert (TSVZ._specScrub if ext == '.tsvz' else TSVZ._legacyScrub)(p)[1] is True
 	assert TSVZ.readTabularFile(p, strict=False) == {'k%03d' % (i % 300): ['k%03d' % (i % 300), '%05d' % i] for i in range(1200)}
+
+
+# --------------------------------------------------------------------------
+# 5.31: old keys that hold a delimiter from U+0080 to U+00BF
+# --------------------------------------------------------------------------
+def _by_528(delimiter, who, *rows):
+	"""Lines as 5.28 wrote them (``who``: 0 its library, 1 its command): a character and the delimiter between two cells, the delimiter by itself in one."""
+	between = delimiter.encode('utf8')
+	for _ in range(who + 1):
+		between = between.decode('latin-1').encode('utf8')
+	return b''.join(between.join(cell.encode('utf8') for cell in row) + b'\n' for row in rows)
+
+
+@pytest.mark.parametrize('who', [0, 1], ids=['library', 'command'])
+@pytest.mark.parametrize('delimiter', '§¦')
+@pytest.mark.parametrize('call', _WRITES_AGAIN)
+def test_two_old_keys_that_hold_the_delimiter_themselves_keep_their_rows(tmp_path, call, delimiter, who):
+	# (both read as x, the text before it, and a scrub or a rewrite left the last of them, without a word)
+	p, given = str(tmp_path / 's.tsv'), dict(header='k%sv' % delimiter, delimiter=delimiter)
+	data = _by_528(delimiter, who, ['k', 'v'], ['a', '0'], ['x%sy' % delimiter, '1'], ['x%sz' % delimiter, '2'], ['a', '1'])
+	_touch(p, data)
+	_written_again(p, call, **given)
+	assert _bytes(p) == data
+	# (a file with no such key is compacted, a row that this version has set in it too, in three columns)
+	_touch(p, _by_528(delimiter, who, ['k', 'v', 'w'], ['a', '0', 'x'], ['b', '1', 'x'], ['a', '2', 'x']))
+	given['header'] = 'k%sv%sw' % (delimiter, delimiter)
+	key = next(iter(TSVZ.readTabularFile(p, strict=False, **given)))
+	TSVZ.appendTabularFile(p, [key, '3', 'y'], strict=False, **given)
+	_written_again(p, call, **given)
+	assert _bytes(p).count(b'\n') == 3 and TSVZ.readTabularFile(p, strict=False, **given)[key] == [key, '3', 'y']

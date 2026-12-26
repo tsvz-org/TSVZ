@@ -3892,9 +3892,14 @@ def _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched,
 	is less compact, never wrong.
 
 	Nothing is dropped where a line still holds what 5.28 or older wrote for the delimiter (_olderForms): ``encoding`` cannot hold the delimiter, or
-	theirs is a row with the delimiter itself in a cell, which they left as it was. Read by that one, it can be a key alone, or the key of another."""
-	if any(form in line.decode(encoding or 'utf8', errors='replace') for form in _olderForms(delimiter) for line in raw):
-		return raw
+	theirs is a row with the delimiter itself in a cell, which they left as it was. Read by that one, it can be a key alone, or the key of another.
+	Nor (5.31) with a delimiter from U+0080 to U+00BF, whose older text is a character and it, where a line has it by itself before that text: in the
+	key, of which a reader then takes the beginning."""
+	older, stray = _olderForms(delimiter), '\xc2' + delimiter
+	if older or '\x80' <= delimiter[0] <= '\xbf':
+		for text in (line.decode(encoding or 'utf8', errors='replace') for line in raw):
+			if any(form in text for form in older) or not older and 0 <= text.find(delimiter) <= text.find(stray):
+				return raw
 	defaults = list(defaults) if defaults and defaults is not ... else []
 	for _ in range(4):
 		out, again = _legacyCompactOnce(raw, width, consumed, defaults, delimiter, encoding, matched, counts)

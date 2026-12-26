@@ -509,9 +509,16 @@ rewrite.** Nothing else has changed.
     otherwise) leaves it out and says so; `strict=False` reads it.
   - A row that holds the delimiter itself in a cell (one that was set as text) keeps its wrong key, as in 5.29. No scrub drops it.
 - With `§`, or another one from U+0080 to U+00BF, 5.30 reads as 5.29 does: it finds the rows, those too that 5.28 deleted, but the keys and
-  values that 5.28 or older wrote end in stray characters (`Â`). **Copy such a file too before a scrub or rewrite:** two old keys that hold
-  the delimiter themselves (`x§y`, `x§z`) read as one, and only the last of their rows stays. Take the stray characters out once, while no
-  program has the file open (for another character, its second byte goes in place of both `A7`: `A6` for `¦`):
+  values that 5.28 or older wrote end in stray characters (`Â`). Two old keys that hold the delimiter themselves (`x§y`, `x§z`) read as one:
+  **with 5.29 and 5.30 a scrub or rewrite keeps only the last of their rows; from 5.31 it drops no line of a file with such a key.** Look for them
+  first, and put another character there by hand (this prints them with their line numbers, and nothing where there are none):
+
+  ```bash
+  LC_ALL=C grep -nP '^(?:(?!\xC2\xA7).)*(?<!\xC3\x82)\xC2\xA7.*\xC3\x82\xC2\xA7' STORE.tsv
+  ```
+
+  Then take the stray characters out once, while no program has the file open (in both commands, for another character, its second byte goes in
+  place of each `A7`: `A6` for `¦`):
 
   ```bash
   perl -pi -e 's/(\xC3\x83\xC2\x82)?\xC3\x82\xC2\xA7/\xC2\xA7/g' STORE.tsv
