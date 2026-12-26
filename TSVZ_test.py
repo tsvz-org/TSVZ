@@ -9557,7 +9557,10 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 			assert t.deSynced, 'a rewrite whose fsync failed was taken for done'
 		return
 	assert 'Failed' not in out and 'rror' not in out, out
-	assert not t.deSynced and len(calls) == (3 if method in ('rewrite', 'hardMapToFile') else 1), calls  # (a rewrite: each of its two writes, and the cut)
+	# (a rewrite: each of its two writes, and the cut. A clear of a .tsv.gz: the cut alone, or, where a second has begun since the header's
+	# member was made, which holds the time, that member too)
+	syncs = [3] if method in ('rewrite', 'hardMapToFile') else [1, 2] if method == 'clear_file' and suffix == 'tsv.gz' else [1]
+	assert not t.deSynced and len(calls) in syncs, calls
 	assert t.dirty == (method == 'append')  # the append leaves the file holding a twice, as it did
 	assert _back(p) == ({} if method == 'clear_file' else dict(t))
 
