@@ -33777,9 +33777,11 @@ def test_a_compressed_rewrite_that_grows_stands_whole_behind_where_it_is_to_end(
 	with _writes_of(p) as made:
 		assert TSVZ._specRewriteInPlace(p, new)[0]
 	cuts = [done[1] for done in made if done[0] == 't']
-	over = next(done for done in made if done[1:2] == (0,))
-	assert cuts == [os.path.getsize(p)] and len(over[2]) == cuts[0]
-	body, held = over[2][len(gzip.compress(b'#_version_#\t1\n')):], _after(gzip.compress(begin), made[0])
+	text = _bytes(p)
+	assert cuts == [len(text)]
+	body, held = text[len(gzip.compress(b'#_version_#\t1\n')):], gzip.compress(begin)
+	for done in made[:made.index(('s',))]:
+		held = _after(held, done)
 	assert gzip.decompress(body) == new[new.index(b'\n') + 1:] and held.endswith(body) and len(held) - len(body) >= cuts[0]
 
 
@@ -33855,6 +33857,56 @@ def test_a_rewrite_with_no_room_for_the_text_twice_is_made_all_the_same(tmp_path
 	done = subprocess.run([sys.executable, '-c', code, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 	assert done.stdout.split() == ['made', 'True'] * 4 + ['refused', 'True'], (done.stdout, done.stderr)
 
+
+@pytest.mark.parametrize('ext', ['.tsv', '.csv', '.tsvz'])
+@pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, _made_anew], ids=['scrub', 'rewrite'])
+def test_a_power_cut_that_takes_any_page_of_the_first_copy_loses_no_row(tmp_path, ext, change):
+	# (the disk takes pages in any order. Where the file's first row was deleted and set again, its deletion line stays in the text, for the order: with
+	# the page that holds it and without the one of the later line, the key was gone)
+	if ext == '.tsvz' and change is _made_anew:
+		pytest.skip('a .tsvz store does not rewrite')
+	p = str(tmp_path / ('s' + ext))
+	rows = [b'job\tv0', b'x\tv', b'job\t' if ext != '.tsvz' else b'job'] + [b'key%d\tv%d' % (i % 900, i) for i in range(1800)] + [b'job\tlast', b'end\tv']
+	begin = b''.join(row.replace(b'\t', b',' if ext == '.csv' else b'\t') + b'\n' for row in rows)
+	_touch(p, begin)
+	before = TSVZ.readTabularFile(p, verbose=False)
+	with _writes_of(p) as made:
+		change(p, header='')
+	assert TSVZ.readTabularFile(p, verbose=False) == before
+	held = begin
+	for done in made[:made.index(('s',))]:
+		held = _after(held, done)
+	pages = range(-(-len(begin) // TSVZ._PAGE), len(held) // TSVZ._PAGE)
+	assert len(pages) >= 3
+	for gone in pages:
+		at = gone * TSVZ._PAGE
+		for state in held[:at] + b'\0' * TSVZ._PAGE + held[at + TSVZ._PAGE:], held[:at], begin.ljust(at, b'\0') + held[at:at + TSVZ._PAGE]:
+			_touch(p, state)
+			assert TSVZ.readTabularFile(p, verbose=False) == before, gone
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
+@pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, _made_anew, _changed_in_place], ids=['scrub', 'rewrite', 'rows-changed-in-place'])
+def test_a_compressed_rewrite_of_several_members_that_is_cut_says_every_row(tmp_path, monkeypatch, suffix, change):
+	# (the first row was deleted and set again: its deletion line, for the order, is in a member before the one of the row)
+	if 'tsvz' in suffix and change is not TSVZ.scrubTabularFile:
+		pytest.skip('a .tsvz store does not rewrite')
+	monkeypatch.setattr(TSVZ, '_PAGE', 512, raising=False)
+	monkeypatch.setattr(TSVZ, '_DEFAULT_MEMBER_SIZE', 4096)
+	p, rnd = str(tmp_path / ('s.' + suffix)), random.Random(8)
+	rows = [b'job\t0', b'job' + b'\t' * ('tsvz' not in suffix)] + [b'key%d\t%x' % (i % 150, rnd.getrandbits(200)) for i in range(300)] + [b'job\tlast', b'end\tv']
+	begin = TSVZ._compressBytes(suffix.rpartition('.')[2], b'\n'.join(rows + [b'']), memberSize=4096)
+	_touch(p, begin)
+	before = TSVZ.readTabularFile(p, verbose=False)
+	with _writes_of(p) as made:
+		change(p, header='')
+	after = TSVZ.readTabularFile(p, verbose=False)
+	assert set(after) == set(before) and (after == before) == (change is not _changed_in_place) and len(made) > 3
+	states = [begin] + list(_states(begin, made, 512))
+	for n, state in enumerate(states):
+		_touch(p, state)
+		got = TSVZ.readTabularFile(p, verbose=False)
+		assert set(got) == set(before) and all(row in (before[key], after[key]) for key, row in got.items()), (n, len(states))
 
 def test_a_page_holds_whole_lines_under_the_defaults_they_are_read_with():
 	says = b'#_defaults_#\n#_defaults_#\tP\n'

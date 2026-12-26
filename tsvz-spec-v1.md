@@ -1104,7 +1104,9 @@ it reads alone: where it changes marker state, the state is stated again. And no
 piece of a record may stand in the part meanwhile: a crash can end a write at any
 page boundary, so a producer can first fill the place of the new content with one
 line of an unrecognized marker (§12.3), then write the content over that line, its
-last page first. A producer that has no room for the content twice MAY write it from
+last page first. (In a compressed part zero bytes take the place of that line, behind
+the first member, and the first line of the content is a member of its own.) A
+producer that has no room for the content twice MAY write it from
 offset 0 at once; a crash can then damage the part.
 A part in which any `#_version_#` line declares a version higher than the
 producer implements **MUST NOT** be compacted (§19.4) or cleared in place: the

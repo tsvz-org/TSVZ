@@ -1462,7 +1462,8 @@ entries go last, in the same commit as the change:
   one open goes on writing to it; owner, links and access lists go).
 - Lesson: change a file so that it is right at every step, to readers that know nothing of the change: what needs a repair needs somebody who comes to make it. Here
   the format already had the means, as a key's last line counts. To test it, record the writes, build what the file holds at each end of a page and between any
-  two calls, and read every one of those with every reader; look at the order of the syncs too (a disk can take the cut before the text).
+  two calls, and read every one of those with every reader; look at the order of the syncs too (a disk can take the cut before the text),
+  and read the first copy with each of its pages missing: a deletion line whose key comes again on a later page deleted it.
 
 ## 2026-12-26 TSVZ 5.31: a damaged compressed file is read on, and kept before it is written anew
 - Changed: a read of a compressed `.tsv`-family file leaves out a damaged member after the first and goes on behind it, as a `.tsvz` read does; up to 5.30 it

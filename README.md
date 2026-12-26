@@ -472,7 +472,8 @@ A rewrite (a store's, a scrub, a delete in a file of one column, a clear) writes
 behind the old one and syncs it, then writes it over the old one, and then cuts the file. Every
 reader takes a key's last line, so a kill or a power cut at any point loses no row, in a `.tsv` and
 in a `.tsvz` file, and leaves nothing to mend: the file is only longer until its next rewrite
-(5.31; up to 5.30 rows could be lost, or two mixed). A power cut can leave a row too many, made of
+(5.31; up to 5.30 rows could be lost, or two mixed). In a compressed `.tsv`-family file a reader of 5.30 or
+older stops at such a place: read it with 5.31. A power cut can leave a row too many, made of
 the pieces of two lines. A rewrite needs room for the new text a second time. Without that room it
 writes over the old text at once, and a cut can then lose rows.
 
@@ -519,7 +520,8 @@ automatic rewrite or a delete in a file of one column that was cut could lose ro
 **Look at first**
 
 - **A rewrite writes the text twice and syncs it three times.** It needs that much free room for a moment, and takes longer on a slow disk. Without the room
-  it writes over the file at once, as before.
+  it writes over the file at once, as before. Where one is cut in a compressed `.tsv`-family file, 5.30 and older read up to that place alone, and would write
+  the file without the rest: upgrade all programs that use the file together.
 - **More `.damaged-<time>` copies, readable by the file's owner alone.** A scrub of a damaged compressed `.tsv`-family file keeps one now, a `TSVZed` that
   makes such a file again too, and a scrub of a `.tsvz` file that replaces invalid UTF-8 or a wrong checksum: a store that gets such bytes daily gets a copy at
   each scrub. A job that collects these copies must run as the file's owner. Remove them once you have looked at them.

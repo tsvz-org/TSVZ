@@ -888,7 +888,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
-	A compressed file has no line to pass over: its members are written forward, and a reader leaves one out that is cut (_checkedMembers).
+	A compressed file has no line to pass over: zero bytes take its place, behind the member of line 1, and both texts are written last page first
+	too. A reader leaves out a member that it meets part way, and reads on (_checkedMembers; up to 5.30 it stopped there).
 	"""
 	pieces = iter(pieces)
 	first = next(pieces, b'')
@@ -924,6 +925,13 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		if codec and copy:
 			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)
 		elif copy:
+			key = first[:-1].split(delimiter)[0]
+			if says and key and key[:1] != b'#':  # (at one column a lone key is a row)
+				# Where line 1 is a row whose key was deleted and set again, its deletion line stays, for the order. Behind the old text it says nothing
+				# new, and it would delete the key where a power cut takes its page and not that of the line further on.
+				lines = b'\n' + copy
+				last = lines.rfind(b'\n' + key + delimiter) + 1
+				copy = (re.sub(br'\n%s(?:%s)*(?=\n)' % (re.escape(key), re.escape(delimiter)), b'', lines[:last]) + lines[last:])[1:]
 			copy = _inPages(copy, says)
 			lead = b'\n' * (max(at - size, 0) + 2 * _PAGE)  # (more than goes in front of it, mostly: one write, with nothing left to make by then)
 			line = memoryview(lead + _placeholder(len(copy) - 1, delimiter) + b'\n')
@@ -937,7 +945,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		try:
 			if codec and copy:
 				begin = end
-				_writeAt(fd, begin, copy)
+				_fillIn(fd, begin, copy)
 			elif copy:
 				whole = began + behind.rfind(b'\n') + 1  # (a line that is not whole is put aside)
 				begin = -(-max(end, whole + 1, stop + 2) // _PAGE) * _PAGE
@@ -963,7 +971,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				raise
 			_writeAt(fd, 0, text[:end])
 		elif codec:
-			_writeAt(fd, 0, text)
+			_writeAt(fd, 0, first.ljust(len(text), b'\0'))  # (over the old members: the head of one of them and the tail of a new one could decode to rows)
+			_fillIn(fd, 0, text)
 		else:
 			head = _HEAD.match(text, 0, _PAGE)
 			_layOver(fd, 0, text, delimiter, head.end() if head else text.find(b'\n') + 1, end > stop)
@@ -2621,10 +2630,10 @@ def _legacyExtendsHeader(header, line, delimiter):
 	return _legacyHeaderWidth(header, line, delimiter) if len(_lineOneCells(line, delimiter)) > len(header) else 0
 
 
-def _inLine(text, encoding):
+def _inLine(text, encoding, errors='strict'):
 	"""The bytes of ``text``, a delimiter or a marker, as they stand inside a line: utf-8-sig puts a byte order mark before each text
 	that it encodes."""
-	return ('.' + text).encode(encoding)[len('.'.encode(encoding)):]
+	return ('.' + text).encode(encoding, errors)[len('.'.encode(encoding)):]
 
 
 def _firstCellIn(line, delimiter, encoding):
@@ -3312,7 +3321,7 @@ def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b
 		with open(fileName, 'wb') as f:  # /dev/null holds nothing to empty, and cannot be cut or given space
 			f.write(headerBytes + payload)
 		return True, None
-	return _specRewriteInPlace(fileName, headerBytes + payload, headed=headed or bool(kept), **how)
+	return _specRewriteInPlace(fileName, headerBytes + payload, headed=headed or bool(kept), delimiter=_inLine(delimiter, encoding or 'utf8', 'replace'), **how)
 
 def getFileUpdateTimeNs(fileName):
 	# return 0 if the file does not exist
@@ -5855,7 +5864,7 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -5871,7 +5880,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	otherwise, is no longer than it was, or ends within a line or a member, the file stays as it was and None is returned.
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
-	and the write. ``keep``, ``says`` and ``headed``: _writeText's.
+	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
@@ -5919,7 +5928,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
-					done = _writeText(f.fileno(), size, pieces, codec, get_delimiter(file_name=path).encode(), says, headed, keep, torn, expect is not None and not codec)
+					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
+									  expect is not None and not codec)
 					if done is None:
 						return None
 					written, _, more = done
@@ -8521,6 +8531,7 @@ memoryOnly:{self.memoryOnly}
 				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every
 				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
 				end = _writeLines(f, header, lines, size, codec=codec, headed=self.verifyHeader and any(self.header),
+								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
 								  says=_legacySays(self._givenDefaults, self.correctColumnNum, self.delimiter, self.encoding))
 				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)
 				self._damaged = self._remake = False
