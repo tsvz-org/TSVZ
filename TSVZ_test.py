@@ -1303,9 +1303,9 @@ def test_spec_one_shot_append_after_a_cut_member_keeps_its_lines(tmp_path):
 
 
 def test_spec_append_to_a_compressed_part_reads_no_more_than_its_end(tmp_path, monkeypatch):
-	# An append costs the same whatever the part's size: it looks at the last member alone (spec §16.4).
+	# An append costs the same whatever the part's size: it looks at the last member alone (spec §16.4), and no further back than a member that TSVZ writes.
 	p = str(tmp_path / 'big.tsvz.gz')
-	_touch(p, gzip.compress(b''.join(b'k%d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(40000))))
+	_touch(p, gzip.compress(b''.join(b'k%d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(100000))))
 	read = []
 	real_open = open
 
@@ -1326,7 +1326,7 @@ def test_spec_append_to_a_compressed_part_reads_no_more_than_its_end(tmp_path, m
 	monkeypatch.setattr(TSVZ, 'open', lambda *args, **kwargs: Counting(real_open(*args, **kwargs)), raising=False)
 	TSVZ.appendLinesTabularFile(p, [['new', 'v']])
 	monkeypatch.undo()
-	assert 0 < sum(read) <= TSVZ._LAST_MEMBER_MAX < os.path.getsize(p)
+	assert 0 < sum(read) <= 2 * TSVZ._LAST_MEMBER_MAX + TSVZ._DEFAULT_MEMBER_SIZE < os.path.getsize(p)
 	assert TSVZ.readTabularFile(p)['new'] == ['new', 'v']
 
 def test_engine_writes_a_cut_members_lines_again(tmp_path):
@@ -1750,7 +1750,7 @@ def test_spec_header_check_of_an_append_reads_only_the_first_lines(tmp_path, mon
 	read = _counting_reads(monkeypatch)
 	TSVZ.appendLinesTabularFile(p, [['new', 'v']], header='key\tvalue', verifyHeader=True, strict=True)
 	monkeypatch.undo()
-	assert sum(read) <= TSVZ._CHUNK + (1 << 16)
+	assert sum(read) <= TSVZ._CHUNK + 2 * TSVZ._LAST_MEMBER_MAX + TSVZ._DEFAULT_MEMBER_SIZE < os.path.getsize(p)  # (and the look at the end)
 
 
 def test_spec_header_check_of_an_append_skips_gzip_zero_padding(tmp_path):
@@ -4000,7 +4000,7 @@ def _during_reads(monkeypatch, trigger, action, afterLines=0):
 				action()
 
 	def unbuffered(path, mode='r', *args, **kwargs):
-		return realOpen(path, mode, 0) if mode == 'rb' else realOpen(path, mode, *args, **kwargs)
+		return realOpen(path, mode, 0, **kwargs) if mode == 'rb' else realOpen(path, mode, *args, **kwargs)  # (closefd=False, on a descriptor)
 	monkeypatch.setattr(TSVZ, '_iterPartLines', lines)
 	monkeypatch.setattr(TSVZ, '_specSnapshotStart', start)
 	monkeypatch.setattr(TSVZ, 'open', unbuffered, raising=False)

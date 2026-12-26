@@ -2167,8 +2167,9 @@ _LAST_MEMBER_MAX = 1 << 16
 
 def _endsLine(f, codec, size):
 	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins
-	within its last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes, is whole, and ends in b'\\n' or holds nothing. (An empty line that goes in front
-	of an append for nothing is one more line under a checksum of the program's own, spec §15.4.)"""
+	within its last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes, holds no more text than _DEFAULT_MEMBER_SIZE (TSVZ writes none with more, but for one
+	longer line), is whole, and ends in b'\\n' or holds nothing. (An empty line that goes in front of an append for nothing is one more line under a
+	checksum of the program's own, spec §15.4.)"""
 	for look in (_LAST_MEMBER_MAX, _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE):
 		f.seek(max(size - look, 0))
 		tail = f.read(min(size, look))
@@ -2177,13 +2178,15 @@ def _endsLine(f, codec, size):
 			break
 	if start < 0:
 		return False
-	decompressor = _newDecompressor(codec)
-	try:
-		text = decompressor.decompress(tail[start:])
-	except Exception as e:  # (damage, or a member's bytes that look like a beginning)
-		_raiseNoMemory(e)
-		return False
-	return decompressor.eof and text[-1:] in b'\n'
+	decompressor, view, held, last = _newDecompressor(codec), memoryview(tail), 0, b''
+	while start < len(tail) and not decompressor.eof and held <= _DEFAULT_MEMBER_SIZE:
+		try:
+			text = decompressor.decompress(view[start:start + (1 << 12)])  # (small pieces: what one decodes to is held, and xz text can shrink 40-fold)
+		except Exception as e:  # (damage, or a member's bytes that look like a beginning)
+			_raiseNoMemory(e)
+			return False
+		start, held, last = start + (1 << 12), held + len(text), text[-1:] or last
+	return decompressor.eof and last in b'\n'
 
 
 def _writeAll(fd, data):
