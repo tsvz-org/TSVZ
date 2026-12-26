@@ -969,6 +969,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: `rewrite(force=True)` at 10 Hz on 10k rows beside a shell `>>` lost 229 of 1174 appended rows,
   and a hot loop 4495 of 13313. 5.5 lost 0 on a clean store and 181 of 1175 on a dirty one. Writers that lock lost 0.
+  Such a rewrite can also take a line that is half written for a whole one (57 of 105 rewrites beside a slow writer, 5.29; `tsvz scrub` never in
+  486). That is a fault, not a part of the approval below: a mend is planned for 5.31 or the version after it.
 - Why: a rewrite replaces the file, so it cannot see an append that takes no lock.
 - Revisit when: someone needs it.
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
