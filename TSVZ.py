@@ -47,10 +47,10 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.29'
+version = '5.30'
 __version__ = version
 author = 'pan@zopyr.us'
-COMMIT_DATE = '2026-12-25'
+COMMIT_DATE = '2026-12-26'
 
 DEFAULT_DELIMITER = '\t'
 DEFAULTS_INDICATOR_KEY = '#_defaults_#'
@@ -409,6 +409,44 @@ def get_delimiter(delimiter = ...,file_name = ''):
 			return delimiter
 		# (not by the codec's name: the registry would load a module for it, and after a chroot() none is found)
 		return codecs.unicode_escape_decode(delimiter.encode('latin-1', 'backslashreplace'))[0]
+
+
+#: The delimiters of one ASCII character, as which most lines are read: nothing is to be resolved, or looked for in a file (_processLine).
+_ASCII = frozenset(map(chr, range(128)))
+
+
+@functools.lru_cache(maxsize=None)
+def _olderForms(delimiter):
+	"""What 5.28 and older wrote between the cells of a ``.tsv``-family file in place of ``delimiter``, where that is not ASCII: its UTF-8 bytes
+	taken for characters (U+2502 became U+00E2, U+0094, U+0082), by the command twice, by the library once (twice in a header given as a list).
+	The longer first; none where they hold ``delimiter`` itself, as for an ASCII one, and one from U+0080 to U+00BF, whose rows are found anyway."""
+	once = delimiter.encode('utf8', 'surrogatepass').decode('latin-1')
+	return () if delimiter in once else (once.encode('utf8').decode('latin-1'), once)
+
+
+def _fromOlder(line, delimiter):
+	"""``line``, the text of a line of a ``.tsv``-family file, with ``delimiter`` in it where 5.28 or older wrote something else (_olderForms): 5.29 read
+	their rows as keys alone, deletions, and its scrubs and rewrites dropped them. Only a line without ``delimiter`` can be theirs, so no row of
+	two cells that a later version wrote is taken for one. (A lone key that holds such a text cannot be told from their row.)"""
+	if delimiter not in line:
+		for form in _olderForms(delimiter):
+			line = line.replace(form, delimiter)
+	return line
+
+
+def _linesFromOlder(raw, delimiter, encoding):
+	"""_fromOlder for the lines ``raw`` (bytes) that a scrub or a rewrite is to write again. One that ``encoding`` cannot hold so stays as it is."""
+	if not _olderForms(delimiter):
+		return raw
+	encoding, lines = encoding or 'utf8', []
+	for line in raw:
+		try:
+			text = line.decode(encoding, 'surrogateescape')
+			now = _fromOlder(text, delimiter)
+			lines.append(line if now == text else now.encode(encoding, 'surrogateescape'))
+		except UnicodeError:
+			lines.append(line)
+	return lines
 
 #: The exit has let go of every store (_closeStreamsToDaemons): from here on a daemon thread stays out of the streams (_say).
 _daemonsOut = False
@@ -2062,7 +2100,9 @@ def _processLine(line,taskDic,correctColumnNum,strict = True,delimiter = ...,def
 	"""
 	if defaults is ...:
 		defaults = []
-	delimiter = get_delimiter(delimiter)
+	if delimiter not in _ASCII:
+		delimiter = get_delimiter(delimiter)
+		line = _fromOlder(line, delimiter)
 	line = line.strip('\x00').rstrip('\r\n')
 	if not line or (line.startswith('#') and not line.startswith(DEFAULTS_INDICATOR_KEY)):
 		# if verbose:
@@ -2320,7 +2360,8 @@ def _formatHeader(header,verbose = False,teeLogger = None,delimiter = ...):
 		list: The formatted header list of string.
 	"""
 	if isinstance(header,str):
-		header = header.split(get_delimiter(delimiter))
+		delimiter = get_delimiter(delimiter)
+		header = _fromOlder(header, delimiter).split(delimiter)
 	else:
 		try:
 			header = [str(s) for s in header]
@@ -2346,7 +2387,7 @@ def _lineOneCells(line, delimiter):
 	"""The cells of ``line``, a legacy line 1, as a header and a line 1 that widens it, or that it widens, are compared
 	(_legacyExtendsHeader, _legacyWidened): no line end or UTF-8 byte order mark (Excel writes one), no whitespace around a
 	cell, and no empty cells at its end."""
-	return _trimmedCells(cell.strip() for cell in line.rstrip('\r\n').lstrip('\ufeff').split(delimiter))
+	return _trimmedCells(cell.strip() for cell in _fromOlder(line, delimiter).rstrip('\r\n').lstrip('\ufeff').split(delimiter))
 
 
 def _legacyHeaderWidth(header, line, delimiter):
@@ -2355,7 +2396,7 @@ def _legacyHeaderWidth(header, line, delimiter):
 	cells = _lineOneCells(line, delimiter)
 	if len(cells) < len(header) or not _sameCells(header, cells[:len(header)]) or not all(cells[len(header):]):
 		return 0
-	return len(line.rstrip('\r\n').split(delimiter))
+	return len(_fromOlder(line, delimiter).rstrip('\r\n').split(delimiter))
 
 
 def _legacyExtendsHeader(header, line, delimiter):
@@ -2438,7 +2479,7 @@ def _isHeaderLine(header, line, delimiter):
 	"""Whether ``line`` is the header ``header`` to the CLI's ``--x-header`` rule: the same number of cells, each equal
 	once the whitespace around it (and the line's end, and a UTF-8 byte order mark before it, as Excel writes one) is
 	taken off. Stricter than 3.39's ``_lineContainHeader``."""
-	cells = line.rstrip('\r\n').lstrip('\ufeff').split(delimiter)
+	cells = _fromOlder(line, delimiter).rstrip('\r\n').lstrip('\ufeff').split(delimiter)
 	return len(cells) == len(header) and all(a.strip() == b.strip() for a, b in zip(cells, header))
 
 
@@ -3018,7 +3059,7 @@ def _isRowLine(text, delimiter):
 	line = _legacyLineBody(text)
 	if not line or (line.startswith('#') and not line.startswith(DEFAULTS_INDICATOR_KEY)):
 		return False
-	cells = _unsanitize(line.split(delimiter),delimiter)
+	cells = _unsanitize(_fromOlder(line, delimiter).split(delimiter),delimiter)
 	return bool(cells and cells[0] and cells[0] != DEFAULTS_INDICATOR_KEY)
 
 def _legacyBeginsBlankIn(f, encoding, delimiter):
@@ -3608,7 +3649,12 @@ def _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched,
 	free). Without the second rule a second scrub took what the first left, in 96 of 10,048 scrubs of random files; with
 	it in 2, the 2 where 5.13's does; in longer random files with defaults lines and a count, 18,509 of 360,000 without
 	it and 13 with it, where 5.13's settles (and 5.13's own needs a second scrub in 235). At most 4 passes: stopping early
-	is less compact, never wrong."""
+	is less compact, never wrong.
+
+	Nothing is dropped where a line still holds what 5.28 or older wrote for the delimiter (_olderForms): ``encoding`` cannot hold the delimiter, or
+	theirs is a row with the delimiter itself in a cell, which they left as it was. Read by that one, it can be a key alone, or the key of another."""
+	if any(form in line.decode(encoding or 'utf8', errors='replace') for form in _olderForms(delimiter) for line in raw):
+		return raw
 	defaults = list(defaults) if defaults and defaults is not ... else []
 	for _ in range(4):
 		out, again = _legacyCompactOnce(raw, width, consumed, defaults, delimiter, encoding, matched, counts)
@@ -3747,7 +3793,8 @@ def _legacyFileWidth(lines, header, consumed, encoding, delimiter):
 	def cellsOf(line):
 		if line.startswith(b'#') and not line.startswith(b'#_defaults_#'):  # (a comment, told without decoding it: a file can begin with many)
 			return -1
-		kind, _, cells, _ = _legacyLineKind(line.decode(encoding or 'utf8', errors='replace'), 1, False, delimiter)
+		text = _fromOlder(line.decode(encoding or 'utf8', errors='replace'), delimiter)
+		kind, _, cells, _ = _legacyLineKind(text, 1, False, delimiter)
 		return -1 if kind == 'skip' else cells
 	opening = cellsOf(line0)
 	if opening == 1 or (opening != -1 and not consumed):
@@ -3764,8 +3811,8 @@ def _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter):
 	return _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 
 
-def _legacyLinesIn(f, fileName):
-	"""All the lines of the open legacy file ``f`` (named ``fileName``), bytes without their newline, read through that
+def _legacyLinesIn(f, fileName, delimiter, encoding):
+	"""All the lines of the open legacy file ``f`` (named ``fileName``), bytes without their newline (_linesFromOlder), read through that
 	descriptor, which the caller holds locked (never by name: closing another descriptor would drop a lockf lock); [] when it
 	holds nothing. Raises when the read meets damage. ``f`` is left at offset 0."""
 	codec = _fileCodec(fileName)
@@ -3776,9 +3823,9 @@ def _legacyLinesIn(f, fileName):
 			return []
 		f.seek(0)
 		if not codec:
-			return list(map(_legacyRawLine, f))
+			return _linesFromOlder(list(map(_legacyRawLine, f)), delimiter, encoding)
 		with contextlib.closing(_openStreams(codec, f)) as stream:
-			return list(map(_legacyRawLine, stream))
+			return _linesFromOlder(list(map(_legacyRawLine, stream)), delimiter, encoding)
 	finally:
 		f.seek(0)
 
@@ -3825,7 +3872,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
 			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, consumed, encoding, delimiter), []
 			if width <= 1:  # (damage before the first keyed line ends that look without a word: this read raises)
-				raw = _legacyLinesIn(f, fileName)
+				raw = _legacyLinesIn(f, fileName, delimiter, encoding)
 				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
@@ -3914,7 +3961,7 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 					 correctColumnNum):
 	"""The one read of a scrub attempt: the legacy file read into ``taskDic`` exactly as readTabularFile reads it (the
 	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W, known)``, every
-	line that read took (bytes, without the newline; nothing past damage it stopped at), the column count it ended
+	line that read took (bytes, without the newline, _linesFromOlder; nothing past damage it stopped at), the column count it ended
 	with and the bytes it read, as _readAfter takes them (None for a compressed file that does not end with a whole member and
 	line). ``header`` is formatted and ``delimiter`` resolved."""
 	reporter = _Reporter(fileName, teeLogger)
@@ -3937,7 +3984,7 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 						known = (None, None), hashed.size, hashed.digest
 	finally:
 		reporter.flush()
-	return raw, width, known
+	return _linesFromOlder(raw, delimiter, encoding), width, known
 
 
 def _linesKnown(raw):
@@ -8062,7 +8109,7 @@ memoryOnly:{self.memoryOnly}
 		try:
 			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or _noFile(self._fileName):
 				return None
-			return _legacyLinesIn(f, self._fileName) or None
+			return _legacyLinesIn(f, self._fileName, self.delimiter, self.encoding) or None
 		except MemoryError:
 			raise  # (it says nothing of the file: the rewrite fails, and is tried again)
 		except Exception:
@@ -12836,7 +12883,7 @@ def _parseRecordLines(texts, delimiter, spec, keysOnly, reporter):
 	"""
 	rows = []
 	for lineNo, text in enumerate(texts, 1):
-		fields = text.split(delimiter)
+		fields = (text if spec else _fromOlder(text, delimiter)).split(delimiter)
 		if keysOnly:
 			fields = fields[:1]
 		first = fields[0]

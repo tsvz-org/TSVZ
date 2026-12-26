@@ -271,9 +271,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.29)
-	assert TSVZ.version == '5.29'
-	assert TSVZ.__version__ == '5.29'
+	# (the scripts report the full form; pip and PyPI show it as 5.30)
+	assert TSVZ.version == '5.30'
+	assert TSVZ.__version__ == '5.30'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -33548,3 +33548,211 @@ def test_a_store_of_one_column_keeps_its_defaults_off_and_its_empty_cells(tmp_pa
 		t['d'] = ['d', '', '3']
 	with TSVZ.TSVZed(p, verbose=False) as t:
 		assert t['d'] == ['d', '', '3'] and not any(t.defaults[1:]) and t['a'] == held[1][1]
+
+
+# --------------------------------------------------------------------------
+# 5.30: files that 5.28 and older wrote with a delimiter that is not ASCII
+# --------------------------------------------------------------------------
+#: What the real 5.28 wrote between two cells: its library, and its command (its library too, in a header given as a list).
+_OLDER_BYTES = {
+	'│': (b'\xc3\xa2\xc2\x94\xc2\x82', b'\xc3\x83\xc2\xa2\xc3\x82\xc2\x94\xc3\x82\xc2\x82'),
+	'é': (b'\xc3\x83\xc2\xa9', b'\xc3\x83\xc2\x83\xc3\x82\xc2\xa9'),
+	'→': (b'\xc3\xa2\xc2\x86\xc2\x92', b'\xc3\x83\xc2\xa2\xc3\x82\xc2\x86\xc3\x82\xc2\x92'),
+	'§': (b'\xc3\x82\xc2\xa7', b'\xc3\x83\xc2\x82\xc3\x82\xc2\xa7'),
+}
+_OLDER_ROWS = {'one': ['one', 'eins', '1'], 'two': ['two', 'dos', '']}
+_older_files = pytest.mark.parametrize('delimiter, who', [(delimiter, who) for delimiter in '│é→' for who in (0, 1)])
+
+
+def _older_file(delimiter, who, header=None):
+	"""The file that 5.28 (``who``: 0 its library, 1 its command) left of: one = uno 1, two = dos, one = eins 1, under the header k, v, w given as text
+	(``header``, 0 or 1: with that between its cells)."""
+	old = _OLDER_BYTES[delimiter][who]
+	line1 = (delimiter.encode('utf8') if header is None else _OLDER_BYTES[delimiter][header]).join([b'k', b'v', b'w'])
+	return line1 + b'\none%buno%b1\ntwo%bdos\none%beins%b1\n' % (old, old, old, old, old)
+
+
+def _written_again(p, call, **given):
+	"""The four calls that write a ``.tsv``-family file anew, and a server's scrub."""
+	if call == 'tsvz scrub':
+		assert _run('-d', given['delimiter'], 'scrub', p) == (0, '', '')
+	elif call == 'scrubTabularFile':
+		TSVZ.scrubTabularFile(p, **given)
+	elif call == 'server':
+		store = TSVZ._ServeStore(p, delimiter=given['delimiter'])
+		try:
+			assert store.scrub(None)
+		finally:
+			store.close()
+	else:
+		with TSVZ.TSVZed(p, verbose=False, strict=False, append_check_delay=60, rewrite_on_load=call == 'rewrite_on_load', **given) as t:
+			assert call != 'rewrite' or t.rewrite(force=True)
+
+
+_WRITES_AGAIN = ['tsvz scrub', 'scrubTabularFile', 'rewrite', 'rewrite_on_load', 'server']
+
+
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+@_older_files
+def test_a_file_that_an_older_version_wrote_reads_by_its_own_names(tmp_path, delimiter, who, ext):
+	# (5.29 found no delimiter in its rows)
+	p, data = str(tmp_path / ('s.' + ext)), _older_file(delimiter, who)
+	_touch(p, gzip.compress(data) if ext.endswith('gz') else data)
+	given = dict(header='kévéw'.replace('é', delimiter), delimiter=delimiter, strict=False)
+	assert TSVZ.readTabularFile(p, **given) == _OLDER_ROWS
+	assert TSVZ.readTabularFile(p, lastLineOnly=True, **given) == _OLDER_ROWS['one']
+	assert dict(_stopped(p, verbose=False, **given)) == _OLDER_ROWS
+	with TSVZ.TSVZedLite(p, **given) as lite:
+		assert dict(lite.items()) == _OLDER_ROWS
+	ways = ('-d', delimiter, '--x-header', given['header'])
+	assert _run(*ways + ('get', p, 'two')) == (0, 'two|dos|\n'.replace('|', delimiter), '') and _run(*ways + ('len', p)) == (0, '2\n', '')
+	assert _run(*ways + ('read', p)) == (0, 'one|eins|1\ntwo|dos|\n'.replace('|', delimiter), '')
+	with (gzip.open if ext.endswith('gz') else open)(p, 'rb') as f:
+		assert f.read() == data  # (no read changes the file)
+
+
+@pytest.mark.parametrize('call', _WRITES_AGAIN)
+@pytest.mark.parametrize('header', [None, 0, 1])
+@_older_files
+def test_a_file_that_an_older_version_wrote_keeps_its_rows_as_it_is_written_again(tmp_path, delimiter, who, header, call):
+	# (5.29 left the header alone, exit 0)
+	p, given = str(tmp_path / 's.tsv'), dict(header='kévéw'.replace('é', delimiter), delimiter=delimiter)
+	_touch(p, _older_file(delimiter, who, header))
+	_written_again(p, call, **given)
+	assert _bytes(p).decode('utf8') == 'k|v|w\none|eins|1\ntwo|dos\n'.replace('|', delimiter)
+	assert TSVZ.readTabularFile(p, strict=False, **given) == _OLDER_ROWS
+
+
+@pytest.mark.parametrize('call', _WRITES_AGAIN)
+@pytest.mark.parametrize('delimiter', '│é→')
+def test_no_row_of_an_older_version_goes_where_a_cell_holds_the_delimiter_itself(tmp_path, delimiter, call):
+	# (left there as it was, it is the only one of the line: x|y and x|z read as one key, and one = uno| as a key alone)
+	p, old = str(tmp_path / 's.tsv'), _OLDER_BYTES[delimiter][0].decode('utf8')
+	lines = ['k|v', 'x|y{}1', 'x|z{}2', 'one{}uno|', 'two{}dos']
+	_touch(p, ('\n'.join(lines) + '\n').replace('|', delimiter).format(*[old] * 4).encode('utf8'))
+	_written_again(p, call, header='kév'.replace('é', delimiter), delimiter=delimiter)
+	left = ('\n'.join(lines) + '\n').replace('|', delimiter).format(old, old, old, delimiter)
+	assert _bytes(p).decode('utf8') == left
+
+
+@pytest.mark.parametrize('call', _WRITES_AGAIN)
+@pytest.mark.parametrize('who', [0, 1])
+def test_a_file_whose_older_delimiter_holds_the_new_one_loses_no_row(tmp_path, who, call):
+	# (§, and any other from U+0080 to U+00BF: its rows are found, by keys that end in the characters before it)
+	p, given = str(tmp_path / 's.tsv'), dict(header='k§v§w', delimiter='§')
+	_touch(p, _older_file('§', who))
+	stray = _OLDER_BYTES['§'][who].decode('utf8')[:-1]
+	_written_again(p, call, **given)
+	assert TSVZ.readTabularFile(p, strict=False, **given) == {'one' + stray: ['one' + stray, 'eins' + stray, '1'], 'two' + stray: ['two' + stray, 'dos', '']}
+
+
+@_older_files
+def test_writes_to_a_file_of_an_older_version_and_what_follows_it(tmp_path, delimiter, who):
+	p, old = str(tmp_path / 's.tsv'), _OLDER_BYTES[delimiter][who]
+	_touch(p, _older_file(delimiter, who, 1))
+	given = dict(header=['k', 'v', 'w'], delimiter=delimiter)
+	with TSVZ.TSVZed(p, verbose=False, append_check_delay=0.01, **given) as t:
+		TSVZ.appendTabularFile(p, ['new', 'n'], **given)  # (strict: the header is checked, and the row is as wide as the file's)
+		assert _bytes(p).endswith('new|n|\n'.replace('|', delimiter).encode('utf8'))
+		_append_external(p, b'late' + old + b'l' + old + b'9\ntwo\n')  # (an older program goes on writing)
+		assert _wait_for(lambda: 'late' in t and 'two' not in t)
+		assert t['late'] == ['late', 'l', '9'] and t['new'] == ['new', 'n', '']
+	ways = ('-d', delimiter)
+	assert _run(*ways + ('pop', p, 'late')) == (0, 'late|l|9\n'.replace('|', delimiter), '')
+	assert _run(*ways + ('setdefault', p, 'one', 'x'))[1] == 'one|eins|1\n'.replace('|', delimiter)
+	assert _run(*ways + ('delete', p, 'new')) == (0, '', '')
+	with TSVZ.TSVZedLite(p, **given) as lite:
+		lite['two'] = ['two', 'zwei', '2']
+		del lite['one']
+	assert TSVZ.readTabularFile(p, **given) == {'two': ['two', 'zwei', '2']}
+	# (and the lines of such a file go into another store as what a reader makes of them)
+	q = str(tmp_path / 'q.tsv')
+	assert _run(*ways + ('set', q, '-'), stdin=_older_file(delimiter, who).decode('utf8').partition('\n')[2])[0] == 0
+	assert TSVZ.readTabularFile(q, delimiter=delimiter, strict=False) == _OLDER_ROWS
+
+
+@pytest.mark.parametrize('encoding, delimiter', [('latin-1', 'é'), ('cp1252', 'é'), ('utf-8-sig', '│'), ('latin-1', '│')])
+def test_a_file_that_an_older_version_wrote_in_another_encoding_keeps_its_rows(tmp_path, encoding, delimiter):
+	p, given = str(tmp_path / 's.tsv'), dict(delimiter=delimiter, encoding=encoding)
+	old = _OLDER_BYTES[delimiter][0].decode('utf8')
+	lines = ['one{}1'.format(old), 'two{}2'.format(old), 'one{}3'.format(old)]
+	_touch(p, b''.join(line.encode(encoding) + b'\n' for line in lines))
+	rows, before = {'one': ['one', '3'], 'two': ['two', '2']}, _bytes(p)
+	assert TSVZ.readTabularFile(p, **given) == rows
+	assert TSVZ.scrubTabularFile(p, **given) == rows == TSVZ.readTabularFile(p, **given)
+	with TSVZ.TSVZed(p, verbose=False, **given) as t:
+		assert t.rewrite(force=True) and dict(t) == rows
+	assert TSVZ.readTabularFile(p, **given) == rows
+	if encoding == 'latin-1' and delimiter == '│':  # (which cannot hold that delimiter: the file stays as it is)
+		assert _bytes(p) == before
+	else:
+		assert _bytes(p) == b''.join(line.replace(old, delimiter).encode(encoding) + b'\n' for line in lines)  # (line 1 stays: it can be a header)
+
+
+@pytest.mark.parametrize('how', ['appendTabularFile', 'TSVZed', 'TSVZedLite', 'set'])
+@pytest.mark.parametrize('delimiter', sorted(_OLDER_BYTES))
+def test_a_row_that_holds_what_an_older_version_wrote_for_the_delimiter_is_a_row_as_any(tmp_path, delimiter, how):
+	p, given = str(tmp_path / 's.tsv'), dict(delimiter=delimiter, header=['k', 'vÂ', 'w'])
+	texts = ['HÂLÂ', 'cafÃ©'] + [old.decode('utf8') + end for old in _OLDER_BYTES[delimiter] for end in ('', 'x')]
+	rows = OrderedDict([('a', ['a', '1', '2'])] + [(text, [text, text, '']) for text in texts] + [('k' + text, ['k' + text, '1', text]) for text in texts])
+	TSVZ.appendTabularFile(p, rows['a'], createIfNotExist=True, **given)
+	for key in list(rows)[1:]:
+		if how == 'appendTabularFile':
+			TSVZ.appendTabularFile(p, rows[key], **given)
+		elif how == 'set':
+			assert _run('-d', delimiter, 'set', p, *rows[key]) == (0, '', '')
+	if how.startswith('TSVZed'):
+		with (TSVZ.TSVZedLite(p, **given) if how == 'TSVZedLite' else TSVZ.TSVZed(p, verbose=False, **given)) as t:
+			t.update(rows)
+	written = ''.join(delimiter.join(TSVZ._sanitize(row, delimiter=delimiter)) + '\n' for row in rows.values())
+	assert _bytes(p).decode('utf8').endswith(written)
+	for call in [None] + _WRITES_AGAIN:
+		if call:
+			_written_again(p, call, **given)
+		assert TSVZ.readTabularFile(p, **given) == rows
+
+
+@pytest.mark.parametrize('delimiter', ['\t', ',', '|', '\0', ';', '::', '§', '¦'])
+def test_nothing_older_is_looked_for_where_the_delimiter_is_in_every_row(delimiter):
+	line, raw = 'kÃ©HÂ', ['kÃ©'.encode('utf8'), _OLDER_BYTES['│'][0]]
+	assert TSVZ._olderForms(delimiter) == () and TSVZ._fromOlder(line, delimiter) is line
+	assert TSVZ._linesFromOlder(raw, delimiter, None) is raw
+
+
+def test_random_files_of_an_older_version_are_as_ones_with_the_delimiter_itself(tmp_path, capsys):
+	# (each line as another version wrote it: every reader, a scrub and a rewrite make the same of them as of a file of this version)
+	import legacyfuzz
+	p, q = str(tmp_path / 'p.tsv'), str(tmp_path / 'q.tsv')
+
+	def rewritten(path, **given):
+		with TSVZ.TSVZed(path, verbose=False, append_check_delay=60, **given) as t:
+			t.rewrite(force=True)
+			return list(t.items()), t.defaults
+
+	def lite(path, **given):
+		with TSVZ.TSVZedLite(path, **given) as t:
+			return list(t.items()), t.defaults
+
+	def last(path, **given):
+		return TSVZ.readTabularFile(path, lastLineOnly=True, **given)
+
+	def outcome(call, path, text, given):
+		_touch(path, text)
+		try:
+			made = call(path, **given)
+			return list(made.items()) if isinstance(made, dict) else made, _bytes(path)
+		except ValueError:  # (a strict read under another header)
+			return None
+	for seed in range(200):
+		r = random.Random(seed)
+		text, delimiter = legacyfuzz.gen_text(r) or 'a\t1\n', r.choice('│é→')
+		given = dict(header=r.choice(['', 'id\tv', 'id\tv\tw']).replace('\t', delimiter), delimiter=delimiter, strict=r.random() < 0.5,
+					 defaults=r.choice([None, ['#_defaults_#', 'P'], ['#_defaults_#', 'P', 'Q']]))
+		own, forms = text.replace('\t', delimiter).encode('utf8'), _OLDER_BYTES[delimiter] + (delimiter.encode('utf8'),)
+		older = b'\n'.join(line.replace(b'\t', r.choice(forms)) for line in text.encode('utf8').split(b'\n'))
+		for call in (TSVZ.readTabularFile, last, lite):
+			a, b = outcome(call, p, own, given), outcome(call, q, older, given)
+			assert (a and a[0]) == (b and b[0]), (seed, older)
+		for call in (TSVZ.scrubTabularFile, rewritten):
+			assert outcome(call, p, own, given) == outcome(call, q, older, given), (seed, older)
+	capsys.readouterr()

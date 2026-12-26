@@ -488,6 +488,24 @@ empty; the keys it sets or deletes then take its values, and the keys it left ou
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
 
+## Upgrading to 5.30 from 5.29
+
+**If you use a delimiter that is not ASCII (`-d '│'`, `delimiter='é'`), upgrade, and restart what runs (`tsvz serve` too), before the next scrub or
+rewrite.** Nothing else has changed.
+
+- 5.29 read no row in a file that 5.28 or older wrote with one from U+00C0 up (`│`, `é`, `→`): `tsvz scrub`, `scrubTabularFile()`,
+  `rewrite(force=True)` and `rewrite_on_load=True` then left the header alone, with exit 0. 5.30 reads these files as they were meant, and the
+  next scrub or rewrite writes them with the delimiter itself.
+- **A file that 5.29 has emptied so holds its header line and nothing else, a `.tsv.gz` too.** TSVZ leaves no copy of it, and a program that
+  runs on follows the file: the rows can only come back from a backup, which 5.30 reads as it is.
+- With `§`, or another one from U+0080 to U+00BF, 5.30 reads as 5.29 does: it finds the rows, but the keys and values that 5.28 or older
+  wrote end in stray characters (`Â`). Take them out once, while no program has the file open (for another character, its second byte goes in
+  place of both `A7`: `A6` for `¦`):
+
+  ```bash
+  perl -pi -e 's/(\xC3\x83\xC2\x82)?\xC3\x82\xC2\xA7/\xC2\xA7/g' STORE.tsv
+  ```
+
 ## Upgrading to 5.29 from 5.28
 
 The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
@@ -501,8 +519,9 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   default, where a 0 belongs. `None` in a set is still an empty cell. `appendLinesTabularFile(f, {1: ['1', 'ok']})` writes `1<TAB>ok`, not
   `1<TAB>1<TAB>ok`.
 - **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, so a file held another
-  delimiter and its rows came back under wrong keys. A file that 5.28 wrote with one has stray characters before each delimiter (for `§` up to
-  three: `Ã`, U+0082, `Â`), and its keys go on ending in them: remove them in the file once.
+  delimiter and its rows came back under wrong keys. **5.29 can lose the rows of a file that 5.28 or older wrote with one**, at a scrub or a
+  rewrite: [upgrade to 5.30](#upgrading-to-530-from-529) first. Only a file with `§`, or another one from U+0080 to U+00BF, has stray characters
+  that you remove yourself, once, with the command there.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). Each says so once a program. Take the option out, and make the call yourself:
 
