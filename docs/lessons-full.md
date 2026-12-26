@@ -1441,8 +1441,8 @@ entries go last, in the same commit as the change:
 - Changed: a line of a `.tsv`-family file that does not hold the delimiter, one outside ASCII, but what 5.28 or older wrote for it, is read as if the
   delimiter stood there, by every reader, and written so by the next scrub or rewrite.
 - Why we had to change: 5.29 mended what a program writes for such a delimiter, and with it what it looks for. In the files that were there it found
-  no delimiter: each row was a key alone, which is a deletion, and a scrub or a rewrite wrote the header alone, with exit 0. 5.28 had read such rows
-  wrongly too, and kept every byte.
+  no delimiter: each row was a key alone, which is a deletion, and a scrub or a rewrite wrote the header alone, with exit 0. 5.28's
+  library did not find the rows either that it had written itself (those of its command it did), but its scrub found and kept them.
 - Original design was wrong because: the mend was tested on files that it had written itself, and its README told people to put the old ones right by
   hand. The entry of 5.29 on delimiters says that the files decide; that was asked of `delimiter=None` alone.
 - Not taken: every line that holds an older text is an older version's, and a row of our own that holds one gets a mark. It reads also the old rows with

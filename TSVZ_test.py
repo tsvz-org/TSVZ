@@ -33625,6 +33625,21 @@ def test_a_file_that_an_older_version_wrote_keeps_its_rows_as_it_is_written_agai
 
 @pytest.mark.parametrize('call', _WRITES_AGAIN)
 @pytest.mark.parametrize('delimiter', '│é→')
+def test_a_row_that_a_copy_of_an_older_store_wrote_is_read_and_kept(tmp_path, delimiter, call):
+	# (5.28: each copy() or pickle of a TSVZedLite took the delimiter through once more; 3.39 took a header given as a list through three times)
+	p, forms = str(tmp_path / 's.tsv'), [_OLDER_BYTES[delimiter][0]]
+	for _ in range(3):
+		forms.append(forms[-1].decode('latin-1').encode('utf8'))
+	assert forms[1] == _OLDER_BYTES[delimiter][1]
+	_touch(p, forms[2].join([b'k', b'v']) + b'\n' + b''.join(b'k%d%bv\n' % (n, form) for n, form in enumerate(forms)))
+	given, rows = dict(header=['k', 'v'], delimiter=delimiter), {'k%d' % n: ['k%d' % n, 'v'] for n in range(4)}
+	assert TSVZ.readTabularFile(p, **given) == rows  # (strict: the header is found too)
+	_written_again(p, call, header='kév'.replace('é', delimiter), delimiter=delimiter)
+	assert _bytes(p).decode('utf8') == 'k|v\nk0|v\nk1|v\nk2|v\nk3|v\n'.replace('|', delimiter)
+
+
+@pytest.mark.parametrize('call', _WRITES_AGAIN)
+@pytest.mark.parametrize('delimiter', '│é→')
 def test_no_row_of_an_older_version_goes_where_a_cell_holds_the_delimiter_itself(tmp_path, delimiter, call):
 	# (left there as it was, it is the only one of the line: x|y and x|z read as one key, and one = uno| as a key alone)
 	p, old = str(tmp_path / 's.tsv'), _OLDER_BYTES[delimiter][0].decode('utf8')

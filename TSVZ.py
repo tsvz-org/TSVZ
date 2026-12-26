@@ -418,10 +418,14 @@ _ASCII = frozenset(map(chr, range(128)))
 @functools.lru_cache(maxsize=None)
 def _olderForms(delimiter):
 	"""What 5.28 and older wrote between the cells of a ``.tsv``-family file in place of ``delimiter``, where that is not ASCII: its UTF-8 bytes
-	taken for characters (U+2502 became U+00E2, U+0094, U+0082), by the command twice, by the library once (twice in a header given as a list).
-	The longer first; none where they hold ``delimiter`` itself, as for an ASCII one, and one from U+0080 to U+00BF, whose rows are found anyway."""
+	taken for characters (U+2502 became U+00E2, U+0094, U+0082), by the command twice, by the library once (twice in a header given as a list, by 3.39
+	three times), and once more by each copy() or pickle of a TSVZedLite: up to four times here, a copy of a copy's copy. The longer first; none where
+	they hold ``delimiter`` itself, as for an ASCII one, and one from U+0080 to U+00BF, whose rows are found anyway."""
 	once = delimiter.encode('utf8', 'surrogatepass').decode('latin-1')
-	return () if delimiter in once else (once.encode('utf8').decode('latin-1'), once)
+	forms = [] if delimiter in once else [once]
+	while forms and len(forms) < 4:
+		forms.insert(0, forms[0].encode('utf8').decode('latin-1'))
+	return tuple(forms)
 
 
 def _fromOlder(line, delimiter):

@@ -494,12 +494,18 @@ damaged file, as asked, and warns.
 rewrite.** Nothing else has changed.
 
 - 5.29 read no row in a file that 5.28 or older wrote with one from U+00C0 up (`│`, `é`, `→`): `tsvz scrub`, `scrubTabularFile()`,
-  `rewrite(force=True)` and `rewrite_on_load=True` then left the header alone, with exit 0. 5.30 reads these files as they were meant, and the
+  `rewrite(force=True)`, `rewrite_on_load=True` and `rewrite_on_exit=True` then left the header alone, with exit 0. 5.30 finds the rows, and the
   next scrub or rewrite writes them with the delimiter itself.
 - **A file that 5.29 has emptied so holds its header line and nothing else, a `.tsv.gz` too.** TSVZ leaves no copy of it, and a program that
   runs on follows the file: the rows can only come back from a backup, which 5.30 reads as it is.
-- With `§`, or another one from U+0080 to U+00BF, 5.30 reads as 5.29 does: it finds the rows, but the keys and values that 5.28 or older
-  wrote end in stray characters (`Â`). Take them out once, while no program has the file open (for another character, its second byte goes in
+- **Copy such a file and look it over before 5.30 writes it anew:** 5.28's library could not read back the rows that it had written itself.
+  - Where a program of 5.28 or older also rewrote the file (`rewrite()`, an automatic rewrite, a delete), an older row of a key can stand
+    behind the newest. The last one counts: 5.30 reads that, and the next scrub or rewrite drops the others.
+  - A row whose last cells are empty can be shorter than the header. A strict read (`readTabularFile()` and `TSVZedLite`, unless told
+    otherwise) leaves it out and says so; `strict=False` reads it.
+  - A row that holds the delimiter itself in a cell (one that was set as text) keeps its wrong key, as in 5.29. No scrub drops it.
+- With `§`, or another one from U+0080 to U+00BF, 5.30 reads as 5.29 does: it finds the rows, those too that 5.28 deleted, but the keys and
+  values that 5.28 or older wrote end in stray characters (`Â`). Take them out once, while no program has the file open (for another character, its second byte goes in
   place of both `A7`: `A6` for `¦`):
 
   ```bash
