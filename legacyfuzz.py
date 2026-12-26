@@ -42,7 +42,8 @@ scrub's own header, defaults and strict):
       order and, but for a key changed in place, its cells (what the commit wrote: moves and one-column deletes
       included). With a defaults change the keys cannot be compared: memory is not read again, the reopen reads at the
       column count the defaults give. (m does flag a key memory holds that neither reopen reads.)
-  7*  (a TSVZed rewrite) also run on the file as .nsv; 7r (raw cells, parsed on tabs) is .tsv only.
+  7*  (a TSVZed rewrite) also run on the file as .nsv; 7r (raw cells, parsed on tabs) is .tsv only. Where the rewrite widens line 1
+      to the header given (5.6), its readers read rows of another width after it: only what is lost is looked for (7l, 7r).
 """
 import argparse, collections, contextlib, faulthandler, importlib.util, io, itertools, json, multiprocessing, os, random, shutil, signal, sys, tempfile, threading, time, zlib
 
@@ -809,8 +810,10 @@ def check_rewrite_in(text, args, res, ext):
 		return
 	b1 = readb(p).decode('utf8', 'replace')
 	res['_rewritten'] = b1
+	# (line 1 widened to the header: a reader given it then reads every row at its count, padded or filled)
+	widened = args['header'] and text.split('\n', 1)[0] != args['header'] == b1.split('\n', 1)[0]
 	tv_after = tsvzed_view(p, args)
-	if tv_before[0] == 'ok' and tv_after != tv_before:
+	if tv_before[0] == 'ok' and tv_after != tv_before and not widened:
 		res['7t'] = {'before': tv_before[1], 'after': tv_after[1], 'rewritten': b1}
 	if loose_before[0] == 'ok':
 		la = reader(p, args, False)
@@ -820,7 +823,7 @@ def check_rewrite_in(text, args, res, ext):
 	lost = raw_lost(text, b1) if ext == '.tsv' else None
 	if lost:
 		res['7r'] = {'lost': lost, 'rewritten': b1}
-	if old_before is not None and old_before[0] == 'ok':
+	if old_before is not None and old_before[0] == 'ok' and not widened:
 		oa = with_module(OLD, reader, p, args, False)
 		if oa != old_before:
 			res['7c'] = {'before': old_before[1], 'after': oa[1], 'rewritten': b1}

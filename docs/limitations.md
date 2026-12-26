@@ -153,7 +153,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (nor those of a process forked since), and say so once: "this store is closed, and N queued change(s) are not written to
   the file (set or deleted after close(), or left by a write that failed); commitAppendToFile() writes them". (Until 5.20
   they were dropped without a word. A program that ends by `os._exit()` says nothing, and a daemon thread's very last rows
-  can go without that message.)
+  can go without that message. From 5.32 a daemon thread begins no rewrite then: `commitAppendToFile()` writes its rows.)
 - Why: the queue holds deletes as well as rows. Written there, it would save a row set too late, but a loop that empties a
   closed store in memory (`popitem()` until it is empty) would then empty its file too, which no version has done.
 - Revisit when: someone loses a row this way although the store said so.
@@ -899,21 +899,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a file is seen to grow this way, or the compaction is redesigned.
 - Approved: chief's decision C985, 2026-12-21, not the user's words. Until 5.20 a deferral.
 
-### No deterministic test of the read gate
-- Kind: deferred
-- What the operator sees: nothing; the gate that keeps a reader out while a rewrite is mid-way (byte 2 of the lock layout)
-  is covered by stress runs and the conformance cases, not by a test that forces the interleaving.
-- Why: nobody has written it yet. It needs no hook: a child process can hold byte 2 of the lock layout, and the test checks
-  that a read blocks until the child lets go.
-- Revisit when: the lock layout changes or a stress run fails in the gate.
-
-### legacyfuzz does not know the widening exception
-- Kind: deferred
-- What the operator sees: nothing in the library; the reviewer's fuzzer reports a mismatch when a rewrite widens line 1,
-  because it still holds the 5.5 rule that a rewrite of a healthy file only drops lines.
-- Why: the fuzzer is a development tool; the exception is documented in the README and tested directly.
-- Revisit when: the fuzzer is next used for a release.
-
 ### A writer with no lock loses rows to a rewrite
 - Kind: known limitation
 - What the operator sees: a shell's `>>` writes to a store while a program rewrites it (`rewrite()`, an automatic rewrite, a key deleted from a file of one
@@ -1371,16 +1356,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1516, 2026-12-26, not the user's words. To undo, the user says: "a rewrite of such a store goes over the old text at once".
   Asked for: no.
 
-### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
-- Kind: deferred
-- What the operator sees: the server stops as it should, but `tsvz stop` exits 1 with "a scrub or clear under way can be half done".
-- Why: the server closes the connection unanswered and leaves the pointer file, which `stop` reads as a killed server. From the review of 5.29 (run; 5.28 says
-  the same).
-- Revisit when: 5.31.
-
 ### tsvz-rs's scrub and clear drop the line that takes the defaults off
 - Kind: deferred
 - What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
-- Revisit when: 5.31.
+- Revisit when: tsvz-rs 0.2.14.

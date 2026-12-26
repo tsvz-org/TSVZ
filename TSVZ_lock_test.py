@@ -1420,6 +1420,37 @@ def test_overlapping_one_shot_reads_do_not_hold_off_a_rewrite_or_the_appends_beh
 		t.close()
 
 
+@linux_only
+def test_no_read_starts_while_a_rewrite_waits_for_one_in_flight(tmp_path, monkeypatch):
+	# The gate, forced: one read is in flight, so the rewrite waits for byte 0, holding byte 2; without either half of the gate the
+	# next read would go on beside the first one.
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'ofd', raising=False)
+	p = _tsv(tmp_path, 20)
+	reader, results = _child(READER, p, 'ofdr0'), []
+	try:
+		_expect(reader, 'held')
+
+		def rewrite():
+			with open(p, 'r+b') as f:
+				TSVZ._lockFile(f, TSVZ._REWRITE)
+				results.append('rewrite')
+				TSVZ._unlockFile(f)
+		writing = threading.Thread(target=rewrite)
+		writing.start()
+		end = time.monotonic() + 60
+		while _other(p, 'ofdr2') == 'free' and time.monotonic() < end:
+			time.sleep(0.01)
+		assert _other(p, 'ofdr2') == 'busy' and _other(p, 'ofdr0') == 'free' and writing.is_alive(), 'the rewrite does not hold the gate as it waits'
+		reading = threading.Thread(target=lambda: results.append(len(TSVZ.readTabularFile(p, header='id\tv'))))
+		reading.start()
+		assert not _done_within(reading, 0.5), 'a read went past a rewrite that waits'
+		_release(p)
+		assert _done_within(writing, 60) and _done_within(reading, 60)
+		assert results == ['rewrite', 20]
+	finally:
+		_kill(reader)
+
+
 # ---------------------------------------------------------------------------
 # 5.5: a scrub reads once per attempt, under the READ lock, and its write waits out another rewrite
 # ---------------------------------------------------------------------------
