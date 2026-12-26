@@ -528,7 +528,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
 
 - A scrub or a rewrite of a `.tsv`-family file keeps every line of a key that holds U+FFFD, where the lines of that name differ in the key's
   bytes: a cp1252 file read as UTF-8 made `Müller` and `Möller` one row. `scrubTabularFile(f, encoding='cp1252')` compacts them (the command
-  cannot).
+  cannot; two cases are left: [docs/limitations.md](docs/limitations.md)).
 - With `encoding='utf-8-sig'` a scrub brought deleted rows back, and a `TSVZed` that widened a file put U+FEFF at the end of values: look for
   both. (Also mended: a scrub with `encoding='gbk'` no longer cuts a `.psv` key inside a character.)
 - A one-column `.tsv`-family file that a `TSVZed` made again from memory could turn two-column, losing the rows that are a key alone.

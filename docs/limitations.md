@@ -117,14 +117,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   signal handler's `sys.exit()`, that lands between the two leaves them queued, and the next commit writes them again (177
   of 1,301 steps of a `.tsvz` commit on 3.14, 157 of 1,245 of a loose one; 5.19: 195 and 175). The last copy wins, so every read is right, and the file is longer
   until its next rewrite (a `.tsvz` file until a scrub). The exception: where another process writes one of those keys
-  between the two copies, the older copy lands last.
+  between the two copies, the older copy lands last. From 5.29 a forked child's exit makes a cut commit again itself.
 - Why: kept queued until they are on disk, no row is lost to a cut (5.15). Telling whether the first copy is there needs a
   look at the file at every commit.
 - Revisit when: someone sees another process's write lost behind a repeated older copy.
 - Approved: 2026-11-10, the user chose "Approve as KL (Recommended)", and "Build it, skip extra copy (Recommended)" for a cut
   commit; widened 2026-11-12 to a handler's `sys.exit()` inside it: "Widen it (Recommended)". Narrowed in 5.20: a set, delete,
   pop or move is one step, so a handler that lands inside one has no line written twice (chief's decision C1003,
-  2026-12-22).
+  2026-12-22). The sentence on 5.29: chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again").
 
 ### A Ctrl-C while the writer thread reads another process's change waits for that read
 - Kind: known limitation
@@ -628,6 +628,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stand-in goes there (the command and every reader given no header read line 1's one column, and a stand-in would be a
   row to 3.39's strict reader), so a reader given H counts from the next keyed line and a cell can change for it:
   `id\na\t\n#_defaults_#\t\tQ\nb\t1\n`, H `id\tv`, delete `a`, and `b` goes from `[b, 1]` to `[b, 1, Q]` for that reader.
+
+  A reader given the file's own encoding can get a key's old value, a deleted key back, or lose a key, where the scrub or
+  rewrite read the file as UTF-8 (the command always does), in two cases: two keys that differ only in a no-break or wide
+  blank at the end (`bob`, `bob<0xA0>` in cp1252; in latin-1 also 0x85), and a `.psv` file in cp932, GBK or Big5, some of
+  whose characters hold the byte of `|`. Up to 5.28 it was so for any two keys that differ only in bytes that are not
+  UTF-8. Give the scrub the file's encoding: `scrubTabularFile('f.csv', encoding='cp1252')`; the command has no option for it.
 - Why: what is dead depends on the reader; keeping every line any reader could need would keep most of the lines a
   compaction exists to drop. For the delete: in that shape, a stand-in that keeps the count for the reader given H gives
   3.39's strict reader a row.
@@ -641,7 +647,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the stand-in rule leaves (no stand-in from a row with a value after a line 1 of one cell), which the 2026-11-07 approval
   covers. Narrowed in 5.10 (under a header line 1 does not hold, also kept for the readers that count from line 1). Widened
   in 5.11 (2026-11-09, the user chose "Widen it (Recommended)"): a line 5.10 kept only by its wrong model of 3.39's
-  defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order.
+  defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order. The paragraph
+  on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again").
 
 ### A stdout nobody reads can abort or hold the exit
 - Kind: known limitation
