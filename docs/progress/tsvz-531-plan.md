@@ -164,7 +164,7 @@ Prototype +94 −46.
 - A store cannot tell a torn line from one an editor left; only the missing newline shows, and L1 promises to take it.
 - **A rule** (such a line never deletes, and does not count when short) would end three of the four torn shapes, not a cut inside the last cell. It must hold in every reader, the append, the compaction, the server and tsvz-rs, and older versions would read the same file otherwise.
 - **A new file and a rename** loses owner, links and open handles; it was rejected once (f329717).
-- `.tsvz` has none of this (run).
+- A `.tsvz` store drops a line torn in an append (run). A rewrite that is cut is another matter: see the last section.
 - Sentence, at README line 32: "Keep rows that must not be lost in a `.tsvz` store. A `.tsv`-family file takes a last line without its end for a whole row, so one that a power cut tore can shorten a row or delete its key, and a rewrite that is cut short can lose rows."
 
 ## To tell the user
@@ -188,3 +188,20 @@ Prototype +94 −46.
 - Real Lustre or NFS, a real disk error, a real power cut, a real logout.
 - t1's 04, t2's 32, 39 and 48, t3's 68, the price of a set, the served timings.
 
+
+## A rewrite that is cut while it writes (designed 2026-12-26, with a prototype)
+
+What was wrong in this file and in docs/progress.md before: `.tsvz` stores are not safe from it. A cut `scrub` of one loses rows at 151 of 159 page ends on 5.29, and 21 of 1,500 real SIGKILLs did it.
+
+**The design:** a rewrite, a scrub, a compaction or a `clear` writes its text twice in the same file: first behind the old text, in pages, the last page first, and syncs it; then over the old text; then it cuts the file and syncs. Every reader takes a key's last line, so at each step the file says every row to every version, to tsvz-rs and to `awk`: no new file, no new rule for a reader, no repair. One function (`_writeText`) for both forms takes the place of six helpers and an undo; about 56 lines more. The price: one sync more, about four times the bytes into the page cache, and room for the text a second time; without that room it writes over the old text at once, as today.
+
+| | 5.29 | the prototype |
+|---|---|---|
+| Small files, cut at every page end (pages of 64 bytes) | 154 of 762 wrong | 0 of 2,182 |
+| 1 KB to 1 MB in 12 shapes, cut at every page end | rows lost in most shapes | 0 wrong |
+| Real SIGKILLs on XFS | 9,000: 98 files lost rows, 101 had a row too many | 7,500, 3,413 files cut: 0 wrong |
+| A power cut (modelled), a growing file of 1 MB | rows lost in 28 of 50 | none lost, a row too many in 21 of 100 |
+
+Weighed and not taken: words alone (both forms lose rows), a journal beside the file (older readers see the damage; a stale one can undo an edit), a new file and a rename (whoever holds the old file writes into nothing; links, owner, lists).
+
+Left after it, each a question (QT55, QT60): a line torn in an append, and what a power cut can do in the moment of a rewrite.
