@@ -501,7 +501,8 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   default, where a 0 belongs. `None` in a set is still an empty cell. `appendLinesTabularFile(f, {1: ['1', 'ok']})` writes `1<TAB>ok`, not
   `1<TAB>1<TAB>ok`.
 - **A delimiter that is not ASCII (`-d '§'`, `delimiter='│'`) is used as it is.** It became other characters, so a file held another
-  delimiter and its rows came back under wrong keys: look at files written with one.
+  delimiter and its rows came back under wrong keys. A file that 5.28 wrote with one has stray characters before each delimiter (for `§` up to
+  three: `Ã`, U+0082, `Â`), and its keys go on ending in them: remove them in the file once.
 - **`rewrite_on_load`, `rewrite_on_exit` and `rewrite_interval` are to go. They work as before, and a later version will ignore them** (as a
   `.tsvz` store always has). Each says so once a program. Take the option out, and make the call yourself:
 
@@ -520,7 +521,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
     while the parent holds the file (`get_file_obj()`) and waits for it. An `atexit` call registered before the fork runs there too.
 - **A copy of a served store's folder (`cp -r`, a snapshot, a restored backup) is a store of its own.** Commands and `TSVZClient`s on it went
   to the original's server: if you worked on one while the original was served, look at both. A `STORE.serve` that no server holds is no
-  longer used; remove it to end the warning.
+  longer used; remove it to end the warning. (`tsvz` of tsvz-rs up to 0.2.12 still goes to the original's server: remove it for that too.)
 - **A `STORE.serve` with a second name (a hard link, as `cp -al` or a linking backup leaves) is not used:** work goes to the files, and
   `tsvz stop` fails, until the other name is gone.
 
@@ -555,6 +556,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   stops at the next request (that request may fail), and its log says so. `tsvz stop` exits 0 on a store that the server may only read, if
   it wrote nothing.
 - A closed or full standard error no longer stops a command or leaves a server's client unanswered.
+- The `.damaged-` copy that a scrub makes of a part with an access control list is readable by its owner alone.
 - On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0,
   writes with `sync=True` do not raise, and a `TSVZed` of a `.tsvz` store does not append its rows again at every tick.
 - `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads a
