@@ -1484,3 +1484,15 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it noted that a compressed file's last line "is not looked at", as that costs a read, and left out what that means for the row.
 - Lesson: what holds for the plain form of a file holds for its compressed form. A look that is left out there because it costs something is a loss that nobody is
   told of; ask first whether the end alone answers it.
+
+## 2026-12-26 TSVZ 5.32: a set of a .tsvz row changes only what a reader of the store changes
+- Changed: a set in a `TSVZed`, a `TSVZedLite` or a `TSVZClient` of a `.tsvz` store takes off a cell the spaces and tabs at its end alone, and only while the store
+  strips; an empty cell stays empty unless `#_fill_empty_with_default_#` is true. The key, and a marker's cells, are taken as before, and so is every cell of a
+  `.tsv`-family file. A row given as text loses its line end.
+- Why we had to change: a program that read a row, changed one cell and set it again changed the others too: a line break or a no-break space at a cell's end went, in a store
+  that strips nothing as well, and a cell that `tsvz set` had stored empty took the column's default, without a word (the user, 2026-12-25: "Only what a reader
+  strips (Recommended)").
+- Original design was wrong because: the classes took over what 3.39 did to a value for a `.tsv` file, where a cell cannot hold a line break and an empty one reads as
+  the default. The new format can say both, and only the command was built to it.
+- Lesson: what a program reads and hands back unchanged comes out as it went in. A set normalises by the rule that the format's own reader applies, in the same function, and by no other; a default is
+  for what was left out, never for what was given empty.

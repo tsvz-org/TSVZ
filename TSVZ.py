@@ -5706,17 +5706,26 @@ def _specReplayQueued(load, records, delimiter):
 				load.data[key] = row
 
 
-def _setCells(key, value, delimiter, nameKey):
-	"""``(key, cells)`` as a class's set takes them (as 3.39 did): the key and every cell right-stripped, the key first.
+def _setCells(key, value, delimiter, nameKey, strip=None):
+	"""``(key, cells)`` as a class's set takes them: the key right-stripped and first, and the cells: in a legacy file right-stripped too (as
+	3.39 did); in a .tsvz store, whose stripping is ``strip``, as a reader gives them once they are written (5.32): only the spaces and tabs at
+	a cell's end go, and only while it strips. (A marker's cells: as in a legacy file. ``strip`` False: a TSVZClient's, whose store strips.)
 	A key the strip changes is the one ``nameKey`` gives. A store's _keyToSet: the live key a reader makes of it, if there is
 	one (_keyNames), so a set and a get of one spelling meet, and ``t[k] = v`` for each ``k`` of ``t`` sets k's own row. A
 	TSVZClient's: the stripped key (_cells)."""
 	given = str(key)
 	key = given.rstrip()
-	if isinstance(value, str):
-		value = value.split(delimiter)
-	cells = _textCells(value)
-	if not cells or cells[0] != key:
+	if strip is None or _MARKER_RE.match(key):
+		cells = _textCells(value.split(delimiter) if isinstance(value, str) else value)
+	else:
+		if isinstance(value, str):
+			value = value.rstrip('\r\n').split(delimiter)  # (a line of a file: its end is no part of the last cell)
+		cells = [str(cell) if cell or cell == 0 else '' for cell in value]
+		if strip:
+			cells = [_keyAsRead(cell, delimiter, True) if cell.endswith((' ', '\t')) else cell for cell in cells]
+	if cells and cells[0].rstrip() == key:
+		cells[0] = key  # (given as a line break or a blank behind it, too)
+	else:
 		cells = [key] + cells
 	if key != given:
 		key = cells[0] = nameKey(given)
@@ -5724,7 +5733,7 @@ def _setCells(key, value, delimiter, nameKey):
 
 
 def _specFill(cells, defaults):
-	"""Fill a set row's empty cells with ``defaults`` in place, as it is written (design §5.2)."""
+	"""Fill a set row's empty cells with ``defaults`` in place, as a reader of the record does while the store fills (spec §12.4)."""
 	for i in range(1, min(len(cells), len(defaults))):
 		if not cells[i] and defaults[i]:
 			cells[i] = defaults[i]
@@ -7709,7 +7718,9 @@ class TSVZed(OrderedDict):
 		if not again:
 			given = value if type(value) is list or isinstance(value, str) else tuple(value)
 			value = seen = given[:]
-		key, cells = _setCells(name, value, self.delimiter, self._keyToSet)
+		lock = self._memLock
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		key, cells = _setCells(name, value, self.delimiter, self._keyToSet, self._specState.strip)
 		if not key:
 			self.__teePrintOrNot('Key cannot be empty','error')
 			return
@@ -7720,15 +7731,13 @@ class TSVZed(OrderedDict):
 			del self[key]
 			return None if seen == given else again or self._setAlone(name, given)  # (as in __setitem__)
 		self._checkWritable(cells)
-		lock = self._memLock
-		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
 		columns = self.correctColumnNum
 		if self.strict and columns > 0 and len(cells) != columns:
 			self.__teePrintOrNot(f"Value {cells} does not have the correct number of columns: {columns}. Refuse adding key...",'error')
 			return
-		row = list(cells)
-		_specFill(row, self.defaults)
-		record = _specFormatRecord(row, self.delimiter)
+		row, record = list(cells), _specFormatRecord(cells, self.delimiter)
+		if self._specState.fillEmpty:
+			_specFill(row, self.defaults)  # (as a reader fills it: written, a default would lose the blanks at its end)
 		width = _specPadRow(row, self._specState, columns if columns > 0 else -1)
 		held = dict.get(self, key, _NO_ROW)
 		if held is not _NO_ROW:
@@ -10047,7 +10056,7 @@ class TSVZedLite(MutableMapping):
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz: as TSVZed's, written immediately."""
-		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet, self._specState.strip)
 		if not key:
 			eprint('Error: Key cannot be empty')
 			return
@@ -10061,8 +10070,9 @@ class TSVZedLite(MutableMapping):
 		if self.strict and self.correctColumnNum > 0 and len(value) != self.correctColumnNum:
 			eprint(f"Error: Value {value} does not have the correct number of columns: {self.correctColumnNum}. Refuse adding key...")
 			return
-		_specFill(value, self.defaults)
 		offset = self._specWrite(_specFormatRecord(value, self.delimiter))
+		if self._specState.fillEmpty:
+			_specFill(value, self.defaults)
 		self.correctColumnNum = _specPadRow(value, self._specState, self.correctColumnNum if self.correctColumnNum > 0 else -1)
 		self.indexes[key] = value if offset is None else offset  # a row of a compressed part is held, as a read holds it
 
@@ -12454,8 +12464,8 @@ class TSVZClient(MutableMapping):
 	  no key; a damaged one has the rows that could be read, but for one whose
 	  ``#_on_corruption_#`` is ``stop``, which raises.
 	- ``c[key] = value`` right-strips ``key`` and normalises ``value`` as
-	  ``TSVZed`` does (a string is split on the delimiter, cells are
-	  right-stripped, the key goes first).
+	  ``TSVZed`` does (a string is split on the delimiter, the key goes first,
+	  the cells of a ``.tsv``-family file are right-stripped).
 	- ``sync=True`` acknowledges every write only after it is on disk.
 	- ``timeout``: seconds to wait for each answer (None: no limit).
 	- ``fileName``: a relative path is taken as ``TSVZed`` takes it.
@@ -12581,8 +12591,8 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells."""
-		return _setCells(key, value, self.delimiter, str.rstrip)[1]
+		itself is live only a look at the store tells. (The cells of a .tsvz store's as given: every reader strips them as the store says.)"""
+		return _setCells(key, value, self.delimiter, str.rstrip, False if self._spec else None)[1]
 
 	@staticmethod
 	def _fields(cells):

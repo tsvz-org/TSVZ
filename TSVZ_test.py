@@ -3411,13 +3411,13 @@ def test_tsvzed_spec_markers_through_the_api(tmp_path):
 	t['#_return_defaults_when_missing_#'] = 'false'
 	t['#__tool__#'] = 'meta'
 	t['#_fill_empty_with_default_#'] = 'maybe'  # rejected: not written
-	assert t['a'] == ['a', 'G', '0'] and '#__tool__#' not in t
+	assert t['a'] == ['a', '', ''] and '#__tool__#' not in t
 	with pytest.raises(KeyError):
 		t['missing']
 	del t['#_defaults_#']
 	assert t.defaults == ['#_defaults_#']
 	t.close()
-	assert open(p, 'rb').read() == (b'#_defaults_#\tG\t0\na\tG\t0\n#_return_defaults_when_missing_#\tfalse\n'
+	assert open(p, 'rb').read() == (b'#_defaults_#\tG\t0\na\t\t\n#_return_defaults_when_missing_#\tfalse\n'
 									b'#__tool__#\tmeta\n#_defaults_#\n')
 
 
@@ -3490,7 +3490,7 @@ def test_tsvzed_spec_clear_keeps_markers_queued_before_it(tmp_path):
 	t.clear()
 	t['b'] = ['b', '']
 	t.close()
-	assert open(p, 'rb').read() == b'#id\tv\n#_defaults_#\tD\nb\tD\n'
+	assert open(p, 'rb').read() == b'#id\tv\n#_defaults_#\tD\nb\t\n'
 
 
 def test_tsvzed_spec_keeps_queue_when_writes_fail(tmp_path, capsys, monkeypatch):
@@ -4469,8 +4469,8 @@ def test_tsvzed_spec_set_defaults_is_persisted(tmp_path):
 	t['j'] = ['j', '', '']
 	memory = (t['k'], t['j'], list(t.defaults))
 	t.close()
-	assert memory == (['k', 'alice', '0'], ['j', 'NONAME', '0'], ['#_defaults_#', 'NONAME', '0'])
-	assert open(p, 'rb').read() == b'#id\tname\tscore\n#_defaults_#\tNONAME\t0\nk\talice\nj\tNONAME\t0\n'
+	assert memory == (['k', 'alice', '0'], ['j', '', ''], ['#_defaults_#', 'NONAME', '0'])
+	assert open(p, 'rb').read() == b'#id\tname\tscore\n#_defaults_#\tNONAME\t0\nk\talice\nj\t\t\n'
 	t = TSVZ.TSVZed(p, header='id\tname\tscore')
 	assert (t['k'], t['j'], list(t.defaults)) == memory
 	t.setDefaults(None)  # a reset is written as a lone marker
@@ -4489,11 +4489,11 @@ def test_lite_spec_set_defaults_is_persisted(tmp_path):
 	lite['j'] = ['j', '', '']
 	memory = (lite['k'], lite['j'], list(lite.defaults))
 	lite.close()
-	assert memory == (['k', 'alice', '0'], ['j', 'NONAME', '0'], ['#_defaults_#', 'NONAME', '0'])
+	assert memory == (['k', 'alice', '0'], ['j', '', ''], ['#_defaults_#', 'NONAME', '0'])
 	lite = TSVZ.TSVZedLite(p, header='id\tname\tscore', strict=False)
 	assert (lite['k'], lite['j'], list(lite.defaults)) == memory
 	lite.close()
-	assert open(p, 'rb').read() == b'#id\tname\tscore\n#_defaults_#\tNONAME\t0\nk\talice\nj\tNONAME\t0\n'
+	assert open(p, 'rb').read() == b'#id\tname\tscore\n#_defaults_#\tNONAME\t0\nk\talice\nj\t\t\n'
 
 
 def test_set_defaults_during_construction_is_not_written(tmp_path):
@@ -20089,26 +20089,16 @@ class _HandlerLandsHere(object):
 		return self.text
 
 
-def _inside_the_next_set(monkeypatch, ext, handler):
-	"""A cell '1' for a row of ``ext``, and the list of ``handler()``'s runs: it runs once, as a signal handler that lands in
-	the set of that row, after the set took its gate: as a .tsv set reads the cell's text, or a .tsvz set fills the row
-	with the defaults (it reads its cells' text before)."""
+def _inside_the_next_set(handler):
+	"""A cell '1', and the list of ``handler()``'s runs: it runs once, as a signal handler that lands in
+	the set of that row, after the set took its gate, as it reads the cell's text."""
 	ran = []
 
 	def land():
 		if not ran:
 			ran.append(1)
 			handler()
-	if ext == 'tsv':
-		return _HandlerLandsHere('1', land), ran
-	fill, main = TSVZ._specFill, threading.current_thread()
-
-	def filling(*args):
-		if threading.current_thread() is main:
-			land()
-		return fill(*args)
-	monkeypatch.setattr(TSVZ, '_specFill', filling)
-	return '1', ran
+	return _HandlerLandsHere('1', land), ran
 
 
 def _a_handler_that_sets_and_commits(t):
@@ -20119,14 +20109,14 @@ def _a_handler_that_sets_and_commits(t):
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 @pytest.mark.parametrize('handler, sets', [(lambda t: t.commitAppendToFile(), False), (lambda t: t.__setitem__('h', ['h', '1']), True),
 										   (_a_handler_that_sets_and_commits, True)], ids=['commit', 'set', 'set-commit'])
-def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_set(tmp_path, monkeypatch, ext, handler, sets):
+def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_set(tmp_path, ext, handler, sets):
 	# 5.12 waited for ever in these (the handler waited for the lock its own thread held); 5.13 first raised "RuntimeError:
 	# cannot release un-acquired lock" out of the set, and the program died.
 	p = str(tmp_path / ('h.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
 	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's first tick is over: it commits nothing of what follows)
 	t['q'] = ['q', '1']  # (queued: the handler's commit has a row to write)
-	value, ran = _inside_the_next_set(monkeypatch, ext, lambda: handler(t))
+	value, ran = _inside_the_next_set(lambda: handler(t))
 	t['a'] = ['a', value]
 	assert ran == [1]
 	t['b'] = ['b', '2']
@@ -20169,25 +20159,25 @@ def test_a_signal_handlers_set_as_a_closed_stores_write_looks_through_the_queue_
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, monkeypatch, ext):
+def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, ext):
 	# The common graceful stop. 5.13 first raised RuntimeError over the SystemExit (exit status 1 instead of 0, 14 runs of 40
 	# on 3.14).
 	def stop():
 		t.close()
 		raise SystemExit(0)
 	t = TSVZ.TSVZed(str(tmp_path / ('h.' + ext)), header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
-	value, ran = _inside_the_next_set(monkeypatch, ext, stop)
+	value, ran = _inside_the_next_set(stop)
 	with pytest.raises(SystemExit) as stopped:
 		t['a'] = ['a', value]
 	assert ran == [1] and stopped.value.code == 0 and not t._memLock._is_owned()
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_signal_handler_that_closes_the_store_inside_a_set_leaves_the_set_made(tmp_path, monkeypatch, ext):
+def test_a_signal_handler_that_closes_the_store_inside_a_set_leaves_the_set_made(tmp_path, ext):
 	p = str(tmp_path / ('h.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
 	t['a'] = ['a', '1']
-	value, ran = _inside_the_next_set(monkeypatch, ext, t.close)
+	value, ran = _inside_the_next_set(t.close)
 	t['b'] = ['b', value]
 	assert ran == [1] and t['b'] == ['b', '1'] and not t._memLock._is_owned()
 	t.commitAppendToFile()  # (a row set after close() waits for a commit)
@@ -30105,7 +30095,7 @@ def test_tsvzedlite_reload_writes_the_defaults_given_to_a_file_without_them(tmp_
 	t.reload()
 	t['b'] = ['b', '', 'B']
 	t.close()
-	assert _bytes(p) == b'a\tx\tA\n#_defaults_#\tdflt\tD\nb\tdflt\tB\n'
+	assert _bytes(p) == b'a\tx\tA\n#_defaults_#\tdflt\tD\nb\t\tB\n'
 
 
 def test_tsvzedlite_one_column_delete_whose_reload_fails_keeps_no_old_offset(tmp_path, monkeypatch):
@@ -32297,16 +32287,19 @@ def test_a_row_whose_key_is_the_number_0_has_each_value_in_its_column(tmp_path, 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_0_does_not_take_the_columns_default_and_is_one_itself(tmp_path, ext, cls):
 	p = str(tmp_path / ('s.' + ext))
+
+	def filled(default):  # (an empty cell of a .tsvz store stays empty, 5.32)
+		return default if ext == 'tsv' else ''
 	t = _open_class(cls, p, header='id\tv\tw', defaults=['#_defaults_#', 10, 0])
 	assert t.defaults == ['#_defaults_#', '10', '0']
 	t['a'] = ['a', 0, None]
 	t['b'] = ['b', None, 5]
-	assert dict(t.items()) == {'a': ['a', '0', '0'], 'b': ['b', '10', '5']}
+	assert dict(t.items()) == {'a': ['a', '0', filled('0')], 'b': ['b', filled('10'), '5']}
 	t.setDefaults(['#_defaults_#', 0, None])
 	t['c'] = ['c', None, 'x']
-	assert t['c'] == ['c', '0', 'x']
+	assert t['c'] == ['c', filled('0'), 'x']
 	t.close()
-	assert TSVZ.readTabularFile(p, header='id\tv\tw')['a'] == ['a', '0', '0']
+	assert TSVZ.readTabularFile(p, header='id\tv\tw')['a'] == ['a', '0', filled('0')]
 
 
 def test_a_clients_default_of_0_is_written(tmp_path):
@@ -34797,3 +34790,86 @@ def test_a_daemon_thread_begins_no_rewrite_once_the_exit_is_done_with_the_store(
 	assert t.rewrite(force=True) is True  # (another exit handler's, in the main thread, which the end waits for)
 	assert _bytes(p) == b'id\tv\na\t2\nb\t3\n'
 	t.close()
+
+
+# --------------------------------------------------------------------------
+# 5.32: a set of a .tsvz store's row changes only the cells that a reader of that store would change
+# --------------------------------------------------------------------------
+_GIVEN_CELLS = ['', ' ', 'x', 'x ', 'x\t', 'x \t ', 'x\n', 'x\r\n', 'x\xa0', ' x', '\t', 'x<', 'x<LF>', '<lt> ', '#x ', '#', 'x\0', 'x,', 'x, ', 'line\n ',
+				None, 0, False, 1.5, b'', []]
+
+
+@pytest.mark.parametrize('ext', ['tsvz', 'csvz'])
+@pytest.mark.parametrize('fill', ['', 'true'])
+@pytest.mark.parametrize('strip', ['', 'false'])
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_set_keeps_the_cells_that_tsvz_set_keeps(tmp_path, cls, strip, fill, ext):
+	# (every cell lost whatever Python takes for white space at its end, and an empty one took the column's default)
+	d = ',' if ext == 'csvz' else '\t'
+	begun = ('#id{0}a{0}b\n#_strip_trailing_whites_#{0}{1}\n#_fill_empty_with_default_#{0}{2}\n#_defaults_#{0}A {0}B{0}C\n'.format(d, strip, fill)).encode()
+	p, q = str(tmp_path / ('s.' + ext)), str(tmp_path / ('q.' + ext))
+	_touch(p, begun)
+	_touch(q, begun)
+	t = getattr(TSVZ, cls)(p, **({} if cls == 'TSVZClient' else {'strict': False}))
+	for i, cell in enumerate(_GIVEN_CELLS):
+		t['k%d' % i] = ['k%d' % i, cell, 'end'] if i % 2 else [cell, 'end']
+		assert _run('set', q, 'k%d' % i, '' if cell is None or cell in (b'', []) else str(cell), 'end')[0] == 0
+	memory = {key: list(t[key]) for key in t}
+	t.close()
+	assert memory == TSVZ.readTabularFile(p, verbose=False) == TSVZ.readTabularFile(q, verbose=False)
+
+
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_row_of_a_tsvz_store_that_is_set_again_changes_only_what_the_program_changed(tmp_path, cls):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#id\ta\tb\tc\n#_defaults_#\tguest\t0\tzz\ne\t\t5\tx\nn\tv\xc2\xa0\t5\tx\nl\tline<LF>\t5\tx\nk<LF>\t\t\tx\n')
+	t = getattr(TSVZ, cls)(p)
+	before = {key: list(t[key]) for key in t}
+	for key in before:
+		if cls == 'TSVZClient' and key == 'k\n':
+			continue  # (docs/limitations.md: a client's set writes the key without its line break)
+		row = list(t[key])
+		row[-1] = 'new'
+		t[key] = row
+		before[key][-1] = 'new'
+	assert {key: list(t[key]) for key in t} == before
+	t.close()
+	assert TSVZ.readTabularFile(p, verbose=False) == before
+
+
+@pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
+def test_a_line_of_text_set_in_a_tsvz_store_leaves_its_line_end(tmp_path, cls):
+	p = str(tmp_path / 's.tsvz')
+	t = getattr(TSVZ, cls)(p)
+	for key, line in (('a', 'a\t1\n'), ('b', '2\r\n'), ('c', 'c\t\n')):
+		t[key] = line
+	t['gone'] = ['gone', '1']
+	t['gone'] = 'gone\n'
+	t.close()
+	assert _bytes(p) == b'a\t1\nb\t2\nc\t\ngone\t1\ngone\n'
+
+
+def test_a_set_is_made_ready_anew_where_the_stores_stripping_changes_meanwhile(tmp_path, monkeypatch):
+	p, real = str(tmp_path / 's.tsvz'), TSVZ._setCells
+	_touch(p, b'#_strip_trailing_whites_#\tfalse\n')
+	t = TSVZ.TSVZed(p, append_check_delay=60)
+
+	def cells(*args):
+		made = real(*args)
+		monkeypatch.setattr(TSVZ, '_setCells', real)
+		_in_a_daemon_thread(lambda: t.__setitem__('#_strip_trailing_whites_#', 'true'))  # (another thread's, once this set has looked)
+		return made
+	monkeypatch.setattr(TSVZ, '_setCells', cells)
+	t['a'] = ['a', 'x ']
+	assert t['a'] == ['a', 'x']
+	t.close()
+	assert TSVZ.readTabularFile(p, verbose=False) == {'a': ['a', 'x']}
+
+
+def test_a_marker_set_in_a_tsvz_store_is_stripped_as_before(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	with TSVZ.TSVZed(p) as t:
+		t['#_defaults_#'] = ['#_defaults_#', 'x\n', 'y ']
+		t['#_member_size_#'] = '4096\n'
+		t['a'] = ['a', '', '1']
+	assert _bytes(p) == b'#_defaults_#\tx\ty\n#_member_size_#\t4096\na\t\t1\n'
