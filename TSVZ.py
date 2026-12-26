@@ -12243,11 +12243,7 @@ class _ServeHandle(object):
 		classes = _serveClasses()
 		gid = _serveGroup(self.group)
 		mode = self.mode if self.mode is not None else (0o660 if gid is not None else 0o600)
-		shared = self.group is not None or self.mode is not None
-		base = os.environ.get('XDG_RUNTIME_DIR', '')
-		if shared or not base or not os.path.isdir(base) or not os.access(base, os.W_OK):
-			base = tempfile.gettempdir()  # others cannot enter a private runtime directory
-		self.socketDir = tempfile.mkdtemp(prefix='tsvz-', dir=base)
+		self.socketDir = tempfile.mkdtemp(prefix='tsvz-')  # (not in $XDG_RUNTIME_DIR, which goes as its user's last session ends)
 		path = os.path.join(self.socketDir, 's')
 		self.server = classes['unix'](path, classes['handler'])
 		if gid is not None:
@@ -13448,7 +13444,8 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 			args.store, info.get('pid'), _SERVE_STOP_WAIT, ' ({})'.format(why) if why else ''), 'error')
 		return 1
 	if not status and (_serveLookup(args.store)[0] or {}).get('address') == info['address']:  # (one that stops removes it)
-		status, why = 1, 'left its pointer file, as one that is killed does: a scrub or clear under way can be half done'
+		status, why = 1, ('left its pointer file: the folder of the store was renamed while it ran, or it was killed, and then a scrub or clear '
+						  'under way can be half done')
 	if status:
 		logger.teelog('tsvz: {}: the handler stopped, but {}'.format(args.store, why), 'error')
 	return 1 if status else 0

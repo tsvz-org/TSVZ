@@ -6404,8 +6404,9 @@ def test_tsvz_client_is_safe_to_share_between_threads(tmp_path, served):
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
-def test_serve_group_socket_is_not_put_in_a_private_runtime_dir(tmp_path, served, monkeypatch, short_dir):
-	"""I6: a socket meant for a group does not go under a 0700 XDG_RUNTIME_DIR."""
+def test_serve_puts_no_socket_in_a_private_runtime_dir(tmp_path, served, monkeypatch, short_dir):
+	"""I6: a socket meant for a group does not go under a 0700 XDG_RUNTIME_DIR; from 5.32 no other does either: the folder goes as its user's last
+	session ends, and the handler ran on where no command could reach it and no other handler be started."""
 	import pathlib
 	xdg = pathlib.Path(short_dir) / 'xdg'  # (the handler binds <xdg>/tsvz-XXXXXXXX/s: short_dir's reason)
 	xdg.mkdir()
@@ -6413,7 +6414,7 @@ def test_serve_group_socket_is_not_put_in_a_private_runtime_dir(tmp_path, served
 	monkeypatch.setenv('XDG_RUNTIME_DIR', str(xdg))
 	handle = served(str(tmp_path / 'g.tsvz'), group=str(os.getgid()))
 	assert not handle.address.startswith('unix:' + str(xdg))
-	assert served(str(tmp_path / 'h.tsvz')).address.startswith('unix:' + str(xdg))
+	assert not served(str(tmp_path / 'h.tsvz')).address.startswith('unix:' + str(xdg))
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
@@ -7413,7 +7414,7 @@ def test_tsvz_stop_tells_a_handler_that_was_killed_from_one_that_stopped(tmp_pat
 	handler = _stand_in(os.path.join(short_dir, 's'), p, ends)
 	status, out, err = _run('stop', p)
 	handler.join(10)
-	assert (status, out, 'left its pointer file, as one that is killed does' in err) == ((1, '', True) if killed else (0, '', False))
+	assert (status, out, 'left its pointer file' in err and 'or it was killed' in err) == ((1, '', True) if killed else (0, '', False))
 
 
 def _unix_sockets(path):
@@ -35086,3 +35087,21 @@ def test_a_ctrl_c_in_an_open_that_waits_for_another_programs_lock_ends_it_at_onc
 		freed.cancel()
 		TSVZ._unlockFile(f)
 	assert _bytes(p) == b'id\tv\na\t1\n'
+
+
+# --------------------------------------------------------------------------
+# 5.32: what stop says of a renamed folder
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_stop_names_a_renamed_folder_where_the_handler_leaves_its_pointer_file(tmp_path):
+	os.mkdir(str(tmp_path / 'd'))
+	proc = _serve_process(str(tmp_path / 'd' / 's.tsvz'))
+	try:
+		os.rename(str(tmp_path / 'd'), str(tmp_path / 'e'))
+		done = _cli('stop', str(tmp_path / 'e' / 's.tsvz'))
+		assert done.returncode == 1 and 'the folder of the store was renamed while it ran' in done.stderr
+		proc.communicate(timeout=60)
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+			proc.communicate()
