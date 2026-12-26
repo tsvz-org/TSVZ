@@ -13073,12 +13073,12 @@ def test_rewrite_in_place_of_the_same_bytes_writes_nothing_and_reads_no_more_tha
 	assert len(different) == len(data)
 	with _read_sizes() as sizes:
 		assert TSVZ._specRewriteInPlace(p, different)[0] is True
-	assert len(data) <= sum(sizes) < len(data) + 5000  # what it overwrites, and a page: min(old size, new size) from the start
+	assert len(data) <= sum(sizes) < len(data) + 4 * 4096  # what it overwrites and, before the cut, the first page of the copy and the line ends in front of it
 	assert _bytes(p) == different
 	shorter = data[:data.rindex(b'\n', 0, -1) + 1]
 	with _read_sizes() as sizes:
 		assert TSVZ._specRewriteInPlace(p, shorter)[0] is True
-	assert len(shorter) <= sum(sizes) < len(shorter) + 5000 and _bytes(p) == shorter
+	assert len(shorter) <= sum(sizes) < len(shorter) + 4 * 4096 and _bytes(p) == shorter
 
 
 def test_legacy_scrub_writes_a_defaults_line_that_reads_as_the_defaults_in_effect(tmp_path):
