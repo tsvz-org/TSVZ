@@ -20752,8 +20752,9 @@ def _collected_at(n, run, call):
 	# (up to 3.11 a freed 2-tuple is kept for the next, and taking it counts for no collection: these empty that list of 2,000)
 	held = [tuple([i, i]) for i in range(2500)]
 	gc.collect(0)  # (the youngest only, where all this garbage is: a full collection of a test run takes a long while)
+	ended = threading.Event()
 	gc.disable()
-	_Garbage(run)
+	_Garbage(lambda: (run(), ended.set()))
 	gc.set_threshold(n)
 	gc.enable()
 	try:
@@ -20761,6 +20762,8 @@ def _collected_at(n, run, call):
 	finally:
 		gc.set_threshold(*old)
 		gc.collect(0)  # (where the call allocated fewer)
+	# (a collection that another thread runs, the writer thread of the store say, may have it: this one then returns at once, and run() waits for the lock)
+	assert _wait_for(lambda: ended.is_set() or gc.collect() is None, 60)
 
 
 @pytest.mark.parametrize('last', [True, False], ids=['to-the-end', 'to-the-beginning'])
