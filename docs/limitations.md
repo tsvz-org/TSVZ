@@ -504,13 +504,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A compressed file whose text has no final newline takes an appended member as lines of its own
 - Kind: known limitation
 - What the operator sees: a `.tsv.gz` (or `.bz2`, `.xz`, `.zst`) written by hand or by another tool whose text
-  does not end in a newline: when another process appends a member, a `TSVZed` reading it from where it left off
+  does not end in a newline: when TSVZ up to 5.30 or another tool (`gzip >>`) appends a member, a `TSVZed` reading it from where it left off
   takes the member's first line as a row of its own, where a full read joins it onto the file's last line. Memory
   then holds one row more than a reopened store, until its next full read. TSVZ always ends its lines.
-- Why: only hand-made files are affected, and TSVZ's own appends to such a file make the same join; fixing it
-  means tracking whether the decompressed text ends in a newline, in two places.
+- Why: only hand-made files are affected; fixing it means tracking whether the decompressed text ends in a newline, in two places.
 - Revisit when: someone keeps compressed stores written by another tool.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)".
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31, whose own appends to such a file begin a new line.
 
 ### A multi-member compressed rewrite killed inside a later member's write can bring old rows back
 - Kind: known limitation
@@ -589,6 +588,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   blank at the end (`bob`, `bob<0xA0>` in cp1252; in latin-1 also 0x85), and a `.psv` file in cp932, GBK or Big5, some of
   whose characters hold the byte of `|`. Up to 5.28 it was so for any two keys that differ only in bytes that are not
   UTF-8. Give the scrub the file's encoding: `scrubTabularFile('f.csv', encoding='cp1252')`; the command has no option for it.
+  To the command two such keys are one: `tsvz popitem` on a job list of one column in GBK prints one job and takes out every one whose name reads the
+  same, with a warning, and `tsvz delete` does the same. There, use the library with `encoding=`.
 - Why: what is dead depends on the reader; keeping every line any reader could need would keep most of the lines a
   compaction exists to drop. For the delete: in that shape, a stand-in that keeps the count for the reader given H gives
   3.39's strict reader a row.
@@ -603,7 +604,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   covers. Narrowed in 5.10 (under a header line 1 does not hold, also kept for the readers that count from line 1). Widened
   in 5.11 (2026-11-09, the user chose "Widen it (Recommended)"): a line 5.10 kept only by its wrong model of 3.39's
   defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order. The paragraph
-  on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again").
+  on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again"); its last two sentences: chief's
+  decision C1489, 2026-12-26 (not the user's words; to undo: "an encoding option for the command").
 
 ### A stdout nobody reads can abort or hold the exit
 - Kind: known limitation

@@ -2062,8 +2062,8 @@ _LAST_MEMBER_MAX = 1 << 16
 
 
 def _endsLine(f, codec, size):
-	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins within its last _LAST_MEMBER_MAX
-	bytes, is whole, and ends in b'\\n' or holds nothing."""
+	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins
+	within its last _LAST_MEMBER_MAX bytes, is whole, and ends in b'\\n' or holds nothing."""
 	f.seek(max(size - _LAST_MEMBER_MAX, 0))
 	tail = f.read(min(size, _LAST_MEMBER_MAX))
 	start = tail.rfind(_CODECS[_CODEC_NAMES[codec]][3])
@@ -2111,7 +2111,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 
 	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
 	  legacy reader it is a record) or, in a spec part, cut off, as those bytes were never committed (spec §4.3), noted on
-	  ``reporter``; in a compressed file, of either kind, an empty line goes first where its text is not seen to end one (_endsLine). It is cut off only where ``tailPolicy`` is that same end, the file's
+	  ``reporter``; in a compressed file, of either kind, an empty line goes first where its text is not seen to end one
+	  (_endsLine). It is cut off only where ``tailPolicy`` is that same end, the file's
 	  size and where its last whole line ends, from a look before this one: else _EndsInLine is raised, and nothing changed;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
 	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for

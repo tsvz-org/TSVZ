@@ -163,6 +163,8 @@ named like an operation then needs a path prefix (`./read`).
   begin with `-` (`-5`); after `--` every argument is positional. `set KEY`
   alone deletes KEY, as in 3.39. `set KEY ''` stores an empty cell in a `.tsvz`
   store; in a `.tsv` file it deletes KEY, as in 3.39.
+- **Files are read as UTF-8.** In a `.tsv`-family file in another encoding, keys that read alike are one to the command: `popitem` and
+  `delete` take out all of them, with a warning. Use the library with `encoding=` there.
 - **Bulk input.** `set STORE -` and `delete STORE -` read records or keys from
   stdin and append them in one write. An unterminated last line is ignored,
   with a warning. For a `.tsv`-family file the lines are read as the file's own
@@ -492,6 +494,54 @@ with no header (or `verifyHeader=False`), anything written to a file the damage 
 empty; the keys it sets or deletes then take its values, and the keys it left out keep
 memory's. An explicit `reload()` while the file is damaged replaces memory with the
 damaged file, as asked, and warns.
+
+On a file system that has no locks at all (by its manual a Lustre mount without `flock`; no real one was tested), rows are
+appended without one, with one warning a program (5.31; up to 5.30 that raised), and a scrub or a rewrite
+fails. Mount it with `flock`, or let one program at a time write to a file there.
+
+## Backups
+
+Name a copy of a store `STORE.bak`, or put it in another folder: `cp -p jobs.tsvz jobs.tsvz.bak`. A `.tsvz` name with a hexadecimal number behind it
+(`jobs.tsvz.1`, `jobs.tsvz.20261224`, `jobs.tsvz.2.gz`) is a part of the store ([spec §17](tsvz-spec-v1.md#17-multi-part-files)): it is read
+with the store, and the one with the highest number takes every later row. A write says so once a program where that is a number that a person
+gives (5.31).
+
+Where a copy has taken rows so, do not remove it: it holds every row since. Stop the programs that write to the store, `gunzip` the copy where it is
+compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
+`cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
+
+## Upgrading to 5.31 from 5.30
+
+**Upgrade wherever a scrub or a rewrite can be cut short: a job that is killed, a machine that loses power.** Up to 5.30 a `scrub`, a `rewrite()`, an
+automatic rewrite or a delete in a file of one column that was cut could lose rows, in a `.tsv` and in a `.tsvz` file. Now it loses none
+([Fault tolerance](#fault-tolerance)). The file formats are unchanged. Restart a running `tsvz serve`.
+
+**Look at first**
+
+- **A rewrite writes the text twice and syncs it three times.** It needs that much free room for a moment, and takes longer on a slow disk. Without the room
+  it writes over the file at once, as before.
+- **More `.damaged-<time>` copies, readable by the file's owner alone.** A scrub of a damaged compressed `.tsv`-family file keeps one now, a `TSVZed` that
+  makes such a file again too, and a scrub of a `.tsvz` file that replaces invalid UTF-8 or a wrong checksum: a store that gets such bytes daily gets a copy at
+  each scrub. A job that collects these copies must run as the file's owner. Remove them once you have looked at them.
+- **A compressed `.tsv`-family file is read on behind a damaged member.** 5.30 stopped there, without the rows behind it, and the next scrub or set wrote the
+  file without them. Read files that a warning named again; damage in the first member still stops the read.
+- **`x.csv.1`, `x.psv.1` and `x.nsv.1` (a rotated file) have the delimiter of their name.** They were read and written with a tab. For one that TSVZ itself wrote so,
+  give the tab: `-d tab`, `delimiter='tab'`.
+- **A backup named `jobs.tsvz.1` takes the store's rows,** as before. A write now says so: see [Backups](#backups).
+
+**Rows that were lost**
+
+- The first row behind a compressed text that does not end in a newline (`printf 'a\t1' | gzip`) was joined to its last line.
+- `gzip jobs.tsvz` beside numbered parts hid every row in it. It is read as the first part now.
+- A shell's `>>` beside a rewrite loses a row only in the very instant of a write, and no half of a line is taken for a whole one. A scrub gets through beside it.
+- With `§`, or another delimiter from U+0080 to U+00BF, two old keys that hold it themselves keep their rows: [what to do first](#upgrading-to-530-from-529).
+
+**Also**
+
+- Where the file system has no locks at all, rows are appended without one, with a warning; it raised.
+- Warnings no longer go to standard output where standard error is closed or full.
+- A file that cannot be made is said with the reason. `lastLineOnly=True` no longer gives the header of a file with no row, and is quick at a very long line.
+- The first scrub of a compressed file writes it again though nothing is to be dropped, as its line 1 is a member of its own now.
 
 ## Upgrading to 5.30 from 5.29
 
@@ -2715,7 +2765,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
 
 | # | Change |
 |---|---|
-| L1 | Appending after an unterminated last line writes `\n` first; 3.39 merged the two lines. |
+| L1 | Appending after an unterminated last line writes `\n` first (from 5.31 to a compressed file too); 3.39 merged the two lines. |
 | L2 | Setting a row whose values are all empty deletes it in memory too (it already meant delete on disk), with a warning. |
 | L3 | `TSVZedLite` on a compressed file keeps rows in memory; 3.39 read compressed bytes as text. Rows held in memory (also `#` keys) are returned directly. |
 | L4 | New warnings on stderr (invalid encoding, lines dropped by `strict`); data unchanged. |
