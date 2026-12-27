@@ -9557,10 +9557,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 			assert t.deSynced, 'a rewrite whose fsync failed was taken for done'
 		return
 	assert 'Failed' not in out and 'rror' not in out, out
-	# (a rewrite: each of its two writes, and the cut. A clear of a .tsv.gz: the cut alone, or, where a second has begun since the header's
-	# member was made, which holds the time, that member too)
-	syncs = [3] if method in ('rewrite', 'hardMapToFile') else [1, 2] if method == 'clear_file' and suffix == 'tsv.gz' else [1]
-	assert not t.deSynced and len(calls) in syncs, calls
+	assert not t.deSynced and len(calls) == (3 if method in ('rewrite', 'hardMapToFile') else 1), calls  # (a rewrite: each of its two writes, and the cut; the header's member is there, byte for byte)
 	assert t.dirty == (method == 'append')  # the append leaves the file holding a twice, as it did
 	assert _back(p) == ({} if method == 'clear_file' else dict(t))
 
@@ -34047,6 +34044,39 @@ def test_a_cut_rewrite_of_one_big_member_loses_no_row(tmp_path, suffix, header, 
 	for n, state in enumerate(list(_states(begin, made, TSVZ._PAGE)) + list(_power_cuts(begin, made, TSVZ._PAGE))):
 		_touch(p, state)
 		assert TSVZ.readTabularFile(p, header=header, verbose=False) == before, n
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
+def test_a_line_1_that_is_there_already_is_not_synced_alone(tmp_path, suffix):
+	# (gzip writes the time into each member, up to Python 3.13: a store made in another second, which is every one, was synced once more at each rewrite)
+	p, header = str(tmp_path / ('s.' + suffix)), '' if 'tsvz' in suffix else 'key\tval'
+	first = _member(suffix, b'#_version_#\t1\n' if 'tsvz' in suffix else b'key\tval\n')
+	first = first[:4] + b'\1\2\3\4' + first[8:] if suffix.endswith('.gz') else first  # (dated, as 5.30 and other writers leave it)
+	rnd = random.Random(5)
+	begin = first + _member(suffix, b''.join(b'k%d\t%x\n' % (i % 300, rnd.getrandbits(100)) for i in range(1200)))
+	_touch(p, begin)
+	before = TSVZ.readTabularFile(p, header=header, verbose=False)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	assert len(before) == 300 and made.count(('s',)) <= 4
+	assert not suffix.endswith('.gz') or _bytes(p)[4:8] == bytes(4)  # (no time in the member, on every Python)
+	for n, state in enumerate(list(_states(begin, made, TSVZ._PAGE)) + list(_power_cuts(begin, made, TSVZ._PAGE))):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p, header=header, verbose=False) == before, n
+	_touch(p, begin)
+	TSVZ.scrubTabularFile(p, header=header)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	assert not made  # (a scrub that changes nothing writes nothing)
+	TSVZ.appendTabularFile(p, ['k150', 'new'], header=header)
+	later = TSVZ.readTabularFile(p, header=header, verbose=False)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	assert made.count(('s',)) == 3 and TSVZ.readTabularFile(p, header=header, verbose=False) == later
+	if 'tsvz' not in suffix:
+		with _writes_of(p) as made:
+			TSVZ.clearTabularFile(p, header=header, verifyHeader=True)
+		assert made.count(('s',)) == 1 and TSVZ.readTabularFile(p, header=header, verbose=False) == {}  # (the cut alone: line 1 is there)
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])

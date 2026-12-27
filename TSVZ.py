@@ -2395,6 +2395,10 @@ def _compressBytes(codec, data, level=1, memberSize=None):
 	_requireCodec(codec)
 	name = _CODEC_NAMES.get(codec, codec)
 	compress = functools.partial(_codecModule(name).compress, **_codecWriteOptions(name, level))
+	if name == 'gzip':  # (bytes 4 to 7 of a member say when it was made: zero, as Python 3.14 leaves them, the same text gives the same bytes, and what a file holds already is not written again)
+		def compress(data, dated=compress):
+			member = dated(data)
+			return member[:4] + bytes(4) + member[8:]
 	size = memberSize or _DEFAULT_MEMBER_SIZE
 	if len(data) <= size:
 		return compress(data)
