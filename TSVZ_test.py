@@ -35397,6 +35397,26 @@ def test_a_pop_whose_sync_fails_gives_its_row_also_where_the_store_asks_for_the_
 	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['d']
 
 
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('name,begun,sync,pop', [
+	('s.tsvz', b'#_write_ack_#\tdisk\na\t1\n', False, lambda client: client.pop('a')),
+	('s.tsv', b'id\tv\na\t1\n', True, lambda client: client.pop('a')),
+	('jobs.tsv', b'job1\njob2\n', True, lambda client: client.popitem())])
+def test_a_stop_syncs_again_after_a_served_pop_whose_sync_failed(tmp_path, served, monkeypatch, capsys, name, begun, sync, pop):
+	# (the row was given with the error, and the stop that followed synced nothing and answered 0)
+	p = str(tmp_path / name)
+	_touch(p, begun)
+	handle = served(p)
+
+	def failing(fd):
+		raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_fsync', failing)
+	with TSVZ.TSVZClient(p, sync=sync) as client:
+		assert pop(client) and 'fsync failed' in capsys.readouterr().err
+	answer = _raw(handle.address, b'stop\n')  # (the request itself: tsvz stop would wait for this in-process server to go)
+	assert b'#1\t' in answer and b'Input/output error' in answer
+
+
 @pytest.mark.parametrize('fails', [1, 2, 3])
 @pytest.mark.parametrize('operation', [('pop', 'job1'), ('popitem',), ('popitem', 'first')])
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])

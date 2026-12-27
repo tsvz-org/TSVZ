@@ -11465,7 +11465,8 @@ class _ServeStore(object):
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
-		def unsynced(e):  # (a pop's row is out of the file: its answer is its only copy)
+		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop syncs again, and says where it cannot)
+			self.writer.unsynced = True
 			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
 
 		def append():
@@ -11478,7 +11479,7 @@ class _ServeStore(object):
 					except OSError as e:
 						if not drops:
 							raise
-						unsynced(e)
+						notSynced(e)
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
@@ -11499,7 +11500,7 @@ class _ServeStore(object):
 							self.sync(log)
 							if not answer or answer is _SERVE_PARTIAL or answer[0] in self.data:
 								raise
-							unsynced(e)
+							notSynced(e)
 							rows = []
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
