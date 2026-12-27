@@ -34339,12 +34339,6 @@ _EMPTY_LINE_1 = {
 }
 
 
-def _text(p):
-	"""What the file ``p`` holds, decompressed."""
-	suffix = p.rpartition('.')[2]
-	return _bytes(p) if suffix == 'tsv' else TSVZ._decodeMembers(suffix, _bytes(p))[0]
-
-
 def _served(p, header, *argv):
 	"""``tsvz argv[0] p argv[1:]`` through a server of ``p`` that was given ``header``."""
 	handle = TSVZ._ServeHandle(p)
@@ -34515,6 +34509,7 @@ def test_a_job_list_of_which_a_member_is_damaged_gives_each_job_once(tmp_path, s
 	assert got == [(0, job + '\n') for job in reversed(jobs)] + [(3, '')]
 	if header:  # (the header is there again)
 		assert TSVZ.readTabularFile(p, header=header) == {} and _bytes(p) != b''
+		assert _text(p).startswith(b'job\n')
 	_touch(p, data)
 	with TSVZ.TSVZedLite(p, header=header or '') as lite:
 		del lite[jobs[2]]
