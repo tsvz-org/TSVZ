@@ -1398,3 +1398,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
 - Revisit when: tsvz-rs 0.2.14.
+
+### A program that ends beside another one's appends can, very rarely, die at its very end
+- Kind: deferred
+- What the operator sees: a program opens a `TSVZed` of a `.tsv`-family file while another program appends to it, and ends at once: about one run in 3,600 ends by
+  SIGABRT (exit code 134 in a shell; `malloc_consolidate(): invalid chunk size`, `double free or corruption`), once all its own work is done and written (Python 3.11 on
+  a busy machine, twelve such programs side by side; 5.30 does the same). A script that asks for the exit code then takes it for a failure.
+- The way out: `close()` the store before the program ends (none of 30,000 runs ended so).
+- Why: a store with nothing to write is let go of at the exit without a wait for its writer thread, which has hashed what it read with OpenSSL; the thread's end and
+  OpenSSL's own clean-up at the program's end can then free the same memory. Without OpenSSL none of 18,000 runs ended so, with it 5.
+- Revisit when: 5.32.

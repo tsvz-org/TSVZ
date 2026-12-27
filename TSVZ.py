@@ -4407,7 +4407,7 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 	strictness, reads the file as before. Strict and loose scrubs write the same. Lines are copied as bytes: text the
 	encoding cannot hold never refuses a scrub. The one line a scrub may add: a header passed with
 	``verifyHeader=False`` goes first when line 1 is not it. A file that holds nothing (no byte, or only empty streams)
-	is left as it is; a compressed file is written again whole (recompressed) even when nothing is dropped."""
+	is left as it is; a compressed one is compressed anew, and written only where its bytes are then others."""
 	given = list(taskDic.items()) if taskDic else []
 	if taskDic is None:
 		taskDic = {}

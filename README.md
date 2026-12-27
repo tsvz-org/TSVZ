@@ -565,7 +565,7 @@ room for the new text a second time
 - Warnings no longer go to standard output where standard error is closed or full.
 - A file that cannot be made is said with the reason. `lastLineOnly=True` no longer gives the header of a file with no row, and is quick at a very long line.
 - The first scrub of a compressed file writes it again though nothing is to be dropped, as its line 1 is a member of its own now.
-- A `.tsv.gz` or `.tsvz.gz` member that TSVZ writes holds no time now, so the same text gives the same bytes: a scrub that changes nothing writes nothing, as in `.bz2` and `.xz`.
+- What TSVZ itself writes into a `.tsv.gz` or `.tsvz.gz` file holds no time now, so a second scrub with nothing written in between writes nothing, as in `.bz2` and `.xz`.
 - `popitem` in a damaged compressed file of one column could give the same job over and over, and a delete there left its key: both take the key out now.
 
 ## Upgrading to 5.30 from 5.29
