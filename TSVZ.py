@@ -11299,13 +11299,41 @@ class _ServeStore(object):
 		no checksums; of a compressed one the members have their own."""
 		with self.lock:
 			self.writer.barrier()
-			reporter, mismatches = _Reporter(self.path, log), []
-			try:
+			reporter = _Reporter(self.path, log)
+
+			def look():
 				if self.spec:
-					mismatches = _specVerify(self.path, self.delimiter, reporter)
-				elif _isCompressedFile(self.path):
+					return _specVerify(self.path, self.delimiter, reporter)
+				if _isCompressedFile(self.path):
 					self._loadLegacy(reporter, log)
-				return mismatches, not reporter.incomplete(), reporter.has('damaged') or reporter.has('zero-fill')
+				else:  # (a plain file has nothing to check but that it can be read: one that this user may not read is not sound)
+					try:
+						with open(self.path, 'rb'):
+							pass
+					except OSError as e:
+						reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
+				return []
+
+			def damaged():
+				return reporter.has('damaged') or reporter.has('zero-fill')
+			try:
+				mismatches = look()
+				# A member cut short at the end may be an append under way, which readers take no lock against: where damage is all that was found,
+				# it is looked at once more with appenders held off (spec §18.6). Not where the file cannot be opened for writing: the first answer.
+				if damaged() and not mismatches and not reporter.incomplete() and _LOCK_KIND in ('ofd', 'flock'):
+					try:
+						held = open(_storeParts(self.path)[1] if self.spec else self.path, 'r+b')
+					except OSError:
+						pass
+					else:
+						with held:
+							_lockFile(held, _APPEND)
+							try:
+								reporter.rewind([])
+								mismatches = look()
+							finally:
+								_unlockFile(held)
+				return mismatches, not reporter.incomplete(), damaged()
 			finally:
 				reporter.flush()
 				if not self.spec:

@@ -35335,6 +35335,50 @@ def test_verify_of_a_store_that_stops_at_damage_says_that_it_could_not_read_all(
 	assert _run('-q', 'verify', p) == (1, '', 'tsvz: {}: could not read every part of the store\n'.format(p))
 
 
+@pytest.mark.skipif(not _UNIX or os.geteuid() == 0, reason='a file that its owner may not read')
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_verify_of_a_file_that_may_not_be_read_exits_1(tmp_path, ext):
+	# (a plain .tsv file was not opened at all, and was said to be sound)
+	p = str(tmp_path / ('s.' + ext))
+	_touch(p, b'a\t1\n')
+	os.chmod(p, 0)
+	status, out, err = _run('-q', 'verify', p)
+	assert (status, out) == (1, '') and 'could not read every part' in err
+
+
+@pytest.mark.skipif(TSVZ._LOCK_KIND not in ('ofd', 'flock'), reason='the append lock')
+@pytest.mark.parametrize('writes', ['ends', 'read-only'])
+@pytest.mark.parametrize('name', ['s.tsvz.gz', 's.tsv.gz'])
+def test_verify_beside_an_append_under_way_looks_again_once_it_is_over(tmp_path, monkeypatch, name, writes):
+	# (it read the half of a member that had been written, and said that a healthy store was damaged: exit status 1. In a file that cannot be
+	# opened for writing the first answer stands)
+	p = str(tmp_path / name)
+	member = gzip.compress(b'b\t2\n')
+	_touch(p, gzip.compress(b'a\t1\n') + member[:12])
+	real = TSVZ._lockFile
+	writer = open(p, 'ab')
+	real(writer, TSVZ._APPEND)
+
+	def lock(f, mode=TSVZ._REWRITE):
+		if mode == TSVZ._APPEND and not writer.closed:  # (verify asks for the lock: the append ends and lets go of it)
+			writer.write(member[12:])
+			writer.flush()
+			TSVZ._unlockFile(writer)
+			writer.close()
+		return real(f, mode)
+	monkeypatch.setattr(TSVZ, '_lockFile', lock)
+	if writes == 'read-only':
+		if os.geteuid() == 0:
+			writer.close()
+			pytest.skip('root opens a read-only file for writing')
+		os.chmod(p, 0o444)
+		assert _run('-q', 'verify', p)[0] == 1
+		writer.close()
+	else:
+		assert _run('-q', 'verify', p) == (0, '', '')
+		assert writer.closed
+
+
 # --------------------------------------------------------------------------
 # 5.32: a write that no read would give back, or that may not outlast a power cut, has failed
 # --------------------------------------------------------------------------
