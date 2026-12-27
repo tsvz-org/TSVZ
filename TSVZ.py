@@ -13505,7 +13505,8 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 					  'store half rewritten'.format(args.store), 'error')
 		return 1
 	logger.teelog('tsvz: stopped serving {}'.format(args.store))
-	return 0
+	# (what it wrote may not outlast a power cut, and the sync said so: a service manager, or a `wait`, is not told that all went well)
+	return 1 if handle.store is not None and handle.store.writer.syncError else 0
 
 
 def _cliStop(args, delimiter, logger, stdin, stdout):

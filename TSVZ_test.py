@@ -7377,7 +7377,7 @@ TSVZ._ServeStore._fsync = fsync
 		assert _run('set', p, 'b', '2')[0] == 0  # (5.29: with none made there is nothing to sync)
 		status, out, err = _run('stop', p)
 		assert (status, out) == (1, '') and 'the handler stopped, but [Errno 13] Permission denied' in err
-		assert proc.wait(10) == 0 and not os.path.exists(p + '.serve')
+		assert proc.wait(10) == 1 and not os.path.exists(p + '.serve')  # (and so does the server, whose service manager or `wait` saw 0)
 	finally:
 		if proc.poll() is None:
 			proc.kill()
