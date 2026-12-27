@@ -35565,6 +35565,85 @@ def test_a_job_popped_from_a_file_of_one_column_is_printed_or_stays_whichever_sy
 	assert ('Input/output error' in err) == (len(calls) >= fails)
 
 
+@pytest.mark.parametrize('operation', ['pop', 'popitem'])
+@pytest.mark.parametrize('what', ['the file is gone', 'taken before', 'taken since'])
+def test_a_job_whose_pop_failed_is_not_given_though_a_read_no_longer_finds_it(tmp_path, monkeypatch, what, operation):
+	# (it was given, with "fsync failed", wherever the read after the error did not find it: a job still in the file, or one that another
+	# worker had got, was done twice)
+	p, real, calls = str(tmp_path / 'jobs.tsv'), TSVZ._specRewriteInPlace, []
+	_touch(p, b'job1\njob2\njob3\n')
+
+	def sync(fd):
+		raise OSError(errno.EIO, 'Input/output error')
+
+	def rewrite(*args, **kwargs):
+		calls.append(1)
+		if what != 'taken since':  # (the file cannot be opened)
+			if what == 'the file is gone':
+				os.rename(p, p + '.away')
+			raise OSError(errno.EACCES, 'Permission denied')
+		monkeypatch.setattr(TSVZ, '_fsync', sync)  # (the first sync fails, and the row stays)
+		try:
+			return real(*args, **kwargs)
+		finally:
+			assert _bytes(p) == b'job1\njob2\njob3\n'
+			_touch(p, b'job2\njob3\n')  # (the next worker, which waited for the lock)
+	with TSVZ.TSVZClient(p) as client:
+		assert client.keys() == ['job1', 'job2', 'job3']
+		if what == 'taken before':
+			_touch(p, b'job2\njob3\n')
+		monkeypatch.setattr(TSVZ, '_specRewriteInPlace', rewrite)
+		with pytest.raises(OSError):
+			client.popitem(last=False) if operation == 'popitem' else client.pop('job1')
+		monkeypatch.undo()
+	assert calls == [1]
+
+
+@pytest.mark.parametrize('header', ['', 'job'], ids=['bare', 'header'])
+@pytest.mark.parametrize('name, damaged', [('q.tsv', False), ('q.tsv.gz', False), ('q.tsv.gz', True)], ids=['plain', 'gzip', 'damaged'])
+def test_a_pop_of_a_job_list_whose_write_fails_anywhere_gives_the_job_only_once_it_is_out(tmp_path, monkeypatch, name, damaged, header):
+	# (the failed write says whether the job's line is gone. Given while it was still there, the job was done twice; held back though it was
+	# gone, it was lost. A damaged list whose header stood in the damaged member gets that header written again)
+	p = str(tmp_path / name)
+	jobs = [b'j%d\n' % i for i in range(5)]
+	if damaged:
+		begin = _member('tsv.gz', b'job\n')[:-5] + b''.join(_member('tsv.gz', job) for job in jobs)
+	else:
+		data = (header.encode() + b'\n' if header else b'') + b''.join(jobs)
+		begin = gzip.compress(data) if name.endswith('gz') else data
+	given = []
+	for failing in range(100):
+		_touch(p, begin)
+		st, calls = os.stat(p), []
+
+		def fail(real):
+			def call(fd, *rest):
+				now = os.fstat(fd)
+				if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+					calls.append(1)
+					if len(calls) == failing + 1:
+						raise OSError(errno.EIO, 'Input/output error')
+				return real(fd, *rest)
+			return call
+		for function in ('write', 'ftruncate', 'fsync'):
+			monkeypatch.setattr(TSVZ.os, function, fail(getattr(os, function)))
+		status, out, err = _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))
+		monkeypatch.undo()
+		left = set(TSVZ.readTabularFile(p, header=header, verbose=False)) - ({'job'} if damaged else set())
+		assert left - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, (failing, err)
+		assert (status, out, 'j2' in left) in ((0, 'j2\n', False), (1, '', True)), (failing, status, out, sorted(left), err)
+		given.append(status == 0)
+		if len(calls) <= failing:  # (nothing failed: the last)
+			break
+	assert len(calls) <= failing and not given[0] and given[-1]
+	_touch(p, begin)  # (and cut by a kill at each write: no job is lost, and the header is no job)
+	with _writes_of(p) as made:
+		assert _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))[0] == 0
+	for n, state in enumerate(_states(begin, made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert set(TSVZ.readTabularFile(p, header=header, verbose=False)) - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, n
+
+
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_command_whose_sync_fails_exits_1(tmp_path, monkeypatch, ext):
 	# (it exited 0; with -q nothing was said either)
