@@ -3414,6 +3414,7 @@ def test_tsvzed_spec_markers_through_the_api(tmp_path):
 	assert t['a'] == ['a', '', ''] and '#__tool__#' not in t
 	with pytest.raises(KeyError):
 		t['missing']
+	assert t.defaults == ['#_defaults_#', 'G', '0']  # (the marker set through t[...] reached the store)
 	del t['#_defaults_#']
 	assert t.defaults == ['#_defaults_#']
 	t.close()
@@ -3488,6 +3489,7 @@ def test_tsvzed_spec_clear_keeps_markers_queued_before_it(tmp_path):
 	t['a'] = ['a', '1']
 	t['#_defaults_#'] = ['D']
 	t.clear()
+	assert t.defaults == ['#_defaults_#', 'D']  # (the clear kept it in memory too)
 	t['b'] = ['b', '']
 	t.close()
 	assert open(p, 'rb').read() == b'#id\tv\n#_defaults_#\tD\nb\t\n'
@@ -20103,16 +20105,26 @@ class _HandlerLandsHere(object):
 		return self.text
 
 
-def _inside_the_next_set(handler):
+def _inside_the_next_set(monkeypatch, ext, handler):
 	"""A cell '1', and the list of ``handler()``'s runs: it runs once, as a signal handler that lands in
-	the set of that row, after the set took its gate, as it reads the cell's text."""
+	the set of that row, after the set took its gate: as a .tsv set reads the cell's text, or as a .tsvz set pads the row to the
+	store's width (it has read its cells' text, counted the columns and checked the row before)."""
 	ran = []
 
 	def land():
 		if not ran:
 			ran.append(1)
 			handler()
-	return _HandlerLandsHere('1', land), ran
+	if ext == 'tsv':
+		return _HandlerLandsHere('1', land), ran
+	pad, main = TSVZ._specPadRow, threading.current_thread()
+
+	def padding(*args):
+		if threading.current_thread() is main:
+			land()
+		return pad(*args)
+	monkeypatch.setattr(TSVZ, '_specPadRow', padding)
+	return '1', ran
 
 
 def _a_handler_that_sets_and_commits(t):
@@ -20123,14 +20135,14 @@ def _a_handler_that_sets_and_commits(t):
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 @pytest.mark.parametrize('handler, sets', [(lambda t: t.commitAppendToFile(), False), (lambda t: t.__setitem__('h', ['h', '1']), True),
 										   (_a_handler_that_sets_and_commits, True)], ids=['commit', 'set', 'set-commit'])
-def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_set(tmp_path, ext, handler, sets):
+def test_a_signal_handler_that_uses_the_store_inside_a_set_does_not_break_the_set(tmp_path, monkeypatch, ext, handler, sets):
 	# 5.12 waited for ever in these (the handler waited for the lock its own thread held); 5.13 first raised "RuntimeError:
 	# cannot release un-acquired lock" out of the set, and the program died.
 	p = str(tmp_path / ('h.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
 	assert _wait_for(lambda: t._wake._waiters)  # (the writer thread's first tick is over: it commits nothing of what follows)
 	t['q'] = ['q', '1']  # (queued: the handler's commit has a row to write)
-	value, ran = _inside_the_next_set(lambda: handler(t))
+	value, ran = _inside_the_next_set(monkeypatch, ext, lambda: handler(t))
 	t['a'] = ['a', value]
 	assert ran == [1]
 	t['b'] = ['b', '2']
@@ -20173,25 +20185,25 @@ def test_a_signal_handlers_set_as_a_closed_stores_write_looks_through_the_queue_
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, ext):
+def test_a_sigterm_handler_that_closes_the_store_and_exits_inside_a_set_exits_with_that_exit(tmp_path, monkeypatch, ext):
 	# The common graceful stop. 5.13 first raised RuntimeError over the SystemExit (exit status 1 instead of 0, 14 runs of 40
 	# on 3.14).
 	def stop():
 		t.close()
 		raise SystemExit(0)
 	t = TSVZ.TSVZed(str(tmp_path / ('h.' + ext)), header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
-	value, ran = _inside_the_next_set(stop)
+	value, ran = _inside_the_next_set(monkeypatch, ext, stop)
 	with pytest.raises(SystemExit) as stopped:
 		t['a'] = ['a', value]
 	assert ran == [1] and stopped.value.code == 0 and not t._memLock._is_owned()
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_signal_handler_that_closes_the_store_inside_a_set_leaves_the_set_made(tmp_path, ext):
+def test_a_signal_handler_that_closes_the_store_inside_a_set_leaves_the_set_made(tmp_path, monkeypatch, ext):
 	p = str(tmp_path / ('h.' + ext))
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, rewrite_on_load=False, append_check_delay=60)
 	t['a'] = ['a', '1']
-	value, ran = _inside_the_next_set(t.close)
+	value, ran = _inside_the_next_set(monkeypatch, ext, t.close)
 	t['b'] = ['b', value]
 	assert ran == [1] and t['b'] == ['b', '1'] and not t._memLock._is_owned()
 	t.commitAppendToFile()  # (a row set after close() waits for a commit)
@@ -32303,19 +32315,18 @@ def test_a_row_whose_key_is_the_number_0_has_each_value_in_its_column(tmp_path, 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_0_does_not_take_the_columns_default_and_is_one_itself(tmp_path, ext, cls):
 	p = str(tmp_path / ('s.' + ext))
-
-	def filled(default):  # (an empty cell of a .tsvz store stays empty, 5.32)
-		return default if ext == 'tsv' else ''
+	if ext == 'tsvz':  # (an empty cell of a .tsvz store takes the default only while the store says so, 5.32)
+		_touch(p, b'#id\tv\tw\n#_fill_empty_with_default_#\ttrue\n')
 	t = _open_class(cls, p, header='id\tv\tw', defaults=['#_defaults_#', 10, 0])
 	assert t.defaults == ['#_defaults_#', '10', '0']
 	t['a'] = ['a', 0, None]
 	t['b'] = ['b', None, 5]
-	assert dict(t.items()) == {'a': ['a', '0', filled('0')], 'b': ['b', filled('10'), '5']}
+	assert dict(t.items()) == {'a': ['a', '0', '0'], 'b': ['b', '10', '5']}
 	t.setDefaults(['#_defaults_#', 0, None])
 	t['c'] = ['c', None, 'x']
-	assert t['c'] == ['c', filled('0'), 'x']
+	assert t['c'] == ['c', '0', 'x']
 	t.close()
-	assert TSVZ.readTabularFile(p, header='id\tv\tw')['a'] == ['a', '0', filled('0')]
+	assert TSVZ.readTabularFile(p, header='id\tv\tw')['a'] == ['a', '0', '0']
 
 
 def test_a_clients_default_of_0_is_written(tmp_path):
@@ -34987,6 +34998,7 @@ class _FailsToClose(object):
 def test_a_lite_that_fails_to_close_at_the_exit_keeps_no_other_store_from_it(tmp_path, monkeypatch, capsys):
 	p = str(tmp_path / 's.tsv')
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	_the_writer_thread_waits(t)  # (its first tick is over: it does not write what is set next)
 	t['a'] = ['a', '1']  # (the exit writes it)
 	lite = TSVZ.TSVZedLite(str(tmp_path / 'l.tsv'), header='id\tv')
 	lite.fileObj = _FailsToClose(lite.fileObj)
@@ -35162,6 +35174,7 @@ def test_a_daemon_thread_begins_no_rewrite_once_the_exit_is_done_with_the_store(
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\na\t1\n' if queued else b'id\tv\na\t1\na\t2\n')
 	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	_the_writer_thread_waits(t)  # (its first tick is over: the queued row is the exit's to write)
 	if queued:
 		t['a'] = ['a', '2']
 	t._atExit()
@@ -35186,6 +35199,7 @@ def test_a_daemon_threads_commit_and_clear_write_once_the_exit_is_done_with_the_
 	p, column = str(tmp_path / 's.tsv'), what == 'a delete in one column'
 	_touch(p, b'job1\njob2\n' if column else b'id\tv\na\t1\n')
 	t = TSVZ.TSVZed(p, header='' if column else 'id\tv', verbose=False, append_check_delay=60)
+	_the_writer_thread_waits(t)
 	t._atExit()
 	assert t._letGo
 
@@ -35213,7 +35227,7 @@ _GIVEN_CELLS = ['', ' ', 'x', 'x ', 'x\t', 'x \t ', 'x\n', 'x\r\n', 'x\xa0', ' x
 				None, 0, False, 1.5, b'', []]
 
 
-@pytest.mark.parametrize('ext', ['tsvz', 'csvz'])
+@pytest.mark.parametrize('ext', ['tsvz', 'csvz', 'tsvz.gz'])  # (of a compressed store a TSVZedLite holds the row itself)
 @pytest.mark.parametrize('fill', ['', 'true'])
 @pytest.mark.parametrize('strip', ['', 'false'])
 @pytest.mark.parametrize('cls', ['TSVZed', 'TSVZedLite', 'TSVZClient'])
@@ -35222,8 +35236,8 @@ def test_a_set_keeps_the_cells_that_tsvz_set_keeps(tmp_path, cls, strip, fill, e
 	d = ',' if ext == 'csvz' else '\t'
 	begun = ('#id{0}a{0}b\n#_strip_trailing_whites_#{0}{1}\n#_fill_empty_with_default_#{0}{2}\n#_defaults_#{0}A {0}B{0}C\n'.format(d, strip, fill)).encode()
 	p, q = str(tmp_path / ('s.' + ext)), str(tmp_path / ('q.' + ext))
-	_touch(p, begun)
-	_touch(q, begun)
+	_write_store(p, begun)
+	_write_store(q, begun)
 	t = getattr(TSVZ, cls)(p, **({} if cls == 'TSVZClient' else {'strict': False}))
 	for i, cell in enumerate(_GIVEN_CELLS):
 		t['k%d' % i] = ['k%d' % i, cell, 'end'] if i % 2 else [cell, 'end']
