@@ -157,7 +157,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   cuts the write where it is; if the program goes on, the next rewrite makes the file again from memory under the merge rule.
   From 5.31 the file says each of its rows wherever the write is cut (read a compressed one with 5.31: older versions stop at
   that place). Where the disk had no room for the text a second time, a Ctrl-C's cut is undone from 5.34 (the old text is
-  put back; not where that needs room too, as on btrfs); 5.31 to 5.33 could lose rows there.
+  put back); 5.31 to 5.33 could lose rows there.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
@@ -1335,12 +1335,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody sees it.
 - Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a longer wait at the end".
 
-### On btrfs a rewrite that finds no room can lose rows
-- Kind: deferred
-- What the operator sees: on a btrfs with less free room (or less left of a quota) than the new text needs, a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one
-  column, that cannot be done by cutting the file alone, can stop half way: `tsvz` exits 1, the error says that the file is damaged, and rows are gone or old. 5.30 and 5.33 lost 3,493 to
-  10,000 of 20,000 rows so. ZFS, a Mac (APFS) and network mounts may do the same: they were not run. A full ext4, XFS or tmpfs loses none.
-- The way out: make room first: room for the new text once more. A backup has the rows.
-- Why: btrfs writes each block anew, so writing over the old text needs room, and so does putting it back.
-- Revisit when: 5.35. Whether such a rewrite is to fail at once there, with the file as it was, is asked (docs/progress.md, QT72).
-- Noted: 2026-12-27.
+### On btrfs, ZFS, network mounts and a Mac nothing is rewritten without room for the text twice
+- Kind: known limitation
+- What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one column, that cannot be done by cutting the file alone,
+  fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1), and the file stays as it was: on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph,
+  AFS, 9p, sshfs, GlusterFS) and a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs)
+  they still do, and put it back where that fails.
+- Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay), or on a
+  FUSE mount that is not named here, that lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); and on Linux before 3.15 (CentOS 7 before 7.2). And
+  under a `ulimit -f` that stops the second text, together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on
+  every file system.
+- The way out: make room first: room for the new text once more.
+- Why: btrfs and ZFS write each block anew, and so may the server of a mount: writing over the old text needs room too, and so does putting it back. On a btrfs with less room than the text
+  needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows, and 5.33 up to as many on an overlay and on a mergerfs over one; a full ext4, XFS, F2FS or tmpfs lost none. The others were not
+  run. The list of names is `_WRITES_ANEW` in TSVZ.py.
+- Revisit when: somebody has to rewrite a file on such a mount to get room, or loses rows on a mount that the list does not name.
+- Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)". The option as they saw it: refuse a rewrite without room only on btrfs, ZFS, network mounts and a Mac, by type;
+  write over elsewhere (tmpfs, mergerfs, ext4, XFS) as today; the price is a short list of names to keep.

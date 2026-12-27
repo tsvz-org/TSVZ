@@ -845,6 +845,35 @@ def _lookForRoom(fd, length):
 		raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
 
+#: The file systems where a write over what a file holds needs new room, by the type that Linux gives their mounts. On a full disk a rewrite over the old text
+#: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs, by
+#: statfs(2)'s numbers): change both. Not in it: other FUSE mounts and an overlay, which hand a write on to a file system that they do not name (mergerfs does).
+_WRITES_ANEW = frozenset((
+	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
+	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'afs', '9p', 'fuse.sshfs', 'fuse.glusterfs'))  # (their servers may: they can keep a file on one of those)
+
+
+def _mountType(fd):
+	"""The type of the mount that the open file is on, as Linux names it ('ext4', 'nfs4', 'fuse.sshfs'); None where it cannot be found out. By the number of its
+	mount, which /proc gives from Linux 3.15 on, and CentOS 7's 3.10 from 7.2: a device number does not lead to a btrfs subvolume's. (statfs(2) would need ctypes, which
+	a Python built without libffi lacks.)"""
+	try:
+		with open('/proc/self/fdinfo/{}'.format(fd), 'rb') as info, open('/proc/self/mountinfo', 'rb') as mounts:
+			number = re.search(br'^mnt_id:\s*(\d+)$', info.read(), re.M).group(1)
+			kind = re.search(br'^%s .*? - (\S+) ' % number, mounts.read(), re.M).group(1).decode('ascii', 'replace')
+		if kind != 'fuse.mergerfs':
+			return kind
+		with open(os.getxattr(fd, 'user.mergerfs.fullpath'), 'rb') as kept:  # (it joins several file systems, and says where on one of them the file is)
+			return _mountType(kept.fileno())
+	except (OSError, AttributeError):  # (no /proc, an older kernel, or a mount that this process does not see)
+		return None
+
+
+def _writesInPlace(fd):
+	"""Whether a write over what the open file holds takes no new room, as on ext4, XFS and tmpfs; what is not known to need some is taken for such a one."""
+	return sys.platform != 'darwin' and _mountType(fd) not in _WRITES_ANEW  # (a Mac's APFS writes each block anew)
+
+
 def _writeAt(fd, at, data):
 	"""Write ``data`` at the offset ``at`` of the file (unbuffered)."""
 	os.lseek(fd, at, os.SEEK_SET)
@@ -1029,6 +1058,7 @@ def _writeWithoutCopy(fd, size, text):
 				_writeAt(fd, size, more)
 				_cutTo(fd, size + len(more))
 			_fsync(fd)
+			e.unchanged = True  # (_writeText's)
 		except OSError as undo:
 			damaged = 'the rewrite failed ({!r}) and the old bytes could not be put back ({}): the file is damaged'.format(e, undo)
 			if isinstance(e, Exception):
@@ -1050,7 +1080,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
 	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
-	the text twice, it is written over the old one at once, and what was there is put back where that fails, as up to 5.30 (_writeWithoutCopy).
+	the text twice, it is written over the old one at once, and what was there is put back where that fails, as up to 5.30 (_writeWithoutCopy); where even that
+	may need room (_writesInPlace) nothing is written over, and it raises. An error that leaves the file as it was, but for what others have appended, says so: it
+	has the attribute ``unchanged``.
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
@@ -1080,8 +1112,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			for piece in itertools.chain((piece,), pieces):
 				_writeAt(fd, at, piece) if codec else _layOver(fd, at, piece, delimiter)
 				at += len(piece)
-		except BaseException:
+		except BaseException as e:
 			os.ftruncate(fd, size)
+			e.unchanged = True
 			raise
 	elif piece or os.fstat(fd).st_size > size:
 		old = None  # (let go of: of a large file every copy of its text counts)
@@ -1127,10 +1160,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		own = None  # (where what is written behind the file begins, once it is: a failure cuts that off, and no row that came before it)
 		try:
 			if codec and copy:
-				begin, past = end, end + len(copy)
 				_lookForRoom(fd, len(copy))
-				own = end
-				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
+				# (appended, as below. ``lead`` first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
+				begin = own = _writeAtEnd(fd, end, lead.ljust(len(copy), b'\0'))
+				more = _readAt(fd, end, begin - end)
+				behind, late, stop, end, past = behind + more, late + more, stop + len(more), begin, begin + len(copy)
 				_fillIn(fd, begin, copy)
 			elif copy:
 				if end == began and end and _readAt(fd, end - 1, 1) != b'\n' and _writeAtEnd(fd, end, b'\n') == end:  # (the old text has no last line end)
@@ -1160,9 +1194,12 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			try:
 				_writeAt(fd, began, behind)
 			except OSError as undo:  # (a size limit stops a write of what is there already, and one of a text that fits not. No room for it: none to write over the old text either)
-				if undo.errno != errno.EFBIG or _readAt(fd, began, len(behind)) != behind:
+				undo.unchanged = _readAt(fd, began, len(behind)) == behind
+				if undo.errno != errno.EFBIG or not undo.unchanged:
 					raise
-			if getattr(e, 'errno', None) not in _NO_ROOM:
+			code = getattr(e, 'errno', None)
+			if code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd):  # (a size limit says nothing of the room, which was looked for)
+				e.unchanged = True
 				raise
 		text += late
 		if copy and not copied:
@@ -7236,7 +7273,8 @@ class TSVZed(OrderedDict):
 	- Another process's change to a legacy file that leaves the bytes this store knows it holds where they
 	  were (the same file, size and SHA-256) is read from there on and applied to memory; any other change
 	  reloads the file, with the queued rows replayed on it.
-	- A rewrite of a legacy file that fails part way (a full disk, an I/O error), or cannot make again a
+	- A rewrite of a legacy file that fails and leaves the file as it was (a full disk) is tried again, and the
+	  file is followed as before (5.34). One that fails part way (an I/O error), or cannot make again a
 	  removed file, leaves the file damaged and memory the only good copy. Until a rewrite gets through, the
 	  file is not reloaded over memory (the background writer still appends the rows set meanwhile, merged
 	  back as they are); the next rewrite makes it again from memory. Another process's change made
@@ -8400,6 +8438,7 @@ memoryOnly:{self.memoryOnly}
 	# True from when a rewrite starts changing the file until all of it is on disk. While a failed one leaves it True,
 	# memory holds the only good copy: the file is never read over it, and the next rewrite makes it again, merging
 	# another process's appends (the merge rule, _syncFrom); _known is then what the file held when it stopped.
+	# One that failed and left the file as it was (_writeText) leaves this and _known as they were too: the file is followed as before.
 	_damaged = False
 	_readWhole = False  # setDefaults() gave memory defaults the file may not hold: its next change is read whole
 	_widthOpen = False  # the last whole read took no column count from the file: its first keyed line will set it
@@ -8779,8 +8818,9 @@ memoryOnly:{self.memoryOnly}
 		The file is locked before anything is read and until all of it is on disk. Another process's change is taken
 		in first (``sync``; 'appended': only what was appended, _takeAppended; False: overwritten with a warning; None, a
 		clear: not looked for) and again if it lands while the rows are taken; while the file is damaged it is merged by the
-		merge rule (_syncFrom). What stops the write leaves dirty, deSynced and _damaged set. The queued rows it writes stay
-		queued until they are on disk, so that a write cut anywhere drops none.
+		merge rule (_syncFrom). What stops the write leaves dirty and deSynced set, and _damaged too, but where it left a file
+		that was not damaged as it was (_writeText) and this is no clear. The queued rows it writes stay queued until they are
+		on disk, so that a write cut anywhere drops none.
 		"""
 		def write(sync):
 			def removed():
@@ -8791,7 +8831,7 @@ memoryOnly:{self.memoryOnly}
 				self._known, self._unseen = _knownNothing(), False  # merged whatever is there, whichever file it is
 			if _noFile(self._fileName):
 				removed()
-			started = False
+			started = followed = False
 			end = None
 			try:
 				f = self._openLocked(_openUntruncated)
@@ -8827,6 +8867,7 @@ memoryOnly:{self.memoryOnly}
 							raise
 						# A try at it has failed already and memory holds the only good copy: a folder that takes no new file would keep it damaged for good.
 						_warn(f'TSVZ warning: {self._fileName}: no copy of it could be kept ({e}); it is written all the same', self.teeLogger)
+				whole = sync is not None and not self._damaged  # (memory is no better a copy than the file. A clear's is empty by now)
 				started = self._damaged = True
 				f.seek(0)
 				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every
@@ -8845,16 +8886,20 @@ memoryOnly:{self.memoryOnly}
 				elif not snapshot and any(self.defaults[1:]):
 					with self._memLock:
 						self.defaults = list(self.defaults)  # (a line of the file sets them now, see __init__)
-			except BaseException:
+			except BaseException as e:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
+					if whole and getattr(e, 'unchanged', False):
+						# (_known stays, so what others did to the file meanwhile is taken in as ever. Not where memory was to go over their change: ``sync`` False)
+						self._damaged, followed = False, sync
 				raise
 			finally:
 				try:
 					if started:
 						# What it wrote, or what stopping it left (the damage): read through the descriptor, before the
 						# file is let go of. Its time is noted as this object's own.
-						self._known, self._unseen = _fileKnown(f.fileno(), None if self._damaged else end), False
+						if not followed:
+							self._known, self._unseen = _fileKnown(f.fileno(), None if self._damaged else end), False
 						self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)
 				except Exception:
 					self._known = None
@@ -11633,7 +11678,7 @@ class _ServeStore(object):
 							# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews. So it says which row
 							# that is: nothing else does. An open that fails, which names the file, has taken none.)
 							if e.filename is None and e.strerror:
-								e.strerror += ' ({} was not given, but can be out of the file)'.format(answer[0])
+								e.strerror += ' ({} was not given, {} the file)'.format(answer[0], 'and is in' if getattr(e, 'unchanged', False) else 'but can be out of')
 							raise
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
