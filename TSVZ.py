@@ -4243,7 +4243,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
 	returned. OSError when the read or the write fails."""
 	consumed = bool(any(header) and verifyHeader)
-	done, damage = [], []
+	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
 	def build(f):
 		named = keys(f) if callable(keys) else keys
@@ -4259,6 +4259,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 					raise damage[0]
 				if damage and consumed and damage[0].headless:  # (the header was in the damaged member: as _legacyScrubRead has it)
 					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
+					headed.append(True)
 				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
@@ -4280,7 +4281,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd))
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
 	return done[0]
 
 

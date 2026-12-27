@@ -34529,6 +34529,19 @@ def test_a_delete_in_a_damaged_job_list_puts_the_header_only_where_the_damage_to
 	assert _run('keys', p)[:2] == (0, 'j3\n')
 
 
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+def test_a_delete_in_a_damaged_job_list_that_is_cut_adds_no_job(tmp_path, suffix):
+	# (the header that the damage took is written again: in the first copy, behind the old text, it was a job of that name)
+	p = str(tmp_path / ('q.' + suffix))
+	begin = _member(suffix, b'job\n')[:-5] + b''.join(_member(suffix, b'j%d\n' % i) for i in range(5))
+	_touch(p, begin)
+	with _writes_of(p) as made:
+		assert _run('delete', p, 'j2', '--x-header', 'job')[0] == 0
+	for n, state in enumerate(_states(begin, made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert set(TSVZ.readTabularFile(p, header='job', verbose=False)) - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, n
+
+
 @pytest.mark.parametrize('command', [['popitem'], ['delete', 'j2']], ids=['popitem', 'delete'])
 def test_a_damaged_job_list_of_which_no_copy_can_be_kept_gives_no_job_out(tmp_path, monkeypatch, command):
 	# (as in a folder that takes no new file: the file is not written without what a read did not get, so no job is taken off it)
