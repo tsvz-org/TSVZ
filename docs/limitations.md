@@ -101,10 +101,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program that exits while a `TSVZed` rewrites a `.tsv`-family file waits for the write;
   a Ctrl-C then prints "TSVZ: the write to X is being finished; Ctrl-C again to abandon it". A second Ctrl-C ends
   the program at once and cuts the rewrite where it is, and memory, the good copy, goes with the process. From 5.31
-  a file that is not compressed then still says every row that it held, and is only longer until its next rewrite;
-  what was set since the last append can be missing. Where the disk had no room for the text a second time, rows can
-  be lost, or two mixed, as up to 5.30. A compressed file can be left unreadable. A `kill -9` or a power cut during a
-  rewrite does the same.
+  the file then still says every row that it held, and is only longer until its next rewrite (read a compressed one with 5.31:
+  older versions stop at that place); what was set since the last append can be missing. Where the disk had no room for the
+  text a second time, rows can be lost, or two mixed, as up to 5.30. A `kill -9` or a power cut during a rewrite does the same.
 - Why: an operator who presses Ctrl-C twice wants out now, and an exit that refuses it blocks a clear intent.
   Writing a temporary file and renaming it over the store would survive it, but was rejected for the reasons in
   f329717 (mode, owner, links and other processes' writes lost).
@@ -163,9 +162,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `TSVZed` has no writer thread once it is closed, nor in a child that `fork()` made, so
   a `rewrite()`, `mapToFile()` or `hardMapToFile()` called there runs in the caller's thread, as in 4.9. A Ctrl-C
-  during it can leave a compressed `.tsv`-family file unreadable; if the program goes on, the next rewrite makes it again
-  from memory under the merge rule. From 5.31 a file that is not compressed says each of its rows wherever the write is cut,
-  but where the disk had no room for the text a second time.
+  cuts the write where it is; if the program goes on, the next rewrite makes the file again from memory under the merge rule.
+  From 5.31 the file says each of its rows wherever the write is cut (read a compressed one with 5.31: older versions stop at
+  that place), but where the disk had no room for the text a second time.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
@@ -336,7 +335,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   one through (a daemon's `os._exit`, a kill). The child's `close()` or normal exit only appends its own rows; 5.16's made the file
   again from its memory. From 5.31 the file then says every row that it held, as a rewrite puts its text behind the old one before it
   writes over that. It can still be damaged where the disk had no room for the text a second time and an I/O error came as it was
-  written over the old one, or where a parent on 5.30 or older failed: a read of a compressed file then gets rows as they were before that rewrite.
+  written over the old one, or where a parent on 5.30 or older failed: a read of a compressed file then gets some rows as they were before that rewrite, and misses others.
 - The way out: call `rewrite(force=True)` in the child (up to 5.28: set `rewrite_on_exit` again there). It mends a compressed file
   only where the parent appended nothing after the damage. Opening the store after the fork mends nothing.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
@@ -524,6 +523,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left, and widened to the first member:
   2026-12-26, the user chose "Read on (Recommended)", which reverses that pick. The question they answered said that no deleted key came back; the clause on a
   delete that was not in the file yet, or a clear, was not part of it.
+
+### Behind a damaged first block, a program that gives no header can show deleted keys again
+- Kind: known limitation
+- What the operator sees: a small compressed `.tsv`-family store whose header and first rows stand in the damaged block, where the first line behind
+  it is a delete, read by a program that gives no header: the file is taken for one of a single column, and each key deleted there shows as a row
+  with no value. A `TSVZed` that writes the file again keeps those rows, and a copy of the file as it was. Each read says that a block was damaged and
+  that line 1 was in it. 5.30 reads nothing of such a file. Where no block of the file can be read at all, a `tsvz delete` without a header has
+  nothing to take the columns from either: it appends the deletion line and exits 0, and that line then reads as a row of the key, which a `popitem`
+  can give out (with the header it exits 1 and writes nothing).
+- The way out: give the header; a scrub of the file with it (`--x-header`) first.
+- Why: nothing left in the file says how many columns it has. To look further ahead takes a second pass in each reader.
+- Revisit when: someone meets it with a store whose program cannot give a header.
+- Approved: chief's decision C1545, 2026-12-26 (not the user's words; to undo: "deleted keys must not show again behind a damaged first block"). It
+  comes from the user's answer of 2026-12-26, "Read on (Recommended)". Asked for: no.
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
@@ -1377,11 +1390,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: the server stops as it should, but `tsvz stop` exits 1 with "a scrub or clear under way can be half done".
 - Why: the server closes the connection unanswered and leaves the pointer file, which `stop` reads as a killed server. From the review of 5.29 (run; 5.28 says
   the same).
-- Revisit when: 5.31.
+- Revisit when: 5.32.
 
 ### tsvz-rs's scrub and clear drop the line that takes the defaults off
 - Kind: deferred
 - What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
-- Revisit when: 5.31.
+- Revisit when: tsvz-rs 0.2.14.

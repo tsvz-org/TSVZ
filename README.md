@@ -369,8 +369,9 @@ One caught while it closes a compressed file's writer can lose the rows written 
 hold ([known](docs/limitations.md#a-ctrl-c-caught-while-release_file_obj-closes-a-compressed-holds-codec-writer-loses-what-was-written-through-it)).)
 A store with no background thread (after `close()`, or in a child that `fork()` made)
 writes in the thread that asks, one call at a time, so a Ctrl-C in its `rewrite()`,
-`mapToFile()` or `hardMapToFile()` can leave a
-compressed `.tsv`-family file unreadable, until the next rewrite makes it again from memory
+`mapToFile()` or `hardMapToFile()` can cut the write where it is; the next rewrite makes the
+file again from memory. Until then it says every row it held (5.31; up to 5.30 a compressed
+`.tsv`-family file could be unreadable)
 ([known](docs/limitations.md#a-write-after-close-or-in-a-forked-child-can-be-cut-by-a-ctrl-c)).
 A Ctrl-C in a store's `clear()` there can leave memory empty and the file full until a
 `reload()`
@@ -448,9 +449,9 @@ alone can read (5.31; a scrub keeps one too). While that
 rewrite fails or is refused (a row changed in place to text the encoding cannot hold), the rows are appended after the
 damage, where 5.31 reads them, and memory keeps them for the
 next rewrite that gets through. `close()` tries the rewrite once more, whatever
-`rewrite_on_exit` says. Where only the copy cannot be made (a folder that takes no new file), the rewrite is refused until a row has been appended;
-the next one then writes the file without the copy, with a warning: what could not be read is then gone. (5.30 and older read nothing behind damage in the first member, so not what a program that does not read the
-store first, such as `tsvz set`, appended there.)
+`rewrite_on_exit` says. (5.30 and older read nothing behind damage in the first member, so not what a program that does not read the
+store first, such as `tsvz set`, appended there.) Where only the copy cannot be made (a folder that takes no new file), the rewrite is refused until a row has been appended;
+the next one then writes the file without the copy, with a warning: what could not be read is then gone.
 
 It knows the size and SHA-256 of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
@@ -522,7 +523,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **Upgrade wherever a scrub or a rewrite can be cut short: a job that is killed, a machine that loses power.** Up to 5.30 a `scrub`, a `rewrite()`, an
 automatic rewrite or a delete in a file of one column that was cut could lose rows, in a `.tsv` and in a `.tsvz` file. Now it loses none where there is
 room for the new text a second time
-([Fault tolerance](#fault-tolerance)). The file formats are unchanged. Restart a running `tsvz serve`.
+(what a power cut can still do: see [Fault tolerance](#fault-tolerance)). The file formats are unchanged. Restart a running `tsvz serve`.
 
 **Look at first**
 
@@ -535,10 +536,10 @@ room for the new text a second time
   that takes no new file) ends with exit code 1 and changes nothing, also for one byte that is not UTF-8 or a wrong checksum, where 5.30 went on; such a delete
   fails the same way. A `TSVZed`
   that cannot keep one refuses that rewrite; once it has appended a row, its next one writes the file without the copy, with a warning.
-- **A compressed `.tsv`-family file is read on behind damage.** 5.30 stopped there, without the rows behind it (none at all where the first block was damaged), and the next scrub or set wrote the
-  file without them. Read files that a warning named again. A program that gives its header reads such a file also where the header itself is gone; one that
+- **A compressed `.tsv`-family file is read on behind damage.** 5.30 stopped at damage in the first block, or other than a block cut short, without the rows behind it (none at all for the first), and the next scrub or set wrote the
+  file without them. Read files that a warning named again. A program that gives its header reads a damaged store also where the header itself is gone; one that
   gives none reads it as a file with no header, and where the first line behind the damage is a delete it takes the file for one of one column, and each key
-  deleted there for a row. **Give a scrub of such a file the header (`--x-header`);** the warning of a read says where it is needed. One without it, or a
+  deleted there for a row ([known](docs/limitations.md#behind-a-damaged-first-block-a-program-that-gives-no-header-can-show-deleted-keys-again)). **Give a scrub of such a file the header (`--x-header`);** the warning of a read says where it is needed. One without it, or a
   `TSVZed` without it that writes the file again, leaves line 1 empty, and a strict read or append that gives the header (`readTabularFile()`,
   `appendTabularFile()` and `TSVZedLite`, unless told otherwise) then raises "Header mismatch". `scrubTabularFile(file, header=..., verifyHeader=False)` puts
   it back, and so does copying the `.damaged-<time>` copy over the file and scrubbing that with the header (rows written since are not in it).
@@ -564,6 +565,7 @@ room for the new text a second time
 - Warnings no longer go to standard output where standard error is closed or full.
 - A file that cannot be made is said with the reason. `lastLineOnly=True` no longer gives the header of a file with no row, and is quick at a very long line.
 - The first scrub of a compressed file writes it again though nothing is to be dropped, as its line 1 is a member of its own now.
+- A `.tsv.gz` or `.tsvz.gz` member that TSVZ writes holds no time now, so the same text gives the same bytes: a scrub that changes nothing writes nothing, as in `.bz2` and `.xz`.
 - `popitem` in a damaged compressed file of one column could give the same job over and over, and a delete there left its key: both take the key out now.
 
 ## Upgrading to 5.30 from 5.29
@@ -667,7 +669,7 @@ The file formats are unchanged. Restart a running `tsvz serve` after upgrading.
   stops at the next request (that request may fail), and its log says so. `tsvz stop` exits 0 on a store that the server may only read, if
   it wrote nothing.
 - A closed or full standard error no longer stops a command or leaves a server's client unanswered.
-- The `.damaged-` copy that a scrub makes of a part with an access control list is readable by its owner alone. (From 5.31 every one is.)
+- The `.damaged-` copy that a scrub makes of a part with an access control list is readable by its owner alone.
 - On a file system that cannot sync a file (some network and FUSE mounts, `Invalid argument`), `tsvz serve` starts, `tsvz stop` exits 0,
   writes with `sync=True` do not raise, and a `TSVZed` of a `.tsvz` store does not append its rows again at every tick.
 - `del c['-']` on a `TSVZClient` no longer waits for ever. An append with `strict=False` that finds no file says so. `tsvz set S -` reads a

@@ -1470,7 +1470,7 @@ entries go last, in the same commit as the change:
   stopped there unless the member was merely cut short, and always at the first. A header that was in the damaged member is the one that the program gives: an
   empty line stands for it in what is read. A scrub of such a file, a delete in one of one column, and a rewrite by a store whose read met damage, first keep a copy of it,
   `<file>.damaged-<time>`, and so does a scrub of a `.tsvz` file that replaces bytes that are not UTF-8 or a checksum that did not hold. Every such copy is
-  its owner's alone (mode 0600); it had the part's mode.
+  its owner's alone (mode 0600).
 - Why we had to change: one flipped byte hid every row behind it, and the next scrub, or one set, wrote the file without them, with exit 0 and no copy.
 - Original design was wrong because: the read stopped so that the old rows that a killed rewrite leaves behind its new ones did not come back. It guarded against a
   file that our own rewrite made by hiding the good rows of every file with other damage; and the rewrite after it wrote what the read had taken, not what was there.
