@@ -439,7 +439,7 @@ the bzip2 CRCs, the xz check, the zstd content checksum TSVZ writes). A member
 that is damaged, or cut short as a writer killed mid-append leaves it, is left out
 whole and the members after it are read (5.31; up to 5.30 damage in the first member, or other than a cut one,
 stopped the read there; what a killed rewrite by one of those left can [bring old rows back](docs/limitations.md#a-compressed-rewrite-by-530-or-older-that-was-killed-can-bring-old-rows-back)).
-Where the header was in the damaged member, the one that the program gives stands for it, and the next rewrite or scrub writes it again. A
+Where the header was in the damaged member, the one that the program gives stands for it, and the next rewrite or scrub that is given it writes it again. A
 compressed file another writer left damaged is made again too: what the read did not get
 goes, and a copy of the file as it was is kept first, `<file>.damaged-<time>`, which its owner
 alone can read (5.31; a scrub keeps one too). While that
@@ -522,17 +522,20 @@ automatic rewrite or a delete in a file of one column that was cut could lose ro
 
 **Look at first**
 
-- **A rewrite writes the text twice and syncs it three times.** It needs that much free room for a moment, and takes longer on a slow disk. Without the room
+- **A rewrite writes the text twice and syncs it three or four times.** It needs that much free room for a moment, and takes longer on a slow disk. Without the room
   it writes over the file at once, as before. Where one is cut in a compressed `.tsv`-family file, 5.30 and older read up to that place alone, and would write
   the file without the rest: upgrade all programs that use the file together.
 - **More `.damaged-<time>` copies, readable by the file's owner alone.** A scrub of a damaged compressed `.tsv`-family file keeps one now, a `TSVZed` that
-  makes such a file again too, and a scrub of a `.tsvz` file that replaces invalid UTF-8 or a wrong checksum: a store that gets such bytes daily gets a copy at
+  makes such a file again too, a delete in one of one column, and a scrub of a `.tsvz` file that replaces invalid UTF-8 or a wrong checksum: a store that gets such bytes daily gets a copy at
   each scrub. A job that collects these copies must run as the file's owner. Remove them once you have looked at them. A scrub that cannot keep one (a folder
   that takes no new file) ends with exit code 1 and changes nothing, also for one byte that is not UTF-8 or a wrong checksum, where 5.30 went on. A `TSVZed`
   that cannot keep one refuses that rewrite, and at its next one writes the file without the copy, with a warning.
 - **A compressed `.tsv`-family file is read on behind damage.** 5.30 stopped there, without the rows behind it (none at all where the first block was damaged), and the next scrub or set wrote the
   file without them. Read files that a warning named again. A program that gives its header reads such a file also where the header itself is gone; one that
-  gives none does not see that it is.
+  gives none does not see that it is, and where the first line behind the damage is a delete it takes the file for one of one column, and each key deleted
+  there for a row. **Give a scrub of such a file the header (`--x-header`).** One without it, or a `TSVZed` without it that writes the file again, leaves
+  line 1 empty, and a strict read or append that gives the header (`readTabularFile()`, `appendTabularFile()` and `TSVZedLite`, unless told otherwise) then
+  raises "Header mismatch", until `scrubTabularFile(file, header=..., verifyHeader=False)` has put it back.
 - **Two shapes of files that a killed rewrite can still leave wrong:** a `.tsv` file without a header whose line 1 is empty and whose first row is longer than 4 KB
   can show deleted keys again, which 5.30 did not do ([known](docs/limitations.md#without-a-header-a-cut-rewrite-can-bring-deleted-keys-back-where-line-1-is-empty-and-the-first-row-is-longer-than-4-kb)):
   give it a header. A compressed `.tsvz` store that stops at damage does not read what is appended after the kill

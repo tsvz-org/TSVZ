@@ -1468,7 +1468,7 @@ entries go last, in the same commit as the change:
 ## 2026-12-26 TSVZ 5.31: a damaged compressed file is read on, and kept before it is written anew
 - Changed: a read of a compressed `.tsv`-family file leaves out a damaged member and goes on behind it, as a `.tsvz` read does; up to 5.30 it
   stopped there unless the member was merely cut short, and always at the first. A header that was in the damaged member is the one that the program gives: an
-  empty line stands for it in what is read. A scrub of such a file, and a rewrite by a store whose read met damage, first keep a copy of it,
+  empty line stands for it in what is read. A scrub of such a file, a delete in one of one column, and a rewrite by a store whose read met damage, first keep a copy of it,
   `<file>.damaged-<time>`, and so does a scrub of a `.tsvz` file that replaces bytes that are not UTF-8 or a checksum that did not hold. Every such copy is
   its owner's alone (mode 0600); it had the part's mode.
 - Why we had to change: one flipped byte hid every row behind it, and the next scrub, or one set, wrote the file without them, with exit 0 and no copy.

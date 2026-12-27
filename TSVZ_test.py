@@ -14353,6 +14353,7 @@ def test_members_an_append_to_a_file_that_holds_a_cut_member_alone_says_what_fix
 	with pytest.raises(Exception) as caught:
 		TSVZ.appendTabularFile(p, ['n', '1'], header='key\tval')
 	assert 'scrub' in str(caught.value) and _bytes(p) == data
+	assert 'scrub' not in ''.join(TSVZ._decodeMembers('gzip', data)[1])  # (it can be what a program that was killed appended to a store of many rows)
 
 
 
@@ -17918,13 +17919,13 @@ def test_tsvzedlite_one_column_delete_message_names_the_file_once(tmp_path, monk
 	assert err.getvalue().count(p) <= 1 and _bytes(p) == b'a\nb\n'
 
 
-def test_a_delete_in_a_one_column_file_damaged_after_its_first_member_says_it_cannot_be_read(tmp_path, capsys):
-	# The rows of the first member are read, and the key stays: a deletion line deletes nothing in one column, and the
-	# exit status was 0 with nothing said.
+def test_a_delete_in_a_one_column_file_damaged_after_its_first_member_is_made_and_keeps_a_copy(tmp_path, capsys):
+	# (up to 5.30 the key stayed, as a deletion line deletes nothing in one column, with exit 0 and a warning that the file could not be read)
 	p = str(tmp_path / 'o.tsv.gz')
-	_touch(p, gzip.compress(b'a\nb\n') + b'not a member at all')
+	data = gzip.compress(b'a\nb\n') + b'not a member at all'
+	_touch(p, data)
 	assert _run('delete', p, 'a')[0] == 0
-	assert 'the file cannot be read' in capsys.readouterr().err
+	assert 'kept its bytes in' in capsys.readouterr().err and _kept_copies(p) == [data] and gzip.decompress(_bytes(p)) == b'b\n'
 
 
 def test_a_handler_does_not_take_a_row_it_is_still_writing_for_one_to_leave(tmp_path, monkeypatch):
@@ -30894,6 +30895,8 @@ def test_the_first_lines_of_a_compressed_file_are_read_without_the_rest_of_its_m
 		lines = TSVZ._firstLines(f, codec)
 		assert next(lines) == b'# note' and next(lines) == rows.split(b'\n')[0]
 		assert f.tell() < os.path.getsize(p) / (2 if codec == 'bz2' else 5)  # (a block of bzip2 is 900 KB of text)
+		if codec in ('gz', 'xz'):  # (the first lines of a member are handed over once a page of its text is there, not a page of its compressed bytes)
+			assert f.tell() < TSVZ._PAGE, f.tell()
 		assert sum(1 for line in lines) == 59999
 	TSVZ.appendTabularFile(p, ['k1', 'NEW'])
 	assert TSVZ.readTabularFile(p)['k1'] == ['k1', 'NEW', '']
@@ -33834,7 +33837,8 @@ def test_a_rewrite_is_synced_before_the_file_is_cut(tmp_path, ext):
 	with _writes_of(p) as made:
 		TSVZ.scrubTabularFile(p)
 	steps = ''.join(done[0] for done in made)
-	assert re.match('w+sw+sw+ts$', steps), steps
+	# (of a compressed file line 1 goes over first, where one big member held it)
+	assert re.match('w+s' + 'ws' * ext.endswith('.gz') + 'w+sw+ts$', steps), steps
 
 
 def test_a_rewrite_holds_few_copies_of_a_large_text(tmp_path):
@@ -33910,6 +33914,9 @@ def test_rows_that_a_program_with_no_lock_appends_as_a_scrub_writes_stay(tmp_pat
 	got = TSVZ.readTabularFile(p)
 	assert len(late) == 3 and [got.get('late%d' % i) for i in range(3)] == [['late%d' % i, 'x'] for i in range(3)]
 	assert b'#_rewriting_#' not in _bytes(p) and len(set(got) - {'id'}) == 3 + (0 if change is TSVZ.clearTabularFile else 200)
+
+
+def test_a_rewrite_with_no_room_for_the_text_twice_is_made_all_the_same(tmp_path):
 	# (over the old text at once, as before 5.31; one that has no room either leaves the file as it was)
 	p = str(tmp_path / 's.tsv')
 	code = '\n'.join([
@@ -33950,19 +33957,24 @@ def test_a_rewrite_does_not_fill_the_disk_up_to_find_that_there_is_no_room(tmp_p
 
 @pytest.mark.parametrize('ext', ['.tsv', '.csv', '.tsvz'])
 @pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, _made_anew], ids=['scrub', 'rewrite'])
-def test_a_power_cut_that_takes_any_page_of_the_first_copy_loses_no_row(tmp_path, ext, change):
+@pytest.mark.parametrize('ended', [True, False], ids=['', 'no-last-line-end'])
+def test_a_power_cut_that_takes_any_page_of_the_first_copy_loses_no_row(tmp_path, ext, change, ended):
 	# (the disk takes pages in any order. Where the file's first row was deleted and set again, its deletion line stays in the text, for the order: with
 	# the page that holds it and without the one of the later line, the key was gone)
-	if ext == '.tsvz' and change is _made_anew:
-		pytest.skip('a .tsvz store does not rewrite')
+	if ext == '.tsvz' and (change is _made_anew or not ended):
+		pytest.skip('a .tsvz store does not rewrite, and drops a line that has no end')
 	p = str(tmp_path / ('s' + ext))
 	rows = [b'job\tv0', b'x\tv', b'job\t' if ext != '.tsvz' else b'job'] + [b'key%d\tv%d' % (i % 900, i) for i in range(1800)] + [b'job\tlast', b'end\tv']
 	begin = b''.join(row.replace(b'\t', b',' if ext == '.csv' else b'\t') + b'\n' for row in rows)
+	begin = begin if ended else begin[:-1]
 	_touch(p, begin)
 	before = TSVZ.readTabularFile(p, verbose=False)
 	with _writes_of(p) as made:
 		change(p, header='')
 	assert TSVZ.readTabularFile(p, verbose=False) == before
+	if not ended:  # (that line has its end on the disk first: with zero bytes in its page's place behind it, they became a part of its value)
+		assert made[:2] == [('w', len(begin), b'\n'), ('s',)]
+		begin, made = begin + b'\n', made[2:]
 	held = begin
 	for done in made[:made.index(('s',))]:
 		held = _after(held, done)
@@ -33973,6 +33985,65 @@ def test_a_power_cut_that_takes_any_page_of_the_first_copy_loses_no_row(tmp_path
 		for state in held[:at] + b'\0' * TSVZ._PAGE + held[at + TSVZ._PAGE:], held[:at], begin.ljust(at, b'\0') + held[at:at + TSVZ._PAGE]:
 			_touch(p, state)
 			assert TSVZ.readTabularFile(p, verbose=False) == before, gone
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('header', ['', 'k0\tx'])
+def test_a_power_cut_that_takes_the_first_page_of_a_compressed_rewrite_loses_no_row(tmp_path, suffix, header):
+	# (line 1 is not in the first copy, as it can be a header that nobody told of. Without one it is a row: where one big member had held it, as 5.30 and gzip
+	# leave a file, that member no longer decoded, and the page that says the row now was not on the disk)
+	p, rnd = str(tmp_path / ('s.' + suffix)), random.Random(3)
+	state = held = _member(suffix, b'k0\tx\n' + b''.join(b'k%d\t%x\n' % (i, rnd.getrandbits(200)) for i in range(1, 800)) + b'k5\tnew\n')
+	_touch(p, state)
+	before = TSVZ.readTabularFile(p, header=header, verbose=False)
+	assert len(before) == (799 if header else 800) and len(state) > 4 * TSVZ._PAGE
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	for done in made:
+		if done[0] != 's':
+			state = _after(state, done)
+			continue
+		_touch(p, held[:TSVZ._PAGE] + state[TSVZ._PAGE:])
+		assert TSVZ.readTabularFile(p, header=header, verbose=False) == before
+		held = state
+
+
+def _power_cuts(state, made, page):
+	"""What the disk can hold where the power goes before a sync of the writes ``made`` to the file that held ``state``: of the pages changed since the sync
+	before, all but one have reached it, or that one alone."""
+	synced = state
+	for done in made:
+		if done[0] != 's':
+			state = _after(state, done)
+			continue
+		size = max(len(synced), len(state))
+		old, new = synced.ljust(size, b'\0'), state.ljust(size, b'\0')
+		for at in range(0, size, page):
+			if old[at:at + page] != new[at:at + page]:
+				yield (new[:at] + old[at:at + page] + new[at + page:])[:len(state)]
+				yield (old[:at] + new[at:at + page] + old[at + page:])[:len(state)]
+		synced = state
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('header,first', [('', 2), ('#id\tv', 2), ('id\tv', 2), ('', 12000), ('id\t%x' % random.Random(4).getrandbits(48000), 2)],
+						 ids=['headerless', 'comment-header', 'header', 'long-first-row', 'long-header'])
+@pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, _made_anew], ids=['scrub', 'rewrite'])
+def test_a_cut_rewrite_of_one_big_member_loses_no_row(tmp_path, suffix, header, first, change):
+	# (as 5.30 and gzip leave a file. A header that begins with # has the first row in its member, and a first row longer than a page is cut in two by a kill
+	# in the write of its member: neither was in the first copy, or anywhere else, as that member was written over. A header that long is not for the copy,
+	# where it would be a row)
+	p, rnd = str(tmp_path / ('s.' + suffix)), random.Random(3)
+	rows = [b'k0\t%x' % rnd.getrandbits(first * 4)] + [b'k%d\t%x' % (i, rnd.getrandbits(200)) for i in range(1, 400)] + [b'k5\tnew', b'']
+	begin = _member(suffix, b'\n'.join(([header.encode()] if header else []) + rows))
+	_touch(p, begin)
+	before = TSVZ.readTabularFile(p, header=header, verbose=False)
+	assert len(before) == 400
+	with _writes_of(p) as made:
+		change(p, header=header)
+	for n, state in enumerate(list(_states(begin, made, TSVZ._PAGE)) + list(_power_cuts(begin, made, TSVZ._PAGE))):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p, header=header, verbose=False) == before, n
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
@@ -33997,6 +34068,21 @@ def test_a_compressed_rewrite_of_several_members_that_is_cut_says_every_row(tmp_
 		_touch(p, state)
 		got = TSVZ.readTabularFile(p, verbose=False)
 		assert set(got) == set(before) and all(row in (before[key], after[key]) for key, row in got.items()), (n, len(states))
+
+
+def test_a_defaults_line_that_a_copy_says_again_is_as_wide_as_the_rows(tmp_path):
+	# (a first row longer than a page under a comment on line 1, here the header that is put there: cut as the text is written over the old one, the first
+	# line with a key that a reader given no header meets can be a defaults line that the copy says again, from which it then takes its column count)
+	p, header = str(tmp_path / 's.tsv'), '#id\tv\tw'
+	rows = ['long\t%s\tx' % ('y' * TSVZ._PAGE), '#_defaults_#\t\tQ'] + ['key%d\tv\tw' % i for i in range(300)]
+	_touch(p, ('\n'.join(rows) + '\n').encode())
+	begin, before = _bytes(p), TSVZ.readTabularFile(p, header='', verbose=False)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header, verifyHeader=False)
+	for n, state in enumerate(_states(begin, made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p, header='', verbose=False) == before, n
+
 
 def test_a_page_holds_whole_lines_under_the_defaults_they_are_read_with():
 	says = b'#_defaults_#\n#_defaults_#\tP\n'
@@ -34186,6 +34272,7 @@ def test_a_header_that_was_in_the_damaged_member_is_the_one_given(tmp_path, caps
 	_touch(p, data)
 	assert _read_quiet(p, capsys, **given)[0] == _read_quiet(p, capsys, header='')[0] == want
 	assert TSVZ.readTabularFile(p, lastLineOnly=True, verbose=False, **given) == ['d', '5']
+	assert _run('keys', p, '--x-header', 'key\tval', *['--x-strict'] * strict)[:2] == (0, ''.join(key + '\n' for key in want))
 	TSVZ.scrubTabularFile(p, **given)
 	says(b'key\tval\n')
 	_touch(p, data)
@@ -34198,6 +34285,64 @@ def test_a_header_that_was_in_the_damaged_member_is_the_one_given(tmp_path, caps
 	_touch(p, data)
 	TSVZ.clearTabularFile(p, verifyHeader=True, **given)
 	assert TSVZ._decodeMembers(codec, _bytes(p)) == (b'key\tval\n', [])
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+def test_a_row_appended_behind_a_damaged_first_member_is_as_wide_as_the_rows_there(tmp_path, suffix):
+	# (its width came from what the damaged member decodes to, up to a hundred cells and more. Where it is the first row then, a strict reader that is given no
+	# header takes its count, and left out what was set after it)
+	p, first = str(tmp_path / ('s.' + suffix)), _member(suffix, b'key\tval\tmore\n' + b''.join(b'k%d\tv%d\tw\n' % (i, i) for i in range(20)))
+	comment = _member(suffix, b'# key\tval\tmore\n')  # (a member of its own in front of the damaged one, as creating the file writes it)
+	for at in range(12, len(first), 5):
+		for bad in first[:at], first[:at] + bytes(len(first) - at), comment + first[:at], comment + first[:at] + bytes(len(first) - at):
+			for behind, want in (b'', b'new\t1\n'), (_member(suffix, b'b\t2\tw\n'), b'new\t1\t\n'):
+				_touch(p, bad + behind)
+				if TSVZ._decodeMembers(suffix.rpartition('.')[2], bad)[1]:
+					TSVZ.appendTabularFile(p, ['new', '1'])
+					assert TSVZ._decodeMembers(suffix.rpartition('.')[2], _bytes(p))[0].endswith(b'\n' + want), at
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('at', [0, 2])
+@pytest.mark.parametrize('header', [None, 'job'])
+def test_a_job_list_of_which_a_member_is_damaged_gives_each_job_once(tmp_path, suffix, at, header):
+	# (the lone key that was written to delete one is a row in a file of one column: each popitem gave the last job again, with exit 0, and a delete left its key)
+	p = str(tmp_path / ('q.' + suffix))
+	members = [_member(suffix, b'%s\n' % (header or 'first').encode())] + [_member(suffix, b'j%d\n' % i) for i in range(1, 7)]
+	members[at] = members[at][:-5]
+	data, given = b''.join(members), ['--x-header', header] if header else []
+	jobs = ([] if header or not at else ['first']) + ['j%d' % i for i in range(1, 7) if i != at]
+	_touch(p, data)
+	assert _run('delete', p, jobs[1], *given)[0] == 0
+	assert _kept_copies(p) == [data] and _run('keys', p, *given) == (0, '\n'.join(jobs[:1] + jobs[2:]) + '\n', '')
+	_touch(p, data)
+	got = [_run('popitem', p, *given)[:2] for _ in range(len(jobs) + 1)]
+	assert got == [(0, job + '\n') for job in reversed(jobs)] + [(3, '')]
+	if header:  # (the header is there again)
+		assert TSVZ.readTabularFile(p, header=header) == {} and _bytes(p) != b''
+	_touch(p, data)
+	with TSVZ.TSVZedLite(p, header=header or '') as lite:
+		del lite[jobs[2]]
+	assert list(TSVZ.readTabularFile(p, header=header or '')) == jobs[:2] + jobs[3:]
+
+
+@pytest.mark.parametrize('command', [['popitem'], ['delete', 'j2']], ids=['popitem', 'delete'])
+def test_a_damaged_job_list_of_which_no_copy_can_be_kept_gives_no_job_out(tmp_path, monkeypatch, command):
+	# (as in a folder that takes no new file: the file is not written without what a read did not get, so no job is taken off it)
+	p = str(tmp_path / 'q.tsv.gz')
+	data = _member('tsv.gz', b'first\n') + _member('tsv.gz', b'j1\n')[:-5] + _member('tsv.gz', b'j2\n')
+	_touch(p, data)
+
+	def refused(*args):
+		raise OSError(errno.EACCES, 'Permission denied')
+	monkeypatch.setattr(TSVZ, '_specBackupPart', refused)
+	status, out, err = _run(command[0], p, *command[1:])
+	assert (status, out) == (1, '') and 'Permission denied' in err and _bytes(p) == data
+	with TSVZ.TSVZedLite(p) as lite:
+		with pytest.raises(OSError):
+			lite.popitem()
+		assert list(lite) == ['first', 'j2']
+	assert _bytes(p) == data
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
