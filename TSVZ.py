@@ -686,21 +686,9 @@ def _sha256():
 	return hashlib.sha256()
 
 
-def _blake2b():
-	"""_sha256's for a TSVZed (its _known, never stored), by Python's own BLAKE2. The exit waits for no writer thread that has nothing to write, and one that ended
-	as the interpreter did freed what OpenSSL held for it beside OpenSSL's own clean-up: the program ended by SIGABRT once its work was done, about 1 run in
-	3,600 beside another program's appends (5.31). To read and compare 100 MB takes 0.09 s on Python 3.11 and 0.16 s on 3.14, by SHA-256 0.055 s where the
-	processor has instructions for it, on that thread, where nobody waits for it."""
-	try:
-		from _blake2 import blake2b
-	except ImportError:  # (a Python built without it)
-		return _sha256()
-	return blake2b(digest_size=32)
-
-
 def _knownNothing():
 	"""What a legacy store knows its file holds (TSVZed._known) when it knows the file holds nothing, whichever file it is."""
-	return (None, None), 0, _blake2b()
+	return (None, None), 0, _sha256()
 
 
 class _LoadStopped(BaseException):
@@ -769,12 +757,12 @@ class _HashingReader(object):
 
 
 def _fileKnown(fd, end=None):
-	"""``(identity, size, digest)`` of the first ``end`` bytes (default: all) the open file descriptor ``fd`` holds,
+	"""``(identity, size, sha256)`` of the first ``end`` bytes (default: all) the open file descriptor ``fd`` holds,
 	read through it: a buffer over it, which a failed write may have left holding bytes, is not flushed (the file is
 	closed right after)."""
 	st = os.fstat(fd)
 	end = st.st_size if end is None else end
-	digest = _blake2b()
+	digest = _sha256()
 	size = 0
 	os.lseek(fd, 0, os.SEEK_SET)
 	while size < end:
@@ -796,7 +784,7 @@ def _readAfter(f, known):
 	identity, size, digest = known
 	if identity[1] is not None and _fileIdentity(os.fstat(f.fileno())) != identity:
 		return None
-	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else _blake2b() if digest.name == 'blake2b' else None)
+	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else None)
 	f.seek(0)
 	last = b''
 	while reader.size < size:
@@ -892,10 +880,6 @@ def _readAt(fd, at, length):
 	return b''.join(chunks)
 
 
-#: A line of _placeholder, with nothing in it that a program appended to it.
-_PASSED_OVER = re.compile(br'#_rewriting_#[^#]*#*\Z')
-
-
 def _placeholder(length, delimiter, head=b'', last=b''):
 	"""``length`` bytes and then ``last``: the whole lines ``head``, then one line without its newline that every reader passes over (a marker that none knows,
 	spec §12.3: a comment could be taken for the header). Made in one piece, as it can be the size of the whole file."""
@@ -980,7 +964,7 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, stands=None):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -995,12 +979,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
-	``stands``: a list, empty, for a caller that asks how far a write came that fails. While the copy is whole and on the disk it holds line 1 and where the old text ends:
-	with line 1 written over that, and behind it what every reader passes over, the file says the new text, once (_specRewriteInPlace). Once the file is cut it says it as it is.
 	A compressed file has no line to pass over: zero bytes take its place, behind the member of line 1, and both texts are written last page first
 	too. A reader leaves out a member that it meets part way, and reads on (_checkedMembers; up to 5.30 it stopped there).
 	"""
-	stands = [] if stands is None else stands
 	pieces = iter(pieces)
 	first = next(pieces, b'')
 	at = 0
@@ -1048,7 +1029,6 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text), codec, []))) else b''  # (as _inPages has it)
 			lead = _compressBytes(codec, b'\n' + said) if said or not ends else b''
 			copy = lead + copy
-			one = len(copy)
 			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)
 		elif copy:
 			key = first[:-1].split(delimiter)[0]
@@ -1068,11 +1048,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			return None
 		late = behind[torn:]
 		stop = at + len(late)
-		upto = end
 		try:
 			if codec and copy:
 				begin, past = end, end + len(copy)
-				upto = past - one  # (the last copy)
 				_lookForRoom(fd, len(copy))
 				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
 				_fillIn(fd, begin, copy)
@@ -1086,7 +1064,6 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				_lookForRoom(fd, gap + len(copy))
 				if end > whole:
 					_writeAt(fd, whole, b'\n' * (end - whole))
-				upto = end
 				# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it.
 				landed = _writeAtEnd(fd, end, line[lead - gap:] if gap <= lead else b'\n' * (gap - lead) + line)
 				line, past = None, landed + gap + len(copy)
@@ -1105,8 +1082,6 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			if getattr(e, 'errno', None) not in _NO_ROOM:
 				raise
 		text += late
-		if copied or not copy:  # (with no copy the new text is line 1 alone)
-			stands[:] = first, upto
 		if copy and not copied:
 			try:
 				_writeAt(fd, end, text[end:])  # (all the room it needs)
@@ -1134,7 +1109,6 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		gap = 0 if codec else begin - max(stop + 1, landed)
 		mark = copy[i:i + _PAGE] if codec else blank * gap + copy[:_PAGE]
 		if _readAt(fd, begin + i - gap, len(mark)) != mark:
-			del stands[:]  # (the copy goes)
 			if at <= began:
 				_writeAt(fd, at, blank * (began - at) + behind)
 			for i in range((len(copy) - 1) // _PAGE * _PAGE, -1, -_PAGE):
@@ -1150,11 +1124,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			more = _readAt(fd, end, os.fstat(fd).st_size - end)
 			if not more:
 				break
-			del stands[:]  # (it can go over the copy)
 			_writeAt(fd, stop, more)
 			late, end, stop = late + more, end + len(more), stop + len(more)
 		os.ftruncate(fd, stop)
-	stands[:] = b'', 0
 	_fsync(fd)
 	return True, at, bool(late)
 
@@ -1988,6 +1960,8 @@ def _locksAfterFork():
 	release it, and the parent's lockf locks are not inherited. Its open file description and flock locks are: each
 	descriptor that holds one is pointed at /dev/null, so the child holds none and the parent's lock is as it was (a
 	copy of a get_file_obj() holder then fails its writes with EBADF)."""
+	global _SEEKING
+	_SEEKING = _SectionLock()
 	_PATH_LOCKS.clear()
 	held = list(_HELD.items())
 	_HELD.clear()
@@ -4270,7 +4244,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	Read through the file's REWRITE lock and written under it, as ``TSVZed`` writes, so another process's write
 	(an append beside it) cannot fall between the read and the write: no retry, and none is lost. ``keys`` may be a function
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
-	returned. OSError when the read or the write fails; where its ``stands`` is True the lines are out all the same (_specRewriteInPlace)."""
+	returned. OSError when the read or the write fails."""
 	consumed = bool(any(header) and verifyHeader)
 	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
@@ -4289,9 +4263,6 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 				if damage and consumed and damage[0].headless:  # (the header was in the damaged member: as _legacyScrubRead has it)
 					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
 					headed.append(True)
-				if any(map(_PASSED_OVER.match, raw)):  # (what a rewrite that failed left goes, with the empty lines around it: the list would be twice as long after each that fails)
-					raw = list(itertools.filterfalse(_PASSED_OVER.match, raw))
-					raw[1:] = filter(None, raw[1:])  # (an empty line 1 stands for the header)
 				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
@@ -4313,7 +4284,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed, stands=[])
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
 	return done[0]
 
 
@@ -4820,9 +4791,6 @@ def _newDigest(algo):
 	"""Return a fresh accumulator for ``algo`` (spec §15), or None if unsupported."""
 	if algo == 'crc32':
 		return _Crc32()
-	if algo == 'sha256':  # (the spec's other one, §15.2.1: by Python's own module, for the reason that _blake2b gives)
-		with contextlib.suppress(ImportError):
-			return __import__('_sha2' if sys.version_info >= (3, 12) else '_sha256').sha256()
 	import hashlib  # (as _sha256's)
 	if algo not in map(str.lower, hashlib.algorithms_available):
 		return None
@@ -6074,8 +6042,7 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None,
-						stands=None):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -6092,8 +6059,6 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
-	``stands``, a list (_writeText's): where a write or a sync fails once the copy is on the disk, the file is left with the new text and nothing of the old one, if it can still be
-	written to, and the OSError says so: its ``stands`` is True.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
@@ -6141,16 +6106,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
-					delimiter = delimiter or get_delimiter(file_name=path).encode()
-					try:
-						done = _writeText(f.fileno(), size, pieces, codec, delimiter, says, headed, keep, torn, expect is not None and not codec, stands)
-					except OSError as e:
-						if stands:
-							line, upto = stands
-							rest = upto - len(line)
-							_writeAt(f.fileno(), 0, line + (b'\0' * rest if codec or rest < 1 else _placeholder(rest - 1, delimiter, last=b'\n')))
-							e.stands = True
-						raise
+					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
+									  expect is not None and not codec)
 					if done is None:
 						return None
 					written, _, more = done
@@ -6717,6 +6674,11 @@ class _SectionLock(_RLock):
 			pass  # not held: a signal handler that used the store inside the section let go of it (letGo)
 
 
+#: Held for a seek and its read where a TSVZedLite reads at its file object's one position (_lineAt). One for all of them: a copy() shares that object, and
+#: a forked child, where the thread that held it is not there to let go of it, gets a new one (_locksAfterFork).
+_SEEKING = _SectionLock()
+
+
 class _StoreLock(_SectionLock):
 	"""A TSVZed's _memLock, and the gate its changes pass (5.20).
 
@@ -6774,6 +6736,23 @@ def _waited(flag, timeout):
 	of ``timeout``, 0.1 s: a Ctrl-C stops a lock's wait only on POSIX, and a tenth of a second is too short for a person
 	to notice. (It is only ``flag.wait``, kept as the one place the tests stop a wait.)"""
 	return flag.wait(timeout)
+
+
+#: Seconds the exit gives the writer threads of the stores that have nothing to write to end, all together (_giveAMoment). A thread that ends while the interpreter
+#: does can free what OpenSSL holds for it beside OpenSSL's own clean-up, and the program ends by SIGABRT once its work is done: about 1 run in
+#: 3,600 beside another program's appends (5.31, Python 3.11). The thread needs as long as the read it is in: under 1 ms to follow an append to a
+#: .tsv file, about 0.1 s for a whole read of 20,000 rows (a busy machine). A thread that waits for another program's lock holds the end up by all
+#: of it, which is still an end at once.
+_LET_GO_WAIT = 0.2
+
+
+def _giveAMoment(stores):
+	"""Wait until the writer threads of those of ``stores`` that the exit has let go of have ended, _LET_GO_WAIT at most for all of them: each has been told to end,
+	so they do side by side (one wait after another, 50 stores beside held locks took 10 s to end)."""
+	by = time.monotonic() + _LET_GO_WAIT
+	for store in stores:
+		if isinstance(store, TSVZed) and store._letGo and store._workerPid == os.getpid():  # (a forked child has no such thread)
+			_waited(store._workerDone, max(by - time.monotonic(), 0))
 
 
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
@@ -6838,7 +6817,8 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 		while True:  # (once more after a first Ctrl-C, through the stores still live: a stopped one has left _LIVE_STORES)
 			try:
 				_exitArmed = True
-				for store in reversed(list(_LIVE_STORES.values())):  # the last made first, as atexit runs its own
+				stores = list(_LIVE_STORES.values())
+				for store in reversed(stores):  # the last made first, as atexit runs its own
 					if store is cut and isinstance(store, TSVZed) and store._workerRuns():
 						# (the store whose stop the first Ctrl-C cut: what is queued and under way, finished. One with no writer thread, a
 						# TSVZedLite or a forked child's, is stopped anew, 5.29)
@@ -6846,6 +6826,7 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 					else:
 						cut = store
 						store._atExit()
+				_giveAMoment(stores)  # (a Ctrl-C here ends it: no store is left to go through)
 				abandoned = False
 				return
 			except (KeyboardInterrupt, SystemExit):  # (SystemExit: a SIGTERM whose handler ends the program as usual, sys.exit(), 5.29)
@@ -7181,7 +7162,7 @@ class TSVZed(OrderedDict):
 	  another process's rewrite under the file lock is waited out, never met part way; its appends take the
 	  append lock (which, on Linux, readers do not wait for) and its rewrites the rewrite lock (_lockFile).
 	- Another process's change to a legacy file that leaves the bytes this store knows it holds where they
-	  were (the same file, size and digest) is read from there on and applied to memory; any other change
+	  were (the same file, size and SHA-256) is read from there on and applied to memory; any other change
 	  reloads the file, with the queued rows replayed on it.
 	- A rewrite of a legacy file that fails part way (a full disk, an I/O error), or cannot make again a
 	  removed file, leaves the file damaged and memory the only good copy. Until a rewrite gets through, the
@@ -7306,6 +7287,7 @@ class TSVZed(OrderedDict):
 			# waits for another program's lock is not: a Ctrl-C ends that wait, and so does what a signal handler raises (a time limit's).
 			self.rewrite_on_exit = False
 			self._atExit()
+			_giveAMoment([self])
 			raise
 		self._constructed = True
 
@@ -7502,7 +7484,8 @@ class TSVZed(OrderedDict):
 				if commit:
 					if not self._failing('append'):  # (else it stays queued: the store follows the file also where its writes fail)
 						self.commitAppendToFile()
-						if not self.deSynced:  # (the writer thread was reading that change, and the commit waited for it: a close() read it once more, 5.33)
+						# (the writer thread was reading that change, and the commit waited for it: a close() read it once more, 5.33)
+						if not self.deSynced and not self._specExternalChanged():
 							return True
 					if self.appendQueue and _specClock() < self._specBusyUntil:
 						return False  # keep the queue in memory, retry next tick
@@ -8343,7 +8326,7 @@ memoryOnly:{self.memoryOnly}
 	def dirty(self, value):
 		self._dirty, self._twice = value, False
 
-	# ``(identity, size, digest)`` of the bytes this store last read or wrote in its legacy file; None when not known.
+	# ``(identity, size, sha256)`` of the bytes this store last read or wrote in its legacy file; None when not known.
 	_known = None
 	# True from when a rewrite starts changing the file until all of it is on disk. While a failed one leaves it True,
 	# memory holds the only good copy: the file is never read over it, and the next rewrite makes it again, merging
@@ -8995,7 +8978,7 @@ memoryOnly:{self.memoryOnly}
 		widened = False
 		if f is not None:
 			codec = _fileCodec(self._fileName)
-			reader = _HashingReader(f, _blake2b())
+			reader = _HashingReader(f)
 			job = self._loadJob
 			if job is not None:  # (reload()'s job: _call swaps the reader's file for _STOPPED once its waiter left)
 				self._loadReader = reader
@@ -9323,7 +9306,8 @@ memoryOnly:{self.memoryOnly}
 		"""True while the writer thread runs and takes jobs: until the end of _appendWorker, not Thread.is_alive() (on
 		Python 3.9 to 3.12 a KeyboardInterrupt in Thread.join() marks a running thread stopped); False in a forked
 		child, and once the exit has let go of the store (_letGo): then every write runs in the thread that asks for
-		it (the interpreter waits for it, but for a daemon thread: _writeFile), and nothing waits for the writer thread, which may wait to read."""
+		it (the interpreter waits for it, but for a daemon thread: _writeFile), and no job waits for the writer thread, which may wait to read (the
+		exit itself gives it a moment to end, _giveAMoment)."""
 		return not self._letGo and not self._workerDone.is_set() and self._workerPid == os.getpid()
 
 	def _unattended(self):
@@ -9748,9 +9732,9 @@ memoryOnly:{self.memoryOnly}
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
 		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
-		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file: a
-		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
-		none is cut short as the interpreter ends."""
+		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file (it gets a
+		moment once every store is done with, _giveAMoment): a program whose store waits in its load ends at one Ctrl-C. From then
+		on the thread starts no write (_startWrite), so none is cut short as the interpreter ends."""
 		self._exiting = True
 		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
 			self._letGo = not (self.appendQueue or self._followsAtExit() or self._requests or self._writing)
@@ -10049,7 +10033,6 @@ class TSVZedLite(MutableMapping):
 			_warnOnce(self, 'compressed', fileName, 'compressed file: TSVZedLite keeps rows in memory and appends new compressed members')
 		self.indexes = dict() if indexes is ... else indexes
 		self.fileObj = None if fileObj is ... else fileObj
-		self._seeking = _SectionLock()  # of the file object's one position, where a read moves it (_lineAt); a copy() shares both
 		if self._spec or indexes is ...:
 			index = self._read(hold=fileObj is ...)  # (a .tsvz store given an index too: its markers say how its rows read)
 			if indexes is ...:
@@ -10146,7 +10129,7 @@ class TSVZedLite(MutableMapping):
 					return line
 				line += more
 			return line[:line.index(b'\n') + 1]
-		with self._seeking:  # (Windows, or another file object: a seek and its read are one step for the threads that share the position, 5.33)
+		with _SEEKING:  # (Windows, or another file object: a seek and its read are one step for the threads that share the position, 5.33)
 			if plain:
 				f.seek(0, os.SEEK_END)  # (drops what it had read ahead, as the row may have been written through another descriptor)
 			f.seek(pos)
@@ -10734,7 +10717,6 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		if not self._spec:  # (a .tsvz copy has read the file's)
 			new.defaults, new._defaultsBefore = self.defaults, self._defaultsBefore
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
-		new._seeking = self._seeking
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
 		Changes in one will affect the other, and a switchFile() of one leaves the other without its file and its rows:
@@ -11373,8 +11355,9 @@ class _ServeStore(object):
 						reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
 				return []
 
-			def damage():  # (where the first of each kind is, and what)
-				return {(where, detail.split('; ')[0]) for kind, (_, where, detail) in reporter.mark() if kind in ('damaged', 'zero-fill')}
+			def damage():  # (where the first of each kind is: of a member its offset alone, as the note says more once another one stands behind it)
+				return {(where, (re.findall(r' member at byte \d+', detail) or [detail])[0])
+						for kind, (_, where, detail) in reporter.mark() if kind in ('damaged', 'zero-fill')}
 			try:
 				mismatches = look()
 				found = damage()
@@ -11548,9 +11531,9 @@ class _ServeStore(object):
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
-		def notSynced(e, what='fsync'):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
+		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
 			self.writer.unsynced, self.writer.syncError = True, e
-			_warn('TSVZ error: {}: {} failed: {}'.format(self.path, what, e), log, 'error')
+			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
 
 		def append():
 			self._append(payload, durable and not drops)
@@ -11578,13 +11561,13 @@ class _ServeStore(object):
 					if rows and drops:
 						try:
 							rows, first = self._dropKeys(rows, log, asNow)
-						except OSError as e:  # (of the rewrite that this is in a file of one column)
-							# (Where it does not say that the file holds the new text, the pop fails, though the row can be out: a loop of pops must not go on over a
-							# list that is half written.)
-							if not getattr(e, 'stands', False):
-								raise
-							notSynced(e, 'rewrite')
-							self.parts, rows = None, []
+						except OSError as e:
+							# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
+							# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews. So it says which row
+							# that is: nothing else does. An open that fails, which names the file, has taken none.)
+							if e.filename is None and e.strerror:
+								e.strerror += ' ({} was not given, but can be out of the file)'.format(answer[0])
+							raise
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)

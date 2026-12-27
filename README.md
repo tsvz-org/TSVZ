@@ -168,8 +168,8 @@ named like an operation then needs a path prefix (`./read`).
   - 1: failed or refused. Also a missing store for `read`, `get`, `scrub`, `verify` and `parts`,
     a store that `set`, `append` or `delete` could not create, a `.tsvz` part that could not
     be read (the rows of the other parts are still printed), a file that `verify` cannot read, a write
-    that the disk could not sync before the command ended (a popped row that is out of the file is printed, with exit 0 and
-    the error; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
+    that the disk could not sync before the command ended (a popped row is printed, with exit 0 and the
+    error, but for one of a file of one column, which a `pop` rewrites; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
     syncs, and `tsvz stop` and `tsvz serve` exit 1 where the sync of the stop, or of a `pop`, failed), and a `verify` that met damaged data:
     zero bytes in a line of a `.tsvz` store, or a compressed block that is cut short or fails its check.
   - 2: usage error.
@@ -483,7 +483,7 @@ next rewrite that gets through. `close()` tries the rewrite once more, whatever
 store first, such as `tsvz set`, appended there.) Where only the copy cannot be made (a folder that takes no new file), the rewrite is refused until a row has been appended;
 the next one then writes the file without the copy, with a warning: what could not be read is then gone.
 
-It knows the size and a digest of the bytes it last read or wrote. When another process
+It knows the size and SHA-256 of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
 those bytes, nothing this store set is still waiting to be written, and
 `setDefaults()` has not changed its defaults in memory alone since, only what follows is read and
@@ -552,20 +552,11 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 The file formats are unchanged. Restart a running `tsvz serve`.
 
-**Look at first**
-
-- **A `pop` or `popitem` from a `.tsv`-family file of one column (a job list) whose write or sync fails gives its row, with the error and exit status 0, where the row
-  is out of the file,** as a `pop` from any other file does whose sync fails; a `TSVZClient` returns the row. Both failed without it, and the job was gone. Else the row stays in the list, and
-  the exit status is 1, as before. Where the disk has no room for the list a second time a job can still be lost
-  ([deferred](docs/limitations.md#a-pop-from-a-file-of-one-column-can-lose-its-row-where-a-write-fails-and-the-disk-has-no-room-for-the-list-twice)).
-
-**Also**
-
-- A program whose `TSVZed` still reads, or waits for another program's lock, ends at once, not up to 0.2 s later, and such a read can no longer end it by `SIGABRT`, however long it is.
-  For that the store's own thread takes longer to see that another program only appended to a `.tsv`-family file: 0.09 s for 100 MB on Python 3.11, 0.16 s on 3.14, where it took 0.055 s.
+- Where a `pop` or `popitem` from a `.tsv`-family file of one column (a job list) fails as it writes the file again, the error names the row, which was not given and can be out of
+  the file ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)). The exit status is 1, as before.
 - A `.tsvz` `TSVZed` that is closed, or whose program ends with a row to write, while it reads another program's change reads the file once for it, not twice: 6 s for 100 MB, not 11.
-- `tsvz verify` of a compressed store beside a program that appends all the time takes two looks, where it went on until two agreed.
-- On Windows, a lookup in a `TSVZedLite` that several threads use no longer misses a key that is there.
+- `tsvz verify` of a compressed store beside a program that appends all the time takes two looks at most, where it went on until two agreed.
+- On Windows, and with a file object of the program's own, lookups in one `TSVZedLite` from several threads no longer miss a key that is there, or give the cells of another row.
 
 ## Upgrading to 5.32 from 5.31
 
