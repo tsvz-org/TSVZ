@@ -4242,14 +4242,9 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	Read through the file's REWRITE lock and written under it, as ``TSVZed`` writes, so another process's write
 	(an append beside it) cannot fall between the read and the write: no retry, and none is lost. ``keys`` may be a function
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
-	returned. OSError when the read or the write fails; its ``dropped`` is True where no line of the keys is left in the file all the same."""
+	returned. OSError when the read or the write fails."""
 	consumed = bool(any(header) and verifyHeader)
-	done, damage, headed, asked = [], [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
-
-	def without(raw, named):
-		lineOneIsRow = bool(xHeader and any(header) and not _isHeaderLine(header, raw[0].decode(encoding or 'utf8', errors='replace'), delimiter))
-		fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
-		return _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow, fromLines, delimiter, encoding, lineOneIsRow, True)
+	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
 	def build(f):
 		named = keys(f) if callable(keys) else keys
@@ -4275,22 +4270,19 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			return None
 		done.append(width <= 1)
 		if raw and width <= 1:
-			asked[:], kept = named, without(raw, named)
+			lineOneIsRow = bool(xHeader and any(header) and not _isHeaderLine(header, raw[0].decode(encoding or 'utf8', errors='replace'), delimiter))
+			fromLines = lineOneIsRow or not _legacyHoldsHeader(raw[0], header, consumed, encoding, delimiter)
+			kept = _legacyDropLines(raw, dict.fromkeys(named, len(raw)), consumed and not lineOneIsRow,
+									fromLines, delimiter, encoding, lineOneIsRow, True)
 			# (a function is asked again: whoever waits for it may have left as the lines were read)
 			if kept != raw and (named is keys or keys(f) == named):
 				return b''.join(line + b'\n' for line in kept)
 		if done[0] and callable(keys):  # (named from a view that is not of this file: a coarse clock gives two rewrites one stamp)
 			done[0] = None
 		return None
-
-	def failed(f, e):  # (asked while the file is locked: later, another program can have taken the lines out)
-		with contextlib.suppress(Exception):  # (a file that cannot be read does not say it)
-			f.seek(0, os.SEEK_END)  # (drops what it had read ahead)
-			raw = _legacyLinesIn(f, fileName, delimiter, encoding, [])
-			e.dropped = not raw or without(raw, asked) == raw
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed, failed=failed)
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
 	return done[0]
 
 
@@ -6048,8 +6040,7 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None,
-						failed=None):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -6066,7 +6057,6 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
-	``failed``: called with the open file, still locked, and the OSError that ended the write.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
@@ -6114,13 +6104,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
-					try:
-						done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
-										  expect is not None and not codec)
-					except OSError as e:
-						if failed:
-							failed(f, e)
-						raise
+					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
+									  expect is not None and not codec)
 					if done is None:
 						return None
 					written, _, more = done
@@ -11557,14 +11542,9 @@ class _ServeStore(object):
 						continue
 					first = _UNREAD
 					if rows and drops:
-						try:
-							rows, first = self._dropKeys(rows, log, asNow)
-						except OSError as e:  # (in a file of one column. The error tells whether this pop took the row out (_legacyDropKeys): that a
-							# read finds none now does not, as another worker's pop can have taken it since, or the file cannot be read)
-							if not getattr(e, 'dropped', False):
-								raise
-							notSynced(e)
-							self.parts, rows = None, []
+						# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
+						# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews.)
+						rows, first = self._dropKeys(rows, log, asNow)
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)

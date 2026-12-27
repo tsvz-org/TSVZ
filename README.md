@@ -169,7 +169,7 @@ named like an operation then needs a path prefix (`./read`).
     a store that `set`, `append` or `delete` could not create, a `.tsvz` part that could not
     be read (the rows of the other parts are still printed), a file that `verify` cannot read, a write
     that the disk could not sync before the command ended (a popped row is printed, with exit 0 and the
-    error; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
+    error, but for one of a file of one column, which a `pop` rewrites; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
     syncs, and `tsvz stop` and `tsvz serve` exit 1 where the sync of the stop, or of a `pop`, failed), and a `verify` that met damaged data:
     zero bytes in a line of a `.tsvz` store, or a compressed block that is cut short or fails its check.
   - 2: usage error.
@@ -576,7 +576,7 @@ threads.** The file formats are unchanged. Restart a running `tsvz serve`.
   `appendTabularFile()` still writes comments.
 - **A command on the files whose write the disk could not sync exits 1,** and so does `tsvz serve` where the sync it makes as it stops, or one of a `pop` that it answered, failed; they exited 0 (a command in a `disk`
   store exited 1 already). `tsvz stop` exits 1 then, also where a later sync worked. `pop` and `popitem` print their row and exit 0, with the error, also from such a
-  store: there they exited 1 without the row, which was gone.
+  store: there they exited 1 without the row, which was gone. From a file of one column they still do: a `pop` rewrites that file, and where the rewrite fails the row can be gone.
 
 **Also**
 

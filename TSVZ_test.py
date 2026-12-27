@@ -35604,8 +35604,7 @@ def test_a_pop_whose_sync_fails_gives_its_row_also_where_the_store_asks_for_the_
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
 @pytest.mark.parametrize('name,begun,sync,pop', [
 	('s.tsvz', b'#_write_ack_#\tdisk\na\t1\n', False, lambda client: client.pop('a')),
-	('s.tsv', b'id\tv\na\t1\n', True, lambda client: client.pop('a')),
-	('jobs.tsv', b'job1\njob2\n', True, lambda client: client.popitem())])
+	('s.tsv', b'id\tv\na\t1\n', True, lambda client: client.popitem())])
 def test_a_stop_syncs_again_after_a_served_pop_whose_sync_failed(tmp_path, served, monkeypatch, capsys, name, begun, sync, pop):
 	# (the row was given with the error, and the stop that followed synced nothing and answered 0)
 	p = str(tmp_path / name)
@@ -35635,26 +35634,28 @@ def test_a_quiet_pop_through_a_server_says_that_its_sync_failed(tmp_path, served
 	assert (status, out) == (0, 'a\t1\n') and 'fsync failed' in err
 
 
-@pytest.mark.parametrize('fails', [1, 2, 3])
-@pytest.mark.parametrize('operation', [('pop', 'job1'), ('popitem',), ('popitem', 'first')])
-@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
-def test_a_job_popped_from_a_file_of_one_column_is_printed_or_stays_whichever_sync_fails(tmp_path, monkeypatch, ext, operation, fails):
-	# (the rewrite that takes a key out syncs up to three times: exit status 1 without the row, which was out of the file)
-	p, real, calls = str(tmp_path / ('jobs.' + ext)), TSVZ._fsync, []
-	jobs = ['job1', 'job2', 'job3']
-	_write_store(p, b'job1\njob2\njob3\n')
+def test_a_pop_whose_rewrite_of_a_job_list_stops_half_way_exits_1(tmp_path, monkeypatch):
+	# (a full disk that wants new room to write over old bytes too, as btrfs and ZFS do. With exit status 0 a loop of pops went on over the half-written
+	# list, and ran the pieces of lines in it as jobs)
+	p, real = str(tmp_path / 'jobs.tsv'), os.write
+	_touch(p, b''.join(b'job-%04d-%s\n' % (i, b'x' * (i % 37)) for i in range(700)))
+	st, room = os.stat(p), [4096]
 
-	def sync(fd):
-		calls.append(1)
-		if len(calls) == fails:
-			raise OSError(errno.EIO, 'Input/output error')
-		real(fd)
-	monkeypatch.setattr(TSVZ, '_fsync', sync)
-	status, out, err = _run('-q', operation[0], p, *operation[1:])
-	monkeypatch.setattr(TSVZ, '_fsync', real)
-	left = list(TSVZ.readTabularFile(p, verbose=False))
-	assert (status, sorted(out.split() + left)) == (0 if out else 1, jobs), err
-	assert ('Input/output error' in err) == (len(calls) >= fails)
+	def write(fd, data):
+		if TSVZ._fileIdentity(os.fstat(fd)) == TSVZ._fileIdentity(st):
+			if not room[0]:
+				raise OSError(errno.ENOSPC, 'No space left on device')
+			data = bytes(data[:room[0]])
+			room[0] -= len(data)
+		return real(fd, data)
+
+	def noRoom(fd, length):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	monkeypatch.setattr(TSVZ, '_lookForRoom', noRoom)
+	monkeypatch.setattr(os, 'write', write)
+	status, out, err = _run('-q', 'popitem', p, 'first')
+	monkeypatch.undo()
+	assert room == [0] and (status, out) == (1, '') and 'No space left' in err
 
 
 @pytest.mark.parametrize('operation', ['pop', 'popitem'])
@@ -35693,9 +35694,8 @@ def test_a_job_whose_pop_failed_is_not_given_though_a_read_no_longer_finds_it(tm
 
 @pytest.mark.parametrize('header', ['', 'job'], ids=['bare', 'header'])
 @pytest.mark.parametrize('name, damaged', [('q.tsv', False), ('q.tsv.gz', False), ('q.tsv.gz', True)], ids=['plain', 'gzip', 'damaged'])
-def test_a_pop_of_a_job_list_whose_write_fails_anywhere_gives_the_job_only_once_it_is_out(tmp_path, monkeypatch, name, damaged, header):
-	# (the failed write says whether the job's line is gone. Given while it was still there, the job was done twice; held back though it was
-	# gone, it was lost. A damaged list whose header stood in the damaged member gets that header written again)
+def test_a_pop_of_a_job_list_whose_write_fails_anywhere_exits_1_and_keeps_every_other_job(tmp_path, monkeypatch, name, damaged, header):
+	# (the popped job itself can be out of the list by then. A damaged list whose header stood in the damaged member gets that header written again)
 	p = str(tmp_path / name)
 	jobs = [b'j%d\n' % i for i in range(5)]
 	if damaged:
@@ -35703,7 +35703,6 @@ def test_a_pop_of_a_job_list_whose_write_fails_anywhere_gives_the_job_only_once_
 	else:
 		data = (header.encode() + b'\n' if header else b'') + b''.join(jobs)
 		begin = gzip.compress(data) if name.endswith('gz') else data
-	given = []
 	for failing in range(100):
 		_touch(p, begin)
 		st, calls = os.stat(p), []
@@ -35723,11 +35722,10 @@ def test_a_pop_of_a_job_list_whose_write_fails_anywhere_gives_the_job_only_once_
 		monkeypatch.undo()
 		left = set(TSVZ.readTabularFile(p, header=header, verbose=False)) - ({'job'} if damaged else set())
 		assert left - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, (failing, err)
-		assert (status, out, 'j2' in left) in ((0, 'j2\n', False), (1, '', True)), (failing, status, out, sorted(left), err)
-		given.append(status == 0)
 		if len(calls) <= failing:  # (nothing failed: the last)
 			break
-	assert len(calls) <= failing and not given[0] and given[-1]
+		assert (status, out) == (1, ''), (failing, err)
+	assert 0 < len(calls) <= failing and (status, out) == (0, 'j2\n') and 'j2' not in left
 	_touch(p, begin)  # (and cut by a kill at each write: no job is lost, and the header is no job)
 	with _writes_of(p) as made:
 		assert _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))[0] == 0

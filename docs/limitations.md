@@ -1321,6 +1321,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
 - Revisit when: tsvz-rs 0.2.14.
 
+### A pop from a file of one column whose rewrite fails can lose its row
+- Kind: deferred
+- What the operator sees: a `pop` or `popitem` (`tsvz`, or a `TSVZClient`) takes a row out of a `.tsv`-family file of one column by rewriting the file. Where a write or a
+  sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. 5.31 does the same.
+- The way out: a list with a second column (`job1<TAB>-`): a `pop` from it appends a line, and prints its row where only the sync fails.
+- Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Two builds of 5.32 asked the file afterwards: the first gave out a job
+  that was still in the list, the second exited 0 over a half-written list.
+- The plan: the write itself marks the error of a sync that came once its whole text stood in the file (`_writeText`), and the row is given only then.
+- Revisit when: 5.33.
+
 ### On Windows, a TSVZedLite that several threads read can miss keys that are there
 - Kind: deferred
 - What the operator sees: on Windows, a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is there, as up to 5.31 everywhere: one thread
