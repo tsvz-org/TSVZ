@@ -178,8 +178,8 @@ named like an operation then needs a path prefix (`./read`).
     around it is taken off (a trailing empty cell counts: `id\tv\t` is not `id\tv`; a UTF-8
     byte order mark before line 1, as Excel writes one, is skipped). It
     is then never a key, row or count, `scrub` and `clear` keep it, and
-    `read --format table` shows it above the rows. When line 1 differs (an empty one does
-    not: it names no header, and H stands for it), the file has no header and line 1 is a row, with 3.39's "Header mismatch" warning (`--x-strict`: an
+    `read --format table` shows it above the rows. When line 1 differs, the file has no
+    header and line 1 is a row, with 3.39's "Header mismatch" warning (`--x-strict`: an
     error, exit 1, nothing written). A missing or empty file gets H first. Without
     `--x-header`, line 1 is a row, as in 3.39. (The library's own header check, a
     `header=` given to `readTabularFile`, `appendTabularFile`, `clearTabularFile`,
@@ -439,9 +439,10 @@ the bzip2 CRCs, the xz check, the zstd content checksum TSVZ writes). A member
 that is damaged, or cut short as a writer killed mid-append leaves it, is left out
 whole and the members after it are read (5.31; up to 5.30 damage in the first member, or other than a cut one,
 stopped the read there; what a killed rewrite by one of those left can [bring old rows back](docs/limitations.md#a-compressed-rewrite-by-530-or-older-that-was-killed-can-bring-old-rows-back)).
-Where the header was in the damaged member, the one that the program gives stands for it, and the next rewrite or scrub that is given it writes it again (one
-that is given none writes line 1 empty). A
-compressed file another writer left damaged is made again too: what the read did not get
+Where the header was in the damaged member, the one that the program gives stands for it, and the next rewrite or scrub that is given it writes it again.
+One that is given none leaves line 1 empty, and strict programs that give the header then stop with "Header mismatch"; `scrubTabularFile(file, header=...,
+verifyHeader=False)` puts it back, and so does copying the `.damaged-<time>` copy over the file and scrubbing that with the header (rows written since are
+not in it). A compressed file another writer left damaged is made again too: what the read did not get
 goes, and a copy of the file as it was is kept first, `<file>.damaged-<time>`, which its owner
 alone can read (5.31; a scrub keeps one too). While that
 rewrite fails or is refused (a row changed in place to text the encoding cannot hold), the rows are appended after the
@@ -536,12 +537,11 @@ room for the new text a second time
   that cannot keep one refuses that rewrite; once it has appended a row, its next one writes the file without the copy, with a warning.
 - **A compressed `.tsv`-family file is read on behind damage.** 5.30 stopped there, without the rows behind it (none at all where the first block was damaged), and the next scrub or set wrote the
   file without them. Read files that a warning named again. A program that gives its header reads such a file also where the header itself is gone; one that
-  gives none does not see that it is, and where the first line behind the damage is a delete it takes the file for one of one column, and each key deleted
-  there for a row. **Give a scrub of such a file the header (`--x-header`).** One without it, or a `TSVZed` without it that writes the file again, leaves
-  line 1 empty.
-- **An empty line 1 is no "Header mismatch" any more,** also with `strict=True` and `--x-strict`, which raised. It names no header, so the one that a program
-  gives stands, with its number of columns: a file made with no header begins so. Where that header has more columns than a row, a loose read pads the row, a
-  strict one leaves it out, and a line with a key alone deletes that key.
+  gives none reads it as a file with no header, and where the first line behind the damage is a delete it takes the file for one of one column, and each key
+  deleted there for a row. **Give a scrub of such a file the header (`--x-header`);** the warning of a read says where it is needed. One without it, or a
+  `TSVZed` without it that writes the file again, leaves line 1 empty, and a strict read or append that gives the header (`readTabularFile()`,
+  `appendTabularFile()` and `TSVZedLite`, unless told otherwise) then raises "Header mismatch". `scrubTabularFile(file, header=..., verifyHeader=False)` puts
+  it back, and so does copying the `.damaged-<time>` copy over the file and scrubbing that with the header (rows written since are not in it).
 - **Three shapes of files that a killed rewrite can still leave wrong:** a `.tsv` file without a header whose line 1 is empty and whose first row is longer than 4 KB
   can show deleted keys again, which 5.30 did not do ([known](docs/limitations.md#without-a-header-a-cut-rewrite-can-bring-deleted-keys-back-where-line-1-is-empty-and-the-first-row-is-longer-than-4-kb)):
   give it a header. A compressed `.tsvz` store that stops at damage does not read what is appended after the kill

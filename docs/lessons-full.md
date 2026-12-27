@@ -1484,12 +1484,3 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it noted that a compressed file's last line "is not looked at", as that costs a read, and left out what that means for the row.
 - Lesson: what holds for the plain form of a file holds for its compressed form. A look that is left out there because it costs something is a loss that nobody is
   told of; ask first whether the end alone answers it.
-
-## 2026-12-26 TSVZ 5.31: an empty line 1 stands for the header given
-- Changed: a program that gives a header reads and writes a `.tsv`-family file whose line 1 is empty, or blank, under that header and at its column count, with
-  no "Header mismatch"; up to 5.30 a strict read or append raised, and a loose one warned and took the count from the first row.
-- Why we had to change: a store made with no header begins with an empty line, and from 5.31 a scrub by a program that gives none leaves one where the header
-  was in a damaged member; every strict program that gives the header then stopped at the file.
-- Original design was wrong because: it took an empty line 1 for a header that disagrees, though that line is what a store with no header writes to say that
-  there is none.
-- Lesson: what a writer puts in a file to say "none here" is read as none, not as a value that disagrees.
