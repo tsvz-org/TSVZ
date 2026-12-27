@@ -35607,7 +35607,8 @@ def test_a_pop_whose_sync_fails_gives_its_row_also_where_the_store_asks_for_the_
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
 @pytest.mark.parametrize('name,begun,sync,pop', [
 	('s.tsvz', b'#_write_ack_#\tdisk\na\t1\n', False, lambda client: client.pop('a')),
-	('s.tsv', b'id\tv\na\t1\n', True, lambda client: client.popitem())])
+	('s.tsv', b'id\tv\na\t1\n', True, lambda client: client.popitem()),
+	('jobs.tsv', b'job1\njob2\n', True, lambda client: client.popitem())])
 def test_a_stop_syncs_again_after_a_served_pop_whose_sync_failed(tmp_path, served, monkeypatch, capsys, name, begun, sync, pop):
 	# (the row was given with the error, and the stop that followed synced nothing and answered 0)
 	p = str(tmp_path / name)
@@ -35618,7 +35619,7 @@ def test_a_stop_syncs_again_after_a_served_pop_whose_sync_failed(tmp_path, serve
 		raise OSError(errno.EIO, 'Input/output error')
 	monkeypatch.setattr(TSVZ, '_fsync', failing)
 	with TSVZ.TSVZClient(p, sync=sync) as client:
-		assert pop(client) and 'fsync failed' in capsys.readouterr().err
+		assert pop(client) and 'failed: [Errno 5] Input/output error' in capsys.readouterr().err
 	answer = _raw(handle.address, b'stop\n')  # (the request itself: tsvz stop would wait for this in-process server to go)
 	assert b'#1\t' in answer and b'Input/output error' in answer
 
@@ -35696,11 +35697,14 @@ def test_a_job_whose_pop_failed_is_not_given_though_a_read_no_longer_finds_it(tm
 
 
 @pytest.mark.parametrize('header', ['', 'job'], ids=['bare', 'header'])
+@pytest.mark.parametrize('order', ['01234', '20134', '01342', '201342', '2'], ids=['middle', 'first', 'last', 'twice', 'alone'])
 @pytest.mark.parametrize('name, damaged', [('q.tsv', False), ('q.tsv.gz', False), ('q.tsv.gz', True)], ids=['plain', 'gzip', 'damaged'])
-def test_a_pop_of_a_job_list_whose_write_fails_anywhere_exits_1_and_keeps_every_other_job(tmp_path, monkeypatch, name, damaged, header):
-	# (the popped job itself can be out of the list by then. A damaged list whose header stood in the damaged member gets that header written again)
+def test_a_pop_of_a_job_list_whose_write_fails_anywhere_gives_the_job_or_leaves_it(tmp_path, monkeypatch, name, damaged, header, order):
+	# (where the rewrite failed once the new text was on the disk behind the old one, the pop exited 1 without the job, which could be out of the list by then: in
+	# neither place. The file is left with the new text now, and the job is given with the error; before that the job stays. "Twice": what was left of the old
+	# text held the job still. A damaged list whose header stood in the damaged member gets that header written again)
 	p = str(tmp_path / name)
-	jobs = [b'j%d\n' % i for i in range(5)]
+	jobs, others = [b'j%s\n' % n.encode() for n in order], {'j' + n for n in order} - {'j2'}
 	if damaged:
 		begin = _member('tsv.gz', b'job\n')[:-5] + b''.join(_member('tsv.gz', job) for job in jobs)
 	else:
@@ -35710,31 +35714,64 @@ def test_a_pop_of_a_job_list_whose_write_fails_anywhere_exits_1_and_keeps_every_
 		_touch(p, begin)
 		st, calls = os.stat(p), []
 
-		def fail(real):
+		def fail(function, real):
 			def call(fd, *rest):
 				now = os.fstat(fd)
 				if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-					calls.append(1)
+					calls.append(function)
 					if len(calls) == failing + 1:
 						raise OSError(errno.EIO, 'Input/output error')
 				return real(fd, *rest)
 			return call
 		for function in ('write', 'ftruncate', 'fsync'):
-			monkeypatch.setattr(TSVZ.os, function, fail(getattr(os, function)))
+			monkeypatch.setattr(TSVZ.os, function, fail(function, getattr(os, function)))
 		status, out, err = _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))
 		monkeypatch.undo()
 		left = set(TSVZ.readTabularFile(p, header=header, verbose=False)) - ({'job'} if damaged else set())
-		assert left - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, (failing, err)
+		assert left - {'j2'} == others, (failing, err)
 		if len(calls) <= failing:  # (nothing failed: the last)
 			break
-		assert (status, out) == (1, ''), (failing, err)
+		assert (status, out, 'j2' in left) in ((0, 'j2\n', False), (1, '', True)), (failing, calls, err)
+		assert 'Input/output error' in err
 	assert 0 < len(calls) <= failing and (status, out) == (0, 'j2\n') and 'j2' not in left
 	_touch(p, begin)  # (and cut by a kill at each write: no job is lost, and the header is no job)
 	with _writes_of(p) as made:
 		assert _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))[0] == 0
 	for n, state in enumerate(_states(begin, made, TSVZ._PAGE)):
 		_touch(p, state)
-		assert set(TSVZ.readTabularFile(p, header=header, verbose=False)) - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, n
+		assert set(TSVZ.readTabularFile(p, header=header, verbose=False)) - {'j2'} == others, n
+
+
+@pytest.mark.parametrize('fails', ['fsync', 'ftruncate', 'write'])
+@pytest.mark.parametrize('name', ['q.tsv', 'q.tsv.gz'])
+def test_a_loop_of_pops_on_a_disk_that_fails_each_time_runs_every_job_once(tmp_path, monkeypatch, name, fails):
+	# (and the file does not double with each: with both copies of its text left in it, a list of 20 KB was 128 MB after some twelve pops)
+	p, real = str(tmp_path / name), {function: getattr(os, function) for function in ('write', 'ftruncate', 'fsync')}
+	jobs = ['job-%03d-%s' % (i, 'x' * (i % 37)) for i in range(300)]
+	_write_store(p, ''.join(job + '\n' for job in jobs).encode())
+	st, began, got = os.stat(p), os.path.getsize(p), []
+	for turn in range(12):
+		syncs, now = [], []
+
+		def call(function):
+			def does(fd, *rest):
+				if TSVZ._fileIdentity(os.fstat(fd)) == TSVZ._fileIdentity(st):
+					if function == 'fsync':
+						syncs.append(1)
+					# (once in each pop: its second sync, its cut, or its first write behind the first sync)
+					if function == fails and not now and len(syncs) == {'fsync': 2, 'ftruncate': len(syncs), 'write': 1}[fails]:
+						now.append(1)
+						raise OSError(errno.EIO, 'Input/output error')
+				return real[function](fd, *rest)
+			return does
+		for function in real:
+			monkeypatch.setattr(TSVZ.os, function, call(function))
+		status, out, err = _run('-q', 'popitem', p, 'first')
+		monkeypatch.undo()
+		assert status == 0 and now and 'Input/output error' in err
+		got.append(out[:-1])
+	assert got == jobs[:12] and list(TSVZ.readTabularFile(p, verbose=False)) == jobs[12:]
+	assert os.path.getsize(p) < 13 * (began + 6 * TSVZ._PAGE)  # (the text once more, and some pages of line ends, for each)
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])

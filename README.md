@@ -168,8 +168,8 @@ named like an operation then needs a path prefix (`./read`).
   - 1: failed or refused. Also a missing store for `read`, `get`, `scrub`, `verify` and `parts`,
     a store that `set`, `append` or `delete` could not create, a `.tsvz` part that could not
     be read (the rows of the other parts are still printed), a file that `verify` cannot read, a write
-    that the disk could not sync before the command ended (a popped row is printed, with exit 0 and the
-    error, but for one of a file of one column, which a `pop` rewrites; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
+    that the disk could not sync before the command ended (a popped row that is out of the file is printed, with exit 0 and
+    the error; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
     syncs, and `tsvz stop` and `tsvz serve` exit 1 where the sync of the stop, or of a `pop`, failed), and a `verify` that met damaged data:
     zero bytes in a line of a `.tsvz` store, or a compressed block that is cut short or fails its check.
   - 2: usage error.

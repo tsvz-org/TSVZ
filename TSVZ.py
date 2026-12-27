@@ -880,6 +880,10 @@ def _readAt(fd, at, length):
 	return b''.join(chunks)
 
 
+#: A line of _placeholder, with nothing in it that a program appended to it.
+_PASSED_OVER = re.compile(br'#_rewriting_#[^#]*#*\Z')
+
+
 def _placeholder(length, delimiter, head=b'', last=b''):
 	"""``length`` bytes and then ``last``: the whole lines ``head``, then one line without its newline that every reader passes over (a marker that none knows,
 	spec §12.3: a comment could be taken for the header). Made in one piece, as it can be the size of the whole file."""
@@ -964,7 +968,7 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, stands=None):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -979,9 +983,12 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
+	``stands``: a list, empty, for a caller that asks how far a write came that fails. While the copy is whole and on the disk it holds line 1 and where the old text ends:
+	with line 1 written over that, and behind it what every reader passes over, the file says the new text, once (_specRewriteInPlace). Once the file is cut it says it as it is.
 	A compressed file has no line to pass over: zero bytes take its place, behind the member of line 1, and both texts are written last page first
 	too. A reader leaves out a member that it meets part way, and reads on (_checkedMembers; up to 5.30 it stopped there).
 	"""
+	stands = [] if stands is None else stands
 	pieces = iter(pieces)
 	first = next(pieces, b'')
 	at = 0
@@ -1029,6 +1036,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text), codec, []))) else b''  # (as _inPages has it)
 			lead = _compressBytes(codec, b'\n' + said) if said or not ends else b''
 			copy = lead + copy
+			one = len(copy)
 			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)
 		elif copy:
 			key = first[:-1].split(delimiter)[0]
@@ -1048,9 +1056,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			return None
 		late = behind[torn:]
 		stop = at + len(late)
+		upto = end
 		try:
 			if codec and copy:
 				begin, past = end, end + len(copy)
+				upto = past - one  # (the last copy)
 				_lookForRoom(fd, len(copy))
 				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
 				_fillIn(fd, begin, copy)
@@ -1064,6 +1074,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				_lookForRoom(fd, gap + len(copy))
 				if end > whole:
 					_writeAt(fd, whole, b'\n' * (end - whole))
+				upto = end
 				# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it.
 				landed = _writeAtEnd(fd, end, line[lead - gap:] if gap <= lead else b'\n' * (gap - lead) + line)
 				line, past = None, landed + gap + len(copy)
@@ -1082,6 +1093,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			if getattr(e, 'errno', None) not in _NO_ROOM:
 				raise
 		text += late
+		if copied or not copy:  # (with no copy the new text is line 1 alone)
+			stands[:] = first, upto
 		if copy and not copied:
 			try:
 				_writeAt(fd, end, text[end:])  # (all the room it needs)
@@ -1109,6 +1122,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		gap = 0 if codec else begin - max(stop + 1, landed)
 		mark = copy[i:i + _PAGE] if codec else blank * gap + copy[:_PAGE]
 		if _readAt(fd, begin + i - gap, len(mark)) != mark:
+			del stands[:]  # (the copy goes)
 			if at <= began:
 				_writeAt(fd, at, blank * (began - at) + behind)
 			for i in range((len(copy) - 1) // _PAGE * _PAGE, -1, -_PAGE):
@@ -1124,9 +1138,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			more = _readAt(fd, end, os.fstat(fd).st_size - end)
 			if not more:
 				break
+			del stands[:]  # (it can go over the copy)
 			_writeAt(fd, stop, more)
 			late, end, stop = late + more, end + len(more), stop + len(more)
 		os.ftruncate(fd, stop)
+	stands[:] = b'', 0
 	_fsync(fd)
 	return True, at, bool(late)
 
@@ -4242,7 +4258,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	Read through the file's REWRITE lock and written under it, as ``TSVZed`` writes, so another process's write
 	(an append beside it) cannot fall between the read and the write: no retry, and none is lost. ``keys`` may be a function
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
-	returned. OSError when the read or the write fails."""
+	returned. OSError when the read or the write fails; where its ``stands`` is True the lines are out all the same (_specRewriteInPlace)."""
 	consumed = bool(any(header) and verifyHeader)
 	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
@@ -4261,6 +4277,9 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 				if damage and consumed and damage[0].headless:  # (the header was in the damaged member: as _legacyScrubRead has it)
 					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
 					headed.append(True)
+				if any(map(_PASSED_OVER.match, raw)):  # (what a rewrite that failed left goes, with the empty lines around it: the list would be twice as long after each that fails)
+					raw = list(itertools.filterfalse(_PASSED_OVER.match, raw))
+					raw[1:] = filter(None, raw[1:])  # (an empty line 1 stands for the header)
 				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
@@ -4282,7 +4301,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed, stands=[])
 	return done[0]
 
 
@@ -6040,7 +6059,8 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None,
+						stands=None):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -6057,6 +6077,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
+	``stands``, a list (_writeText's): where a write or a sync fails once the copy is on the disk, the file is left with the new text and nothing of the old one, if it can still be
+	written to, and the OSError says so: its ``stands`` is True.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
@@ -6104,8 +6126,16 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
-					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
-									  expect is not None and not codec)
+					delimiter = delimiter or get_delimiter(file_name=path).encode()
+					try:
+						done = _writeText(f.fileno(), size, pieces, codec, delimiter, says, headed, keep, torn, expect is not None and not codec, stands)
+					except OSError as e:
+						if stands:
+							line, upto = stands
+							rest = upto - len(line)
+							_writeAt(f.fileno(), 0, line + (b'\0' * rest if codec or rest < 1 else _placeholder(rest - 1, delimiter, last=b'\n')))
+							e.stands = True
+						raise
 					if done is None:
 						return None
 					written, _, more = done
@@ -11518,9 +11548,9 @@ class _ServeStore(object):
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
-		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
+		def notSynced(e, what='fsync'):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
 			self.writer.unsynced, self.writer.syncError = True, e
-			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
+			_warn('TSVZ error: {}: {} failed: {}'.format(self.path, what, e), log, 'error')
 
 		def append():
 			self._append(payload, durable and not drops)
@@ -11546,9 +11576,15 @@ class _ServeStore(object):
 						continue
 					first = _UNREAD
 					if rows and drops:
-						# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
-						# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews.)
-						rows, first = self._dropKeys(rows, log, asNow)
+						try:
+							rows, first = self._dropKeys(rows, log, asNow)
+						except OSError as e:  # (of the rewrite that this is in a file of one column)
+							# (Where it does not say that the file holds the new text, the pop fails, though the row can be out: a loop of pops must not go on over a
+							# list that is half written.)
+							if not getattr(e, 'stands', False):
+								raise
+							notSynced(e, 'rewrite')
+							self.parts, rows = None, []
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)

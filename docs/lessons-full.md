@@ -1518,3 +1518,15 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a write counted as done once the bytes were handed over, whatever a reader makes of them; and the sync came after the answer.
 - Lesson: the exit code of a write promises that a read gives it back: refuse what the format takes for something else, and answer after the last step that can fail. Where the
   answer itself is the only copy of a thing, hand it over and say the failure beside it.
+
+## 2026-12-27 TSVZ 5.33: a pop from a job list whose write fails gives its row, or leaves it
+- Changed: a `pop` or `popitem` from a `.tsv`-family file of one column (`tsvz`, a server, a `TSVZClient`) rewrites the file. Where a write, a sync or the cut of that rewrite fails, it gives its row with
+  the error (exit 0) once the row is out of the file, as a pop from any other file does whose sync fails; before that the row stays, exit 1. Up to 5.32 it was always exit 1 (an `OSError`).
+- Why we had to change: the row could be out of the file, and nobody had it.
+- Original design was wrong because: the error did not say how far the rewrite had come, and the file could hold half of it. Two builds of 5.32 asked the file afterwards: one gave out a job that was
+  still in the list, the other went on over a half-written one.
+- Now: the text goes behind the old one first, whole and synced. From there on a failure needs no answer about what the writes in front got through: line 1 and one line that every reader passes over
+  go over all of that, the file says the new text, and the error says so (`stands`). A first form of this marked only the error of a sync and left both copies in the file: on a disk that
+  failed at each pop the list doubled each time.
+- Lesson: where a step can fail part way, do not find out how far it came: bring the thing into the one state that you know, by a write that does not depend on it, and say only that. Then run the
+  loop that callers run (pop until it fails), with a failure in each round: what one round leaves is what the next one begins with.
