@@ -1335,15 +1335,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody sees it.
 - Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a longer wait at the end".
 
-### On btrfs, a Mac and network mounts nothing is rewritten without room for the text twice
-- Kind: known limitation
-- What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one column, that cannot be done by
-  cutting the file alone, fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1) and the file stays as it was: on btrfs, ZFS, a Mac (and any system but Linux and
-  Windows), a network mount, a FUSE mount with no block device (sshfs, mergerfs), tmpfs and a container's own layer (overlay). Up to 5.33 they wrote over the
-  old text there. On ext4, XFS and other file systems on a disk of their own they still do, and put it back where that fails.
-- The way out: make room first: room for the new text once more.
-- Why: btrfs and ZFS write each block anew, and so may the server of a mount, or what lies below an overlay: writing over the old text needs room too, and so does putting it back.
-  On a btrfs with less room than the text needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows. No call says how a file system writes; a device number of its own tells
-  those that write in place (bcachefs has one too, and is taken for such a one; tmpfs writes in place, has none, and fails too).
-- Revisit when: somebody has to rewrite a file on such a mount to get room.
-- Approved: @QT72@
+### On btrfs a rewrite that finds no room can lose rows
+- Kind: deferred
+- What the operator sees: on a btrfs with less free room (or less left of a quota) than the new text needs, a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one
+  column, that cannot be done by cutting the file alone, can stop half way: `tsvz` exits 1, the error says that the file is damaged, and rows are gone or old. 5.30 and 5.33 lost 3,493 to
+  10,000 of 20,000 rows so. ZFS, a Mac (APFS) and network mounts may do the same: they were not run. A full ext4, XFS or tmpfs loses none.
+- The way out: make room first: room for the new text once more. A backup has the rows.
+- Why: btrfs writes each block anew, so writing over the old text needs room, and so does putting it back.
+- Revisit when: 5.35. Whether such a rewrite is to fail at once there, with the file as it was, is asked (docs/progress.md, QT72).
+- Noted: 2026-12-27.

@@ -27770,7 +27770,7 @@ def test_a_ctrl_c_as_a_short_write_of_a_rewrite_goes_on_leaves_the_old_bytes_and
 		TSVZ._specRewriteInPlace(p, b'b\tthe new bytes\n')
 	assert raised.tb is not None and TSVZ._fileIdentity(os.stat(p)) not in TSVZ._heldHere()
 	assert not TSVZ._pathLock(p)._is_owned()
-	assert wrote == [3] and made and _bytes(p) == b'a\tthe old bytes\n'
+	assert wrote == [3, 3] and made and _bytes(p) == b'a\tthe old bytes\n'  # (the first of them goes before that loop, _writeAtEnd)
 
 
 # --------------------------------------------------------------------------
@@ -34057,7 +34057,6 @@ def test_a_rewrite_does_not_fill_the_disk_up_to_find_that_there_is_no_room(tmp_p
 	_touch(p, gzip.compress(_both(_ROWS)) if ext.endswith('.gz') else _both(_ROWS))
 	size = os.path.getsize(p)
 	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=blocks, f_bavail=free, f_frsize=4096), raising=False)
-	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
 	with _writes_of(p) as made:
 		TSVZ.scrubTabularFile(p)
 	assert (max(done[1] + len(done[2]) for done in made if done[0] == 'w') > size) is twice
@@ -35643,7 +35642,7 @@ def test_a_quiet_pop_through_a_server_says_that_its_sync_failed(tmp_path, served
 
 
 def test_a_pop_whose_rewrite_of_a_job_list_stops_half_way_exits_1(tmp_path, monkeypatch):
-	# (a disk that wants new room to write over old bytes too. With exit status 0 a loop of pops went on over the half-written
+	# (a full disk that wants new room to write over old bytes too, as btrfs and ZFS do. With exit status 0 a loop of pops went on over the half-written
 	# list, and ran the pieces of lines in it as jobs)
 	p, real = str(tmp_path / 'jobs.tsv'), os.write
 	_touch(p, b''.join(b'job-%04d-%s\n' % (i, b'x' * (i % 37)) for i in range(700)))
@@ -35660,7 +35659,6 @@ def test_a_pop_whose_rewrite_of_a_job_list_stops_half_way_exits_1(tmp_path, monk
 	def noRoom(fd, length):
 		raise OSError(errno.ENOSPC, 'No space left on device')
 	monkeypatch.setattr(TSVZ, '_lookForRoom', noRoom)
-	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (it says yes, and the disk then has no room all the same)
 	monkeypatch.setattr(os, 'write', write)
 	status, out, err = _run('-q', 'popitem', p, 'first')
 	monkeypatch.undo()
@@ -35993,11 +35991,10 @@ def test_a_scrub_of_a_store_longer_than_the_file_size_limit_leaves_it_as_it_was(
 	assert done.stdout.splitlines() == ['EFBIG True'] * 4, (done.stdout, done.stderr)
 
 
-def _no_room_for_a_copy(monkeypatch, inPlace=True):
+def _no_room_for_a_copy(monkeypatch):
 	def full(fd, length):
 		raise OSError(errno.ENOSPC, 'No space left on device')
 	monkeypatch.setattr(TSVZ, '_lookForRoom', full)
-	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
 
 
 def _fail_a_call(monkeypatch, p, at, how='before', error=None, stays=None):
@@ -36166,44 +36163,101 @@ def test_what_a_program_without_the_lock_appends_beside_a_rewrite_that_has_no_ro
 			assert _bytes(p) in (old + late, new + late)
 
 
-@pytest.mark.parametrize('error', ['ENOSPC', 'EDQUOT', 'EFBIG'])
-@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
-def test_a_rewrite_with_no_room_for_a_copy_writes_nothing_where_a_write_over_the_old_text_needs_room_too(tmp_path, monkeypatch, ext, error):
-	# (btrfs, ZFS: that write stopped half way, and so did putting the old text back: up to half the rows were gone. Under a file size limit there is room)
-	p, rows = str(tmp_path / ('s' + ext)), b''.join(b'k%d\t%d\n' % (i % 900, i) for i in range(1800))
-	_touch(p, gzip.compress(rows) if ext.endswith('.gz') else rows)
-	old, want = _bytes(p), TSVZ.readTabularFile(p, verbose=False)
-	_no_room_for_a_copy(monkeypatch, inPlace=False)
+def test_a_row_appended_as_a_longer_rewrite_that_has_no_room_for_a_copy_reads_the_old_text_stays(tmp_path, monkeypatch):
+	# (the text's end goes behind the old one: what came between the read of the old text, to put it back, and that write was written over)
+	p, old = str(tmp_path / 's.tsv'), b''.join(b'k%d\told\n' % i for i in range(3000))
+	_no_room_for_a_copy(monkeypatch)
+	real, reads = TSVZ._readAt, []
 
-	def full(fd, length):
-		raise OSError(getattr(errno, error), error)
-	monkeypatch.setattr(TSVZ, '_lookForRoom', full)
-	with _writes_of(p) as made:
+	def read(fd, at, length):
+		data = real(fd, at, length)
+		if at == 0 and length >= len(old):
+			reads.append(1)
+			_append_external(p, b'c%d\t3\n' % len(reads))
+		return data
+	monkeypatch.setattr(TSVZ, '_readAt', read)
+	_touch(p, old)
+	TSVZ._specRewriteInPlace(p, old.replace(b'old', b'changed'))
+	assert len(reads) == 2 and _bytes(p) == old.replace(b'old', b'changed') + b'c1\t3\nc2\t3\n'
+
+
+@pytest.mark.parametrize('error', ['ENOSPC', 'EDQUOT', 'EFBIG'])
+def test_where_there_is_no_room_for_bytes_that_are_there_already_nothing_is_written_over(tmp_path, monkeypatch, error):
+	# (a file system that writes each block anew: the old text would be written over half way. A size limit alone stops no write of what fits under it)
+	p, old, late = str(tmp_path / 's.tsv'), b'a\t1\nb\t2\n', b'c\t3\n'  # (late: appended since the writer's look)
+	_touch(p, old + late)
+	_no_room_for_a_copy(monkeypatch)
+	with open(p, 'r+b') as f, monkeypatch.context() as m:
+		_fail_a_call(m, p, 0, 'before', OSError(getattr(errno, error), error))
 		if error == 'EFBIG':
-			TSVZ.scrubTabularFile(p, verbose=False)
+			TSVZ._writeText(f.fileno(), len(old), [b'a\t9\nb\t2\n'])
 		else:
 			with pytest.raises(OSError, match=error):
-				TSVZ.scrubTabularFile(p, verbose=False)
-	assert TSVZ.readTabularFile(p, verbose=False) == want
-	assert _bytes(p) != old if error == 'EFBIG' else _bytes(p) == old and not made
+				TSVZ._writeText(f.fileno(), len(old), [b'a\t9\nb\t2\n'])
+	assert _bytes(p) == (b'a\t9\nb\t2\n' if error == 'EFBIG' else old) + late
 
 
-def test_a_pop_from_a_job_list_with_no_room_for_a_copy_leaves_it_where_a_write_over_it_needs_room_too(tmp_path, monkeypatch):
-	p = str(tmp_path / 'jobs.tsv')
-	_touch(p, b'job1\njob2\njob3\n')
-	_no_room_for_a_copy(monkeypatch, inPlace=False)
-	status, out, err = _run('pop', p, 'job1')
-	assert (status, out, _bytes(p)) == (1, '', b'job1\njob2\njob3\n') and 'No space left' in err
+@pytest.mark.parametrize('grows', [False, True], ids=['shorter', 'longer'])
+@pytest.mark.parametrize('ext, where', [('.tsv', 'look'), ('.tsv.gz', 'look'), ('.tsv', 'write'), ('.tsv', 'a write in two')])
+def test_a_row_appended_just_before_a_copy_that_finds_no_room_stays(tmp_path, monkeypatch, ext, where, grows):
+	# (it was cut off with what there was of the copy, and the rewrite went through without a word)
+	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext == '.tsv.gz' else bytes
+	old = b''.join(b'k%d\told%d\n' % (i, i) for i in range(3000))
+	_touch(p, pack(old))
+	real, calls, st = os.write, [], os.stat(p)
 
+	def full(fd, length):
+		if where == 'look':
+			_append_external(p, pack(b'late\t1\n'))
+			raise OSError(errno.ENOSPC, 'No space left on device')
 
-@pytest.mark.skipif(os.name != 'posix', reason='Windows has no device numbers')
-@pytest.mark.parametrize('system, device, inPlace', [('linux', (259, 10), True), ('linux', (0, 45), False), ('darwin', (1, 17), False)], ids=['a disk', 'btrfs, zfs, nfs, fuse', 'a Mac'])
-def test_a_write_over_old_text_needs_no_room_where_the_file_system_has_a_block_device_of_its_own(monkeypatch, system, device, inPlace):
+	def write(fd, data):
+		if where == 'look' or TSVZ._fileIdentity(os.fstat(fd)) != TSVZ._fileIdentity(st):
+			return real(fd, data)
+		calls.append(1)
+		if len(calls) == 1:
+			_append_external(p, b'late\t1\n')
+			if where == 'a write in two':
+				return real(fd, data[:5000])
+		if len(calls) == (2 if where == 'a write in two' else 1):
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		return real(fd, data)
 	with monkeypatch.context() as m:
-		m.setattr(sys, 'platform', system)
-		m.setattr(os, 'fstat', lambda fd: types.SimpleNamespace(st_dev=os.makedev(*device)))
-		said = TSVZ._writesInPlace(0)
-	assert said is inPlace
+		m.setattr(TSVZ, '_lookForRoom', full)
+		m.setattr(os, 'write', write)
+		TSVZ._specRewriteInPlace(p, old.replace(b'old', b'changed' if grows else b'n'))
+	want = {'k%d' % i: ['k%d' % i, ('changed%d' if grows else 'n%d') % i] for i in range(3000)}
+	assert TSVZ.readTabularFile(p, verbose=False) == dict(want, late=['late', '1'])
+	assert ext != '.tsv' or b'_rewriting_' not in _bytes(p)
+
+
+@pytest.mark.parametrize('room', [0, 2, 5])
+def test_an_old_text_that_is_put_back_in_part_alone_leaves_the_file_as_if_the_rewrite_had_stopped_sooner(tmp_path, monkeypatch, room):
+	# (a full disk that writes each block anew: put back from its start, the file was three pieces, and could lack more rows than before)
+	p, real, back, left = str(tmp_path / 's.tsv'), TSVZ._writeAll, TSVZ._restore, [5]
+	old = b''.join(b'k%05d\told\n' % i for i in range(5000))
+	new = old.replace(b'old', b'n')
+	_touch(p, old)
+	_no_room_for_a_copy(monkeypatch)
+
+	def write(fd, data):
+		for at in range(0, len(data), TSVZ._PAGE):
+			if not left[0]:
+				raise OSError(errno.ENOSPC, 'No space left on device')
+			left[0] -= 1
+			real(fd, data[at:at + TSVZ._PAGE])
+
+	def restore(fd, text):
+		left[0] = room
+		back(fd, text)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_writeAll', write)
+		m.setattr(TSVZ, '_restore', restore)
+		with pytest.raises(OSError) as raised:
+			TSVZ._specRewriteInPlace(p, new)
+	stop = (5 - room) * TSVZ._PAGE
+	assert _bytes(p) == new[:stop] + old[stop:]
+	assert ('the file is damaged' in str(raised.value)) is (stop > 0)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_FSIZE')
