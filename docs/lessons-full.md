@@ -1510,7 +1510,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-26 TSVZ 5.32: a write that no read would give back, or that the disk did not sync, has failed
 - Changed: `tsvz set`, `append` and `setdefault`, a server and a `TSVZClient` refuse a key that begins with `#` for a `.tsv`-family file (exit 1, `OSError`), also with no VALUE, at any
-  width, before the file is made, as tsvz-rs does. A command on the files whose sync fails exits 1, and so do `tsvz stop` and `tsvz serve` where writes that the server had answered could not be synced; a `pop` or
+  width, before the file is made, as tsvz-rs does. A command on the files whose sync fails exits 1, and so do `tsvz stop` and `tsvz serve` where the sync of the stop, or of a `pop` that the server answered, fails; a `pop` or
   `popitem`, alone or served, prints the row, its only copy, with exit 0 and the error, where a store with `#_write_ack_#` `disk` had them exit 1 without it.
 - Why we had to change: `tsvz set jobs.tsv '#general' 5` exited 0 and wrote a comment, which no `get` finds. And after an I/O error at the sync the command
   exited 0, and with `-q` said nothing.

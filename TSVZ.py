@@ -6746,12 +6746,21 @@ def _waited(flag, timeout):
 	return flag.wait(timeout)
 
 
-#: Seconds the exit gives the writer thread of a store that has nothing to write to end (TSVZed._atExit). A thread that ends while the interpreter
+#: Seconds the exit gives the writer threads of the stores that have nothing to write to end, all together (_giveAMoment). A thread that ends while the interpreter
 #: does can free what OpenSSL holds for it beside OpenSSL's own clean-up, and the program ends by SIGABRT once its work is done: about 1 run in
 #: 3,600 beside another program's appends (5.31, Python 3.11). The thread needs as long as the read it is in: under 1 ms to follow an append to a
 #: .tsv file, about 0.1 s for a whole read of 20,000 rows (a busy machine). A thread that waits for another program's lock holds the end up by all
 #: of it, which is still an end at once.
 _LET_GO_WAIT = 0.2
+
+
+def _giveAMoment(stores):
+	"""Wait until the writer threads of those of ``stores`` that the exit has let go of have ended, _LET_GO_WAIT at most for all of them: each has been told to end,
+	so they do side by side (one wait after another, 50 stores beside held locks took 10 s to end)."""
+	by = time.monotonic() + _LET_GO_WAIT
+	for store in stores:
+		if isinstance(store, TSVZed) and store._letGo and store._workerPid == os.getpid():  # (a forked child has no such thread)
+			_waited(store._workerDone, max(by - time.monotonic(), 0))
 
 
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
@@ -6816,7 +6825,8 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 		while True:  # (once more after a first Ctrl-C, through the stores still live: a stopped one has left _LIVE_STORES)
 			try:
 				_exitArmed = True
-				for store in reversed(list(_LIVE_STORES.values())):  # the last made first, as atexit runs its own
+				stores = list(_LIVE_STORES.values())
+				for store in reversed(stores):  # the last made first, as atexit runs its own
 					if store is cut and isinstance(store, TSVZed) and store._workerRuns():
 						# (the store whose stop the first Ctrl-C cut: what is queued and under way, finished. One with no writer thread, a
 						# TSVZedLite or a forked child's, is stopped anew, 5.29)
@@ -6824,6 +6834,7 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 					else:
 						cut = store
 						store._atExit()
+				_giveAMoment(stores)  # (a Ctrl-C here ends it: no store is left to go through)
 				abandoned = False
 				return
 			except (KeyboardInterrupt, SystemExit):  # (SystemExit: a SIGTERM whose handler ends the program as usual, sys.exit(), 5.29)
@@ -7284,6 +7295,7 @@ class TSVZed(OrderedDict):
 			# waits for another program's lock is not: a Ctrl-C ends that wait, and so does what a signal handler raises (a time limit's).
 			self.rewrite_on_exit = False
 			self._atExit()
+			_giveAMoment([self])
 			raise
 		self._constructed = True
 
@@ -7401,8 +7413,8 @@ class TSVZed(OrderedDict):
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
 				elif self._specLoaded and not os.path.isdir(os.path.dirname(self._fileName) or '.'):
-					# No part is there, and the folder is not either (renamed, a mount that is away): memory keeps its rows. (A file that alone
-					# was removed is an empty store.)
+					# No part is there, and the folder is not either (renamed, or gone with a mount above it): memory keeps its rows. (A file that alone
+					# was removed is an empty store, and so is one right at a mount point whose mount is away.)
 					self._specNoteSeen(None)  # (looked at again once a part is there)
 					return dirMtime, False
 				unreadable = reporter.incomplete()
@@ -9300,7 +9312,7 @@ memoryOnly:{self.memoryOnly}
 		Python 3.9 to 3.12 a KeyboardInterrupt in Thread.join() marks a running thread stopped); False in a forked
 		child, and once the exit has let go of the store (_letGo): then every write runs in the thread that asks for
 		it (the interpreter waits for it, but for a daemon thread: _writeFile), and no job waits for the writer thread, which may wait to read (the
-		exit itself gives it a moment to end, _atExit)."""
+		exit itself gives it a moment to end, _giveAMoment)."""
 		return not self._letGo and not self._workerDone.is_set() and self._workerPid == os.getpid()
 
 	def _unattended(self):
@@ -9725,18 +9737,16 @@ memoryOnly:{self.memoryOnly}
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
 		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
-		with no more than a moment's wait for that thread (_LET_GO_WAIT), a daemon, which may be waiting for another
-		process's lock to read the file: a program whose store waits in its load ends at one Ctrl-C. From then on the thread
-		starts no write (_startWrite), so none is cut short as the interpreter ends."""
+		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file (it gets a
+		moment once every store is done with, _giveAMoment): a program whose store waits in its load ends at one Ctrl-C. From then
+		on the thread starts no write (_startWrite), so none is cut short as the interpreter ends."""
 		self._exiting = True
 		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
 			self._letGo = not (self.appendQueue or self._followsAtExit() or self._requests or self._writing)
 		if self._letGo:
 			self.shutdownEvent.set()
 			self._wake.set()
-			_LIVE_STORES.pop(id(self), None)  # (first: a Ctrl-C in the wait then finds no write of this store's to finish)
-			if self._workerPid == os.getpid():  # (a forked child has no such thread)
-				_waited(self._workerDone, _LET_GO_WAIT)
+			_LIVE_STORES.pop(id(self), None)
 			return None
 		return self.stopAppendThread()
 	

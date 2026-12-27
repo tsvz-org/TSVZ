@@ -1622,8 +1622,9 @@ Operations beginning with `x-`, options beginning with `--x-`, and exit statuses
 
 21.13.1 `serve STORE` starts a handler for STORE in the foreground. It creates a
 missing store as `set` does, exits with status 1 when another handler holds the
-pointer lock, and exits with status 0 after a clean stop, or 1 where a sync of writes
-that it acknowledged failed, even where a later one worked.
+pointer lock, and exits with status 0 after a clean stop, or 1 where the sync that it
+makes as it stops, or that of a `pop` or `popitem` it answered (§21.9.2), failed, even
+where a later one worked.
 
 21.13.2 `stop STORE` sends `stop` to the handler of STORE and waits until it is
 gone (§21.9.3). It then exits with status 0, whether the handler replied `#0` or,

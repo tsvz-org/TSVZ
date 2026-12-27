@@ -25874,22 +25874,61 @@ def test_the_exit_leaves_a_reload_another_thread_waits_for_running(tmp_path, ext
 	assert got == ['loaded'] and t['other'] == ['other', '1'] and t._workerDone.wait(30)
 
 
+def _stores_let_go_of_in_a_read(monkeypatch, folder, ext, count):
+	"""``count`` stores that alone are live, with nothing to write, whose writer threads are held in a read: them, and what lets each go on."""
+	stores, held = [], []
+	for n in range(count):
+		stores.append(_a_store_with_a_change_to_follow(str(folder / '{}.{}'.format(n, ext))))
+		held.append(_hold_the_writer_thread_in(stores[-1], '_specSync' if ext == 'tsvz' else '_rewrite'))
+		stores[-1]._wake.set()
+		assert held[-1][0].wait(30)
+	monkeypatch.setattr(TSVZ, '_LIVE_STORES', {id(t): t for t in stores})
+	monkeypatch.setattr(TSVZ, '_daemonsOut', False)
+	monkeypatch.setattr(TSVZ, '_daemonsPrinting', set())
+	return stores, [go for _, go in held]
+
+
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_the_exit_gives_the_thread_it_lets_go_of_a_moment_to_end(tmp_path, monkeypatch, ext):
-	# (a thread still in its read ended as the interpreter did, and the program could die by SIGABRT, its work done. A forked child has none)
-	p = str(tmp_path / ('s.' + ext))
-	t = _a_store_with_a_change_to_follow(p)
-	inside, go = _hold_the_writer_thread_in(t, '_specSync' if ext == 'tsvz' else '_rewrite')
-	t._wake.set()
-	assert inside.wait(30)
-	waits, real = [], TSVZ._waited
+def test_the_exit_gives_the_threads_it_lets_go_of_a_moment_to_end(tmp_path, monkeypatch, ext):
+	# (a thread still in its read ended as the interpreter did, and the program could die by SIGABRT, its work done)
+	stores, held = _stores_let_go_of_in_a_read(monkeypatch, tmp_path, ext, 2)
+	monkeypatch.setattr(TSVZ, '_LET_GO_WAIT', 30)  # (a busy machine: what is tested is that it waits for the threads, and no longer)
+	for go in held:
+		threading.Timer(0.05, go.set).start()
+	begun = time.monotonic()
+	TSVZ._stopLiveStores()
+	assert all(t._letGo and t._workerDone.is_set() for t in stores) and time.monotonic() - begun < 30
+
+
+def test_the_exits_moment_is_one_for_all_stores_and_none_in_a_forked_child(tmp_path, monkeypatch):
+	# (a wait for each store, one after another: a program with 50 of them beside held locks took 10 s to end)
+	stores, held = _stores_let_go_of_in_a_read(monkeypatch, tmp_path, 'tsv', 4)
+	monkeypatch.setattr(TSVZ, '_LET_GO_WAIT', 1)  # (a busy machine: the first wait is to find some of it left)
+	stores[0]._workerPid = -1  # (as in a forked child, which has no such thread)
+	waits = []
+
+	def waited(flag, timeout):
+		waits.append(timeout)
+		time.sleep(timeout)  # (another program holds the lock that the thread waits for)
+		return flag.is_set()
+	with monkeypatch.context() as patch:
+		patch.setattr(TSVZ, '_waited', waited)
+		TSVZ._stopLiveStores()
+	for go in held:
+		go.set()
+	assert len(waits) == 3 and 0 < waits[0] <= TSVZ._LET_GO_WAIT and sum(waits[1:]) < 0.01
+	assert all(t._workerDone.wait(30) for t in stores)
+
+
+def test_an_open_that_fails_gives_its_thread_the_same_moment(tmp_path, monkeypatch):
+	# (a program that ends on that error does so while the thread may still read)
+	p, waits, real = str(tmp_path / 's.tsv'), [], TSVZ._waited
+	_touch(p, b'x\ty\na\t1\n')
+	monkeypatch.setattr(TSVZ, '_LET_GO_WAIT', 30)
 	monkeypatch.setattr(TSVZ, '_waited', lambda flag, timeout: waits.append(timeout) or real(flag, timeout))
-	threading.Timer(0.05, go.set).start()  # (0.05 s more of the read: well within the moment)
-	t._atExit()
-	assert t._letGo and t._workerDone.is_set() and waits == [TSVZ._LET_GO_WAIT]
-	t._workerPid = -1  # (as in a forked child)
-	t._atExit()
-	assert waits == [TSVZ._LET_GO_WAIT]
+	with pytest.raises(ValueError):
+		TSVZ.TSVZed(p, header='id\tv', strict=True, verbose=False)
+	assert 20 < waits[-1] <= 30
 
 
 @pytest.mark.parametrize('state', ['dirty', 'remake', 'failed'])
@@ -35203,6 +35242,8 @@ def test_a_tsvz_store_keeps_its_rows_while_its_folder_is_not_there(tmp_path, wai
 	t.checkExternalChanges()
 	t._call(t._specSync)
 	assert dict(t) == rows and t.setdefault('k6', ['k6', 'default']) == ['k6', '6']
+	t.checkExternalChanges()
+	assert waits or not t.deSynced  # (it is not read again at each tick, which said "Failed to create" each time)
 	os.rename(str(away), str(folder))
 	t.commitAppendToFile()
 	t.close()
