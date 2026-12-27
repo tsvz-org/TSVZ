@@ -430,7 +430,7 @@ A child that `fork()` made (`os.fork()`, or `multiprocessing`'s fork children, w
 `fork` start method makes; Python 3.14's default on Linux, `forkserver`, makes children
 that inherit no store) drops the rows its parent had queued, which the parent writes,
 and writes the rows it sets itself at its `commitAppendToFile()`, its `close()` and its
-normal exit. Parent and children can look rows up in one `TSVZedLite` at the same time, and so can threads (5.32; on Windows, or with a file object of the program's own, 5.33).
+normal exit. Parent and children can look rows up in one `TSVZedLite` at the same time, and so can threads (5.32; threads not on Windows, nor with a file object of the program's own).
 The child's `TSVZed` follows the file whatever `monitor_external_changes` says, since
 the parent writes the file too (5.16), and takes none of its parent's duties to the file
 or settings that assume one writer (5.17): the parent's failed writes are the parent's to
@@ -554,9 +554,7 @@ The file formats are unchanged. Restart a running `tsvz serve`.
 
 - Where a `pop` or `popitem` by `tsvz` or a `TSVZClient` from a `.tsv`-family file of one column (a job list) fails as it writes the file again, the error names the row, which was
   not given and can be out of the file ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)). The exit status is 1, as before.
-- A `.tsvz` `TSVZed` that is closed, or whose program ends with a row to write, while it reads another program's change reads the file once for it, not twice: 6 s for 100 MB, not 11.
 - `tsvz verify` of a compressed store beside a program that appends all the time takes two looks at most, where it went on until two agreed.
-- On Windows, and with a file object of the program's own, lookups in one `TSVZedLite` from several threads no longer miss a key that is there, or give the cells of another row.
 
 ## Upgrading to 5.32 from 5.31
 

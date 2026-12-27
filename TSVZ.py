@@ -1960,8 +1960,6 @@ def _locksAfterFork():
 	release it, and the parent's lockf locks are not inherited. Its open file description and flock locks are: each
 	descriptor that holds one is pointed at /dev/null, so the child holds none and the parent's lock is as it was (a
 	copy of a get_file_obj() holder then fails its writes with EBADF)."""
-	global _SEEKING
-	_SEEKING = _SectionLock()
 	_PATH_LOCKS.clear()
 	held = list(_HELD.items())
 	_HELD.clear()
@@ -6674,11 +6672,6 @@ class _SectionLock(_RLock):
 			pass  # not held: a signal handler that used the store inside the section let go of it (letGo)
 
 
-#: Held for a seek and its read where a TSVZedLite reads at its file object's one position (_lineAt). One for all of them: a copy() shares that object, and
-#: a forked child, where the thread that held it is not there to let go of it, gets a new one (_locksAfterFork).
-_SEEKING = _SectionLock()
-
-
 class _StoreLock(_SectionLock):
 	"""A TSVZed's _memLock, and the gate its changes pass (5.20).
 
@@ -7484,9 +7477,6 @@ class TSVZed(OrderedDict):
 				if commit:
 					if not self._failing('append'):  # (else it stays queued: the store follows the file also where its writes fail)
 						self.commitAppendToFile()
-						# (the writer thread was reading that change, and the commit waited for it: a close() read it once more, 5.33)
-						if not self.deSynced and not self._specExternalChanged():
-							return True
 					if self.appendQueue and _specClock() < self._specBusyUntil:
 						return False  # keep the queue in memory, retry next tick
 				# Rows wait and no part of the store is there (its folder renamed or removed, so its writes fail): a read would find none, and take
@@ -9892,7 +9882,7 @@ class TSVZedLite(MutableMapping):
 	column serving as the key. The class maintains an in-memory index of file positions for efficient
 	random access while keeping the actual data on disk.
 	TSVZedLite is designed for light memory footprint and forgoes some features from TSVZed, Notably,
-	- Does not support simultaneous multi-process access, but for lookups in threads and in children that fork() made (5.32; on Windows 5.33).
+	- Does not support simultaneous multi-process access, but for lookups in threads and in children that fork() made (5.32; not on Windows).
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
@@ -10120,20 +10110,18 @@ class TSVZedLite(MutableMapping):
 		and one that moved it between another's seek and its read had that one miss a key that is there (5.32)."""
 		f = self.fileObj
 		# (another file object is read as it gives its bytes: its descriptor, if it has one, may hold other ones, a gzip.open()'s the compressed)
-		plain = isinstance(getattr(f, 'raw', None), io.FileIO)
-		if plain and hasattr(os, 'pread'):
-			line = os.pread(f.fileno(), 1 << 12, pos)  # (a page: nearly every line is whole in the first look)
-			while b'\n' not in line:  # (a longer one, twice as much at each look; or the file's last, with no end)
-				more = os.pread(f.fileno(), len(line) or 1, pos + len(line))
-				if not more:
-					return line
-				line += more
-			return line[:line.index(b'\n') + 1]
-		with _SEEKING:  # (Windows, or another file object: a seek and its read are one step for the threads that share the position, 5.33)
-			if plain:
-				f.seek(0, os.SEEK_END)  # (drops what it had read ahead, as the row may have been written through another descriptor)
-			f.seek(pos)
-			return f.readline()
+		if isinstance(getattr(f, 'raw', None), io.FileIO):
+			if hasattr(os, 'pread'):
+				line = os.pread(f.fileno(), 1 << 12, pos)  # (a page: nearly every line is whole in the first look)
+				while b'\n' not in line:  # (a longer one, twice as much at each look; or the file's last, with no end)
+					more = os.pread(f.fileno(), len(line) or 1, pos + len(line))
+					if not more:
+						return line
+					line += more
+				return line[:line.index(b'\n') + 1]
+			f.seek(0, os.SEEK_END)  # (Windows: drops what it had read ahead, as the row may have been written through another descriptor)
+		f.seek(pos)
+		return f.readline()
 
 	def _specReadAt(self, pos, key=...):
 		"""Read the row at ``pos`` under the marker state in force there (found by bisection)."""

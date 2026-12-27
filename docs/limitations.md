@@ -122,7 +122,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: when another process has just changed a big store's file, the `TSVZed` reads it again. A Ctrl-C
   during that read ends the program only once it is done, if a row or a rewrite is still to be written, or the store is in
-  a `with` block or being closed. 1.5M rows on a busy machine: 11 to 19 s; with
+  a `with` block or being closed (a `.tsvz` store may then read twice). 1.5M rows on a busy machine: 11 to 19 s; with
   nothing to write, 1 to 1.5 s. No row is lost. At the exit, a further Ctrl-C says what is being finished, and one more
   abandons it with the queued rows. A program that calls `close()` itself after the Ctrl-C waits too, with nothing to write:
   5.5 s at 500,000 rows, where the exit alone takes 0.5 s. A second Ctrl-C ends that wait at once, and nothing is lost.
@@ -1306,6 +1306,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Three builds gave the row out with the error. One gave out a job that was still in the
   list, one exited 0 over a half-written list, and one (for 5.33) wrote the file into a known state after the failure, which could take out a row that a program with no lock had just appended and
   leave a piece of a line as a job.
+- The plan: to be decided with the user: it stays so (a known limitation).
+- Revisit when: 5.34.
+
+### On Windows, a TSVZedLite that several threads read can miss keys that are there
+- Kind: deferred
+- What the operator sees: on Windows, and elsewhere with a file object of the program's own (`fileObj=`), a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is
+  there or, rarely, give cells of another row, as up to 5.31 everywhere: one thread moves the file's position between another's seek and its read.
+- The way out: a `TSVZedLite` for each thread, or a `TSVZed`.
+- Why: Windows, and such an object, have no read that leaves the file's position alone (`os.pread`), which ends it elsewhere. A lock around the seek and the read was built for 5.33 in two forms and
+  taken out: with the first a forked child's lookup waited for ever, with the second one after a Ctrl-C did.
 - The plan: to be decided with the user: it stays so (a known limitation).
 - Revisit when: 5.34.
 
