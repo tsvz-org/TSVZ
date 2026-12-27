@@ -6420,14 +6420,16 @@ def test_serve_puts_no_socket_in_a_private_runtime_dir(tmp_path, served, monkeyp
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
-def test_a_server_whose_temporary_directory_has_a_long_path_puts_its_socket_in_tmp(tmp_path, served, monkeypatch):
-	# (a socket's path holds some 100 bytes. Up to 5.31 $XDG_RUNTIME_DIR stood in, where there was one)
-	deep = tmp_path / ('d' * 100)
-	deep.mkdir()
-	monkeypatch.setattr(tempfile, 'tempdir', str(deep))
+@pytest.mark.parametrize('length', [87, 88, 200])
+def test_a_server_whose_temporary_directory_has_a_long_path_puts_its_socket_in_tmp(tmp_path, short_dir, served, monkeypatch, length):
+	# (a socket's path holds 107 bytes, on a Mac 103. Up to 5.31 $XDG_RUNTIME_DIR stood in, where there was one)
+	deep = os.path.join(short_dir, 'd' * (length - len(short_dir) - 1))
+	os.mkdir(deep)
+	monkeypatch.setattr(tempfile, 'tempdir', deep)
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\t1\n')
-	assert served(p).address.startswith('unix:/tmp/tsvz-') and os.listdir(str(deep)) == []
+	address = served(p).address
+	assert address.startswith('unix:{}/tsvz-'.format('/tmp' if length > 87 else deep)) and len(os.listdir(deep)) == (length == 87)
 	assert _run('get', p, 'a') == (0, 'a\t1\n', '')
 
 
@@ -34997,10 +34999,11 @@ def test_the_last_line_alone_is_put_together_a_few_times_only(tmp_path, monkeypa
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_lites_lookup_leaves_the_files_one_position_alone(tmp_path, ext, held):
 	# (threads and forked processes share it, and moved it between another's seek and its read: in a pool of four 4 to 20% of the gets missed keys
-	# that are there, and with four threads 2 to 6%)
+	# that are there, and with four threads 3 to 6%)
 	p = str(tmp_path / ('s.' + ext))
 	rows = [['a', '1'], ['long', 'x' * 10000], ['longer', 'y' * (3 << 20)], ['b', '2']]
-	_touch(p, b''.join('\t'.join(row).encode() + b'\n' for row in rows))
+	data = b''.join('\t'.join(row).encode() + b'\n' for row in rows)
+	_touch(p, data if ext == 'tsvz' else data[:-1])  # (a last line with no end is a row of a .tsv file)
 	lite = TSVZ.TSVZedLite(p)
 	if held == 'read-only':
 		kept, own = lite, open(p, 'rb')
