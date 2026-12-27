@@ -1842,7 +1842,8 @@ def test_a_row_that_a_program_with_no_lock_appends_while_the_file_is_written_is_
 			with open(p, 'ab') as f:
 				f.write(pack(rows[-1]))
 	monkeypatch.setattr(TSVZ, '_fsync', sync)
-	assert _maintain(p, operation) is True and len(rows) == (1 if times == 1 or operation == 'clear' and not suffix.endswith('.gz') else 3)
+	# (a compressed .tsv file whose first member holds rows is synced once more: its line 1 goes over alone first)
+	assert _maintain(p, operation) is True and len(rows) == (1 if times == 1 or operation == 'clear' and not suffix.endswith('.gz') else 4 if suffix == '.tsv.gz' else 3)
 	assert _text(p) == (b'' if 'tsvz' in suffix else b'id\tv\n') + (b'' if operation == 'clear' else b'#_version_#\t1\n' * ('tsvz' in suffix) + NEW) + b''.join(rows)
 
 
