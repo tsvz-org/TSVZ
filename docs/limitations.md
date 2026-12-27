@@ -1296,7 +1296,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   Asked for: no.
 
 ### A pop from a file of one column whose rewrite fails can lose its row
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: a `pop` or `popitem` (`tsvz`, or a `TSVZClient`) takes a row out of a `.tsv`-family file of one column by rewriting the file. Where a write or a
   sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. From 5.33 the error names the row. A
   `TSVZedLite` can lose it the same way, and its error does not name it.
@@ -1306,21 +1306,22 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Three builds gave the row out with the error. One gave out a job that was still in the
   list, one exited 0 over a half-written list, and one (for 5.33) wrote the file into a known state after the failure, which could take out a row that a program with no lock had just appended and
   leave a piece of a line as a job.
-- The plan: to be decided with the user: it stays so (a known limitation).
-- Revisit when: 5.34.
+- Revisit when: somebody loses a job so.
+- Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a one-column file gets a deletion line in
+  place of a rewrite".
 
 ### On Windows, a TSVZedLite that several threads read can miss keys that are there
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: on Windows, and elsewhere with a file object of the program's own (`fileObj=`), a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is
   there or, rarely, give cells of another row, as up to 5.31 everywhere: one thread moves the file's position between another's seek and its read.
 - The way out: a `TSVZedLite` for each thread, or a `TSVZed`.
 - Why: Windows, and such an object, have no read that leaves the file's position alone (`os.pread`), which ends it elsewhere. A lock around the seek and the read was built for 5.33 in two forms and
   taken out: with the first a forked child's lookup waited for ever, with the second one after a Ctrl-C did.
-- The plan: to be decided with the user: it stays so (a known limitation).
-- Revisit when: 5.34.
+- Revisit when: somebody uses `TSVZedLite` with threads on Windows.
+- Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "build the lock a third time".
 
 ### A program that ends while its store still reads can, very rarely, die at its very end
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: a program with a `TSVZed` of a `.tsv`-family file ends while the store's writer thread is in a read that takes more than 0.2 s then (a file of
   more than about 20,000 rows on a busy machine), or as it gets another program's lock: it can end by SIGABRT (exit code 134 in a shell) once all its work is done and written. 5.31
   did so in about one of 4,000 runs beside another program's appends, also with small files; 5.32, which gives the thread 0.2 s to end, in none of 41,000, and in none of 2,000 with
@@ -1329,5 +1330,5 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the thread hashes what it reads with OpenSSL; its end and OpenSSL's own clean-up as the program ends can free the same memory. A longer wait would hold up every program whose
   store waits for another one's lock. BLAKE2 from Python's own module, with no wait, was built for 5.33 and taken out: the system Pythons of CentOS, Rocky and Alma have no SHA-2 of their own, and in FIPS
   mode no BLAKE2, so the wait has to stay for them; and where the processor has instructions for SHA-256, to follow another program's append took the thread 1.5 to 2.8 times as long.
-- The plan: to be decided with the user: it stays so (a known limitation).
-- Revisit when: 5.34.
+- Revisit when: somebody sees it.
+- Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a longer wait at the end".
