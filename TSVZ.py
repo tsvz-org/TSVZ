@@ -11749,7 +11749,7 @@ def _serveDispatch(store, line, bulk, log):
 		rows = [(args, False)]
 	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec:
 		for cells, marker in rows:
-			if len(cells) > 1 and cells[0].startswith('#') and not cells[0].startswith(DEFAULTS_INDICATOR_KEY):  # (as a reader takes the line; tsvz-rs too)
+			if operation != 'delete' and cells[0].startswith('#') and not cells[0].startswith(DEFAULTS_INDICATOR_KEY):  # (as a reader takes the line; tsvz-rs too)
 				return 1, [], 'the key {!r} begins with #: in a .tsv-family file its line is a comment, which no read gives; nothing was written'.format(cells[0])
 		if _noFile(store.path):
 			store._create()  # (made with a line 1, or a key deleted would be that line, a row)

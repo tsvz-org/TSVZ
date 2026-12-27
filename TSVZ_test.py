@@ -35308,11 +35308,13 @@ def test_verify_of_a_store_that_stops_at_damage_says_that_it_could_not_read_all(
 def test_a_key_that_begins_with_a_hash_is_refused_in_a_loose_file(tmp_path, operation, exists):
 	# (it was written as a comment, with exit code 0, and no read gave it back; tsvz-rs refuses it too)
 	p = str(tmp_path / 's.tsv')
-	if exists:
-		_touch(p, b'id\tv\na\t1\n')
-	status, out, err = _run('-q', operation, p, '#general', '5')
-	assert (status, out) == (1, '') and "the key '#general' begins with #" in err and 'nothing was written' in err
-	assert _bytes(p) == b'id\tv\na\t1\n' if exists else not os.path.exists(p)
+	for rows in ((b'id\tv\na\t1\n', b'job1\njob2\n') if exists else (None,)):  # (of two columns, and of one, where the key alone is a row)
+		if exists:
+			_touch(p, rows)
+		for cells in (('#general', '5'), ('#general',))[:1 if operation == 'setdefault' else 2]:
+			status, out, err = _run('-q', operation, p, *cells)
+			assert (status, out) == (1, '') and "the key '#general' begins with #" in err and 'nothing was written' in err
+			assert _bytes(p) == rows if exists else not os.path.exists(p)
 
 
 def test_what_goes_on_being_taken_with_a_hash_in_front(tmp_path):
@@ -35320,7 +35322,7 @@ def test_what_goes_on_being_taken_with_a_hash_in_front(tmp_path):
 	assert _run('set', q, '#general', '5')[0] == 0 and _run('get', q, '#general') == (0, '<#>general\t5\n', '')
 	_touch(p, b'a\t1\n')
 	assert _run('set', p, '#_defaults_#', '7')[0] == 0  # (a marker)
-	assert _run('delete', p, '#general')[0] == 0 and _run('set', p, '#general')[0] == 0  # (a delete need not find its key)
+	assert _run('delete', p, '#general')[0] == 0  # (a delete need not find its key)
 	assert _run('set', p, '-', stdin='# a comment\t1\nb\t2\n')[0] == 0  # (a comment in a file read in stays one)
 	assert _run('read', p)[1] == 'a\t1\nb\t2\n'
 	TSVZ.appendTabularFile(p, ['# made by hand', 'x'])  # (what 3.39 wrote comments with)
@@ -35329,6 +35331,7 @@ def test_what_goes_on_being_taken_with_a_hash_in_front(tmp_path):
 
 @pytest.mark.parametrize('write', [
 	lambda c: c.__setitem__('#general', ['#general', '5']),
+	lambda c: c.__setitem__('#general', ['#general']),
 	lambda c: c.update({'b': ['b', '2'], '#general': ['#general', '5']}),
 	lambda c: c.setdefault('#general', ['#general', '5'])])
 def test_a_client_raises_for_a_key_that_a_loose_file_would_take_for_a_comment(tmp_path, write):
