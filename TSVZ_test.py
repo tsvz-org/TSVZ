@@ -34287,47 +34287,166 @@ def test_a_header_that_was_in_the_damaged_member_is_the_one_given(tmp_path, caps
 	assert TSVZ._decodeMembers(codec, _bytes(p)) == (b'key\tval\n', [])
 
 
-@pytest.mark.parametrize('suffix', ALL_SUFFIXES)
-def test_an_empty_line_1_stands_for_the_header_that_a_strict_program_gives(tmp_path, capsys, suffix):
-	# (a store made with no header begins so, and so does what a scrub without the header leaves where the header was in a damaged member: every strict program
-	# that gives the header raised "Header mismatch" from then on)
-	p, given = str(tmp_path / ('s.' + suffix)), dict(header='key\tval', strict=True)
-	_touch(p, _compressedAs(suffix, b'\na\t1\n'))
-	TSVZ.appendTabularFile(p, ['b', '2'], **given)
-	with TSVZ.TSVZedLite(p, **given) as lite:
-		assert list(lite) == ['a', 'b']
-	t = _stopped(p, **given)
-	t['c'] = ['c', '3']
-	t.rewrite(force=True)
-	t.close()
-	assert _run('set', p, 'd', '4', '--x-header', 'key\tval', '--x-strict') == (0, '', '')
-	TSVZ.scrubTabularFile(p, **given)
-	assert TSVZ.readTabularFile(p, **given) == {key: [key, str(i)] for i, key in enumerate('abcd', 1)} and 'mismatch' not in ''.join(capsys.readouterr())
-	text = _bytes(p) if suffix == 'tsv' else TSVZ._decodeMembers(suffix.rpartition('.')[2], _bytes(p))[0]
-	assert text.startswith(b'\na\t1\n')  # (it stays: a header there would be a row to a program that gives none)
-	TSVZ.clearTabularFile(p, verifyHeader=True, **given)  # (and a clear of it says and raises nothing)
-	assert TSVZ.readTabularFile(p, **given) == {} and 'mismatch' not in ''.join(capsys.readouterr())
+# Healthy files with an empty line 1, each opened with a header by a program: line 1, the lines behind it, the header, the keys that a loose read gives, then
+# what stands behind line 1 after: a row z is added; the file is compacted; a TSVZed deletes the first key; the others do (the command, the server, a
+# TSVZedLite); a TSVZed pops the last key; the command and the server do. The values are TSVZ 5.30's, got by running its module beside this one, once.
+_TWO = b'a\t1\nb\t2\n'
+_EMPTY_LINE_1 = {
+	'one-column': (b'\n', b'j1\nj2\n', 'k\tv', ['j1', 'j2'], b'j1\nj2\nz\t9\n', b'j1\nj2\n', b'j2\n', b'j2\n', b'j1\n', b'j1\n'),
+	'two-columns': (b'\n', _TWO, 'k\tv', ['a', 'b'], _TWO + b'z\t9\n', _TWO, _TWO + b'a\t\n', _TWO + b'a\n', _TWO + b'b\t\n', _TWO + b'b\n'),
+	'narrower-than-the-header': (b'\n', _TWO, 'k\tv\tw', ['a', 'b'], _TWO + b'z\t9\n', _TWO, _TWO + b'a\t\n', _TWO + b'a\n', _TWO + b'b\t\n', _TWO + b'b\n'),
+	'wider-than-the-header': (b'\n', b'a\t1\t2\t3\nb\t4\t5\t6\n', 'k\tv', ['a', 'b'], b'a\t1\t2\t3\nb\t4\t5\t6\nz\t9\t\t\n', b'a\t1\t2\t3\nb\t4\t5\t6\n',
+		b'a\t1\t2\t3\nb\t4\t5\t6\na\t\t\t\n', b'a\t1\t2\t3\nb\t4\t5\t6\na\n', b'a\t1\t2\t3\nb\t4\t5\t6\nb\t\t\t\n', b'a\t1\t2\t3\nb\t4\t5\t6\nb\n'),
+	'rows-of-several-widths': (b'\n', b'a\nc\t\na\t1\t2\t\na\t3\n', 'k\tv\tw', ['a', 'c'], b'a\nc\t\na\t1\t2\t\na\t3\nz\t9\n', b'a\nc\t\na\t3\n',
+		b'c\nc\t\n', b'c\nc\t\n', b'a\na\t3\n', b'a\na\t1\t2\t\na\t3\n'),
+	# (as a TSVZed given no header writes it, after b was set and deleted)
+	'store-made-with-no-header': (b'\n', b'a\t1\nb\t2\nc\t3\nb\t\n', 'k\tv', ['a', 'c'], b'a\t1\nb\t2\nc\t3\nb\t\nz\t9\n', b'a\t1\nc\t3\n',
+		b'a\t1\nb\t2\nc\t3\nb\t\na\t\n', b'a\t1\nb\t2\nc\t3\nb\t\na\n', b'a\t1\nb\t2\nc\t3\nb\t\nc\t\n', b'a\t1\nb\t2\nc\t3\nb\t\nc\n'),
+	'blanks-alone-on-line-1': (b'  \n', _TWO, 'k\tv', ['a', 'b'], _TWO + b'z\t9\n', _TWO, _TWO + b'a\t\n', _TWO + b'a\n', _TWO + b'b\t\n', _TWO + b'b\n'),
+}
+
+
+def _text(p):
+	"""What the file ``p`` holds, decompressed."""
+	suffix = p.rpartition('.')[2]
+	return _bytes(p) if suffix == 'tsv' else TSVZ._decodeMembers(suffix, _bytes(p))[0]
+
+
+def _served(p, header, *argv):
+	"""``tsvz argv[0] p argv[1:]`` through a server of ``p`` that was given ``header``."""
+	handle = TSVZ._ServeHandle(p)
+	handle.lock()
+	thread = None
+	try:
+		handle.start(TSVZ._ServeStore(p, header=header, create=True))
+		thread = threading.Thread(target=handle.serve)
+		thread.start()
+		return _run(argv[0], p, *argv[1:])
+	finally:
+		handle.stop()
+		if thread is not None:
+			thread.join(10)
+		handle.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('name', _EMPTY_LINE_1)
+def test_a_healthy_file_with_an_empty_line_1_is_read_and_written_as_in_5_30(tmp_path, suffix, name):
+	line1, rows, header, keys, added, compacted, zed_deleted, deleted, zed_popped, popped = _EMPTY_LINE_1[name]
+	p, data = str(tmp_path / ('s.' + suffix)), _compressedAs(suffix, line1 + rows)
+	given, x_header = dict(header=header, strict=False), ('--x-header', header.replace('\t', '\\t'))
+
+	def store(act):
+		t = _stopped(p, **given)
+		try:
+			return act(t)
+		finally:
+			t.close()
+
+	def lite(act):
+		with TSVZ.TSVZedLite(p, **given) as t:
+			return act(t)
+
+	def put(t):
+		t['z'] = ['z', '9']
+		if isinstance(t, TSVZ.TSVZed):
+			t.commitAppendToFile()
+
+	def delete_first(t):
+		del t[keys[0]]
+		if isinstance(t, TSVZ.TSVZed):
+			t.commitAppendToFile()
+
+	def pop_last(t):
+		t.popitem()
+		t.commitAppendToFile()
+
+	def command(*argv):
+		status, out, _ = _run(argv[0], p, *(argv[1:] + x_header))
+		assert status == 0
+		return out
+
+	def served(*argv):
+		status, out, _ = _served(p, header, *argv)
+		assert status == 0
+		return out
+
+	_touch(p, data)
+	for got in (list(TSVZ.readTabularFile(p, **given)), store(list), lite(list), command('keys').splitlines()):
+		assert got == keys
+	writes = [(added, functools.partial(TSVZ.appendTabularFile, p, ['z', '9'], **given)), (added, functools.partial(store, put)),
+			  (added, functools.partial(lite, put)), (added, functools.partial(command, 'set', 'z', '9')),
+			  (compacted, functools.partial(TSVZ.scrubTabularFile, p, **given)), (compacted, functools.partial(store, lambda t: t.rewrite(force=True))),
+			  (compacted, functools.partial(command, 'scrub'))]
+	if keys:
+		writes += [(zed_deleted, functools.partial(store, delete_first)), (deleted, functools.partial(lite, delete_first)),
+				   (deleted, functools.partial(command, 'delete', keys[0])), (zed_popped, functools.partial(store, pop_last)),
+				   (popped, functools.partial(command, 'popitem'))]
+	if _UNIX:
+		assert served('keys').splitlines() == keys
+		writes += [(added, functools.partial(served, 'set', 'z', '9')), (compacted, functools.partial(served, 'scrub'))]
+		if keys:
+			writes += [(deleted, functools.partial(served, 'delete', keys[0])), (popped, functools.partial(served, 'popitem'))]
+	for want, write in writes:
+		_touch(p, data)
+		write()
+		assert _text(p) == line1 + want, write
+	# A clear keeps the empty line where it checks line 1, and writes the header where it does not.
+	clears = [(b'\n', functools.partial(TSVZ.clearTabularFile, p, verifyHeader=True, **given)),
+			  (header.encode() + b'\n', functools.partial(TSVZ.clearTabularFile, p, **given)), (header.encode() + b'\n', functools.partial(command, 'clear'))]
+	if _UNIX:
+		clears.append((header.encode() + b'\n', functools.partial(served, 'clear')))
+	for want, clear in clears:
+		_touch(p, data)
+		clear()
+		assert _text(p) == want, clear
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz'])
+@pytest.mark.parametrize('name', _EMPTY_LINE_1)
+def test_a_strict_program_leaves_a_healthy_file_with_an_empty_line_1_as_in_5_30(tmp_path, capsys, suffix, name):
+	# (5.30 said "Header mismatch" to every one of these, and wrote nothing)
+	line1, rows, header, keys = _EMPTY_LINE_1[name][:4]
+	p, data = str(tmp_path / ('s.' + suffix)), _compressedAs(suffix, line1 + rows)
+	given = dict(header=header, strict=True)
+	_touch(p, data)
+	for refused in (functools.partial(TSVZ.readTabularFile, p, **given), functools.partial(TSVZ.readTabularFile, p, lastLineOnly=True, **given),
+					functools.partial(TSVZ.appendTabularFile, p, ['z', '9'], **given), functools.partial(TSVZ.scrubTabularFile, p, **given),
+					functools.partial(TSVZ.clearTabularFile, p, verifyHeader=True, **given), functools.partial(TSVZ.TSVZed, p, **given),
+					functools.partial(TSVZ.TSVZedLite, p, **given), functools.partial(TSVZ._ServeStore, p, **given)):
+		with pytest.raises(ValueError, match='Header mismatch'):
+			refused()
+		assert _bytes(p) == data, refused
+	for argv in [('keys',), ('set', 'z', '9'), ('delete', 'a'), ('popitem',), ('scrub',), ('clear',)]:
+		status, out, err = _run(argv[0], p, *argv[1:], '--x-header', header.replace('\t', '\\t'), '--x-strict')
+		assert (status, out) == (1, '') and 'Header mismatch' in err and _bytes(p) == data, argv
 
 
 @pytest.mark.parametrize('rows', [b'a\t1\nb\t2\n', b'a\nc\t\na\t1\t2\t\na\t3\n'], ids=['narrower-than-the-header', 'one-wide-enough-among-them'])
-@pytest.mark.parametrize('suffix', ALL_SUFFIXES)
-def test_a_rewrite_under_an_empty_line_1_keeps_what_every_reader_takes(tmp_path, suffix, rows):
-	# (the header given stands for the empty line, so a strict reader leaves a narrower row out. A strict store's rewrite took the rows that it had left out
-	# for deleted ones, and wrote a delete for each; a scrub dropped the one line of a key that such a reader takes)
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('strict', [False, True])
+def test_a_scrub_of_a_file_whose_header_was_damaged_leaves_what_it_leaves_of_a_healthy_one(tmp_path, suffix, rows, strict):
+	# (rows narrower than the header: a strict reader leaves them out, and a scrub keeps their lines for the others all the same)
 	p = str(tmp_path / ('s.' + suffix))
 
-	def read():
-		return [TSVZ.readTabularFile(p, header=header, strict=strict, verbose=False) for header in ('k\tv\tw', '') for strict in (True, False)]
+	def scrubbed(data):
+		_touch(p, data)
+		TSVZ.scrubTabularFile(p, header='k\tv\tw', strict=strict, verbose=False)
+		return _text(p), [TSVZ.readTabularFile(p, header=header, strict=reader, verbose=False) for header in ('k\tv\tw', '') for reader in (True, False)]
 
-	def rewrite(p):
-		t = _stopped(p, header='k\tv\tw', strict=True)
-		t.rewrite(force=True)
-		t.close()
-	for change in (rewrite, functools.partial(TSVZ.scrubTabularFile, header='k\tv\tw')):
-		_touch(p, _compressedAs(suffix, b'\n' + rows))
-		before = read()
-		change(p)
-		assert read() == before
+	healthy = scrubbed(_member(suffix, b'k\tv\tw\n' + rows))
+	assert scrubbed(_member(suffix, b'k\tv\tw\n')[:-5] + _member(suffix, rows)) == healthy
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('at', [0, 1])
+def test_a_read_says_that_line_1_was_in_the_damage_and_what_to_do(tmp_path, capsys, suffix, at):
+	p = str(tmp_path / ('s.' + suffix))
+	data, want = _damaged_member(suffix, at)
+	_touch(p, data)
+	got, warnings = _read_quiet(p, capsys)
+	assert got == want and len(warnings) == 1, warnings
+	assert ('the rest is read; line 1 was in it: give a scrub the header (--x-header)' in warnings[0]) == (at == 0), warnings
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)

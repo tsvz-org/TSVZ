@@ -316,8 +316,9 @@ class _MemberReader(io.BufferedReader):
 
 	def _end(self, data, size):
 		if not data and size != 0 and self.raw.damage:
-			raise _DamagedStream('; '.join(self.raw.damage) + ('' if self.raw.tell() else
-				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header'))
+			raise _DamagedStream('; '.join(self.raw.damage) + (
+				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header' if not self.raw.tell() else
+				'; line 1 was in it: give a scrub the header (--x-header)' if self.raw.headless else ''))
 		return data
 
 	def read(self, size=-1):
@@ -3077,13 +3078,13 @@ def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, 
 	wider = _legacyExtendsHeader(header, line, delimiter) if widening and raw else 0
 	if wider:
 		return (wider if correctColumnNum == -1 else correctColumnNum), 1
-	# An empty line 1 names no header, so this one stands: a store made with none begins so, and an empty line stands for a line 1 that was in a damaged member.
+	# A line 1 that was in a damaged member (``headless``) is taken for this header: nothing in the file says otherwise.
 	# A file that holds nothing (no byte, or only empty compressed streams) is an empty store with this header, as
 	# an append to it takes it (it writes the header first): not a header mismatch.
 	if said is not None and raw and said[0] == line:
 		matches = _headerMatches(header, line, delimiter)  # (said already for this line)
 	else:
-		matches = not line.strip() or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter)
+		matches = not raw or getattr(file, 'headless', False) or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter)
 		if said is not None and not matches:
 			said[0] = line
 	if matches and correctColumnNum == -1:
@@ -3318,8 +3319,8 @@ def _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeade
 			line = first
 		else:
 			line = _legacyFirstLine(fileName, encoding, teeLogger)
-		# (an empty line 1, or none in a file that holds something, as where it was in a damaged member, names no header: this one stands, as the reads take it)
-		if assume is None and not line.strip() or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
+		# (no line 1 in a file that holds something: it was in a damaged member, and is taken for the header, as the reads take it)
+		if assume is None and not line or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
 			correctColumnNum = len(header)
 			if verbose:
 				__teePrintOrNot(f"correctColumnNum: {correctColumnNum}",teeLogger=teeLogger)
@@ -3354,7 +3355,7 @@ def _legacyKeptHeader(fileName, header, verifyHeader, verbose, teeLogger, encodi
 		except Exception:  # a first line the codec cannot decode (gzip: BadGzipFile, zlib.error; bz2, xz, zstd: their own errors): none to keep
 			line = ''  # (a scrub or clear makes the file again; an append, which calls _legacyFirstLine itself, raises)
 		if line:  # a file that holds nothing ('') is an empty store with any header, as the readers take it: the one given is kept
-			if warn and line.strip() and not _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
+			if warn and not _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
 				__teePrintOrNot(f'Warning: Header mismatch in {fileName}. Keeping original header in file...','warning',teeLogger)
 			header = _formatHeader(line,verbose = verbose,teeLogger = teeLogger,delimiter=delimiter)
 	return header if any(header) else []  # no header: no header line (3.39 wrote an empty one, read back as a row)
@@ -4427,14 +4428,12 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 											 dlm, list(givenDefaults), correctColumnNum)
 		line0 = raw[0].decode(enc, errors='replace').rstrip('\r\n') if raw else None
 		matched = consumed and line0 is not None and _headerMatches(formatted, line0, dlm)
-		if consumed and line0 and line0.strip() and not matched and not tries:
+		if consumed and line0 is not None and not matched and not tries:
 			__teePrintOrNot(f'Warning: Header mismatch in {fileName}. Keeping original header in file...','warning',teeLogger)
 		if _legacyReaderWidth(raw, formatted, consumed, matched, encoding, dlm) == 1:
 			width = 1  # (a file of one column is compacted as one, as a TSVZed rewrite does: its lone keys are rows)
 		# (a correctColumnNum given is planned too where the header's width replaced it: readers given it read at it)
-		# (under an empty line 1 the header given stands, and a reader given it reads at its count)
-		named = len(formatted) if consumed and line0 is not None and not line0.strip() else 0
-		lines = _legacyCompact(raw, width, consumed, givenDefaults, dlm, encoding, matched, (correctColumnNum, named))
+		lines = _legacyCompact(raw, width, consumed, givenDefaults, dlm, encoding, matched, (correctColumnNum,))
 		del raw
 		if any(formatted) and (not verifyHeader or not lines) and (line0 is None or not _isHeaderLine(formatted, line0, dlm)):
 			# A header given and not checked goes first when line 1 is not it (line 1 stays, as line 2); a read that met
@@ -8521,8 +8520,7 @@ memoryOnly:{self.memoryOnly}
 		# How the store's read takes these lines: the same width and strictness, or the rewrite takes rows the read kept
 		# for rows memory lacks, and adds them again.
 		wider = _legacyExtendsHeader(header, line0.decode(enc, errors='replace'), delimiter) if consumed and raw else 0
-		blank = consumed and bool(raw) and not raw[0].strip()  # (an empty line 1: the header given stands, and the store reads at its count)
-		start = wider or (len(header) if consumed and (matched or blank or not raw) else -1)
+		start = wider or (len(header) if consumed and (matched or not raw) else -1)
 		strict = self.strict and not wider
 		del line0
 		for _ in range(2):  # (twice when the lines say keys are live that are gone from memory, in a one-column file)
@@ -8534,7 +8532,7 @@ memoryOnly:{self.memoryOnly}
 			# there, the only line 3.39's strict reader takes at line 1's two (5.8).
 			# (a correctColumnNum the program gave is planned too, 5.11: the store reads at the file's count, but a reader
 			# given the store's header, defaults and count reads at it)
-			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns, len(header) if blank else 0))
+			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
 			del raw
 			flags, diffWidth, _ = self._readLines(kept, consumed, start, strict)
 			values = [row for key, row in held.items() if flags.get(key) is not True and not str(key).startswith('#')]
@@ -10950,7 +10948,7 @@ class _ServeStore(object):
 		"Header mismatch" is printed and strict raises (nothing is written); loose, the file has no header and line 1
 		is a row, for every request, the scrub included. Sets and returns ``self.header``."""
 		header = self.given
-		if any(header) and line is not None and line.strip() and not _isHeaderLine(header, line, self.delimiter):
+		if any(header) and line is not None and not _isHeaderLine(header, line, self.delimiter):
 			if line != self.mismatch or self.strict:  # (said once for the line, as 3.39 says it)
 				self.mismatch = line
 				_headerMismatch(header, line, log if log is not None else self.teeLogger, self.strict, self.delimiter)
@@ -11036,7 +11034,7 @@ class _ServeStore(object):
 								raise
 							reporter.note('damaged', None, _streamDamage(e))
 							return
-						if raw and any(self._legacyHeader(raw.decode('utf8', errors='replace'), log)):
+						if raw and any(self._legacyHeader(None if getattr(f, 'headless', False) else raw.decode('utf8', errors='replace'), log)):
 							self.width, self.lineNo = len(self.header), 1  # the header: not a row
 						elif raw:
 							self._apply(raw, reporter)  # line 1 is a row
