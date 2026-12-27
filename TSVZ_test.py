@@ -14352,7 +14352,7 @@ def test_members_an_append_to_a_file_that_holds_a_cut_member_alone_says_what_fix
 	_touch(p, data)
 	with pytest.raises(Exception) as caught:
 		TSVZ.appendTabularFile(p, ['n', '1'], header='key\tval')
-	assert 'scrub' in str(caught.value) and _bytes(p) == data
+	assert 'scrub' in str(caught.value) and 'empty: give it the header (--x-header) if the file has one' in str(caught.value) and _bytes(p) == data
 	assert 'scrub' not in ''.join(TSVZ._decodeMembers('gzip', data)[1])  # (it can be what a program that was killed appended to a store of many rows)
 
 
@@ -34479,7 +34479,7 @@ def test_a_read_says_that_line_1_was_in_the_damage_and_what_to_do(tmp_path, caps
 	_touch(p, data)
 	got, warnings = _read_quiet(p, capsys)
 	assert got == want and len(warnings) == 1, warnings
-	assert ('the rest is read; line 1 was in it: give a scrub the header (--x-header)' in warnings[0]) == (at == 0), warnings
+	assert ('the rest is read; line 1 was in it: where that was a header, give it to a scrub (--x-header)' in warnings[0]) == (at == 0), warnings
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)

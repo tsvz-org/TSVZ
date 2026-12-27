@@ -317,8 +317,8 @@ class _MemberReader(io.BufferedReader):
 	def _end(self, data, size):
 		if not data and size != 0 and self.raw.damage:
 			raise _DamagedStream('; '.join(self.raw.damage) + (
-				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header' if not self.raw.tell() else
-				'; line 1 was in it: give a scrub the header (--x-header)' if self.raw.headless else ''))
+				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, empty: give it the header (--x-header) if the file has one' if not self.raw.tell() else
+				'; line 1 was in it: where that was a header, give it to a scrub (--x-header)' if self.raw.headless else ''))
 		return data
 
 	def read(self, size=-1):
