@@ -6737,8 +6737,8 @@ def _storesAfterFork():
 	"""In a child that fork() made, before any of its code runs: the in-process and file locks it inherits
 	(_locksAfterFork), each live store (_afterFork), and each TSVZClient (TSVZClient._afterFork, 5.18)."""
 	_locksAfterFork()
-	for held in filter(None, [store._afterFork() for store in list(_LIVE_STORES.values())]):
-		_closeUnflushed(held)  # (once every TSVZedLite has a file of its own: a copy() shares it)
+	for store in list(_LIVE_STORES.values()):
+		store._afterFork()
 	for client in list(_CLIENTS.values()):
 		client._afterFork()
 
@@ -9853,7 +9853,7 @@ class TSVZedLite(MutableMapping):
 	column serving as the key. The class maintains an in-memory index of file positions for efficient
 	random access while keeping the actual data on disk.
 	TSVZedLite is designed for light memory footprint and forgoes some features from TSVZed, Notably,
-	- Does not support simultaneous multi-process access, but for reads in children that fork() made (5.32).
+	- Does not support simultaneous multi-process access, but for lookups in threads and in children that fork() made (5.32; not on Windows).
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
@@ -10076,10 +10076,27 @@ class TSVZedLite(MutableMapping):
 			self._pendingDefaults = False
 			self._specWriteMarker(DEFAULTS_INDICATOR_KEY, list(self._constructorDefaults))
 
+	def _lineAt(self, pos):
+		"""The line at ``pos`` of the file, as it is now. The file's one position is not used: threads and the processes that fork() made share it,
+		and one that moved it between another's seek and its read had that one miss a key that is there (5.32)."""
+		f = self.fileObj
+		# (another file object is read as it gives its bytes: its descriptor, if it has one, may hold other ones, a gzip.open()'s the compressed)
+		if isinstance(getattr(f, 'raw', None), io.FileIO):
+			if hasattr(os, 'pread'):
+				line = os.pread(f.fileno(), 1 << 12, pos)  # (a page: nearly every line is whole in the first look)
+				while b'\n' not in line:  # (a longer one, twice as much at each look; or the file's last, with no end)
+					more = os.pread(f.fileno(), len(line) or 1, pos + len(line))
+					if not more:
+						return line
+					line += more
+				return line[:line.index(b'\n') + 1]
+			f.seek(0, os.SEEK_END)  # (Windows: drops what it had read ahead, as the row may have been written through another descriptor)
+		f.seek(pos)
+		return f.readline()
+
 	def _specReadAt(self, pos, key=...):
 		"""Read the row at ``pos`` under the marker state in force there (found by bisection)."""
-		self.fileObj.seek(pos)
-		raw = self.fileObj.readline()
+		raw = self._lineAt(pos)
 		index = bisect.bisect_right(self._transOffsets, pos) - 1
 		rowState = self._transStates[index] if index >= 0 else self._specState.rowState
 		state = _SpecState.fromRowState(rowState)
@@ -10155,7 +10172,7 @@ class TSVZedLite(MutableMapping):
 		Lite closed, and its own clear_file() and other processes' appends waited). It does so only while the path still names
 		the file the Lite keeps open, since a row's offset is read through that file (_specAppendOwn): once the path names
 		another (a rename, a removal or a replace; not an os.chdir(), from 5.20) the append goes through the kept
-		file, as 5.17's did, until a reload() opens the other (_hold). The kept fileObj drops what it read ahead."""
+		file, as 5.17's did, until a reload() opens the other (_hold)."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
 
@@ -10167,11 +10184,7 @@ class TSVZedLite(MutableMapping):
 				return None
 			size = self._specAppendOwn(data, reporter, header)
 		finally:
-			try:
-				if self.fileObj is not None and not self.fileObj.closed:  # (closed: by a signal handler that ends the program, whose exit goes on)
-					self.fileObj.seek(0, os.SEEK_END)  # (drops what it had read ahead: the append may have been made through another descriptor)
-			finally:
-				reporter.flush()
+			reporter.flush()
 		if not self._transStates or self._specState.rowState is not self._transStates[-1]:
 			self._transOffsets.append(size)
 			self._transStates.append(self._specState.rowState)
@@ -10266,7 +10279,7 @@ class TSVZedLite(MutableMapping):
 
 	def _hold(self, path):
 		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
-		it), less what was read ahead, as the file may have been written anew in place; else that one is closed once the
+		it); else that one is closed once the
 		other is open (another program's mv or editor, another part begun). None for a compressed file, whose rows are in
 		memory. What a row set in it is padded to is asked of it anew."""
 		self._wide = _storeWide(self)
@@ -10276,7 +10289,6 @@ class TSVZedLite(MutableMapping):
 		elif held is None or held.closed or not os.path.samestat(os.stat(path), os.fstat(held.fileno())):
 			self.fileObj = open(path, 'r+b')
 		else:
-			held.seek(0, os.SEEK_END)
 			return
 		if held is not None:
 			self._letGoOf(held)
@@ -10411,8 +10423,7 @@ class TSVZedLite(MutableMapping):
 	def __readValuesAtPos(self,pos,key = ...):
 		if self._spec:
 			return self._specReadAt(pos, key)
-		self.fileObj.seek(pos)
-		line = self.fileObj.readline().decode(self.encoding,errors='replace')
+		line = self._lineAt(pos).decode(self.encoding,errors='replace')
 		held = {}
 		self.correctColumnNum, segments = _processLine(
 						line=line,
@@ -10715,17 +10726,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self._letGoOf(self.fileObj)
 
 	def _afterFork(self):
-		"""In a child that fork() made (_storesAfterFork): the file is opened anew, for a position of its own. A get seeks and then reads, and
-		the parent and its other children moved the one position they shared in between. Returns the file held until now, for the
-		hook to close; None where it stays (a file that cannot be opened, or another at its path: the offsets are the old one's)."""
-		held = self.fileObj
-		if isinstance(held, (io.BufferedRandom, io.BufferedReader)) and not held.closed:
-			with contextlib.suppress(OSError):
-				own = _openToAppend(self._activePath if self._spec else self._fileName)
-				if os.path.sameopenfile(own.fileno(), held.fileno()):
-					self.fileObj = own
-					return held
-				own.close()
+		pass  # (no queue and no thread, and no position of the file's that a read moves, _lineAt: nothing a forked child inherits needs a reset)
 
 	def __exit__(self,exc_type,exc_value,traceback):
 		self.close()  # (None: an exception raised in the with block goes on to the caller, as TSVZed's)

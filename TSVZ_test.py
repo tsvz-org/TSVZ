@@ -34885,27 +34885,62 @@ def test_the_last_line_alone_is_put_together_a_few_times_only(tmp_path, monkeypa
 # --------------------------------------------------------------------------
 # 5.32: a TSVZedLite after a fork, and a close that fails
 # --------------------------------------------------------------------------
+@pytest.mark.skipif(not hasattr(os, 'pread'), reason='os.pread')
+@pytest.mark.parametrize('held', ['its own', 'read-only', 'renamed', 'copied'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_lites_lookup_leaves_the_files_one_position_alone(tmp_path, ext, held):
+	# (threads and forked processes share it, and moved it between another's seek and its read: in a pool of four 4 to 20% of the gets missed keys
+	# that are there, and with four threads 2 to 6%)
+	p = str(tmp_path / ('s.' + ext))
+	rows = [['a', '1'], ['long', 'x' * 10000], ['longer', 'y' * (3 << 20)], ['b', '2']]
+	_touch(p, b''.join('\t'.join(row).encode() + b'\n' for row in rows))
+	lite = TSVZ.TSVZedLite(p)
+	if held == 'read-only':
+		kept, own = lite, open(p, 'rb')
+		lite = TSVZ.TSVZedLite(p, indexes=dict(kept.indexes), fileObj=own)
+		kept.close()
+	elif held == 'renamed':
+		os.rename(p, p + '.old')
+	elif held == 'copied':
+		lite = lite.copy()
+	os.lseek(lite.fileObj.fileno(), 3, os.SEEK_SET)
+	assert [lite[row[0]] for row in reversed(rows)] == rows[::-1]
+	assert os.lseek(lite.fileObj.fileno(), 0, os.SEEK_CUR) == 3
+	lite.close()
+	with pytest.raises(ValueError, match='closed file'):
+		lite['a']
+
+
+@pytest.mark.parametrize('held', ['bytes', 'gzip', 'buffered gzip'])
+def test_a_lite_reads_through_a_file_object_that_is_no_plain_file(tmp_path, held):
+	# (its descriptor, if it has one, holds other bytes than it gives, and it may refuse a seek from the end)
+	p = str(tmp_path / 's.tsv')
+	if held == 'bytes':
+		own = io.BytesIO(b'a\t1\nb\t2')
+	else:
+		_write_store(p + '.gz', b'a\t1\nb\t2')
+		own = gzip.GzipFile(p + '.gz', 'rb')
+		if held == 'buffered gzip':
+			own = io.BufferedReader(own)
+	lite = TSVZ.TSVZedLite(p, indexes={'a': 0, 'b': 4}, fileObj=own)
+	assert [lite['b'], lite['a']] == [['b', '2'], ['a', '1']]
+	lite.close()
+
+
 @pytest.mark.filterwarnings('ignore::DeprecationWarning')  # fork() in a process with threads: here on purpose
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork')
-@pytest.mark.parametrize('copied', [False, True])
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_forked_childs_lite_reads_its_file_at_a_position_of_its_own(tmp_path, ext, copied):
-	# (parent and children moved one position between a get's seek and its read: in a pool of four 4 to 20% of the gets missed keys that are there)
+def test_a_forked_childs_lite_sets_and_reads(tmp_path, ext):
 	p = str(tmp_path / ('s.' + ext))
 	_touch(p, b'a\t1\nb\t2\n')
 	lite = TSVZ.TSVZedLite(p)
-	stores = [lite, lite.copy()] if copied else [lite]
-	held = lite.fileObj.fileno()
-	os.lseek(held, 0, os.SEEK_SET)
 
 	def child():
-		for store in stores:
-			os.lseek(store.fileObj.fileno(), 4, os.SEEK_SET)
-		stores[-1]['c'] = ['c', '3']
-		return [[store[key] for key in 'cab'] for store in stores]
-	assert _in_a_forked_child(child) == [[['c', '3'], ['a', '1'], ['b', '2']]] * len(stores)
-	assert os.lseek(held, 0, os.SEEK_CUR) == 0
-	assert lite['b'] == ['b', '2'] and lite.reload()['c'] == ['c', '3']
+		lite['c'] = ['c', '3']
+		return [lite[key] for key in 'cab']
+	assert _in_a_forked_child(child) == [['c', '3'], ['a', '1'], ['b', '2']]
+	lite['d'] = ['d', '4']
+	assert [lite[key] for key in 'dab'] == [['d', '4'], ['a', '1'], ['b', '2']] and lite.reload()['c'] == ['c', '3']
 	lite.close()
 
 
