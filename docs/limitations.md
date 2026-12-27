@@ -1333,7 +1333,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On Windows, a TSVZedLite that several threads read can miss keys that are there
 - Kind: deferred
-- What the operator sees: on Windows, a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is there, as up to 5.31 everywhere: one thread
+- What the operator sees: on Windows, a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is there or, rarely, give cells of another row, as up to 5.31 everywhere: one thread
   moves the file's position between another's seek and its read.
 - The way out: a `TSVZedLite` for each thread, or a `TSVZed`.
 - Why: Windows has no read that leaves the file's position alone (`os.pread`), which ends it elsewhere.
