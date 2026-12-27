@@ -7428,7 +7428,7 @@ def test_tsvz_stop_tells_a_handler_that_was_killed_from_one_that_stopped(tmp_pat
 	handler = _stand_in(os.path.join(short_dir, 's'), p, ends)
 	status, out, err = _run('stop', p)
 	handler.join(10)
-	assert (status, out, 'left its pointer file' in err and 'or it was killed' in err) == ((1, '', True) if killed else (0, '', False))
+	assert (status, out, 'left its pointer file' in err and 'or it was killed or a Ctrl-C ended its wait' in err) == ((1, '', True) if killed else (0, '', False))
 
 
 def _unix_sockets(path):
