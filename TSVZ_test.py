@@ -35011,11 +35011,15 @@ def test_a_lites_reload_of_another_file_is_whole_though_the_old_one_fails_to_clo
 	lite.close()
 
 
+@pytest.mark.parametrize('renamed', [False, True])
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_signal_handler_that_closes_a_lite_inside_its_set_can_end_the_program(tmp_path, monkeypatch, ext):
-	# (the set's clean-up raised "seek of closed file" in place of the handler's sys.exit(0): exit status 1)
+def test_a_signal_handler_that_closes_a_lite_inside_its_set_can_end_the_program(tmp_path, monkeypatch, ext, renamed):
+	# (the set's clean-up raised "seek of closed file" in place of the handler's sys.exit(0): exit status 1. A file renamed since the open
+	# takes the append through the file that the Lite holds)
 	p = str(tmp_path / ('s.' + ext))
 	lite, real = TSVZ.TSVZedLite(p), TSVZ._writeAll
+	if renamed:
+		os.rename(p, p + '.old')
 
 	def write(fd, data):
 		real(fd, data)

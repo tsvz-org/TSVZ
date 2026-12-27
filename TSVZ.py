@@ -5991,7 +5991,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 				finally:
 					try:
 						_seekRawStart(f)
-					except OSError:
+					except (OSError, ValueError):  # (ValueError: a signal handler closed a TSVZedLite inside its set, to end the program)
 						pass  # a failed write is already propagating; the lock must still be released
 					_unlockFile(f)
 		except _EndsInLine as e:
