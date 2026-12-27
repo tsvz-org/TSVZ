@@ -161,7 +161,7 @@ def _firstLineIn(f, codec):
 	seeked), as _checkedMembers reads it, without holding the first member: it is decoded in pieces and only line 1
 	of it kept, and handed over once the member has passed its check, so a header check of a file another tool
 	compressed whole costs its decoding, not its text in memory. b'' where line 1 was in a damaged member. When the first member does not end line 1 (or
-	is damaged), the members are read as _openStreams reads them (raising _DamagedStream at the end)."""
+	is damaged), the members are read as _openStreams reads them (raising _DamagedStream where no member holds any text)."""
 	src = _PartBytes(f, block=1 << 16)
 	decompressor = None
 	line, ended = [], False
@@ -940,7 +940,7 @@ def _behind(fd, codec, first):
 		f.seek(0)
 		try:
 			same = _firstLineIn(f, codec) == _decodeMembers(codec, first)[0]
-		except Exception as e:  # (its first member is damaged: it has no text)
+		except Exception as e:  # (no member of it passes its check: it has no text)
 			_raiseNoMemory(e)
 			same = False
 		return same, _endsLine(f, codec, os.fstat(fd).st_size)

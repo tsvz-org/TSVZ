@@ -516,13 +516,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   of its new members and then the old file's bytes from there on. A read leaves out the member at that place, with a warning, and reads the old
   members after it. Rows then come back as they were before the rewrite, and so does a key whose delete was not in the file yet (a delete made just
   before that rewrite, or a clear); the next write of a `TSVZed` that read them keeps them (and a copy of the file). In six rewrites of
-  160,000 keys, each cut at a random place, 136,773 keys on average read right and 4 with an old value. Cut in its first member, which in a small store is
+  160,000 keys, each cut at a random place behind its first member, 136,773 keys on average read right and 4 with an old value. Cut in its first member, which in a small store is
   the whole text: 150 `.tsv.gz` stores of 200 to 5,000 keys gave 54% of their keys, as they were before the rewrite, where 5.30 read none. A rewrite by
   5.31 that is cut says all its rows.
 - Why: decoding cannot tell what a killed rewrite left from a member that was damaged otherwise, behind which the members are good.
 - Revisit when: somebody meets such a file.
 - Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left, and widened to the first member:
-  2026-12-26, the user chose "Read on (Recommended)", which reverses that pick.
+  2026-12-26, the user chose "Read on (Recommended)", which reverses that pick. The question they answered said that no deleted key came back; the clause on a
+  delete that was not in the file yet, or a clear, was not part of it.
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
@@ -1321,7 +1322,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
   rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
   twice in 200 scrubs, then never in 56). Where that program is within a line
-  at each of three tries, and goes on with it within 10 ms, as a copy over the store does, the scrub gives up, exit 1 (`kept changing`), nothing written
+  at each of three tries, and goes on with it within 10 ms, as a local `cp` does, the scrub gives up, exit 1 (`kept changing`), nothing written
   (a line that stands still longer is taken for a whole one, as one edited by hand is). A copy over the store that
   stands still meanwhile, or stands exactly at a line's end, goes on behind the cut: mostly that leaves empty lines or a run of zero bytes, which
   a default read passes over, and rows are lost where the
