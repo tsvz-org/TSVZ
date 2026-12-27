@@ -973,7 +973,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	that knows nothing of this (awk, 3.39) too: a kill or a power cut loses none and leaves nothing to repair, the file is only longer until its
 	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
 	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
-	alone and is synced before the rest, unless it is there already. Where there is no room for
+	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
 	the text twice, it is written over the old one at once, as up to 5.30, or, longer than that and with no room either, not at all.
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
@@ -1015,7 +1015,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		same, ends = _behind(fd, codec, first) if codec else (len(first) <= size and _readAt(fd, 0, len(first)) == first, True)
 		known = len(first) if headed or same or at >= len(first) else 0
 		# A compressed line 1 that is left out of the copy and is not there as it is goes over alone first, synced. Longer than a page, a kill can cut that write
-		# too: it goes into the copy, unless it is a header that a program gave (in the copy that would be a row).
+		# too: it goes into the copy, unless it is a header alone, which would be a row there (one that begins with # has the first row in its member).
 		if codec and at < known and len(first) > _PAGE and (not headed or _decodeMembers(codec, first)[0].startswith(b'#')):
 			known = 0
 		lone = codec and at < known
