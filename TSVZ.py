@@ -11343,18 +11343,22 @@ class _ServeStore(object):
 						reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
 				return []
 
-			def damage():  # (where the first of it is, and what)
-				return [event[1:] for kind, event in reporter.mark() if kind in ('damaged', 'zero-fill')]
+			def damage():  # (where the first of each kind is, and what)
+				return {(where, detail.split('; ')[0]) for kind, (_, where, detail) in reporter.mark() if kind in ('damaged', 'zero-fill')}
 			try:
-				mismatches, found = look(), None
+				mismatches = look()
+				found = damage()
 				# A member cut short at the end may be an append under way. Readers take no lock against those, so where damage is all that was found, it
-				# counts once a look a moment later (_HOLD_STILL) finds it at the same place.
-				while damage() not in ([], found) and not mismatches and not reporter.incomplete():
-					found = damage()
+				# counts only where a second look, a moment later (_HOLD_STILL), finds it at the same place: what the next append has begun by then
+				# stands behind it.
+				if found and not mismatches and not reporter.incomplete():
 					time.sleep(_HOLD_STILL)
 					reporter.rewind([])
 					mismatches = look()
-				return mismatches, not reporter.incomplete(), bool(damage())
+					found &= damage()
+					if not found:
+						reporter.discard('damaged')
+				return mismatches, not reporter.incomplete(), bool(found)
 			finally:
 				reporter.flush()
 				if not self.spec:

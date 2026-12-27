@@ -31235,7 +31235,7 @@ def test_a_numbered_part_beside_what_is_no_file_is_the_store(tmp_path, kind, nam
 	p = str(tmp_path / name)
 	_NOT_A_STORE[kind](p)
 	row = b'x\t9\n'
-	_touch(p.replace('.tsvz', '.tsvz.1'), TSVZ._compressBytes('gzip', row) if name.endswith('.gz') else row)
+	_touch(str(tmp_path / name.replace('.tsvz', '.tsvz.1')), TSVZ._compressBytes('gzip', row) if name.endswith('.gz') else row)
 	assert _run('read', p) == (0, 'x\t9\n', '')
 	assert _run('set', p, 'k', 'v')[0] == 0
 	c = TSVZ.TSVZClient(p)  # (with no handler: an engine of its own, made as a handler's is)
@@ -35507,14 +35507,15 @@ def test_verify_of_a_file_that_may_not_be_read_exits_1(tmp_path, ext):
 	assert (status, out) == (1, '') and 'could not read every part' in err
 
 
-@pytest.mark.parametrize('writes', ['ends', 'ends, and the next one begins', 'stays', 'stays, the lock held'])
+@pytest.mark.parametrize('writes', ['ends', 'ends, and the next one begins', 'ends, and the next one begins, behind damage', 'stays', 'stays, the lock held'])
 @pytest.mark.parametrize('name', ['s.tsvz.gz', 's.tsv.gz'])
 def test_verify_beside_an_append_under_way_looks_again_a_moment_later(tmp_path, monkeypatch, name, writes):
 	# (it read the half of a member that had been written, and said that a healthy store was damaged: exit status 1. It takes no lock for that:
-	# a monitor's user may be one that can only read the store, and a suspended program can hold the lock for hours)
+	# a monitor's user may be one that can only read the store, and a suspended program can hold the lock for hours. One more look, however busy
+	# the store is: what is damaged at both is damage, whatever else the second one finds)
 	p = str(tmp_path / name)
 	members = [gzip.compress(b'%c\t2\n' % c) for c in b'bcd'[:3 if 'next' in writes else 1]]
-	_touch(p, gzip.compress(b'a\t1\n') + members[0][:12])
+	_touch(p, gzip.compress(b'a\t1\n') + (_corrupt(name[2:], b'x\t1\n') if 'damage' in writes else b'') + members[0][:12])
 	sleep, looks = time.sleep, []
 
 	def later(seconds):
@@ -35529,11 +35530,13 @@ def test_verify_beside_an_append_under_way_looks_again_a_moment_later(tmp_path, 
 		if 'held' in writes:
 			TSVZ._lockFile(holder, TSVZ._APPEND)
 		monkeypatch.setattr(TSVZ.time, 'sleep', later)
-		status = _run('-q', 'verify', p)[0]
+		status, out, err = _run('verify', p)
 		monkeypatch.undo()
 		if 'held' in writes:
 			TSVZ._unlockFile(holder)
-	assert (status, len(looks)) == {'ends': (0, 1), 'ends, and the next one begins': (0, 3)}.get(writes, (1, 1))
+	healthy = writes in ('ends', 'ends, and the next one begins')
+	assert (status, len(looks)) == (0 if healthy else 1, 1)
+	assert out == '' and ('damaged' in err) != healthy, err
 	if writes == 'ends':
 		os.chmod(p, 0o444)
 		assert _run('-q', 'verify', p) == (0, '', '')
