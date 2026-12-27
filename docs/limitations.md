@@ -1240,7 +1240,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `clear` of a `.tsvz` runs, or a copy or a `>` over the store while a `scrub` or `clear` does. What comes while the file is read is kept. A row written in the very instant in which the file is
   written or cut can be lost, with no message (in tests of 10 MB beside 100 rows a second 2 rows in 36 scrubs; with one rewrite after the other
   2 of 5,068 such rows, 5.30: 1,555 of 5,260). Programs that lock the file lose none. In a compressed `.tsv`-family
-  file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
+  file a scrub can do worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
   rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
   twice in 200 scrubs, then never in 56). Where that program is within a line
   at each of three tries, and goes on with it within 10 ms, as a local `cp` does, the scrub gives up, exit 1 (`kept changing`), nothing written
@@ -1252,7 +1252,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
   store's place with `mv`.
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
-- Revisit when: somebody loses a row so.
+- Revisit when: somebody loses a row so, or needs it otherwise.
 - Approved: a rewrite: 2026-11-06, the user chose "Known limitation (Recommended)"; a scrub: 2026-12-25, the user chose "Known limitation, in the README
   (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first
   copy stays; up to 5.30 a rewrite lost every row that came while it ran, and could take a half-written line for a whole one (5.31 takes one so only where its
@@ -1298,7 +1298,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A pop from a file of one column whose rewrite fails can lose its row
 - Kind: deferred
 - What the operator sees: a `pop` or `popitem` (`tsvz`, or a `TSVZClient`) takes a row out of a `.tsv`-family file of one column by rewriting the file. Where a write or a
-  sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. From 5.33 the error names the row.
+  sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. From 5.33 the error names the row. A
+  `TSVZedLite` can lose it the same way, and its error does not name it.
   Each new try on such a disk can double the file and take out one more row.
 - The way out: put the row that the error names back (`tsvz append`) where the file no longer has it and no other program has taken it since; or a list with a second column (`job1<TAB>-`): a `pop`
   from it appends a line, and prints its row where only the sync fails.
@@ -1317,6 +1318,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `close()` the store before the program ends.
 - Why: the thread hashes what it reads with OpenSSL; its end and OpenSSL's own clean-up as the program ends can free the same memory. A longer wait would hold up every program whose
   store waits for another one's lock. BLAKE2 from Python's own module, with no wait, was built for 5.33 and taken out: the system Pythons of CentOS, Rocky and Alma have no SHA-2 of their own, and in FIPS
-  mode no BLAKE2, so the wait has to stay for them; and where the processor has instructions for SHA-256 to follow another program's append took the thread 1.5 to 2.8 times as long.
+  mode no BLAKE2, so the wait has to stay for them; and where the processor has instructions for SHA-256, to follow another program's append took the thread 1.5 to 2.8 times as long.
 - The plan: to be decided with the user: it stays so (a known limitation).
 - Revisit when: 5.34.
