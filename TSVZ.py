@@ -9932,7 +9932,7 @@ class TSVZedLite(MutableMapping):
 	-----
 	- Keys starting with '#' are stored in memory only and not written to file.
 	- The special key DEFAULTS_INDICATOR_KEY is used to store and retrieve default column values.
-	- Empty values in rows are automatically filled with defaults if available.
+	- Empty cells take the defaults: in a .tsv-family file when set, in a .tsvz store only while #_fill_empty_with_default_# is true (false unless set).
 	- The class implements the MutableMapping interface, providing dict-like operations.
 	- File operations are buffered and written immediately (append-only for updates).
 	- Deleted entries are marked by writing a row with only the key (empty values), except in a one-column file, where
@@ -13540,8 +13540,8 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 			args.store, info.get('pid'), _SERVE_STOP_WAIT, ' ({})'.format(why) if why else ''), 'error')
 		return 1
 	if not status and (_serveLookup(args.store)[0] or {}).get('address') == info['address']:  # (one that stops removes it)
-		status, why = 1, ('left its pointer file: the folder of the store was renamed while it ran, or it was killed, and then a scrub or clear '
-						  'under way can be half done')
+		status, why = 1, ('left its pointer file: the folder of the store was renamed while it ran, or it was killed or a Ctrl-C ended its wait, '
+						  'and then a scrub or clear under way can be half done')
 	if status:
 		logger.teelog('tsvz: {}: the handler stopped, but {}'.format(args.store, why), 'error')
 	return 1 if status else 0
