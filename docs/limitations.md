@@ -337,7 +337,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   one through (a daemon's `os._exit`, a kill). The child's `close()` or normal exit only appends its own rows; 5.16's made the file
   again from its memory. From 5.31 the file then says every row that it held, as a rewrite puts its text behind the old one before it
   writes over that. It can still be damaged where the disk had no room for the text a second time and an I/O error came as it was
-  written over the old one, or where a parent on 5.30 or older failed: of a compressed file a read then gets mostly nothing.
+  written over the old one, or where a parent on 5.30 or older failed: a read of a compressed file then gets rows as they were before that rewrite.
 - The way out: call `rewrite(force=True)` in the child (up to 5.28: set `rewrite_on_exit` again there). It mends a compressed file
   only where the parent appended nothing after the damage. Opening the store after the fork mends nothing.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
@@ -517,13 +517,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   of its new members and then the old file's bytes from there on. A read leaves out the member at that place, with a warning, and reads the old
   members after it. Rows then come back as they were before the rewrite, and so does a key whose delete was not in the file yet (a delete made just
   before that rewrite, or a clear); the next write of a `TSVZed` that read them keeps them (and a copy of the file). In six rewrites of
-  160,000 keys, each cut at a random place, 136,773 keys on average read right and 4 with an old value. Cut in its first member, which in a small store is
+  160,000 keys, each cut at a random place behind its first member, 136,773 keys on average read right and 4 with an old value. Cut in its first member, which in a small store is
   the whole text: 150 `.tsv.gz` stores of 200 to 5,000 keys gave 54% of their keys, as they were before the rewrite, where 5.30 read none. A rewrite by
   5.31 that is cut says all its rows.
 - Why: decoding cannot tell what a killed rewrite left from a member that was damaged otherwise, behind which the members are good.
 - Revisit when: somebody meets such a file.
 - Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left, and widened to the first member:
-  2026-12-26, the user chose "Read on (Recommended)", which reverses that pick.
+  2026-12-26, the user chose "Read on (Recommended)", which reverses that pick. The question they answered said that no deleted key came back; the clause on a
+  delete that was not in the file yet, or a clear, was not part of it.
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
@@ -1239,9 +1240,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   comes while the file is read is kept. A row written in the very instant in which the file is written or cut can be lost, with no message (in
   tests of 10 MB beside 100 rows a second: 2 rows in 36 scrubs). In a compressed `.tsv`-family
   file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
-  rows): what was written behind that place can no longer be read, and the next scrub drops it (on a Mac beside `gzip -c >>` 100 times a second
+  rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
   twice in 200 scrubs, then never in 56). Where that program is within a line
-  at each of three tries, and goes on with it within 10 ms, as a copy over the store does, the scrub gives up, exit 1 (`kept changing`), nothing written
+  at each of three tries, and goes on with it within 10 ms, as a local `cp` does, the scrub gives up, exit 1 (`kept changing`), nothing written
   (a line that stands still longer is taken for a whole one, as one edited by hand is). A copy over the store that
   stands still meanwhile, or stands exactly at a line's end, goes on behind the cut: mostly that leaves empty lines or a run of zero bytes, which
   a default read passes over, and rows are lost where the
@@ -1267,8 +1268,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees, in a model of a disk that writes pages in any order (no real power cut was tried): a row too many, made of the pieces of two
   lines; a row that was deleted before, back whole (5.30 the same); an older value in a file whose defaults were changed later; a row longer than 4 KB cut
-  short; zero bytes in the last row of a file with no last line end, which the strict reader of 3.39 leaves out. The way out: set or delete that row.
-- Why: a disk writes pages in any order, and a rewrite syncs three times already.
+  short. The way out: set or delete that row.
+- Why: a disk writes pages in any order, and a rewrite syncs three or four times already.
 - Revisit when: somebody finds such a row.
 - Approved: chief's decisions C1503 and, for the deleted row, C1514, 2026-12-26, not the user's words. To undo, the user says: "a fourth sync at each
   rewrite". Asked for: no.
