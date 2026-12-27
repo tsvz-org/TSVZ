@@ -35473,6 +35473,20 @@ def test_a_stop_syncs_again_after_a_served_pop_whose_sync_failed(tmp_path, serve
 	assert b'#1\t' in answer and b'Input/output error' in answer
 
 
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_quiet_pop_through_a_server_says_that_its_sync_failed(tmp_path, served, monkeypatch):
+	# (the handler's error came as a diagnostic line, was printed as a warning and dropped by -q: on the files it is shown)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#_write_ack_#\tdisk\na\t1\n')
+	served(p)
+
+	def failing(fd):
+		raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_fsync', failing)
+	status, out, err = _run('-q', 'pop', p, 'a')
+	assert (status, out) == (0, 'a\t1\n') and 'fsync failed' in err
+
+
 @pytest.mark.parametrize('fails', [1, 2, 3])
 @pytest.mark.parametrize('operation', [('pop', 'job1'), ('popitem',), ('popitem', 'first')])
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])

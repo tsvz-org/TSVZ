@@ -12686,7 +12686,7 @@ class TSVZClient(MutableMapping):
 			self._lock.letGo()
 			raise
 		for text in diagnostics:
-			_warn(text, self.teeLogger)
+			_warn(text, self.teeLogger, 'error' if text.startswith('TSVZ error:') else 'warning')
 		if status == 2:
 			raise ValueError(message)
 		if status == 1 and (write or message != _SERVE_MISSING):
@@ -13345,8 +13345,8 @@ def _cliEmitServed(args, delimiter, logger, stdout, response, header=None):
 	"""Print a response (``(rows, diagnostics, status, message)``) as the operation prints on the files (§20.8);
 	return the exit status. ``header``: a loose file's header line in effect (``read``'s table shows it)."""
 	rows, diagnostics, status, message = response
-	for text in diagnostics:
-		logger.teelog(text, 'warning')
+	for text in diagnostics:  # (an error of the handler's is one here too: -q shows it, as on the files)
+		logger.teelog(text, 'error' if text.startswith('TSVZ error:') else 'warning')
 	spec = _isSpecPath(args.store)
 	operation = args.operation
 	if operation in ('read', 'get', 'keys', 'pop', 'popitem', 'setdefault'):
