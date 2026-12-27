@@ -7469,9 +7469,10 @@ class TSVZed(OrderedDict):
 						self.commitAppendToFile()
 					if self.appendQueue and _specClock() < self._specBusyUntil:
 						return False  # keep the queue in memory, retry next tick
-				# Rows wait and no part of the store is there (its folder renamed or removed, so its writes fail): a read would find none, and take
-				# every other row out of memory. 5.31 read nothing while writes failed.
-				if self.appendQueue and _specFileStamp(self._activePath) is None and not _storeParts(self._fileName)[0]:
+				# No part of the store is there, and its folder is not either (renamed, a mount that is away), or rows wait, as their write failed: a
+				# read would find none, and take every other row out of memory. (A file that alone was removed is an empty store.)
+				if (_specFileStamp(self._activePath) is None and (self.appendQueue or not os.path.isdir(os.path.dirname(self._fileName) or '.'))
+						and not _storeParts(self._fileName)[0]):
 					return False
 				start = _specClock()
 				try:

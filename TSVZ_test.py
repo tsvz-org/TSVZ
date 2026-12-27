@@ -35164,9 +35164,10 @@ def test_a_tsvz_store_that_cannot_write_follows_its_file(tmp_path, monkeypatch, 
 	assert _bytes(p).endswith(b'web1\tgone\n#_defaults_#\tnone\nown\tx\n')
 
 
-def test_a_tsvz_store_keeps_its_rows_while_one_waits_and_no_part_of_it_is_there(tmp_path):
-	# (a folder renamed: the write fails and the row waits. A read then found no part and took every row out of memory, and a default set
-	# for one of them went over its row once the folder was back)
+@pytest.mark.parametrize('waits', [True, False])
+def test_a_tsvz_store_keeps_its_rows_while_its_folder_is_not_there(tmp_path, waits):
+	# (a folder renamed, with a row that waits, as its write fails, and with none, as where a tick comes before the set. A read then found no
+	# part and took every row out of memory, and a default set for one of them went over its row once the folder was back)
 	folder, away = tmp_path / 'd', tmp_path / 'away'
 	folder.mkdir()
 	p = str(folder / 's.tsvz')
@@ -35175,7 +35176,8 @@ def test_a_tsvz_store_keeps_its_rows_while_one_waits_and_no_part_of_it_is_there(
 	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
 	_the_writer_thread_waits(t)
 	os.rename(str(folder), str(away))
-	t['x'] = rows['x'] = ['x', '1']
+	if waits:
+		t['x'] = rows['x'] = ['x', '1']
 	t.checkExternalChanges()
 	t._call(t._specSync)
 	assert dict(t) == rows and t.setdefault('k6', ['k6', 'default']) == ['k6', '6']
