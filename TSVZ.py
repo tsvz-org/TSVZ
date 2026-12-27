@@ -8658,8 +8658,10 @@ memoryOnly:{self.memoryOnly}
 
 	def _writeFile(self, sync=True, snapshot=None, commit=False):
 		"""_writeFileStarted, unless the exit has let go of the store (False: nothing is written). Nor does a daemon thread of the program's
-		begin a rewrite once the exit is done with the store: nothing would wait for it, and the interpreter's end would cut it."""
-		if self._exiting and not self._workerRuns() and threading.current_thread().daemon or not self._startWrite():
+		begin a rewrite that it asks for by name once the exit is done with the store: nothing would wait for it, and the interpreter's end
+		would cut it. What a commit or a clear() needs is written as before: without it rows stayed unwritten, or in the file."""
+		if (snapshot is None and not commit and self._exiting and not self._workerRuns() and threading.current_thread().daemon
+				or not self._startWrite()):
 			return False
 		try:
 			return self._writeFileStarted(sync, snapshot, commit)

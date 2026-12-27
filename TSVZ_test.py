@@ -35129,6 +35129,32 @@ def test_a_daemon_thread_begins_no_rewrite_once_the_exit_is_done_with_the_store(
 	t.close()
 
 
+@pytest.mark.parametrize('what', ['the file removed', 'a delete in one column', 'clear'])
+def test_a_daemon_threads_commit_and_clear_write_once_the_exit_is_done_with_the_store(tmp_path, what):
+	# (the rewrite that each needs was refused as a rewrite() asked for by name is: rows stayed unwritten without a word, or in the file)
+	p, column = str(tmp_path / 's.tsv'), what == 'a delete in one column'
+	_touch(p, b'job1\njob2\n' if column else b'id\tv\na\t1\n')
+	t = TSVZ.TSVZed(p, header='' if column else 'id\tv', verbose=False, append_check_delay=60)
+	t._atExit()
+	assert t._letGo
+
+	def change():
+		if what == 'clear':
+			t.clear()
+			return
+		if column:
+			del t['job1']
+			t['job3'] = ['job3']
+		else:
+			os.remove(p)
+			t['b'] = ['b', '3']
+		t.commitAppendToFile()
+	_in_a_daemon_thread(change)
+	left = {'clear': b'id\tv\n', 'the file removed': b'id\tv\na\t1\nb\t3\n', 'a delete in one column': b'job2\njob3\n'}[what]
+	assert _bytes(p) == left and not t.appendQueue
+	t.close()
+
+
 # --------------------------------------------------------------------------
 # 5.32: a set of a .tsvz store's row changes only the cells that a reader of that store would change
 # --------------------------------------------------------------------------
