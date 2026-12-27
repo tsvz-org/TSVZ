@@ -7507,6 +7507,8 @@ class TSVZed(OrderedDict):
 				if commit:
 					if not self._failing('append'):  # (else it stays queued: the store follows the file also where its writes fail)
 						self.commitAppendToFile()
+						if not self.deSynced:  # (the writer thread was reading that change, and the commit waited for it: a close() read it once more, 5.33)
+							return True
 					if self.appendQueue and _specClock() < self._specBusyUntil:
 						return False  # keep the queue in memory, retry next tick
 				# Rows wait and no part of the store is there (its folder renamed or removed, so its writes fail): a read would find none, and take

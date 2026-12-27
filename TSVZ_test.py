@@ -25931,6 +25931,30 @@ def test_an_open_that_fails_gives_its_thread_the_same_moment(tmp_path, monkeypat
 	assert 20 < waits[-1] <= 30
 
 
+@pytest.mark.parametrize('how', ['close', 'close, a row queued', '_atExit, a row queued', 'rewrite'])
+def test_a_tsvz_store_that_ends_while_it_reads_a_change_reads_it_once(tmp_path, monkeypatch, how):
+	# (it looked whether it was behind before it waited for its writer thread, which was reading that very change: a second whole read, 5.32)
+	p, reads, real = str(tmp_path / 's.tsvz'), [], TSVZ._specLoad
+	t = _a_store_with_a_change_to_follow(p)
+	inside, go = _hold_the_writer_thread_in(t, '_specReload')
+	monkeypatch.setattr(TSVZ, '_specLoad', lambda *args, **kwargs: reads.append(1) or real(*args, **kwargs))
+	t._wake.set()
+	assert inside.wait(30)
+	if 'queued' in how:
+		t['mine'] = ['mine', '1']
+	ends = threading.Thread(target=getattr(t, how.split(',')[0]), daemon=True)
+	ends.start()
+	deadline = time.monotonic() + 30
+	while not t._requests and time.monotonic() < deadline:
+		time.sleep(0.0005)
+	assert t._requests  # (it waits for the thread)
+	go.set()
+	ends.join(30)
+	assert not ends.is_alive() and reads == [1] and t['other'] == ['other', '1']
+	t.close()
+	assert reads == [1] and ('mine' in TSVZ.readTabularFile(p, header='id\tv', verbose=False)) == ('queued' in how)
+
+
 @pytest.mark.parametrize('state', ['dirty', 'remake', 'failed'])
 def test_the_exit_does_not_wait_for_a_store_that_has_nothing_to_write(tmp_path, state):
 	# A key set twice, or damage met with no row after it: the exit writes neither, yet it waited for the writer thread,
