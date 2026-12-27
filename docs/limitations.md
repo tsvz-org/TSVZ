@@ -57,31 +57,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-11-10, the user chose "KL, release 5.14 (Recommended)". The user did not ask for it explicitly; the 5.14
   final review found it.
 
-### Reads by 5.3 programs can hold off a 3.39 to 5.2 writer
+### Reads that overlap without a pause can hold off a write that locks the whole file
 - Kind: known limitation
-- What the operator sees: a rewrite or an append of a `.tsv`-family file by a 3.39 to 5.2 program takes a lock on
-  the whole file, so it waits for the 5.3 reads in flight. 5.3 rewrites pass a gate that stops new reads while
-  they wait; the older writers do not know the gate, so reads by 5.3 programs that overlap without a pause
-  (several processes reading the file in a loop) hold such a write off for as long as they go on. In a test with
-  three 5.3 readers looping, a 5.2 rewrite waited 24 s of a 25 s run and a 5.2 append 23 s. 5.2 readers took no
-  lock, so 5.2 writers never waited for reads before. A tsvz-rs writer (all versions up to 0.2.13) takes the same lock
-  on the whole file, and waits the same way.
-- Why: TSVZ cannot change older programs, and their whole-file lock is what keeps them excluded from 5.3 writes.
-- Revisit when: an operator runs a 3.39 to 5.2 writer beside busy 5.3 readers and cannot upgrade it (running the
-  writer on 5.3 ends it), or when tsvz-rs takes the lock in byte ranges, as TSVZ does.
-- Approved: 2026-11-04, the user chose "Known limitation (Recommended)". The sentence on tsvz-rs: 2026-12-26, chief's decision
-  C1547, not the user's words. To undo, the user says: "end it in tsvz-rs 0.2.14 by a lock on ranges".
-
-### On macOS and other flock systems, overlapping reads can hold off a rewrite
-- Kind: known limitation
-- What the operator sees: outside Linux, TSVZ locks with `flock`, which has no byte ranges and so no gate. Reads
-  of a `.tsv`-family file that overlap without a pause (several processes reading it in a loop) can hold a rewrite
-  off for as long as they go on, and the appends that wait behind the rewrite with it: 18.8 s of a 20 s test run.
-  On Linux the gate stops new reads while a rewrite waits.
-- Why: a gate needs a second lock on the same file that a reader holds only briefly; `flock` gives one lock per
-  open file, and a separate lock file would add a file beside every store.
-- Revisit when: an operator on macOS or BSD sees rewrites stall behind readers.
-- Approved: 2026-11-04, the user chose "Known limitation (Recommended)".
+- What the operator sees: several processes of TSVZ 5.3 or later read a `.tsv`-family file in a loop, so that one read or another is always under way. A write that locks the
+  whole file waits for as long as they go on:
+  - on Linux a rewrite or an append by a 3.39 to 5.2 program (in a test with three 5.3 readers looping, a 5.2 rewrite waited 24 s of a 25 s run and a 5.2
+    append 23 s), and one by tsvz-rs (all versions up to 0.2.14). A rewrite from 5.3 on shuts a gate that stops new reads while it waits;
+  - on macOS and other `flock` systems, any rewrite, and the appends that wait behind it: 18.8 s of a 20 s test run.
+- Why: TSVZ cannot change older programs, and their whole-file lock is what keeps them excluded from 5.3 writes. `flock` has no byte ranges and so no
+  gate: that needs a second lock on the same file that a reader holds only briefly; `flock` gives one lock per open file, and a separate lock file would
+  add a file beside every store.
+- Revisit when: an operator runs a 3.39 to 5.2 writer beside busy 5.3 readers and cannot upgrade it (running the writer on 5.3 ends it), or sees rewrites
+  stall behind readers on macOS or BSD; or when tsvz-rs takes the lock in byte ranges, as TSVZ does.
+- Approved: 2026-11-04, the user chose "Known limitation (Recommended)" for the older programs, and the same for `flock` systems (two entries up to 5.32). The
+  words on tsvz-rs: 2026-12-26, chief's decision C1547, not the user's words. To undo, the user says: "end it in tsvz-rs 0.2.14 by a lock on ranges".
 
 ### A thread holding get_file_obj() waits for ever on another store of the same file
 - Kind: known limitation
@@ -900,17 +889,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a file is seen to grow this way, or the compaction is redesigned.
 - Approved: chief's decision C985, 2026-12-21, not the user's words. Until 5.20 a deferral.
 
-### A writer with no lock loses rows to a rewrite
-- Kind: known limitation
-- What the operator sees: a shell's `>>` writes to a store while a program rewrites it (`rewrite()`, an automatic rewrite, a key deleted from a file of one
-  column). A row that it writes in the very instant in which the file is written or cut can be lost, with no message: with one rewrite after
-  the other 2 of 5,068 such rows (5.30: 1,555 of 5,260). Programs that lock the file lose none.
-- The way out: `tsvz append` in the script.
-- Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
-- Revisit when: someone needs it.
-- Approved: 2026-11-06, the user chose "Known limitation (Recommended)". Narrowed in 5.31: up to 5.30 a rewrite lost every row that came while it ran, and could
-  take a half-written line for a whole one (5.31 takes one so only where its writer stands still within it for 10 ms or more).
-
 ### A one-column delete rewrites the whole file
 - Kind: known limitation
 - What the operator sees: in a one-column `.tsv`-family file each `tsvz delete` or `pop`, and each `del` or `pop` of a `TSVZedLite` or a
@@ -1256,12 +1234,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a program meets it.
 - Approved: chief's decision C1344, 2026-12-25, not the user's words. To undo, the user says: "the write of each scrub and clear in a thread of its own".
 
-### A program that takes no lock can lose a row to a scrub, or make it give up
+### A program that takes no lock can lose a row to a rewrite or a scrub, or make a scrub give up
 - Kind: known limitation
-- What the operator sees: a shell's `>>`, or a copy or a `>` over the store, writes while a `scrub`, or a `clear` of a `.tsvz`, runs. What
-  comes while the file is read is kept. A row written in the very instant in which the file is written or cut can be lost, with no message (in
-  tests of 10 MB beside 100 rows a second: 2 rows in 36 scrubs). In a compressed `.tsv`-family
-  file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
+- What the operator sees: a shell's `>>` writes while a `scrub`, a rewrite (`rewrite()`, an automatic one, a key deleted from a file of one column) or a
+  `clear` of a `.tsvz` runs, or a copy or a `>` over the store while a `scrub` or `clear` does. What comes while the file is read is kept. A row written in the very instant in which the file is
+  written or cut can be lost, with no message (in tests of 10 MB beside 100 rows a second 2 rows in 36 scrubs; with one rewrite after the other
+  2 of 5,068 such rows, 5.30: 1,555 of 5,260). Programs that lock the file lose none. In a compressed `.tsv`-family
+  file a scrub can do worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
   rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
   twice in 200 scrubs, then never in 56). Where that program is within a line
   at each of three tries, and goes on with it within 10 ms, as a local `cp` does, the scrub gives up, exit 1 (`kept changing`), nothing written
@@ -1273,9 +1252,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
   store's place with `mv`.
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
-- Revisit when: somebody loses a row so.
-- Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15
-  of those 36, and a row that is appended as it writes its first copy stays.
+- Revisit when: somebody loses a row so, or needs it otherwise.
+- Approved: a rewrite: 2026-11-06, the user chose "Known limitation (Recommended)"; a scrub: 2026-12-25, the user chose "Known limitation, in the README
+  (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first
+  copy stays; up to 5.30 a rewrite lost every row that came while it ran, and could take a half-written line for a whole one (5.31 takes one so only where its
+  writer stands still within it for 10 ms or more). Two entries up to 5.32.
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
@@ -1314,39 +1295,40 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1516, 2026-12-26, not the user's words. To undo, the user says: "a rewrite of such a store goes over the old text at once".
   Asked for: no.
 
-### tsvz-rs's scrub and clear drop the line that takes the defaults off
-- Kind: deferred
-- What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
-  empty cells with them again.
-- Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
-- Revisit when: tsvz-rs 0.2.14.
-
 ### A pop from a file of one column whose rewrite fails can lose its row
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: a `pop` or `popitem` (`tsvz`, or a `TSVZClient`) takes a row out of a `.tsv`-family file of one column by rewriting the file. Where a write or a
-  sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. 5.31 does the same.
-- The way out: a list with a second column (`job1<TAB>-`): a `pop` from it appends a line, and prints its row where only the sync fails.
-- Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Two builds of 5.32 asked the file afterwards: the first gave out a job
-  that was still in the list, the second exited 0 over a half-written list.
-- The plan: the write itself marks the error of a sync that came once its whole text stood in the file (`_writeText`), and the row is given only then.
-- Revisit when: 5.33.
+  sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. From 5.33 the error names the row. A
+  `TSVZedLite` can lose it the same way, and its error does not name it.
+  Each new try on such a disk can double the file and take out one more row.
+- The way out: put the row that the error names back (`tsvz append`) where the file no longer has it and no other program has taken it since; or a list with a second column (`job1<TAB>-`): a `pop`
+  from it appends a line, and prints its row where only the sync fails.
+- Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Three builds gave the row out with the error. One gave out a job that was still in the
+  list, one exited 0 over a half-written list, and one (for 5.33) wrote the file into a known state after the failure, which could take out a row that a program with no lock had just appended and
+  leave a piece of a line as a job.
+- Revisit when: somebody loses a job so.
+- Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a one-column file gets a deletion line in
+  place of a rewrite".
 
 ### On Windows, a TSVZedLite that several threads read can miss keys that are there
-- Kind: deferred
-- What the operator sees: on Windows, a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is there or, rarely, give cells of another row, as up to 5.31 everywhere: one thread
-  moves the file's position between another's seek and its read.
+- Kind: known limitation
+- What the operator sees: on Windows, and elsewhere with a file object of the program's own (`fileObj=`), a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is
+  there or, rarely, give cells of another row, as up to 5.31 everywhere: one thread moves the file's position between another's seek and its read.
 - The way out: a `TSVZedLite` for each thread, or a `TSVZed`.
-- Why: Windows has no read that leaves the file's position alone (`os.pread`), which ends it elsewhere.
-- Revisit when: 5.33 (a lock around the seek and the read, on Windows alone).
+- Why: Windows, and such an object, have no read that leaves the file's position alone (`os.pread`), which ends it elsewhere. A lock around the seek and the read was built for 5.33 in two forms and
+  taken out: with the first a forked child's lookup waited for ever, with the second one after a Ctrl-C did.
+- Revisit when: somebody uses `TSVZedLite` with threads on Windows.
+- Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "build the lock a third time".
 
 ### A program that ends while its store still reads can, very rarely, die at its very end
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: a program with a `TSVZed` of a `.tsv`-family file ends while the store's writer thread is in a read that takes more than 0.2 s then (a file of
   more than about 20,000 rows on a busy machine), or as it gets another program's lock: it can end by SIGABRT (exit code 134 in a shell) once all its work is done and written. 5.31
   did so in about one of 4,000 runs beside another program's appends, also with small files; 5.32, which gives the thread 0.2 s to end, in none of 41,000, and in none of 2,000 with
   such long reads.
 - The way out: `close()` the store before the program ends.
 - Why: the thread hashes what it reads with OpenSSL; its end and OpenSSL's own clean-up as the program ends can free the same memory. A longer wait would hold up every program whose
-  store waits for another one's lock.
-- The plan: hash with BLAKE2 from Python's own module, which keeps OpenSSL out of that thread; the wait goes then too.
-- Revisit when: 5.33.
+  store waits for another one's lock. BLAKE2 from Python's own module, with no wait, was built for 5.33 and taken out: the system Pythons of CentOS, Rocky and Alma have no SHA-2 of their own, and in FIPS
+  mode no BLAKE2, so the wait has to stay for them; and where the processor has instructions for SHA-256, to follow another program's append took the thread 1.5 to 2.8 times as long.
+- Revisit when: somebody sees it.
+- Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a longer wait at the end".

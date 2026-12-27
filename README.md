@@ -430,7 +430,7 @@ A child that `fork()` made (`os.fork()`, or `multiprocessing`'s fork children, w
 `fork` start method makes; Python 3.14's default on Linux, `forkserver`, makes children
 that inherit no store) drops the rows its parent had queued, which the parent writes,
 and writes the rows it sets itself at its `commitAppendToFile()`, its `close()` and its
-normal exit. Parent and children can look rows up in one `TSVZedLite` at the same time, and so can threads (5.32; threads not on Windows).
+normal exit. Parent and children can look rows up in one `TSVZedLite` at the same time, and so can threads (5.32; threads not on Windows, nor with a file object of the program's own).
 The child's `TSVZed` follows the file whatever `monitor_external_changes` says, since
 the parent writes the file too (5.16), and takes none of its parent's duties to the file
 or settings that assume one writer (5.17): the parent's failed writes are the parent's to
@@ -547,6 +547,14 @@ a script gives: a count, a date, `date +%s` (5.31).
 Where a copy has taken rows so, do not remove it: it holds every row since. Stop the programs that write to the store, `gunzip` the copy where it is
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
+
+## Upgrading to 5.33 from 5.32
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+- Where a `pop` or `popitem` by `tsvz` or a `TSVZClient` from a `.tsv`-family file of one column (a job list) fails as it writes the file again, the error names the row, which was
+  not given and can be out of the file ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)). The exit status is 1, as before.
+- `tsvz verify` of a compressed store beside a program that appends all the time takes two looks at most, where it went on until two agreed.
 
 ## Upgrading to 5.32 from 5.31
 
@@ -2261,7 +2269,7 @@ The file formats are unchanged.
   store changed itself: a row another process appended is kept, not deleted), and one given
   `createIfNotExist=False` makes no file where there is none (a row set makes it, as
   before). A writer that takes no lock (a shell `>>`) could still lose rows to a rewrite; from 5.31 hardly ever
-  ([entry](docs/limitations.md#a-writer-with-no-lock-loses-rows-to-a-rewrite)): at 10 Hz on
+  ([entry](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up)): at 10 Hz on
   10k rows 229 of 1174 appended rows were lost.
 
 - **A one-column store stays one column when another process empties its file.** Its
@@ -2617,7 +2625,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
   there, and `flock` has no gate: reads that overlap without a pause (several processes
   reading the file in a loop) can hold a rewrite off for as long as they go on, and the
   appends behind it with it
-  ([limitations](docs/limitations.md#on-macos-and-other-flock-systems-overlapping-reads-can-hold-off-a-rewrite)).
+  ([limitations](docs/limitations.md#reads-that-overlap-without-a-pause-can-hold-off-a-write-that-locks-the-whole-file)).
   A read in another thread no longer drops a write's lock, and two threads' writes
   exclude each other (5.2 could write a new file's header twice).
 - **The lock layout changed.** Reads lock byte 0 shared, passing through a gate at byte 2
@@ -2626,7 +2634,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
   POSIX systems. Older programs' whole-file locks still exclude every 5.3 lock, and 5.3
   excludes them, so 5.2 and 5.3 programs can share a file; 3.39 to 5.2 writers do not
   pass the gate, so 5.3 reads that overlap without a pause can hold them off
-  ([limitations](docs/limitations.md#reads-by-53-programs-can-hold-off-a-339-to-52-writer)).
+  ([limitations](docs/limitations.md#reads-that-overlap-without-a-pause-can-hold-off-a-write-that-locks-the-whole-file)).
   Where only `lockf` works (a
   Linux kernel without open file description locks, a file system that refuses them and
   `flock`), writers use it and readers take no lock, as in 5.2.

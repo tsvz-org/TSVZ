@@ -271,9 +271,9 @@ def test_basic_roundtrip():
 
 
 def test_version():
-	# (the scripts report the full form; pip and PyPI show it as 5.30)
-	assert TSVZ.version == '5.32'
-	assert TSVZ.__version__ == '5.32'
+	# (the scripts report the full form: 5.30 where pip and PyPI show 5.3. Its form alone: a number here failed at each release)
+	assert re.match(r'[0-9]+\.[0-9][0-9]\Z', TSVZ.version)
+	assert TSVZ.__version__ == TSVZ.version
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -31235,7 +31235,7 @@ def test_a_numbered_part_beside_what_is_no_file_is_the_store(tmp_path, kind, nam
 	p = str(tmp_path / name)
 	_NOT_A_STORE[kind](p)
 	row = b'x\t9\n'
-	_touch(p.replace('.tsvz', '.tsvz.1'), TSVZ._compressBytes('gzip', row) if name.endswith('.gz') else row)
+	_touch(str(tmp_path / name.replace('.tsvz', '.tsvz.1')), TSVZ._compressBytes('gzip', row) if name.endswith('.gz') else row)
 	assert _run('read', p) == (0, 'x\t9\n', '')
 	assert _run('set', p, 'k', 'v')[0] == 0
 	c = TSVZ.TSVZClient(p)  # (with no handler: an engine of its own, made as a handler's is)
@@ -35507,14 +35507,17 @@ def test_verify_of_a_file_that_may_not_be_read_exits_1(tmp_path, ext):
 	assert (status, out) == (1, '') and 'could not read every part' in err
 
 
-@pytest.mark.parametrize('writes', ['ends', 'ends, and the next one begins', 'stays', 'stays, the lock held'])
+@pytest.mark.parametrize('writes', ['ends', 'ends, and the next one begins', 'ends, and the next one begins, behind damage', 'stays', 'stays, the lock held',
+									'stays, and another one comes behind it'])
 @pytest.mark.parametrize('name', ['s.tsvz.gz', 's.tsv.gz'])
 def test_verify_beside_an_append_under_way_looks_again_a_moment_later(tmp_path, monkeypatch, name, writes):
 	# (it read the half of a member that had been written, and said that a healthy store was damaged: exit status 1. It takes no lock for that:
-	# a monitor's user may be one that can only read the store, and a suspended program can hold the lock for hours)
+	# a monitor's user may be one that can only read the store, and a suspended program can hold the lock for hours. One more look, however busy
+	# the store is: what is damaged at both is damage, whatever else the second one finds, and whatever more it says of it: in a .tsv.gz a member
+	# with another one behind it has "the rest is read" in its note)
 	p = str(tmp_path / name)
 	members = [gzip.compress(b'%c\t2\n' % c) for c in b'bcd'[:3 if 'next' in writes else 1]]
-	_touch(p, gzip.compress(b'a\t1\n') + members[0][:12])
+	_touch(p, gzip.compress(b'a\t1\n') + (_corrupt(name[2:], b'x\t1\n') if 'damage' in writes else b'') + members[0][:12])
 	sleep, looks = time.sleep, []
 
 	def later(seconds):
@@ -35524,16 +35527,20 @@ def test_verify_beside_an_append_under_way_looks_again_a_moment_later(tmp_path, 
 		if writes.startswith('ends') and members:
 			with open(p, 'ab') as f:
 				f.write(members.pop(0)[12:] + (members[0][:12] if members else b''))
+		if 'behind it' in writes:
+			_append_external(p, gzip.compress(b'e\t2\n'))
 		sleep(seconds)
 	with open(p, 'r+b') as holder:
 		if 'held' in writes:
 			TSVZ._lockFile(holder, TSVZ._APPEND)
 		monkeypatch.setattr(TSVZ.time, 'sleep', later)
-		status = _run('-q', 'verify', p)[0]
+		status, out, err = _run('verify', p)
 		monkeypatch.undo()
 		if 'held' in writes:
 			TSVZ._unlockFile(holder)
-	assert (status, len(looks)) == {'ends': (0, 1), 'ends, and the next one begins': (0, 3)}.get(writes, (1, 1))
+	healthy = writes in ('ends', 'ends, and the next one begins')
+	assert (status, len(looks)) == (0 if healthy else 1, 1)
+	assert out == '' and ('damaged' in err) != healthy, err
 	if writes == 'ends':
 		os.chmod(p, 0o444)
 		assert _run('-q', 'verify', p) == (0, '', '')
@@ -35692,10 +35699,36 @@ def test_a_job_whose_pop_failed_is_not_given_though_a_read_no_longer_finds_it(tm
 	assert calls == [1]
 
 
+@pytest.mark.parametrize('handler', [False, pytest.param(True, marks=pytest.mark.skipif(not _UNIX, reason='Unix sockets'))], ids=['files', 'served'])
+def test_a_client_whose_pop_from_a_job_list_fails_is_told_which_row_it_was(tmp_path, served, monkeypatch, handler):
+	# (the row can be out of the file, and nothing else says which one a popitem took)
+	p = str(tmp_path / 'jobs.tsv')
+	_touch(p, b'job1\njob2\njob3\n')
+	if handler:
+		served(p)
+
+	def failing(*args, **kwargs):
+		raise OSError(errno.EIO, 'Input/output error')
+
+	def refused(*args, **kwargs):
+		raise PermissionError(errno.EACCES, 'Permission denied', p)
+	with TSVZ.TSVZClient(p) as client:
+		assert client.keys() == ['job1', 'job2', 'job3']
+		monkeypatch.setattr(TSVZ, '_fsync', failing)
+		with pytest.raises(OSError, match=r'Input/output error \(job1 was not given, but can be out of the file\)'):
+			client.popitem(last=False)
+		monkeypatch.undo()
+		monkeypatch.setattr(TSVZ, '_specRewriteInPlace', refused)  # (an open that fails has taken none)
+		with pytest.raises(OSError, match='Permission denied') as e:
+			client.popitem(last=False)
+		monkeypatch.undo()
+		assert 'was not given' not in str(e.value)
+
+
 @pytest.mark.parametrize('header', ['', 'job'], ids=['bare', 'header'])
 @pytest.mark.parametrize('name, damaged', [('q.tsv', False), ('q.tsv.gz', False), ('q.tsv.gz', True)], ids=['plain', 'gzip', 'damaged'])
 def test_a_pop_of_a_job_list_whose_write_fails_anywhere_exits_1_and_keeps_every_other_job(tmp_path, monkeypatch, name, damaged, header):
-	# (the popped job itself can be out of the list by then. A damaged list whose header stood in the damaged member gets that header written again)
+	# (the popped job itself can be out of the list by then: the error says which it is. A damaged list whose header stood in the damaged member gets that header written again)
 	p = str(tmp_path / name)
 	jobs = [b'j%d\n' % i for i in range(5)]
 	if damaged:
@@ -35724,7 +35757,7 @@ def test_a_pop_of_a_job_list_whose_write_fails_anywhere_exits_1_and_keeps_every_
 		assert left - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, (failing, err)
 		if len(calls) <= failing:  # (nothing failed: the last)
 			break
-		assert (status, out) == (1, ''), (failing, err)
+		assert (status, out) == (1, '') and 'j2 was not given, but can be out of the file' in err, (failing, err)
 	assert 0 < len(calls) <= failing and (status, out) == (0, 'j2\n') and 'j2' not in left
 	_touch(p, begin)  # (and cut by a kill at each write: no job is lost, and the header is no job)
 	with _writes_of(p) as made:

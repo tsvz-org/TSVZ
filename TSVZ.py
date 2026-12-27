@@ -47,10 +47,10 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.32'
+version = '5.33'
 __version__ = version
 author = 'pan@zopyr.us'
-COMMIT_DATE = '2026-12-26'
+COMMIT_DATE = '2026-12-27'
 
 DEFAULT_DELIMITER = '\t'
 DEFAULTS_INDICATOR_KEY = '#_defaults_#'
@@ -11343,18 +11343,23 @@ class _ServeStore(object):
 						reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
 				return []
 
-			def damage():  # (where the first of it is, and what)
-				return [event[1:] for kind, event in reporter.mark() if kind in ('damaged', 'zero-fill')]
+			def damage():  # (where the first of each kind is: of a member its offset alone, as the note says more once another one stands behind it)
+				return {(where, (re.findall(r' member at byte \d+', detail) or [detail])[0])
+						for kind, (_, where, detail) in reporter.mark() if kind in ('damaged', 'zero-fill')}
 			try:
-				mismatches, found = look(), None
+				mismatches = look()
+				found = damage()
 				# A member cut short at the end may be an append under way. Readers take no lock against those, so where damage is all that was found, it
-				# counts once a look a moment later (_HOLD_STILL) finds it at the same place.
-				while damage() not in ([], found) and not mismatches and not reporter.incomplete():
-					found = damage()
+				# counts only where a second look, a moment later (_HOLD_STILL), finds it at the same place: what the next append has begun by then
+				# stands behind it.
+				if found and not mismatches and not reporter.incomplete():
 					time.sleep(_HOLD_STILL)
 					reporter.rewind([])
 					mismatches = look()
-				return mismatches, not reporter.incomplete(), bool(damage())
+					found &= damage()
+					if not found:
+						reporter.discard('damaged')
+				return mismatches, not reporter.incomplete(), bool(found)
 			finally:
 				reporter.flush()
 				if not self.spec:
@@ -11542,9 +11547,15 @@ class _ServeStore(object):
 						continue
 					first = _UNREAD
 					if rows and drops:
-						# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
-						# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews.)
-						rows, first = self._dropKeys(rows, log, asNow)
+						try:
+							rows, first = self._dropKeys(rows, log, asNow)
+						except OSError as e:
+							# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
+							# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews. So it says which row
+							# that is: nothing else does. An open that fails, which names the file, has taken none.)
+							if e.filename is None and e.strerror:
+								e.strerror += ' ({} was not given, but can be out of the file)'.format(answer[0])
+							raise
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)
