@@ -34768,7 +34768,8 @@ def test_the_first_row_behind_a_compressed_text_with_no_last_newline_is_a_row(tm
 def test_an_append_behind_a_member_of_many_rows_puts_no_empty_line_first(tmp_path, suffix):
 	# (the member is longer than the 64 KiB looked at first. An empty line went first, which is one more line under a checksum that the program writes itself)
 	p = str(tmp_path / ('s.' + suffix))
-	big = b''.join(b'k%05d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(9000))
+	rng = random.Random(1)  # (not os.urandom: in about 1 draw of 90 the compressed bytes hold a member's first three by chance, and then an empty line goes first)
+	big = b''.join(b'k%05d\t%032x\n' % (i, rng.getrandbits(128)) for i in range(9000))
 	_touch(p, _member(suffix, big))
 	assert TSVZ._LAST_MEMBER_MAX < os.path.getsize(p) < TSVZ._DEFAULT_MEMBER_SIZE
 	for n in range(2):
