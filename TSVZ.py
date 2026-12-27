@@ -47,7 +47,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.30'
+version = '5.31'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-26'
@@ -317,8 +317,8 @@ class _MemberReader(io.BufferedReader):
 	def _end(self, data, size):
 		if not data and size != 0 and self.raw.damage:
 			raise _DamagedStream('; '.join(self.raw.damage) + (
-				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, as an empty store with its header' if not self.raw.tell() else
-				'; line 1 was in it: give a scrub the header (--x-header)' if self.raw.headless else ''))
+				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, empty: give it the header (--x-header) if the file has one' if not self.raw.tell() else
+				'; line 1 was in it: where that was a header, give it to a scrub (--x-header)' if self.raw.headless else ''))
 		return data
 
 	def read(self, size=-1):
@@ -2396,6 +2396,10 @@ def _compressBytes(codec, data, level=1, memberSize=None):
 	_requireCodec(codec)
 	name = _CODEC_NAMES.get(codec, codec)
 	compress = functools.partial(_codecModule(name).compress, **_codecWriteOptions(name, level))
+	if name == 'gzip':  # (bytes 4 to 7 of a member say when it was made: zero, as Python 3.14 leaves them, the same text gives the same bytes, and what a file holds already is not written again)
+		def compress(data, dated=compress):
+			member = dated(data)
+			return member[:4] + bytes(4) + member[8:]
 	size = memberSize or _DEFAULT_MEMBER_SIZE
 	if len(data) <= size:
 		return compress(data)
@@ -4240,7 +4244,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
 	returned. OSError when the read or the write fails."""
 	consumed = bool(any(header) and verifyHeader)
-	done, damage = [], []
+	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
 	def build(f):
 		named = keys(f) if callable(keys) else keys
@@ -4256,6 +4260,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 					raise damage[0]
 				if damage and consumed and damage[0].headless:  # (the header was in the damaged member: as _legacyScrubRead has it)
 					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
+					headed.append(True)
 				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
@@ -4277,7 +4282,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd))
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
 	return done[0]
 
 
@@ -4403,7 +4408,7 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 	strictness, reads the file as before. Strict and loose scrubs write the same. Lines are copied as bytes: text the
 	encoding cannot hold never refuses a scrub. The one line a scrub may add: a header passed with
 	``verifyHeader=False`` goes first when line 1 is not it. A file that holds nothing (no byte, or only empty streams)
-	is left as it is; a compressed file is written again whole (recompressed) even when nothing is dropped."""
+	is left as it is; a compressed one is compressed anew, and written only where its bytes are then others."""
 	given = list(taskDic.items()) if taskDic else []
 	if taskDic is None:
 		taskDic = {}

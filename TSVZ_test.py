@@ -272,8 +272,8 @@ def test_basic_roundtrip():
 
 def test_version():
 	# (the scripts report the full form; pip and PyPI show it as 5.30)
-	assert TSVZ.version == '5.30'
-	assert TSVZ.__version__ == '5.30'
+	assert TSVZ.version == '5.31'
+	assert TSVZ.__version__ == '5.31'
 	assert not hasattr(TSVZ, 'WalStore')
 
 
@@ -9576,10 +9576,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 			assert t.deSynced, 'a rewrite whose fsync failed was taken for done'
 		return
 	assert 'Failed' not in out and 'rror' not in out, out
-	# (a rewrite: each of its two writes, and the cut. A clear of a .tsv.gz: the cut alone, or, where a second has begun since the header's
-	# member was made, which holds the time, that member too)
-	syncs = [3] if method in ('rewrite', 'hardMapToFile') else [1, 2] if method == 'clear_file' and suffix == 'tsv.gz' else [1]
-	assert not t.deSynced and len(calls) in syncs, calls
+	assert not t.deSynced and len(calls) == (3 if method in ('rewrite', 'hardMapToFile') else 1), calls  # (a rewrite: each of its two writes, and the cut; the header's member is there, byte for byte)
 	assert t.dirty == (method == 'append')  # the append leaves the file holding a twice, as it did
 	assert _back(p) == ({} if method == 'clear_file' else dict(t))
 
@@ -14374,7 +14371,7 @@ def test_members_an_append_to_a_file_that_holds_a_cut_member_alone_says_what_fix
 	_touch(p, data)
 	with pytest.raises(Exception) as caught:
 		TSVZ.appendTabularFile(p, ['n', '1'], header='key\tval')
-	assert 'scrub' in str(caught.value) and _bytes(p) == data
+	assert 'scrub' in str(caught.value) and 'empty: give it the header (--x-header) if the file has one' in str(caught.value) and _bytes(p) == data
 	assert 'scrub' not in ''.join(TSVZ._decodeMembers('gzip', data)[1])  # (it can be what a program that was killed appended to a store of many rows)
 
 
@@ -34071,6 +34068,39 @@ def test_a_cut_rewrite_of_one_big_member_loses_no_row(tmp_path, suffix, header, 
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
+def test_a_line_1_that_is_there_already_is_not_synced_alone(tmp_path, suffix):
+	# (gzip writes the time into each member, up to Python 3.13: a store made in another second, which is every one, was synced once more at each rewrite)
+	p, header = str(tmp_path / ('s.' + suffix)), '' if 'tsvz' in suffix else 'key\tval'
+	first = _member(suffix, b'#_version_#\t1\n' if 'tsvz' in suffix else b'key\tval\n')
+	first = first[:4] + b'\1\2\3\4' + first[8:] if suffix.endswith('.gz') else first  # (dated, as 5.30 and other writers leave it)
+	rnd = random.Random(5)
+	begin = first + _member(suffix, b''.join(b'k%d\t%x\n' % (i % 300, rnd.getrandbits(100)) for i in range(1200)))
+	_touch(p, begin)
+	before = TSVZ.readTabularFile(p, header=header, verbose=False)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	assert len(before) == 300 and made.count(('s',)) <= 4
+	assert not suffix.endswith('.gz') or _bytes(p)[4:8] == bytes(4)  # (no time in the member, on every Python)
+	for n, state in enumerate(list(_states(begin, made, TSVZ._PAGE)) + list(_power_cuts(begin, made, TSVZ._PAGE))):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p, header=header, verbose=False) == before, n
+	_touch(p, begin)
+	TSVZ.scrubTabularFile(p, header=header)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	assert not made  # (a scrub that changes nothing writes nothing)
+	TSVZ.appendTabularFile(p, ['k150', 'new'], header=header)
+	later = TSVZ.readTabularFile(p, header=header, verbose=False)
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header=header)
+	assert made.count(('s',)) == 3 and TSVZ.readTabularFile(p, header=header, verbose=False) == later
+	if 'tsvz' not in suffix:
+		with _writes_of(p) as made:
+			TSVZ.clearTabularFile(p, header=header, verifyHeader=True)
+		assert made.count(('s',)) == 1 and TSVZ.readTabularFile(p, header=header, verbose=False) == {}  # (the cut alone: line 1 is there)
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES + ['tsvz.gz'])
 @pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, _made_anew, _changed_in_place], ids=['scrub', 'rewrite', 'rows-changed-in-place'])
 def test_a_compressed_rewrite_of_several_members_that_is_cut_says_every_row(tmp_path, monkeypatch, suffix, change):
 	# (the first row was deleted and set again: its deletion line, for the order, is in a member before the one of the row)
@@ -34330,12 +34360,6 @@ _EMPTY_LINE_1 = {
 }
 
 
-def _text(p):
-	"""What the file ``p`` holds, decompressed."""
-	suffix = p.rpartition('.')[2]
-	return _bytes(p) if suffix == 'tsv' else TSVZ._decodeMembers(suffix, _bytes(p))[0]
-
-
 def _served(p, header, *argv):
 	"""``tsvz argv[0] p argv[1:]`` through a server of ``p`` that was given ``header``."""
 	handle = TSVZ._ServeHandle(p)
@@ -34470,7 +34494,7 @@ def test_a_read_says_that_line_1_was_in_the_damage_and_what_to_do(tmp_path, caps
 	_touch(p, data)
 	got, warnings = _read_quiet(p, capsys)
 	assert got == want and len(warnings) == 1, warnings
-	assert ('the rest is read; line 1 was in it: give a scrub the header (--x-header)' in warnings[0]) == (at == 0), warnings
+	assert ('the rest is read; line 1 was in it: where that was a header, give it to a scrub (--x-header)' in warnings[0]) == (at == 0), warnings
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
@@ -34506,6 +34530,7 @@ def test_a_job_list_of_which_a_member_is_damaged_gives_each_job_once(tmp_path, s
 	assert got == [(0, job + '\n') for job in reversed(jobs)] + [(3, '')]
 	if header:  # (the header is there again)
 		assert TSVZ.readTabularFile(p, header=header) == {} and _bytes(p) != b''
+		assert _text(p).startswith(b'job\n')
 	_touch(p, data)
 	with TSVZ.TSVZedLite(p, header=header or '') as lite:
 		del lite[jobs[2]]
@@ -34518,6 +34543,19 @@ def test_a_delete_in_a_damaged_job_list_puts_the_header_only_where_the_damage_to
 	_touch(p, _member('tsv.gz', b'\n') + _member('tsv.gz', b'j1\n') + _member('tsv.gz', b'j2\n')[:-5] + _member('tsv.gz', b'j3\n'))
 	assert _run('delete', p, 'j1', '--x-header', 'job')[0] == 0
 	assert _run('keys', p)[:2] == (0, 'j3\n')
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+def test_a_delete_in_a_damaged_job_list_that_is_cut_adds_no_job(tmp_path, suffix):
+	# (the header that the damage took is written again: in the first copy, behind the old text, it was a job of that name)
+	p = str(tmp_path / ('q.' + suffix))
+	begin = _member(suffix, b'job\n')[:-5] + b''.join(_member(suffix, b'j%d\n' % i) for i in range(5))
+	_touch(p, begin)
+	with _writes_of(p) as made:
+		assert _run('delete', p, 'j2', '--x-header', 'job')[0] == 0
+	for n, state in enumerate(_states(begin, made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert set(TSVZ.readTabularFile(p, header='job', verbose=False)) - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, n
 
 
 @pytest.mark.parametrize('command', [['popitem'], ['delete', 'j2']], ids=['popitem', 'delete'])
