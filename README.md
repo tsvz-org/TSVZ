@@ -548,6 +548,25 @@ Where a copy has taken rows so, do not remove it: it holds every row since. Stop
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
 
+## Upgrading to 5.33 from 5.32
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+**Look at first**
+
+- **A `pop` or `popitem` from a `.tsv`-family file of one column (a job list) whose write or sync fails gives its row, with the error and exit status 0, where the row
+  is out of the file,** as a `pop` from any other file does whose sync fails; a `TSVZClient` returns the row. Both failed without it, and the job was gone. Else the row stays in the list, and
+  the exit status is 1, as before. Where the disk has no room for the list a second time a job can still be lost
+  ([deferred](docs/limitations.md#a-pop-from-a-file-of-one-column-can-lose-its-row-where-a-write-fails-and-the-disk-has-no-room-for-the-list-twice)).
+
+**Also**
+
+- A program whose `TSVZed` still reads, or waits for another program's lock, ends at once, not up to 0.2 s later, and such a read can no longer end it by `SIGABRT`, however long it is.
+  For that the store's own thread takes longer to see that another program only appended to a `.tsv`-family file: 0.09 s for 100 MB on Python 3.11, 0.16 s on 3.14, where it took 0.055 s.
+- A `.tsvz` `TSVZed` that is closed, or whose program ends with a row to write, while it reads another program's change reads the file once for it, not twice: 6 s for 100 MB, not 11.
+- `tsvz verify` of a compressed store beside a program that appends all the time takes two looks, where it went on until two agreed.
+- On Windows, a lookup in a `TSVZedLite` that several threads use no longer misses a key that is there.
+
 ## Upgrading to 5.32 from 5.31
 
 **Upgrade where a program that forks (a `multiprocessing` pool on Linux up to Python 3.13) looks rows up in a `TSVZedLite` that it opened before, or looks rows up in one
@@ -2261,7 +2280,7 @@ The file formats are unchanged.
   store changed itself: a row another process appended is kept, not deleted), and one given
   `createIfNotExist=False` makes no file where there is none (a row set makes it, as
   before). A writer that takes no lock (a shell `>>`) could still lose rows to a rewrite; from 5.31 hardly ever
-  ([entry](docs/limitations.md#a-writer-with-no-lock-loses-rows-to-a-rewrite)): at 10 Hz on
+  ([entry](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up)): at 10 Hz on
   10k rows 229 of 1174 appended rows were lost.
 
 - **A one-column store stays one column when another process empties its file.** Its
@@ -2617,7 +2636,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
   there, and `flock` has no gate: reads that overlap without a pause (several processes
   reading the file in a loop) can hold a rewrite off for as long as they go on, and the
   appends behind it with it
-  ([limitations](docs/limitations.md#on-macos-and-other-flock-systems-overlapping-reads-can-hold-off-a-rewrite)).
+  ([limitations](docs/limitations.md#reads-that-overlap-without-a-pause-can-hold-off-a-write-that-locks-the-whole-file)).
   A read in another thread no longer drops a write's lock, and two threads' writes
   exclude each other (5.2 could write a new file's header twice).
 - **The lock layout changed.** Reads lock byte 0 shared, passing through a gate at byte 2
@@ -2626,7 +2645,7 @@ The file formats are unchanged, and a 3.39 host still reads every `.tsv`-family 
   POSIX systems. Older programs' whole-file locks still exclude every 5.3 lock, and 5.3
   excludes them, so 5.2 and 5.3 programs can share a file; 3.39 to 5.2 writers do not
   pass the gate, so 5.3 reads that overlap without a pause can hold them off
-  ([limitations](docs/limitations.md#reads-by-53-programs-can-hold-off-a-339-to-52-writer)).
+  ([limitations](docs/limitations.md#reads-that-overlap-without-a-pause-can-hold-off-a-write-that-locks-the-whole-file)).
   Where only `lockf` works (a
   Linux kernel without open file description locks, a file system that refuses them and
   `flock`), writers use it and readers take no lock, as in 5.2.
