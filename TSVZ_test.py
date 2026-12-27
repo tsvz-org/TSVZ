@@ -35035,6 +35035,27 @@ def test_a_tsvz_store_that_cannot_write_follows_its_file(tmp_path, monkeypatch, 
 	assert _bytes(p).endswith(b'web1\tgone\n#_defaults_#\tnone\nown\tx\n')
 
 
+def test_a_tsvz_store_keeps_its_rows_while_one_waits_and_no_part_of_it_is_there(tmp_path):
+	# (a folder renamed: the write fails and the row waits. A read then found no part and took every row out of memory, and a default set
+	# for one of them went over its row once the folder was back)
+	folder, away = tmp_path / 'd', tmp_path / 'away'
+	folder.mkdir()
+	p = str(folder / 's.tsvz')
+	rows = {'k%d' % i: ['k%d' % i, str(i)] for i in range(20)}
+	_touch(p, ''.join('\t'.join(row) + '\n' for row in rows.values()).encode())
+	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
+	_the_writer_thread_waits(t)
+	os.rename(str(folder), str(away))
+	t['x'] = rows['x'] = ['x', '1']
+	t.checkExternalChanges()
+	t._call(t._specSync)
+	assert dict(t) == rows and t.setdefault('k6', ['k6', 'default']) == ['k6', '6']
+	os.rename(str(away), str(folder))
+	t.commitAppendToFile()
+	t.close()
+	assert TSVZ.readTabularFile(p, verbose=False) == rows
+
+
 # --------------------------------------------------------------------------
 # 5.32: a rewrite beside the program's own threads
 # --------------------------------------------------------------------------
