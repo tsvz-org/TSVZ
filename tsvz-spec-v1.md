@@ -742,7 +742,11 @@ prior immutable parts to a later pass (§17.7). A writer that does not hold a
 compressed part open appends to it by writing a new compressed member holding the
 new records after the part's existing bytes: a gzip member, a bzip2 stream, an xz
 stream or a Zstandard frame. It does not rewrite the part (§3.1), and it need not
-check the part for damage first: a reader skips a damaged member (§16.6).
+check the part for damage first: a reader skips a damaged member (§16.6). Where the
+text before the new member does not end in `\n` (a part that another tool
+compressed), the member **MUST** begin with one: its first record would else be
+joined to that text. The last member alone shows it, and a writer that has not
+looked at that one begins with `\n` too: an empty line is ignored (§8.4).
 
 16.4.1 **Acknowledging records on disk.** A writer that holds a member open and
 acknowledges records once they are on disk (`#_write_ack_#` `disk`, §18) **MUST**
@@ -1091,9 +1095,20 @@ contents with the snapshot content of §19.2.3 and truncate it to the new length
 A part MAY likewise be cleared in place, keeping only a header comment and the
 active markers. Either is permitted **only while holding exclusive access** to the
 part (§18.6), and the file itself is kept (§18.7). Unlike §19.2, an in-place
-rewrite is not crash-atomic: a crash during it can damage the part. A producer
-SHOULD therefore build the complete new content before modifying the file,
-reserve space for it first, write it from offset 0, then truncate and `fsync`.
+rewrite is not atomic. A producer SHOULD therefore build the complete new content
+before modifying the file, then, with an `fsync` after each step, append it to the
+part, write it from offset 0, and truncate. The last record of a key counts (§3.3),
+so the part says every live record wherever a crash stops this, though perhaps not in
+their order (§3.4), and is only longer until it is compacted again. The appended copy
+has to read behind the old content as it reads alone: where that content does not end
+a line the copy begins with `\n`, and where it changes marker state, the state is
+stated again. And no piece of a record may stand in the part meanwhile: a crash can
+end a write at any page boundary, so a producer can first fill the place of the new
+content with one line of an unrecognized marker (§12.3), then write the content over
+that line, its last page first. (In a compressed part zero bytes take the place of
+that line, behind the first member, and the first line of the content is a member of
+its own.) A producer that has no room for the content twice MAY write it from
+offset 0 at once; a crash can then damage the part.
 A part in which any `#_version_#` line declares a version higher than the
 producer implements **MUST NOT** be compacted (§19.4) or cleared in place: the
 producer cannot keep the active markers of a version it does not know. It refuses
@@ -1192,8 +1207,10 @@ consisting of exactly `-`, or of `-` followed by a digit or `.` (a negative
 number), is positional, not an option.
 
 20.1.3 `STORE` names a store as in §17.1: the path of the unnumbered file, whether
-or not that file exists alongside numbered parts. The behaviour when `STORE` names
-a single numbered or rotated part is implementation-defined.
+or not that file exists alongside numbered parts. Where it does not, and one
+unnumbered file with another compression suffix, or with none, is there beside
+them, that file is part 0 (§17.1). The behaviour when `STORE` names a single
+numbered or rotated part is implementation-defined.
 
 20.1.4 `ARG` values are literal strings. A tool MUST NOT interpret escape tokens
 (§13) in command-line arguments; it applies §13 encoding when it writes them.

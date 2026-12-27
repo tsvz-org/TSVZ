@@ -1450,3 +1450,37 @@ entries go last, in the same commit as the change:
 - Lesson: a mend of what a program writes, or of how it splits what it reads, meets the files that every release before it left: write them with the real
   release, and put them through each call that writes a file again. A read that finds no row in a file that has lines is a fault of the read
   until shown otherwise.
+
+## 2026-12-26 TSVZ 5.31: a rewrite puts its text behind the old one first
+- Changed: a rewrite in place (a store's, a scrub, a clear, a delete in a file of one column) writes the new text behind the old one and syncs it, writes it over
+  the old one and syncs that, and then cuts the file. The parts that reserved space, remembered the overwritten bytes and put them back are gone.
+- Why we had to change: the new text went over the old one. A row that had grown since its first line moved the rows behind it over their own only copy, and
+  where a kill or a power cut stopped the write they were gone, in a `.tsv` and in a `.tsvz` file: a scrub cut at the end of a page lost rows at most of them.
+- Original design was wrong because: the order of 2026-10-29 (write over, then cut) looked at a reader beside a rewrite, never at the file that a dead rewrite leaves;
+  and its undo was code that a kill does not run.
+- Not taken: a journal beside the file (older readers see the damage, and one left behind can undo an edit), and a new file with a rename (whoever has the old
+  one open goes on writing to it; owner, links and access lists go).
+- Lesson: change a file so that it is right at every step, to readers that know nothing of the change: what needs a repair needs somebody who comes to make it. Here
+  the format already had the means, as a key's last line counts. To test it, record the writes, build what the file holds at each end of a page and between any
+  two calls, and read every one of those with every reader; look at the order of the syncs too (a disk can take the cut before the text),
+  and read the first copy with each of its pages missing: a deletion line whose key comes again on a later page deleted it.
+
+## 2026-12-26 TSVZ 5.31: a damaged compressed file is read on, and kept before it is written anew
+- Changed: a read of a compressed `.tsv`-family file leaves out a damaged member and goes on behind it, as a `.tsvz` read does; up to 5.30 it
+  stopped there unless the member was merely cut short, and always at the first. A header that was in the damaged member is the one that the program gives: an
+  empty line stands for it in what is read. A scrub of such a file, a delete in one of one column, and a rewrite by a store whose read met damage, first keep a copy of it,
+  `<file>.damaged-<time>`, and so does a scrub of a `.tsvz` file that replaces bytes that are not UTF-8 or a checksum that did not hold. Every such copy is
+  its owner's alone (mode 0600).
+- Why we had to change: one flipped byte hid every row behind it, and the next scrub, or one set, wrote the file without them, with exit 0 and no copy.
+- Original design was wrong because: the read stopped so that the old rows that a killed rewrite leaves behind its new ones did not come back. It guarded against a
+  file that our own rewrite made by hiding the good rows of every file with other damage; and the rewrite after it wrote what the read had taken, not what was there.
+- Lesson: a program that writes a file anew from what a read took keeps the bytes that the read could not take first. And where a guard is there because another
+  part of ours leaves a bad state, end that state and take the guard out.
+
+## 2026-12-26 TSVZ 5.31: the first row behind a compressed text begins a line
+- Changed: an append to a compressed file, of either kind, looks at the last 64 KB of it, and begins with a newline where the text there is not seen to end in one
+  (`_endsLine`). It looked at the last line of a plain file alone. The specification says it too (§16.4).
+- Why we had to change: behind `printf 'a\t1' | gzip > s.tsv.gz` the first row went into the last cell of the line before it, and was lost with exit 0.
+- Original design was wrong because: it noted that a compressed file's last line "is not looked at", as that costs a read, and left out what that means for the row.
+- Lesson: what holds for the plain form of a file holds for its compressed form. A look that is left out there because it costs something is a loss that nobody is
+  told of; ask first whether the end alone answers it.

@@ -503,25 +503,22 @@ if how == 'native':
 f.close()
 '''
 
-#: A child whose TSVZed (5.3's own rewrite: write over, then cut) pauses half way through a whole rewrite, after
+#: A child whose TSVZed pauses in the middle of a whole rewrite, its text there twice (from 5.31; it was half way through one), after
 #: k0001 was deleted and set again, which moves it to the end of the file.
 STORE_REWRITER = r'''
 p = ARGS[0]
 t = T.TSVZed(p, header='id\tv', rewrite_on_load=False, verbose=False)
-real = T._writeLines
-def paused(file, header, lines, chunk=1 << 20, codec=None):
-	lines = list(lines)
-	half = len(lines) // 2
-	real(file, header, lines[:half], chunk, codec)
-	file.flush()
+real = T._fsync
+def paused(fd):
+	real(fd)
+	T._fsync = real
 	say('half')
 	released(p + '.release')
-	real(file, None, lines[half:], chunk, codec)
-T._writeLines = paused
 t.memoryOnly = True  # nothing queued: the rewrite writes the moved key
 del t['k0001']
 t['k0001'] = ['k0001', 'value-k0001']
 t.memoryOnly = False
+T._fsync = paused
 t.hardMapToFile()
 t.close()
 '''
@@ -1833,28 +1830,21 @@ def test_a_damaged_file_moved_over_the_one_that_was_read_is_kept(tmp_path, monke
 
 @pytest.mark.parametrize('times', [1, 99])
 @pytest.mark.parametrize('operation, suffix', MAINTAINED)
-def test_a_row_that_a_program_with_no_lock_appends_while_the_file_is_written_is_not_cut_off(tmp_path, monkeypatch, capfd, operation, suffix, times):
-	# (up to 5.27 the scrub gave up beside a program that does so all the time, as its rows come during the reads too: it must not lose them now)
+def test_a_row_that_a_program_with_no_lock_appends_while_the_file_is_written_is_not_cut_off(tmp_path, monkeypatch, operation, suffix, times):
+	# (up to 5.30 the scrub gave up beside a program that does so all the time)
 	p = _busy(tmp_path, suffix)
-	with open(p, 'rb') as f:
-		before = f.read()
-	real, rows, pack = TSVZ._writeFrom0, [], gzip.compress if suffix.endswith('.gz') else bytes
+	real, rows, pack = TSVZ._fsync, [], gzip.compress if suffix.endswith('.gz') else bytes
 
-	def write(fd, data):
-		real(fd, data)
+	def sync(fd):  # (after each write of the rewrite, and after the cut)
+		real(fd)
 		if len(rows) < times:
-			rows.append(pack(b'o%d\tx\n' % len(rows)))
+			rows.append(b'o%d\tx\n' % len(rows))
 			with open(p, 'ab') as f:
-				f.write(rows[-1])
-	monkeypatch.setattr(TSVZ, '_writeFrom0', write)
-	assert _maintain(p, operation) is (times == 1)
-	if times == 1:
-		assert _text(p) == (b'' if 'tsvz' in suffix else b'id\tv\n') + (b'' if operation == 'clear' else b'#_version_#\t1\n' * ('tsvz' in suffix) + NEW + b'o0\tx\n')
-	else:
-		out, err = capfd.readouterr()
-		assert 'kept changing' in out + err and len(rows) == 3
-		with open(p, 'rb') as f:
-			assert f.read() == before + b''.join(rows)
+				f.write(pack(rows[-1]))
+	monkeypatch.setattr(TSVZ, '_fsync', sync)
+	# (a compressed .tsv file whose first member holds rows is synced once more: its line 1 goes over alone first)
+	assert _maintain(p, operation) is True and len(rows) == (1 if times == 1 or operation == 'clear' and not suffix.endswith('.gz') else 4 if suffix == '.tsv.gz' else 3)
+	assert _text(p) == (b'' if 'tsvz' in suffix else b'id\tv\n') + (b'' if operation == 'clear' else b'#_version_#\t1\n' * ('tsvz' in suffix) + NEW) + b''.join(rows)
 
 
 def test_a_row_that_a_program_with_no_lock_appends_before_the_file_grows_is_not_written_over(tmp_path, monkeypatch):
@@ -1862,7 +1852,7 @@ def test_a_row_that_a_program_with_no_lock_appends_before_the_file_grows_is_not_
 	p = str(tmp_path / 's.tsvz')
 	with open(p, 'wb') as f:
 		f.write(NEW)
-	real, reads = TSVZ._readFrom0, []
+	real, reads = TSVZ._readAt, []
 
 	def read(*args):
 		data = real(*args)
@@ -1871,27 +1861,44 @@ def test_a_row_that_a_program_with_no_lock_appends_before_the_file_grows_is_not_
 			with open(p, 'ab') as f:
 				f.write(b'o\tx\n')
 		return data
-	monkeypatch.setattr(TSVZ, '_readFrom0', read)
-	assert _maintain(p, 'scrub') is True and len(reads) == 2
+	monkeypatch.setattr(TSVZ, '_readAt', read)
+	assert _maintain(p, 'scrub') is True
 	assert _text(p) == b'#_version_#\t1\n' + NEW + b'o\tx\n'
 
 
-def test_old_bytes_that_cannot_be_put_back_behind_such_a_row_are_an_error(tmp_path, monkeypatch):
-	# (else the next try would take the half restored file for the store, and make it so)
-	p = _busy(tmp_path, '.tsvz')
-	real, calls = TSVZ._writeAll, []
+@pytest.mark.parametrize('when', [1, 2], ids=['first-write', 'second-write'])
+@pytest.mark.parametrize('suffix', ['.tsv', '.tsvz', '.tsv.gz'])
+def test_a_copy_over_the_file_that_goes_on_while_a_scrub_writes_loses_no_line(tmp_path, monkeypatch, suffix, when):
+	# (`cp new.tsv s.tsv` writes at places of its own: what it had written behind the old end was cut off with the scrub's first copy, or up to 5.30 it went
+	# on behind the cut, and the hole between is a run of zero bytes)
+	p, header = str(tmp_path / ('s' + suffix)), 'id\tv' if suffix != '.tsvz' else ''
+	lines = [b'k%04d\t%d\n' % (i % 900, i) for i in range(3000)]
+	text = b'id\tv\n' * bool(header) + b''.join(lines)
+	at = text.index(lines[2000])
+	if suffix.endswith('.gz'):
+		text, at = gzip.compress(text[:at]) + gzip.compress(text[at:]), len(gzip.compress(text[:at]))
 
-	def write(fd, data):
-		calls.append(1)
-		if len(calls) > 1:
-			raise OSError(errno.EIO, 'Input/output error')
-		real(fd, data)
-		with open(p, 'ab') as f:
-			f.write(b'o\tx\n')
-	monkeypatch.setattr(TSVZ, '_writeAll', write)
-	with pytest.raises(OSError, match='the part is damaged') as raised:
-		_maintain(p, 'scrub')
-	assert raised.value.errno == errno.EIO and len(calls) == 2
+	def write(begin, end):
+		with open(p, 'r+b') as f:
+			f.seek(begin)
+			f.write(text[begin:end])
+	with open(p, 'wb') as f:
+		f.write(text[:at])
+	real, syncs = os.fsync, []
+
+	def sync(fd):
+		real(fd)
+		syncs.append(1)
+		if len(syncs) == when:
+			write(at, at + 5000)
+	monkeypatch.setattr(TSVZ.os, 'fsync', sync)
+	assert _maintain(p, 'scrub') is True
+	monkeypatch.undo()
+	write(at + 5000, len(text))
+	assert _text(p).replace(b'\n\n', b'').count(b'\0') == 0
+	with open(p, 'rb') as f:
+		assert suffix.endswith('.gz') or b'\0' not in f.read()
+	assert TSVZ.readTabularFile(p, header=header) == {'k%04d' % (i % 900): ['k%04d' % (i % 900), '%d' % i] for i in range(3000)}
 
 
 # (a scrub of a .tsvz file in which nobody has begun a store writes nothing, and so reads once)

@@ -47,7 +47,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.30'
+version = '5.31'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-26'
@@ -94,10 +94,6 @@ def _streamDamage(e):
 	return 'compressed stream is damaged ({}: {}); read up to the damage'.format(type(e).__name__, e)
 
 
-#: How many times _checkedMembers moves the end of a cut member on to the next magic bytes (see there).
-_CUT_EXTENSIONS = 8
-
-
 def _skipZeros(src):
 	"""Skip the zero bytes at the current offset of ``src`` (a ``_PartBytes``): xz stream padding."""
 	while True:
@@ -110,7 +106,7 @@ def _skipZeros(src):
 			return
 
 
-def _checkedMembers(f, codec, damage, first=True):
+def _checkedMembers(f, codec, damage):
 	"""Yield the text of each member (gzip member, bzip2 or xz stream, zstd frame) of ``codec`` in the open binary
 	file ``f`` (at offset 0; it is seeked) once that member has decoded to its end and passed its check, and append
 	to ``damage`` a note for each member left out.
@@ -126,28 +122,18 @@ def _checkedMembers(f, codec, damage, first=True):
 	the codec begins (its magic bytes: gzip 1F 8B 08, bzip2 'BZh', xz FD '7zXZ' 00, zstd 28 B5 2F FD), as spec
 	§16.6 has them.
 
-	- The first member of the file damaged stops the reading there, as a codec's reader does: nothing is read. A
-	  whole rewrite killed part way leaves its new first member cut short and then the old file's bytes, its old
-	  members among them, which hold rows as they were (deleted keys too); a killed append can leave it only to a
-	  file that held nothing. (``first``: False where ``f`` holds only what follows other bytes of the file.)
-	- A later member whose bytes, decoded on their own, merely end before the member does, is a member cut short:
-	  what a killed append leaves, whose rows its writer was never told were saved. It is left out whole and
-	  reading goes on at the next member. A rewrite killed inside a later member's write leaves the same shape, and
-	  the old members after it are then read: decoding cannot tell the two apart (docs/limitations.md).
-	- Magic bytes inside a cut member's own compressed bytes (about one in 2^24 a byte for gzip) end it early: when
-	  what begins there is damaged too and its own bytes do not decode as cut short, the cut member's bytes are
-	  taken to the magic bytes after it, and they must still decode as cut short (at most _CUT_EXTENSIONS times in
-	  a row). A damaged member's own bytes are tried first: two killed appends in a row are two cut members.
-	- Any other damage (bytes that do not decode, a member that fails its check) stops the reading there, as a
-	  codec's reader does: what follows is not read.
+	It is left out whole, the file's first too, and reading goes on at the next one, as in a .tsvz part: one cut short (what a killed append leaves,
+	whose rows its writer was never told were saved), or bytes that do not decode or fail their check. A rewrite that was killed leaves the same
+	shape. From 5.31 all its rows are read behind that (_writeText); one of an older version brings back rows as they were (docs/limitations.md).
+	(Up to 5.30 a damaged first member stopped the read: nothing was read.) Line 1 goes with the first: an empty line stands for it, as in a file
+	that has no header, so that a reader given one takes no row for it.
 
 	A zstd frame written without a content checksum (TSVZ always writes one, spec §16.8) is complete once it
 	decodes to its end.
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
-	cut = None  # where the member cut short just left out begins, while no member has been read after it
-	extended = 0
+	given = lost = False
 	while True:
 		if name == 'xz':
 			_skipZeros(src)
@@ -155,47 +141,27 @@ def _checkedMembers(f, codec, damage, first=True):
 		if status == 'none':
 			return
 		if status == 'complete':
-			first, cut, extended = False, None, 0
 			if output:
+				if lost and not given:
+					yield b'\n'
+				given = True
 				yield output
 			continue
-		if first:
-			damage.append('the first member is cut short or does not decode ({}): reading stopped there; a scrub '
-						  '(tsvz scrub, scrubTabularFile) makes the file again, as an empty store with its header'.format(
-				error or 'it ends before the member does'))
-			return
+		lost = True
 		following = _nextMemberStart(f, codec, start + 1)
-		if following is None:  # the last member: nothing after it to read
-			damage.append('the member at byte {} is cut short: left out'.format(start) if status == 'short' else
-						  'the bytes at byte {} do not decode ({}): left out'.format(start, error))
-			return
-		cutShort, size, error = _cutShortTo(f, codec, start, following)
-		if cutShort:
-			damage.append('the member at byte {} is cut short: left out, the rest is read'.format(start))
-			cut, extended = start, 0
-		elif cut is not None and extended < _CUT_EXTENSIONS and _cutShortTo(f, codec, cut, following)[0]:
-			extended += 1  # magic bytes inside the cut member before: its bytes run on to the next magic
-		else:
-			damage.append('the {} bytes at byte {} do not decode ({}): reading stopped there'.format(size, start, error))
+		damage.append('the member at byte {} is cut short or its bytes do not decode ({}): left out{}'.format(
+			start, error or 'it ends before the member does', '' if following is None else ', the rest is read'))
+		if following is None:
 			return
 		src.seek(following)
-
-
-def _cutShortTo(f, codec, begin, end):
-	"""``(cutShort, size, error)``: whether the bytes of ``f`` from ``begin`` to ``end``, decoded on their own (spec
-	§16.6 rule 2; gzip zero padding that ends them left out), merely end before their member does."""
-	f.seek(begin)
-	raw = f.read(end - begin)
-	cutShort, _, error = _decodeAlone(_gzipUnpad(raw) if _CODEC_NAMES[codec] == 'gzip' else raw, codec)
-	return cutShort, len(raw), error
 
 
 def _firstLineIn(f, codec):
 	"""Line 1 (bytes, with its newline) of the members of ``codec`` in the open binary file ``f`` (at offset 0; it is
 	seeked), as _checkedMembers reads it, without holding the first member: it is decoded in pieces and only line 1
 	of it kept, and handed over once the member has passed its check, so a header check of a file another tool
-	compressed whole costs its decoding, not its text in memory. When the first member does not end line 1 (or
-	is damaged), the members are read as _openStreams reads them (raising _DamagedStream at the end)."""
+	compressed whole costs its decoding, not its text in memory. b'' where line 1 was in a damaged member. When the first member does not end line 1 (or
+	is damaged), the members are read as _openStreams reads them (raising _DamagedStream where no member holds any text)."""
 	src = _PartBytes(f, block=1 << 16)
 	decompressor = None
 	line, ended = [], False
@@ -223,38 +189,52 @@ def _firstLineIn(f, codec):
 	f.seek(0)
 	stream = _openStreams(codec, f)
 	try:
-		return stream.readline()
+		line = stream.readline()
+		return b'' if stream.headless else line
 	finally:
 		stream.close()
 
 
 def _firstLines(f, codec):
 	"""The lines (bytes, with or without their newline) of the open binary file ``f`` from its start, for a caller that takes
-	only the first ones. Those of a compressed file are handed over as they decode, before their member has passed its check:
-	what an append asks of them does not wait for a first member of 100 MB. Damage ends them."""
+	only the first ones. Those of a compressed file are handed over once their member has ended, or a page of its text (_PAGE) has decoded: what an append
+	asks of them does not wait for a first member of 100 MB. A member that is damaged there is left out, as a read leaves it out (_checkedMembers):
+	what it decodes to can be a line of a hundred cells, and the rows behind it say how wide the file is."""
 	f.seek(0)
 	if not codec:
 		yield from iter(f.readline, b'')  # (not from ``f`` itself: a caller that stops part way would close it)
 		return
+
+	def checked(given):
+		f.seek(0)
+		with contextlib.suppress(_DamagedStream), contextlib.closing(_openStreams(codec, f)) as stream:
+			yield from itertools.islice(iter(stream.readline, b''), given, None)
 	decompressor, held = None, []  # (``held``: the line not yet ended, in pieces, joined once: a first row can hold a value of 10 MB)
+	given = text = 0  # (how many lines were handed over, and to how many bytes the member at hand has decoded)
+	ended = False
 	for piece in iter(functools.partial(f.read, 1 << 8), b''):  # (256 bytes of a .tsv.gz are some 1 to 2 KB of text)
 		while piece:
 			if decompressor is None:
 				piece = piece.lstrip(b'\0')  # (padding between members)
 				if not piece:
 					break
-				decompressor = _newDecompressor(codec)
+				decompressor, text = _newDecompressor(codec), 0
 			try:
 				held.append(decompressor.decompress(piece))
 			except Exception as e:
 				_streamDamage(e)  # (raises an I/O error or no memory)
+				yield from checked(given)
 				return
 			piece, decompressor = (decompressor.unused_data, None) if decompressor.eof else (b'', decompressor)
-			if b'\n' in held[-1]:
+			text += len(held[-1])
+			ended = ended or b'\n' in held[-1]
+			if ended and (decompressor is None or text >= _PAGE):
 				*lines, line = b''.join(held).split(b'\n')
-				held = [line]
+				held, ended, given = [line], False, given + len(lines)
 				yield from lines
-	if any(held):
+	if decompressor is not None:  # (cut short)
+		yield from checked(given)
+	elif any(held):
 		yield b''.join(held)
 
 
@@ -270,6 +250,7 @@ class _MemberStream(io.RawIOBase):
 
 	def _restart(self):
 		self.damage = []
+		self.headless = False  # line 1 was in a member that was left out: an empty line stands for it
 		self.noted = 0  # the notes in ``damage`` as the last member was handed out: at the end all of them, when that one was whole
 		self._members = _checkedMembers(self.f, self.codec, self.damage)
 		self._out = memoryview(b'')
@@ -287,6 +268,7 @@ class _MemberStream(io.RawIOBase):
 			if output is None:
 				return 0
 			self._out, self.noted = memoryview(output), len(self.damage)
+			self.headless = self.headless or not self._pos and self.noted > 0
 		n = min(len(b), len(self._out))
 		b[:n] = self._out[:n]
 		self._out = self._out[n:]
@@ -328,9 +310,15 @@ class _MemberReader(io.BufferedReader):
 	has been read by then, so a read that takes the error for damage has missed none of them. A read() of the rest
 	(no size) returns it all, and raises only when called again."""
 
+	@property
+	def headless(self):
+		return self.raw.headless
+
 	def _end(self, data, size):
 		if not data and size != 0 and self.raw.damage:
-			raise _DamagedStream('; '.join(self.raw.damage))
+			raise _DamagedStream('; '.join(self.raw.damage) + (
+				'; a scrub (tsvz scrub, scrubTabularFile) keeps a copy and makes the file again, empty: give it the header (--x-header) if the file has one' if not self.raw.tell() else
+				'; line 1 was in it: where that was a header, give it to a scrub (--x-header)' if self.raw.headless else ''))
 		return data
 
 	def read(self, size=-1):
@@ -503,16 +491,9 @@ def _printOrDrop(*args, **kwargs):
 
 
 def eprint(*args, **kwargs):
-	def write():
-		try:
-			if 'file' in kwargs:
-				print(*args, **kwargs)
-			else:
-				print(*args, file=sys.stderr, **kwargs)
-		except Exception as e:
-			_printOrDrop(f"Error: Cannot print to stderr: {e}")
-			_printOrDrop(*args, **kwargs)
-	_say(write, ' '.join(str(arg) for arg in args))
+	stream = kwargs.setdefault('file', sys.stderr)
+	if stream is not None:  # (None where the program was started with it closed: print() would take standard output for it, which is the program's)
+		_say(lambda: _printOrDrop(*args, **kwargs), ' '.join(str(arg) for arg in args))
 
 def _codecWriteOptions(codec, compressLevel):
 	"""The keyword arguments ``codec``'s ``open()`` and ``compress()`` take to write at ``compressLevel``."""
@@ -817,13 +798,13 @@ def _readAfter(f, known):
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n'
 
 
-def _decodeMembers(codec, data, first=True):
+def _decodeMembers(codec, data):
 	"""``(text, damage)``: what ``data`` (members or frames of ``codec`` one after another, such as what other
 	processes appended to a legacy file after a damage) holds, read as a compressed legacy file is read
-	(_checkedMembers, ``first`` too: the members that pass their check), and a note for each place it is damaged (an
+	(_checkedMembers: the members that pass their check), and a note for each place it is damaged (an
 	empty list when it is not)."""
 	damage = []
-	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage, first)), damage
+	return b''.join(_checkedMembers(io.BytesIO(data), codec, damage)), damage
 
 # What fsync(2) fails with on a file it cannot sync, whose data is written all the same: EINVAL ("fd is
 # bound to a special file which does not support synchronization"), ENOTSUP / EOPNOTSUPP (some FUSE and network
@@ -841,26 +822,352 @@ def _fsync(fd):
 			raise
 
 
-def _writeLines(file, header, lines, chunk=1 << 20, codec=None):
-	"""Write ``header`` (None for none) and ``lines`` to ``file``, each with its newline, ``chunk`` bytes at a time;
-	compressed in ``codec`` when given, each chunk then a whole member, as appends write them.
+#: What one write puts into a file whole or not at all, whatever ends the program or the machine: the kernel copies a write page by page and looks
+#: for a SIGKILL between two, and a disk takes no less at once (4 KiB is the smallest page there is).
+_PAGE = 4096
 
-	Joined here rather than through a buffered writer: nothing is left in a buffer of its own that a failure would
-	drop when it is collected, or that would write into a file already closed; a header alone is one write.
+#: What a write fails with where there is no room for it.
+_NO_ROOM = frozenset(getattr(errno, name) for name in ('ENOSPC', 'EDQUOT', 'EFBIG') if hasattr(errno, name))
+
+#: The lines of a text that say how the rows behind them are read.
+_SAYS = re.compile(br'^[\xef\xbb\xbf\0]*#_(?:defaults|strip_trailing_whites|fill_empty_with_default)_#[^\n]*\n', re.M | re.I)
+
+#: The lines at the start of a text up to its first one with a key, from which a reader takes the column count.
+_HEAD = re.compile(br'(?:(?:#(?!_defaults_#)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n')
+
+
+def _lookForRoom(fd, length):
+	"""Raise ENOSPC where the file system of the open file says that it has no ``length`` bytes free. A write finds that out only once it has taken all that
+	there is, and what other programs write there just then fails. (A quota shows in the write alone.)"""
+	look = getattr(os, 'fstatvfs', None)  # (Windows has none)
+	room = look and look(fd)
+	if room and room.f_blocks and room.f_bavail * room.f_frsize < length:  # (some network and FUSE file systems count nothing)
+		raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+
+def _writeAt(fd, at, data):
+	"""Write ``data`` at the offset ``at`` of the file (unbuffered)."""
+	os.lseek(fd, at, os.SEEK_SET)
+	_writeAll(fd, data)
+
+
+def _writeAtEnd(fd, end, data):
+	"""Write ``data`` behind the file, which a look found ``end`` bytes long, and not over what a program that takes no lock has appended since: with O_APPEND
+	(Windows has no way to set it on an open file: there it goes where the file is seen to end just before). Returns where ``data`` begins."""
+	if os.name == 'posix':
+		flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+		fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
+		try:
+			_writeAt(fd, end, data)
+		finally:
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+	else:
+		_writeAt(fd, os.fstat(fd).st_size, data)
+	return os.lseek(fd, 0, os.SEEK_CUR) - len(data)
+
+
+def _readAt(fd, at, length):
+	"""Up to ``length`` bytes from the offset ``at`` of the file (unbuffered)."""
+	chunks = []
+	if length > 0:
+		os.lseek(fd, at, os.SEEK_SET)
+	while length > 0:
+		chunk = os.read(fd, length)
+		if not chunk:
+			break
+		chunks.append(chunk)
+		length -= len(chunk)
+	return b''.join(chunks)
+
+
+def _placeholder(length, delimiter, head=b'', last=b''):
+	"""``length`` bytes and then ``last``: the whole lines ``head``, then one line without its newline that every reader passes over (a marker that none knows,
+	spec §12.3: a comment could be taken for the header). Made in one piece, as it can be the size of the whole file."""
+	line = bytearray(b'#') * (length + len(last))
+	start = (head + b'#_rewriting_#' + delimiter)[:length]
+	line[:len(start)] = start
+	line[length:] = last
+	return line
+
+
+def _hidden(copy, delimiter, lead=b''):
+	"""``lead``, and then what stands in the place of ``copy`` (_inPages) until it is there: _placeholder, that ends a line at each end of a page where ``copy``
+	does. Where a kill cuts this write the file ends there, and what a shell's `>>` appends then would else be a part of that line."""
+	page = _placeholder(_PAGE, delimiter)
+	ended = page[:-1] + b'\n'
+	return b''.join(itertools.chain((lead,), (ended if copy[at - 1:at] == b'\n' else page for at in range(_PAGE, len(copy) + 1, _PAGE))))
+
+
+def _fillIn(fd, at, text):
+	"""Write ``text`` at ``at``, its last page first: a key's last line, which counts, is there before its others."""
+	end = at + len(text)
+	while end > at:
+		begin = max(at, (end - 1) // _PAGE * _PAGE)
+		_writeAt(fd, begin, text[begin - at:end - at])
+		end = begin
+
+
+def _layOver(fd, at, text, delimiter, head=0, over=False):
+	"""Write the whole lines ``text`` at ``at`` so that no piece of a line is left wherever a kill cuts it: first one line as long, behind the first
+	``head`` bytes of the text, that every reader passes over, then the text over that (_fillIn). ``over``: where an old line may go on behind the
+	text, which becomes a part of that line, one byte more of it written over, and is passed over too."""
+	if at // _PAGE == (at + len(text) + over - 1) // _PAGE:  # (a small one goes in whole)
+		_writeAt(fd, at, text + b'#' if over else text)
+	else:  # (as long as the text: ``over``, and one byte more, else the last is its end of line)
+		_writeAt(fd, at, _placeholder(len(text) - (not over), delimiter, text[:head], b'#' if over else b'\n'))
+		_fillIn(fd, at, text)
+
+
+def _inPages(text, says):
+	"""The whole lines ``text`` with empty lines between them, so that no line that fits in a page goes over the end of one: whichever pages of it are
+	there, in the file or on the disk, they hold whole lines. Where the text says how its rows are read (_SAYS), each page says it first,
+	beginning with ``says``, what a reader takes before the first of those lines: its rows then read as they do in the text. b'': nothing is said."""
+	pages, at, view = [], 0, memoryview(text)  # (slices of it are joined once: no copy of each)
+	says = b'\n' + says if says and _SAYS.search(text) else b''  # (as long as the page before it is not there, a page's first line is a part of what is)
+	while at < len(text):
+		room = _PAGE * (1 + 2 * len(says) // _PAGE) - len(says)
+		end = text.rfind(b'\n', at, at + room) + 1 or text.index(b'\n', at) + 1
+		pages += says, view[at:end], b'\n' * (-(len(says) + end - at) % _PAGE)
+		if says:
+			says += b''.join(line.group() for line in _SAYS.finditer(text, at, end))
+		at = end
+	return b''.join(pages)
+
+
+def _behind(fd, codec, first):
+	"""How a copy goes behind the text of the open file, compressed in ``codec``: whether line 1 there is that of the member ``first``, whatever
+	program compressed it, and whether that text ends a line (_endsLine)."""
+	with open(fd, 'rb', closefd=False) as f:
+		f.seek(0)
+		try:
+			same = _firstLineIn(f, codec) == _decodeMembers(codec, first)[0]
+		except Exception as e:  # (no member of it passes its check: it has no text)
+			_raiseNoMemory(e)
+			same = False
+		return same, _endsLine(f, codec, os.fstat(fd).st_size)
+
+
+def _pieces(chunks, codec=None, memberSize=None):
+	"""The text that ``chunks`` give, whole lines each, as a file compressed in ``codec`` holds it; as they are where it is not compressed (no copy of a large one
+	is made). Else the lines up to the first that is no comment or empty (line 1 alone, mostly) make the first piece. (A member of its own goes over the start of
+	the old file in one page and is whole there: a reader finds the header, and takes the column count from there and not from what comes to stand behind it.)
+	Each chunk is let go of as the next is made."""
+	chunks = iter(chunks)
+	if not codec:
+		return chunks
+	pack = functools.partial(_compressBytes, codec, memberSize=memberSize)
+	text = next(chunks, None)
+	if text is None:
+		return iter(())
+	head = re.match(br'(?:(?:#(?!_)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n', text[:_PAGE])  # (a marker line ends them too)
+	line = head.end() if head else text.find(b'\n') + 1
+	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
+
+
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False):
+	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
+	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
+	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
+
+	Where the file only grows behind what it holds, or is only cut, that is all that is done. Else the text is written twice: behind the old one
+	first, synced, then over it, synced, and the file is cut. Every reader takes a key's last line, so the file says every row at each step, to a reader
+	that knows nothing of this (awk, 3.39) too: a kill or a power cut loses none and leaves nothing to repair, the file is only longer until its
+	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
+	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
+	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
+	the text twice, it is written over the old one at once, as up to 5.30, or, longer than that and with no room either, not at all.
+	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
+	bytes, at their end, are of no line (a .tsvz part's, never committed).
+	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
+	A compressed file has no line to pass over: zero bytes take its place, behind the member of line 1, and both texts are written last page first
+	too. A reader leaves out a member that it meets part way, and reads on (_checkedMembers; up to 5.30 it stopped there).
 	"""
-	write = file.write if codec is None else (lambda data: file.write(_compressBytes(codec, data)))
-	parts = [] if header is None else [header, b'\n']
-	size = 0 if header is None else len(header) + 1
-	for line in lines:
-		parts.append(line)
-		parts.append(b'\n')
-		size += len(line) + 1
-		if size >= chunk:
-			write(b''.join(parts))
-			parts = []
-			size = 0
-	if parts:
-		write(b''.join(parts))
+	pieces = iter(pieces)
+	first = next(pieces, b'')
+	at = 0
+	for piece in itertools.chain((first,), pieces):
+		part = min(len(piece), size - at)
+		old = _readAt(fd, at, part)
+		if len(old) < part or not piece.startswith(old) or codec and 0 < part < len(piece):  # (no slice: a piece can be the whole text)
+			break
+		at, piece = at + part, piece[part:]
+		if piece:
+			break
+	else:
+		piece = b''
+		if at == size:  # (it is there)
+			return False, at, os.fstat(fd).st_size > size
+	if keep is not None and not keep(fd):
+		return False, size, os.fstat(fd).st_size > size
+	end, late, copied = size, b'', False  # (end: of what is known of the file)
+	if at == size == os.fstat(fd).st_size and (codec or not at or _readAt(fd, at - 1, 1) == b'\n'):
+		try:
+			for piece in itertools.chain((piece,), pieces):
+				_writeAt(fd, at, piece) if codec else _layOver(fd, at, piece, delimiter)
+				at += len(piece)
+		except BaseException:
+			os.ftruncate(fd, size)
+			raise
+	elif piece or os.fstat(fd).st_size > size:
+		old = None  # (let go of: of a large file every copy of its text counts)
+		text = b''.join(itertools.chain((_readAt(fd, 0, at), piece) if at else (piece,), pieces))  # (one piece alone is it, not a copy)
+		if not codec:
+			first = text[:text.find(b'\n') + 1]
+		same, ends = _behind(fd, codec, first) if codec else (len(first) <= size and _readAt(fd, 0, len(first)) == first, True)
+		known = len(first) if headed or same or at >= len(first) else 0
+		# A compressed line 1 that is left out of the copy and is not there as it is goes over alone first, synced. Longer than a page, a kill can cut that write
+		# too: it goes into the copy, unless it is a header alone, which would be a row there (one that begins with # has the first row in its member).
+		if codec and at < known and len(first) > _PAGE and (not headed or _decodeMembers(codec, first)[0].startswith(b'#')):
+			known = 0
+		lone = codec and at < known
+		if says and known:  # (what stands there is not in the copy: where it says how rows are read, the copy says it again)
+			says += b''.join(line.group() for line in _SAYS.finditer(_decodeMembers(codec, first)[0] if codec else first))
+		at, began = len(text), size - torn
+		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
+		copy = text[known:] + (behind if codec else behind[torn:behind.rfind(b'\n') + 1])
+		if codec and copy:
+			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text), codec, []))) else b''  # (as _inPages has it)
+			lead = _compressBytes(codec, b'\n' + said) if said or not ends else b''
+			copy = lead + copy
+			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)
+		elif copy:
+			key = first[:-1].split(delimiter)[0]
+			if says and key and key[:1] != b'#':  # (at one column a lone key is a row)
+				# Where line 1 is a row whose key was deleted and set again, its deletion line stays, for the order. Behind the old text it says nothing
+				# new, and it would delete the key where a power cut takes its page and not that of the line further on.
+				last = copy.rfind(b'\n' + key + delimiter) + 1
+				dead = re.compile(br'^%s(?:%s)*\n' % (re.escape(key), re.escape(delimiter)), re.M)
+				if dead.search(copy, 0, last):  # (looked for first: the copy is not made anew for nothing)
+					copy = dead.sub(b'', copy[:last]) + copy[last:]
+			copy = _inPages(copy, says)
+			lead = max(at - size, 0) + 3 * _PAGE  # (more line ends than go in front of it, mostly: one write, with nothing left to make by then)
+			line = memoryview(_hidden(copy, delimiter, b'\n' * lead))
+		end = os.fstat(fd).st_size
+		behind += _readAt(fd, began + len(behind), end - began - len(behind))
+		if wholeLines and end > size and (torn or not behind.endswith(b'\n')):
+			return None
+		late = behind[torn:]
+		stop = at + len(late)
+		try:
+			if codec and copy:
+				begin, past = end, end + len(copy)
+				_lookForRoom(fd, len(copy))
+				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
+				_fillIn(fd, begin, copy)
+			elif copy:
+				if end == began and end and _readAt(fd, end - 1, 1) != b'\n' and _writeAtEnd(fd, end, b'\n') == end:  # (the old text has no last line end)
+					_fsync(fd)  # (first: a power cut that takes this page and not one of the copy would else leave a run of zero bytes on that line)
+					began, end = began + 1, end + 1
+				whole = began + behind.rfind(b'\n') + 1  # (a line that is not whole is put aside)
+				begin = (1 - (-max(end, whole + 1, stop + 2) // _PAGE)) * _PAGE  # (a page further than it need be: room for what is below)
+				gap = begin - end
+				_lookForRoom(fd, gap + len(copy))
+				if end > whole:
+					_writeAt(fd, whole, b'\n' * (end - whole))
+				# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it.
+				landed = _writeAtEnd(fd, end, line[lead - gap:] if gap <= lead else b'\n' * (gap - lead) + line)
+				line, past = None, landed + gap + len(copy)
+				if landed > end:  # (such a row came: it is one more behind the text, and the copy goes to the first whole page that leaves it there)
+					more = _readAt(fd, end, landed - end)
+					behind, late, stop, end = behind + more, late + more, stop + len(more), landed
+					begin = -(-max(landed + 1, stop + 2) // _PAGE) * _PAGE
+					_fillIn(fd, begin, _hidden(copy, delimiter))  # (whole pages of what was written for it)
+				_fillIn(fd, begin, copy)
+			if copy:
+				_fsync(fd)
+				end, copied = past, True
+		except BaseException as e:
+			_writeAt(fd, began, behind)
+			os.ftruncate(fd, end)
+			if getattr(e, 'errno', None) not in _NO_ROOM:
+				raise
+		text += late
+		if copy and not copied:
+			try:
+				_writeAt(fd, end, text[end:])  # (all the room it needs)
+			except BaseException:
+				os.ftruncate(fd, end)
+				raise
+			_writeAt(fd, 0, text[:end])
+		elif codec:
+			if lone:  # (a row can be in it: it is on the disk before the member that held it goes)
+				_writeAt(fd, 0, first)
+				_fsync(fd)
+			_writeAt(fd, 0, first.ljust(len(text), b'\0'))  # (over the old members: the head of one of them and the tail of a new one could decode to rows)
+			_fillIn(fd, 0, text)
+		else:
+			head = _HEAD.match(text, 0, _PAGE)
+			_layOver(fd, 0, text, delimiter, head.end() if head else text.find(b'\n') + 1, end > stop)
+		_fsync(fd)  # (before the cut, which the disk may else take first)
+	stop = at + len(late)
+	end = max(end, stop)
+	if copied:
+		# A program that writes at places of its own (a copy over the file, `cp`) goes on where it was, at the old end. Where it has done so meanwhile
+		# nothing is cut: empty lines (padding) go over what is behind the text, and over the first copy from its end, as far as it is still there.
+		blank, i = b'\0' if codec else b'\n', max(stop - begin, 0)
+		# (and of the line ends written in front of the copy what the text has not come over, with its one byte more: such a program writes there first)
+		gap = 0 if codec else begin - max(stop + 1, landed)
+		mark = copy[i:i + _PAGE] if codec else blank * gap + copy[:_PAGE]
+		if _readAt(fd, begin + i - gap, len(mark)) != mark:
+			if at <= began:
+				_writeAt(fd, at, blank * (began - at) + behind)
+			for i in range((len(copy) - 1) // _PAGE * _PAGE, -1, -_PAGE):
+				piece = copy[i:i + _PAGE]
+				if _readAt(fd, begin + i, len(piece)) != piece:
+					break
+				_writeAt(fd, begin + i, blank * len(piece))
+			_fsync(fd)
+			return True, at, True
+	if end > stop:
+		_writeAt(fd, 0, _readAt(fd, 0, 1))  # (as it is there: an append that has waited for a write goes before this one)
+		while True:  # (moved up until the file has stopped growing: what comes between the last look and the cut is cut off)
+			more = _readAt(fd, end, os.fstat(fd).st_size - end)
+			if not more:
+				break
+			_writeAt(fd, stop, more)
+			late, end, stop = late + more, end + len(more), stop + len(more)
+		os.ftruncate(fd, stop)
+	_fsync(fd)
+	return True, at, bool(late)
+
+
+def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
+	"""Make the open, locked file ``f`` hold ``header`` (None for none) and ``lines``, each with its newline, made ``chunk`` bytes at a time
+	(_writeText, which ``size``, ``codec`` and ``how`` are for). Returns where they end."""
+	chunk = chunk or (_DEFAULT_MEMBER_SIZE if codec else 1 << 18)  # (a plain one is held some four times over as it is written)
+	def chunks():
+		parts = [] if header is None else [header, b'\n']
+		length = 0 if header is None else len(header) + 1
+		for line in lines:
+			parts.append(line)
+			parts.append(b'\n')
+			length += len(line) + 1
+			if length >= chunk:
+				yield b''.join(parts)
+				parts = []
+				length = 0
+		if parts:
+			yield b''.join(parts)
+	written, end, _ = _writeText(f.fileno(), size, _pieces(chunks(), codec), codec, **how)
+	if not written:
+		_fsync(f.fileno())  # (what an append before it wrote)
+	return end
+
+
+def _settled(f):
+	"""The size of the open file ``f`` once its last line has its end, or has stood still for _HOLD_STILL (then a program or an editor left it so): a program
+	that takes no lock may be writing it just now, and half a line is another row."""
+	size = f.seek(0, os.SEEK_END)
+	while size:
+		f.seek(size - 1)
+		if f.read(1) == b'\n':
+			break
+		time.sleep(_HOLD_STILL)
+		now = f.seek(0, os.SEEK_END)
+		if now == size:
+			break
+		size = now
+	return size
 
 
 def _closeUnflushed(f):
@@ -1666,6 +1973,11 @@ def _locksAfterFork():
 			os.close(null)
 
 
+#: What a lock call fails with on a file system that has no locks at all. Not ENOLCK: it has them, and none is free (or, on NFS, no lock daemon answers).
+_NO_LOCKS = frozenset(getattr(errno, name) for name in ('ENOSYS', 'ENOTSUP', 'EOPNOTSUPP') if hasattr(errno, name))
+_saidNoLocks = []  # _lockFile's warning, once it was given
+
+
 def _lockFile(f, mode=_REWRITE):
 	"""Lock the open file ``f`` for ``mode`` (_READ, _APPEND, _REWRITE), waiting for it; True when it is locked.
 
@@ -1683,7 +1995,8 @@ def _lockFile(f, mode=_REWRITE):
 	A writer's lock the kernel or file system refuses falls back to lockf, which
 	closing any descriptor of the file in this process drops; a READ is then
 	not taken (a shared lockf would replace this process's own write lock), nor
-	when its lock fails in any way: False, and the read goes on unlocked.
+	when its lock fails in any way: False, and the read goes on unlocked. Where the file
+	system has no locks at all (_NO_LOCKS) an append goes on so too, with one warning a program; a rewrite raises.
 	Windows: msvcrt for writers (from the raw position: see _seekRawStart),
 	nothing for READ. Unlock with _unlockFile, before the file is closed.
 	"""
@@ -1731,7 +2044,7 @@ def _lockFile(f, mode=_REWRITE):
 				return False
 			fcntl.lockf(f, fcntl.LOCK_EX)
 			entry[0] = 'lockf'
-	except BaseException:
+	except BaseException as e:
 		if _HELD.get(fd) is entry:
 			del _HELD[fd]
 		if kind == 'ofd':
@@ -1739,7 +2052,13 @@ def _lockFile(f, mode=_REWRITE):
 				_ofdLock(f, fcntl.F_UNLCK)  # a Ctrl-C in a later step: the bytes taken before it (byte 1, the gate)
 			except BaseException:
 				pass
-		raise
+		if mode != _APPEND or getattr(e, 'errno', None) not in _NO_LOCKS:
+			raise
+		if not _saidNoLocks:
+			_saidNoLocks.append(f.name)
+			_warn('TSVZ warning: {}: its file system has no locks ({}; a Lustre mount without "flock"?): rows are appended without one, and what other programs '
+				  'write there at the same time can be lost'.format(f.name, e))
+		return False
 	return True
 
 
@@ -1872,6 +2191,36 @@ def _fileHoldsNothing(fileName):
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
+#: How many of the last bytes of a compressed file an append looks at first (_endsLine): one read gives this many, and a member that a few rows were
+#: appended as is some hundred bytes long. Many rows in one call make one of up to _DEFAULT_MEMBER_SIZE of text: where these bytes begin no member, it
+#: looks that much further.
+_LAST_MEMBER_MAX = 1 << 16
+
+
+def _endsLine(f, codec, size):
+	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins
+	within its last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes, holds no more text than _DEFAULT_MEMBER_SIZE (TSVZ writes none with more, but for one
+	longer line), is whole, and ends in b'\\n' or holds nothing. (An empty line that goes in front of an append for nothing is one more line under a
+	checksum of the program's own, spec §15.4.)"""
+	for look in (_LAST_MEMBER_MAX, _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE):
+		f.seek(max(size - look, 0))
+		tail = f.read(min(size, look))
+		start = tail.rfind(_CODECS[_CODEC_NAMES[codec]][3])
+		if start >= 0 or size <= look:
+			break
+	if start < 0:
+		return False
+	decompressor, view, held, last = _newDecompressor(codec), memoryview(tail), 0, b''
+	while start < len(tail) and not decompressor.eof and held <= _DEFAULT_MEMBER_SIZE:
+		try:
+			text = decompressor.decompress(view[start:start + (1 << 12)])  # (small pieces: what one decodes to is held, and xz text can shrink 40-fold)
+		except Exception as e:  # (damage, or a member's bytes that look like a beginning)
+			_raiseNoMemory(e)
+			return False
+		start, held, last = start + (1 << 12), held + len(text), text[-1:] or last
+	return decompressor.eof and last in b'\n'
+
+
 def _writeAll(fd, data):
 	"""Write all of ``data`` where ``fd`` stands, unbuffered: os.write may take only part of it.
 
@@ -1905,7 +2254,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 
 	- a last line with no b'\\n', in a file that is not compressed, is terminated first (``tailPolicy`` 'newline': to a
 	  legacy reader it is a record) or, in a spec part, cut off, as those bytes were never committed (spec §4.3), noted on
-	  ``reporter``; a compressed file's last line is not looked at. It is cut off only where ``tailPolicy`` is that same end, the file's
+	  ``reporter``; in a compressed file, of either kind, an empty line goes first where its text is not seen to end one
+	  (_endsLine). It is cut off only where ``tailPolicy`` is that same end, the file's
 	  size and where its last whole line ends, from a look before this one: else _EndsInLine is raised, and nothing changed;
 	- nothing (_holdsNothing: no byte, or only empty compressed streams): ``header`` first, when it is not None:
 	  what the file begins with (a legacy store's header line, _specBeginning), without its last newline, b'' for
@@ -1929,7 +2279,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	f.flush()
 	size = f.seek(0, os.SEEK_END)
 	prefix = b''
-	if size and payload and not codec:
+	if size and payload and codec:
+		prefix = b'' if _endsLine(f, codec, size) else b'\n'
+	elif size and payload:
 		f.seek(size - 1)
 		if f.read(1) != b'\n':
 			if tailPolicy == 'newline':
@@ -2043,6 +2395,10 @@ def _compressBytes(codec, data, level=1, memberSize=None):
 	_requireCodec(codec)
 	name = _CODEC_NAMES.get(codec, codec)
 	compress = functools.partial(_codecModule(name).compress, **_codecWriteOptions(name, level))
+	if name == 'gzip':  # (bytes 4 to 7 of a member say when it was made: zero, as Python 3.14 leaves them, the same text gives the same bytes, and what a file holds already is not written again)
+		def compress(data, dated=compress):
+			member = dated(data)
+			return member[:4] + bytes(4) + member[8:]
 	size = memberSize or _DEFAULT_MEMBER_SIZE
 	if len(data) <= size:
 		return compress(data)
@@ -2165,7 +2521,7 @@ def _processLine(line,taskDic,correctColumnNum,strict = True,delimiter = ...,def
 
 def _read_last_valid_line_forward(fileName, taskDic, correctColumnNum, verbose=False, teeLogger=None,
 								  strict=False, encoding='utf8', delimiter=...,
-								  defaults=None, storeOffset=False):
+								  defaults=None, storeOffset=False, begin=0):
 	"""
 	Forward, single-pass variant of read_last_valid_line for compressed files.
 
@@ -2191,7 +2547,7 @@ def _read_last_valid_line_forward(fileName, taskDic, correctColumnNum, verbose=F
 					break
 				if not line:
 					break
-				if not line.strip():
+				if offset < begin or not line.strip():
 					continue
 				correctColumnNum, lineCache = _processLine(
 					line=line.decode(encoding=encoding, errors='replace'),
@@ -2210,7 +2566,7 @@ def _read_last_valid_line_forward(fileName, taskDic, correctColumnNum, verbose=F
 	return last_valid
 
 def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, teeLogger=None, strict=False,
-						 encoding = 'utf8',delimiter = ...,defaults = ...,storeOffset = False	):
+						 encoding = 'utf8',delimiter = ...,defaults = ...,storeOffset = False, begin = 0):
 	"""
 	Reads the last valid line from a file.
 
@@ -2225,6 +2581,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 		delimiter (str, optional): The delimiter used in the file. Defaults to None.
 		defaults (list, optional): The default values to use for missing columns. Defaults to [].
 		storeOffset (bool, optional): Instead of storing the data in taskDic, store the offset of each line. Defaults to False.
+		begin (int, optional): Where the first row begins, behind the header (the offset in the text). Defaults to 0.
 
 	Returns:
 		list: The last valid line as a list of strings, or an empty list if no valid line is found.
@@ -2245,7 +2602,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 		return _read_last_valid_line_forward(
 			fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger,
 			strict=strict, encoding=encoding, delimiter=delimiter, defaults=defaults,
-			storeOffset=storeOffset)
+			storeOffset=storeOffset, begin=begin)
 	with _readLock(fileName), openFileAsCompressed(fileName, 'rb',encoding=encoding, teeLogger=teeLogger) as file:
 		file.seek(0, os.SEEK_END)
 		file_size = file.tell()
@@ -2253,9 +2610,9 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 		position = file_size
 		processedSize = 0
 
-		while position > 0:
+		while position > begin:
 			# Read chunks from the end of the file
-			read_size = min(chunk_size, position)
+			read_size = min(chunk_size, position - begin)
 			position -= read_size
 			file.seek(position)
 			chunk = file.read(read_size)
@@ -2269,9 +2626,9 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 			# When more of the file remains to the left, lines[0] may be an
 			# incomplete line; defer it (it is carried into the next chunk via
 			# `buffer = lines[0]` below) so it is counted/processed exactly once.
-			# Only when we have reached the start of the file (position == 0) is
+			# Only when we have reached the first line (position == begin) is
 			# lines[0] a complete line that must be processed here.
-			lowest = 1 if position > 0 else 0
+			lowest = 1 if position > begin else 0
 			# Process lines from the last to the first
 			for i in range(len(lines) - 1, lowest - 1, -1):
 				processedSize += len(lines[i]) + 1  # +1 for the newline character
@@ -2295,6 +2652,7 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 			
 			# Keep the last (possibly incomplete) line in buffer for the next read
 			buffer = lines[0]
+			chunk_size = max(1024, len(buffer))  # (a long line: twice as much each time, some twenty at 1 GB; lines that hold no row: 1 KiB at a time)
 
 	# Return empty list if no valid line found
 	if storeOffset:
@@ -2410,10 +2768,10 @@ def _legacyExtendsHeader(header, line, delimiter):
 	return _legacyHeaderWidth(header, line, delimiter) if len(_lineOneCells(line, delimiter)) > len(header) else 0
 
 
-def _inLine(text, encoding):
+def _inLine(text, encoding, errors='strict'):
 	"""The bytes of ``text``, a delimiter or a marker, as they stand inside a line: utf-8-sig puts a byte order mark before each text
 	that it encodes."""
-	return ('.' + text).encode(encoding)[len('.'.encode(encoding)):]
+	return ('.' + text).encode(encoding, errors)[len('.'.encode(encoding)):]
 
 
 def _firstCellIn(line, delimiter, encoding):
@@ -2537,17 +2895,10 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 	bool: True if the file exists, False otherwise.
 	"""
 	delimiter = get_delimiter(delimiter, file_name=fileName)
-	remainingFileName, _ ,extenstionName = fileName.lower().rpartition('.')
-	if extenstionName in COMPRESSED_FILE_EXTENSIONS:
-		remainingFileName, _ ,extenstionName = remainingFileName.rpartition('.')
-	if delimiter and delimiter == '\t' and not extenstionName == 'tsv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .tsv','warning',teeLogger=teeLogger)
-	elif delimiter and delimiter == ',' and not extenstionName == 'csv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .csv','warning',teeLogger=teeLogger)
-	elif delimiter and delimiter == '\0' and not extenstionName == 'nsv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .nsv','warning',teeLogger=teeLogger)
-	elif delimiter and delimiter == '|' and not extenstionName == 'psv':
-		__teePrintOrNot(f'Warning: Filename {fileName} does not end with .psv','warning',teeLogger=teeLogger)
+	ext = _parsePartName(fileName).ext
+	for name in ('tsv', 'csv', 'nsv', 'psv'):
+		if delimiter == _EXTENSION_DELIMITERS[name] and ext != name:
+			__teePrintOrNot(f'Warning: Filename {fileName} does not end with .{name}','warning',teeLogger=teeLogger)
 	if _noFile(fileName):
 		if createIfNotExist:
 			# Encode first: a header that cannot be written must not leave an empty file behind.
@@ -2555,7 +2906,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 											 teeLogger=teeLogger,
 											 delimiter=delimiter,
 											 ),delimiter=delimiter),delimiter,encoding,errors,what='header')
-			lock = _pathLock(fileName)
+			lock, reason = _pathLock(fileName), 'a directory, or a link that leads nowhere, has that name'
 			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 				codec = _fileCodec(fileName)
 				data = _compressBytes(codec, headerBytes + b'\n') if codec else headerBytes + b'\n'  # before: no gap
@@ -2576,14 +2927,14 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 				if os.path.exists(fileName) and not os.path.isdir(fileName):
 					_refuseNoFile(fileName)  # (raises for a FIFO or a socket: no writer's file)
 					return True  # another writer made it meanwhile (not a directory, nor a link that leads nowhere)
-			except Exception:
-				pass
+			except Exception as e:
+				reason = str(e) or type(e).__name__
 			except BaseException:
 				lock.letGo()
 				raise
-			__teePrintOrNot('Failed to create '+fileName,'error',teeLogger=teeLogger)
+			__teePrintOrNot('Failed to create {}: {}'.format(fileName, reason),'error',teeLogger=teeLogger)
 			if strict:
-				raise FileNotFoundError("Failed to create file")
+				raise FileNotFoundError('Failed to create {}: {}'.format(fileName, reason))
 			return False
 		elif strict:
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
@@ -2695,7 +3046,7 @@ def _legacyRead(fileName, teeLogger, header, createIfNotExist, lastLineOnly, ver
 				return taskDic, -1
 			correctColumnNum, lineNo = start
 			if lastLineOnly:
-				return read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter, defaults=defaults,storeOffset=storeOffset), correctColumnNum
+				return read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=verbose, teeLogger=teeLogger, strict=strict, delimiter=delimiter, defaults=defaults,storeOffset=storeOffset, begin=file.tell()), correctColumnNum
 			correctColumnNum = _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, delimiter, defaults,
 											   storeOffset, encoding, reporter, waits=True)[0]
 	finally:
@@ -2731,12 +3082,13 @@ def _legacyReadHeader(file, fileName, header, verifyHeader, verbose, teeLogger, 
 	wider = _legacyExtendsHeader(header, line, delimiter) if widening and raw else 0
 	if wider:
 		return (wider if correctColumnNum == -1 else correctColumnNum), 1
+	# A line 1 that was in a damaged member (``headless``) is taken for this header: nothing in the file says otherwise.
 	# A file that holds nothing (no byte, or only empty compressed streams) is an empty store with this header, as
 	# an append to it takes it (it writes the header first): not a header mismatch.
 	if said is not None and raw and said[0] == line:
 		matches = _headerMatches(header, line, delimiter)  # (said already for this line)
 	else:
-		matches = not raw or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter)
+		matches = not raw or getattr(file, 'headless', False) or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter)
 		if said is not None and not matches:
 			said[0] = line
 	if matches and correctColumnNum == -1:
@@ -2971,7 +3323,8 @@ def _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeade
 			line = first
 		else:
 			line = _legacyFirstLine(fileName, encoding, teeLogger)
-		if _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
+		# (no line 1 in a file that holds something: it was in a damaged member, and is taken for the header, as the reads take it)
+		if assume is None and not line or _lineContainHeader(header,line,verbose = verbose,teeLogger = teeLogger,strict = strict,delimiter = delimiter):
 			correctColumnNum = len(header)
 			if verbose:
 				__teePrintOrNot(f"correctColumnNum: {correctColumnNum}",teeLogger=teeLogger)
@@ -2983,6 +3336,7 @@ def _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeade
 def _legacyFirstLine(fileName, encoding, teeLogger):
 	"""The first line of the legacy file ``fileName`` (which exists) as text; '' for a file that holds nothing: no byte,
 	or, compressed, only empty streams (a 0-byte .bz2 or .xz is no stream to read, as _fileHoldsNothing's readers know).
+	Also for a compressed file whose line 1 was in a damaged member (_firstLineIn).
 	Read under the READ lock (_readLock), as every read is: a header check runs before the append takes its lock, and
 	met part way, another process's rewrite would read as a damaged first member, or as half its line 1."""
 	with _readLock(fileName):
@@ -3047,8 +3401,7 @@ def clearTabularFile(fileName,teeLogger = None,header = '',verifyHeader = False,
 		return
 	delimiter = get_delimiter(delimiter,file_name=fileName)
 	header = _formatHeader(header,verbose = verbose,teeLogger = teeLogger,delimiter=delimiter)
-	if not _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = teeLogger,header = header,encoding = encoding,strict = False,delimiter=delimiter,errors = errors):
-		raise FileNotFoundError("Something catastrophic happened! File still not found after creation")
+	_verifyFileExistence(fileName,createIfNotExist = True,teeLogger = teeLogger,header = header,encoding = encoding,strict = True,delimiter=delimiter,errors = errors)
 	kept = _legacyKeptHeader(fileName, header, verifyHeader, verbose, teeLogger, encoding, strict, delimiter)
 	# With no header the file keeps the empty first line that stands for it, as 3.39 and 5.0 left it (a reader given a
 	# header the file lacks takes that line for it, rather than a row).
@@ -3084,16 +3437,24 @@ def _legacyBeginsBlankIn(f, encoding, delimiter):
 	finally:
 		f.seek(0)
 
-def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b'', expect=None, known=None):
+def _legacySays(given, width, delimiter, encoding):
+	"""The lines that say the defaults ``given`` anew, a reader's own, to one that has met others in the file (_inPages): the empty one, which takes them off, and
+	their own, each as wide as the file's rows (a reader can take its column count from it). b'' at one column, where such a line is a row."""
+	lines = [] if width == 1 else [_fitRow([DEFAULTS_INDICATOR_KEY], width)]
+	if lines and any(given[1:]):
+		lines.append(_fitRow([DEFAULTS_INDICATOR_KEY] + list(given[1:]), width))
+	return b''.join(_encodeRow(_sanitize(line,delimiter=delimiter),delimiter,encoding,'replace') + b'\n' for line in lines)
+
+def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b'', headed=False, **how):
 	"""Make the existing legacy file ``fileName`` hold ``kept``, the header list it keeps (_legacyKeptHeader), and then
 	``payload`` (whole lines): the one write of ``clearTabularFile`` and ``scrubTabularFile``. ``delimiter`` is a
 	resolved delimiter. Where ``kept`` is empty, ``blank`` says whether the file begins with an empty line in its
 	place (never in front of a first line that is a row).
 
-	The new bytes are made whole first, then written over the file from its start and the file is cut there, under
+	The new bytes are made whole first, then written in place, under
 	its locks (_specRewriteInPlace: spec §18.7 / §19.8, as ``TSVZed``'s whole rewrites do), so a reader that takes no
 	lock never meets the file emptied. A compressed file is written as whole members of at most 1 MiB. Nothing is
-	written when the header cannot be encoded. ``expect`` and ``known``, what a caller read, are _specRewriteInPlace's: None
+	written when the header cannot be encoded. ``headed``: whether line 1 of ``payload`` is the header; ``how``: _specRewriteInPlace's. None
 	is returned where the file was changed since otherwise than by appends; else the result is not None."""
 	# Encoded before the file is written to, which would leave it cut short.
 	headerBytes = _encodeRow(_sanitize(kept,delimiter=delimiter),delimiter,encoding,errors,what='header') + b'\n' if kept else b'\n' if blank else b''
@@ -3101,7 +3462,7 @@ def _legacyReplace(fileName, kept, blank, encoding, delimiter, errors, payload=b
 		with open(fileName, 'wb') as f:  # /dev/null holds nothing to empty, and cannot be cut or given space
 			f.write(headerBytes + payload)
 		return True, None
-	return _specRewriteInPlace(fileName, headerBytes + payload, expect=expect, known=known)
+	return _specRewriteInPlace(fileName, headerBytes + payload, headed=headed or bool(kept), delimiter=_inLine(delimiter, encoding or 'utf8', 'replace'), **how)
 
 def getFileUpdateTimeNs(fileName):
 	# return 0 if the file does not exist
@@ -3656,9 +4017,14 @@ def _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched,
 	is less compact, never wrong.
 
 	Nothing is dropped where a line still holds what 5.28 or older wrote for the delimiter (_olderForms): ``encoding`` cannot hold the delimiter, or
-	theirs is a row with the delimiter itself in a cell, which they left as it was. Read by that one, it can be a key alone, or the key of another."""
-	if any(form in line.decode(encoding or 'utf8', errors='replace') for form in _olderForms(delimiter) for line in raw):
-		return raw
+	theirs is a row with the delimiter itself in a cell, which they left as it was. Read by that one, it can be a key alone, or the key of another.
+	Nor (5.31) with a delimiter from U+0080 to U+00BF, whose older text is a character and it, where a line has it by itself before that text: in the
+	key, of which a reader then takes the beginning."""
+	older, stray = _olderForms(delimiter), '\xc2' + delimiter
+	if older or '\x80' <= delimiter[0] <= '\xbf':
+		for text in (line.decode(encoding or 'utf8', errors='replace') for line in raw):
+			if any(form in text for form in older) or not older and 0 <= text.find(delimiter) <= text.find(stray):
+				return raw
 	defaults = list(defaults) if defaults and defaults is not ... else []
 	for _ in range(4):
 		out, again = _legacyCompactOnce(raw, width, consumed, defaults, delimiter, encoding, matched, counts)
@@ -3815,10 +4181,11 @@ def _legacyReaderWidth(raw, header, consumed, matched, encoding, delimiter):
 	return _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 
 
-def _legacyLinesIn(f, fileName, delimiter, encoding):
+def _legacyLinesIn(f, fileName, delimiter, encoding, damage=None):
 	"""All the lines of the open legacy file ``f`` (named ``fileName``), bytes without their newline (_linesFromOlder), read through that
 	descriptor, which the caller holds locked (never by name: closing another descriptor would drop a lockf lock); [] when it
-	holds nothing. Raises when the read meets damage. ``f`` is left at offset 0."""
+	holds nothing. Raises when the read meets damage; where ``damage`` is a list, what is damaged goes there (its ``headless``: line 1 was in it), and the lines are those that a read
+	takes. ``f`` is left at offset 0."""
 	codec = _fileCodec(fileName)
 	try:
 		f.flush()
@@ -3829,7 +4196,16 @@ def _legacyLinesIn(f, fileName, delimiter, encoding):
 		if not codec:
 			return _linesFromOlder(list(map(_legacyRawLine, f)), delimiter, encoding)
 		with contextlib.closing(_openStreams(codec, f)) as stream:
-			return _linesFromOlder(list(map(_legacyRawLine, stream)), delimiter, encoding)
+			lines = []
+			try:
+				for line in stream:
+					lines.append(_legacyRawLine(line))
+			except _DamagedStream as e:
+				if damage is None:
+					raise
+				e.headless = stream.headless
+				damage.append(e)
+			return _linesFromOlder(lines, delimiter, encoding)
 	finally:
 		f.seek(0)
 
@@ -3851,7 +4227,9 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	"""Delete ``keys`` from the legacy file where no line can: a file of one column, where a lone key is a row (and of
 	no column count yet, where it would make one). True when that is done: their lines are out of the file
 	(_legacyDropLines, which keeps the one column), or there were none. False when the file is of two columns or more
-	(_legacyFileWidth), or is damaged (a deletion line says it there; the damage is reported): nothing is written.
+	(_legacyFileWidth), or no line of it can be read (reported): nothing is written, and a deletion line is to say it. A damaged file of one column
+	is written again from the lines that a read takes, once a copy of it is kept, as by a scrub: a lone key behind the damage would be a row, and
+	each `pop` gave the same one.
 	``header`` is formatted and ``delimiter`` resolved. Only those lines go: this compacts nothing, and copies the others
 	as bytes.
 
@@ -3865,7 +4243,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	of the open file, called under that lock: where it gives None, or no line holds a key it gives, nothing is done and None
 	returned. OSError when the read or the write fails."""
 	consumed = bool(any(header) and verifyHeader)
-	done = []
+	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
 	def build(f):
 		named = keys(f) if callable(keys) else keys
@@ -3875,8 +4253,13 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		try:
 			# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
 			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, consumed, encoding, delimiter), []
-			if width <= 1:  # (damage before the first keyed line ends that look without a word: this read raises)
-				raw = _legacyLinesIn(f, fileName, delimiter, encoding)
+			if width <= 1:
+				raw = _legacyLinesIn(f, fileName, delimiter, encoding, damage)
+				if damage and not raw:
+					raise damage[0]
+				if damage and consumed and damage[0].headless:  # (the header was in the damaged member: as _legacyScrubRead has it)
+					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
+					headed.append(True)
 				width = _legacyFileWidth(raw, header, consumed, encoding, delimiter)
 		except Exception as e:
 			_streamDamage(e)  # (raises an I/O error or no memory, which say nothing of the width: a line would be a row at one column)
@@ -3898,7 +4281,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build)
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
 	return done[0]
 
 
@@ -3957,6 +4340,10 @@ class _RawTap(object):
 			self._lines = iter(self.f)
 		return self._keep(next(self._lines))
 
+	@property
+	def headless(self):
+		return getattr(self.f, 'headless', False)
+
 	def tell(self):
 		return self.f.tell()
 
@@ -3964,12 +4351,12 @@ class _RawTap(object):
 def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic, encoding, strict, delimiter, defaults,
 					 correctColumnNum):
 	"""The one read of a scrub attempt: the legacy file read into ``taskDic`` exactly as readTabularFile reads it (the
-	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W, known)``, every
+	same warnings, damage notes and strict drops), through one open under the READ lock; returns ``(raw, W, known, damaged)``, every
 	line that read took (bytes, without the newline, _linesFromOlder; nothing past damage it stopped at), the column count it ended
 	with and the bytes it read, as _readAfter takes them (None for a compressed file that does not end with a whole member and
-	line). ``header`` is formatted and ``delimiter`` resolved."""
+	line), and whether damaged bytes were left out. ``header`` is formatted and ``delimiter`` resolved."""
 	reporter = _Reporter(fileName, teeLogger)
-	raw, width, known = [], correctColumnNum, None
+	raw, width, known, damaged = [], correctColumnNum, None, False
 	codec = _fileCodec(fileName)
 	try:
 		with _readLock(fileName), open(fileName, 'rb') as src:
@@ -3979,16 +4366,21 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 				raw = tap.raw
 				start = _legacyReadHeader(tap, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter,
 										  correctColumnNum, encoding, reporter)
+				if tap.headless and any(header) and verifyHeader:  # (the damaged member held it: the scrub puts it back)
+					raw[0] = _encodeRow(_sanitize(header,delimiter=delimiter),delimiter,encoding,'replace')
 				if start is not None:
 					width, end, _ = _legacyReadLoop(tap, fileName, taskDic, start[0], start[1], strict, delimiter, defaults, False,
 													encoding, reporter)
 					if not hashed:
 						known = _linesKnown(raw)
+						if end < tap.tell():  # (its last line has no end: a program that takes no lock may be writing it just now. What it adds makes the scrub read again)
+							time.sleep(_HOLD_STILL)
 					elif end == tap.tell() and len(file.raw.damage) == file.raw.noted:  # (as _ServeStore._loadLegacy)
 						known = (None, None), hashed.size, hashed.digest
+		damaged = reporter.has('damaged')
 	finally:
 		reporter.flush()
-	return _linesFromOlder(raw, delimiter, encoding), width, known
+	return _linesFromOlder(raw, delimiter, encoding), width, known, damaged
 
 
 def _linesKnown(raw):
@@ -4015,7 +4407,7 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 	strictness, reads the file as before. Strict and loose scrubs write the same. Lines are copied as bytes: text the
 	encoding cannot hold never refuses a scrub. The one line a scrub may add: a header passed with
 	``verifyHeader=False`` goes first when line 1 is not it. A file that holds nothing (no byte, or only empty streams)
-	is left as it is; a compressed file is written again whole (recompressed) even when nothing is dropped."""
+	is left as it is; a compressed one is compressed anew, and written only where its bytes are then others."""
 	given = list(taskDic.items()) if taskDic else []
 	if taskDic is None:
 		taskDic = {}
@@ -4037,7 +4429,7 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 		stamp = _specFileStamp(fileName)
 		if stamp is None:
 			continue  # (gone as it was looked at: with no stamp the rewrite would look for no change)
-		raw, width, known = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
+		raw, width, known, damaged = _legacyScrubRead(fileName, teeLogger, formatted, verifyHeader, verbose, taskDic, encoding, strict,
 											 dlm, list(givenDefaults), correctColumnNum)
 		line0 = raw[0].decode(enc, errors='replace').rstrip('\r\n') if raw else None
 		matched = consumed and line0 is not None and _headerMatches(formatted, line0, dlm)
@@ -4053,7 +4445,9 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 			# damage before line 1 took nothing, and the file is made again with the header given.
 			lines.insert(0, _encodeRow(_sanitize(formatted,delimiter=dlm),dlm,encoding,errors,what='header'))
 		payload = b''.join(line + b'\n' for line in lines)
-		if _specFileStamp(fileName) is None or _legacyReplace(fileName, [], False, encoding, dlm, errors, payload, expect=stamp, known=known) is None:
+		if _specFileStamp(fileName) is None or _legacyReplace(fileName, [], False, encoding, dlm, errors, payload, any(formatted), expect=stamp,
+				known=known, says=_legacySays(givenDefaults, width, dlm, encoding),
+				keep=(lambda fd: _specBackupPart(fileName, fd, teeLogger)) if damaged else None) is None:
 			continue  # another program removed or rewrote the file after the read
 		if verbose:
 			__teePrintOrNot(f"Cleared {fileName}",teeLogger=teeLogger)
@@ -5043,7 +5437,8 @@ def _storeParts(path, reporter=None):
 	"""Return ``(parts, active)`` for the store ``path`` names (spec §17).
 
 	``parts`` lists existing parts in replay order: the unnumbered file (part
-	0) first, then ``<store>.<hex>`` parts by integer ordinal; ``.rotated``
+	0; beside numbered parts, where the named one is gone, the one that is there under another compression) first, then ``<store>.<hex>`` parts by
+	integer ordinal; ``.rotated``
 	parts are excluded, and so is what is no file (a directory, a FIFO), a
 	symbolic link counting as what it points to. ``active`` is the part appends go to: the highest
 	numbered part, else ``path``. A path naming a numbered or rotated part is
@@ -5065,7 +5460,7 @@ def _storeParts(path, reporter=None):
 		entries = []
 		if reporter is not None and e.errno in _OWN_ERRORS:
 			reporter.failure(e, 'could not list the directory of {} ({}): parts may be missing'.format(path, e))
-	numbered = []
+	numbered, others = [], []  # (others: the unnumbered file under another compression)
 	for entry in entries:
 		if entry == own or not (entry == base or entry.startswith(base + '.')):
 			continue
@@ -5073,8 +5468,7 @@ def _storeParts(path, reporter=None):
 		if not part.ext or part.store != base or part.rotated:
 			continue
 		if part.ordinal is None:
-			if reporter is not None:
-				reporter.note('part0-ambiguous', None, 'ignored {} beside {}: only the named file is part 0'.format(entry, own))
+			others.append(entry)
 			continue
 		try:
 			if not stat.S_ISREG(os.stat(os.path.join(directory, entry)).st_mode):
@@ -5088,6 +5482,13 @@ def _storeParts(path, reporter=None):
 			if numbered[i][0] == numbered[i - 1][0]:
 				reporter.note('ordinal-tie', None, 'parts {} and {} share an ordinal; ordered by name'.format(numbered[i - 1][1], numbered[i][1]))
 	parts = [path] if _fileThere(path, reporter, not numbered) else []
+	if not parts and numbered:
+		there = [entry for entry in others if _fileThere(os.path.join(directory, entry), None)]
+		if len(there) == 1:  # (compressed since, or unpacked: beside numbered parts it is part 0 all the same)
+			parts = [os.path.join(directory, there[0])]
+			others.remove(there[0])
+	for entry in others if reporter is not None else ():
+		reporter.note('part0-ambiguous', None, 'ignored {} beside {}: only the named file is part 0'.format(entry, own))
 	parts += [os.path.join(directory, entry) for _, entry in numbered]
 	return parts, (parts[-1] if numbered else path)
 
@@ -5463,10 +5864,10 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 		if strict:
 			raise
 		return False
-	except Exception:
-		__teePrintOrNot('Failed to create '+fileName,'error',teeLogger=teeLogger)
+	except Exception as e:
+		__teePrintOrNot('Failed to create {}: {}'.format(fileName, e),'error',teeLogger=teeLogger)
 		if strict:
-			raise FileNotFoundError("Failed to create file")
+			raise FileNotFoundError('Failed to create {}: {}'.format(fileName, e))
 		return False
 	return True
 
@@ -5516,39 +5917,27 @@ def _fsyncDirectory(path):
 			raise  # some network and FUSE file systems do not sync directories, and a write-only one cannot be opened
 
 
-def _hasAcl(fd):
-	"""Whether the open file ``fd`` has an access control list."""
-	try:
-		return bool(os.getxattr(fd, 'system.posix_acl_access'))
-	except (AttributeError, OSError):  # (none, or not on this system or file system)
-		return False
+def _specBackupPart(path, fd, teeLogger=None):
+	"""Copy the bytes of the file ``path``, open as ``fd`` and locked by the rewrite that overwrites them, to a new
+	``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken), sync it and say so.
 
-
-def _specBackupPart(path, fd, reporter):
-	"""Copy the bytes of the part ``path``, open as ``fd`` and locked by the rewrite that overwrites them, to a new
-	``<path>.damaged-<timestamp>`` (``.1``, ``.2``, ... when taken) and sync it.
-
-	For a rewrite that drops damaged members (spec §16.6). Raises OSError when
-	the copy cannot be made; a partial copy is removed.
+	For a rewrite that drops, or replaces, what a read could not take (spec §16.6), of a part or of a .tsv-family file. The copy is its
+	owner's alone, whoever may read the file. Raises OSError when it cannot be made; a partial copy is removed.
 	"""
 	first = backup = '{}.damaged-{}'.format(path, time.strftime('%Y%m%dT%H%M%S'))
-	# No more readable than the part, and its owner's alone where the part has an access control list; writable by its owner only, never
-	# setuid, setgid, sticky or executable (the umask still applies on top).
-	st = os.fstat(fd)
-	mode = st.st_mode & (0o600 if _hasAcl(fd) else 0o644)
 	suffix = 0
 	while True:
 		try:
 			# never overwrite an earlier backup; O_BINARY: no newline translation on Windows
-			flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
-			copy = os.fdopen(os.open(backup, flags, mode), 'wb')
+			copy = os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600), 'wb')
 			break
 		except FileExistsError:
 			suffix += 1
 			backup = '{}.{}'.format(first, suffix)
 	try:
 		with copy:
-			_matchOwner(copy.fileno(), st)
+			with contextlib.suppress(AttributeError, OSError):  # (only root may; Windows has none)
+				os.fchown(copy.fileno(), os.fstat(fd).st_uid, -1)
 			os.lseek(fd, 0, os.SEEK_SET)
 			copy.writelines(iter(functools.partial(os.read, fd, 1 << 20), b''))
 			copy.flush()
@@ -5556,9 +5945,16 @@ def _specBackupPart(path, fd, reporter):
 	except BaseException:
 		os.remove(backup)  # a partial copy is no backup
 		raise
-	_fsyncDirectory(backup)  # the new name is durable before the part is rewritten
-	reporter.note('backup', None, 'kept the bytes of {}, whose damaged members are not rewritten, in {}'.format(path, backup))
+	_fsyncDirectory(backup)  # the new name is durable before the file is rewritten
+	_warn('TSVZ warning: {}: what cannot be read there is not written again: kept its bytes in {}'.format(path, backup), teeLogger)
 	return backup
+
+
+#: The ordinals from here on are times (spec §17.6: the seconds since 1970 in hexadecimal, from 2020 on, or a UUIDv7), as a program gives them that
+#: begins a part. One below is a number that a person typed: a backup beside its store (`cp jobs.tsvz jobs.tsvz.1`, `.20261224`). So is one of 9 to 14
+#: decimal digits, a date or a time as a script gives it (`date +%s`, `date +%Y%m%d%H%M%S`): in hexadecimal a time has 8 digits, a UUIDv7 has 32.
+_TIME_ORDINALS = 0x5e0be100
+_saidNumbered = set()  # the stores of which _specAppendTo has said that their rows go to such a part
 
 
 def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None):
@@ -5569,10 +5965,16 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 	between them: one look cannot tell what a killed writer left from a copy under way (`cp` over the store), whose next piece
 	would go behind the cut. No count of looks: another one follows only a change that another program made. Compressed: the
 	payload becomes new members of at most ``memberSize`` bytes (spec §16.7);
-	the part is not read or checked for damage, since readers handle a damaged
+	of the part only its end is read, to see that it ends a line (_endsLine), and it is not checked for damage, since readers handle a damaged
 	member (spec §16.6).
 	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
 	"""
+	name = _parsePartName(path)
+	digits = '' if name.ordinal is None else '%x' % name.ordinal  # (as the name has it, but for zeros in front)
+	if digits and (name.ordinal < _TIME_ORDINALS or 9 <= len(digits) <= 14 and digits.isdigit()) and name.store not in _saidNumbered:
+		_saidNumbered.add(name.store)
+		reporter.note('numbered', None, 'rows are written to {0}, which is a part of the store {1} by its name (spec §17). If it is a backup, do not remove it: '
+					  'it holds what is written from now on (README, "Backups"). Name the next one {1}.bak'.format(path, name.store))
 	lock, end = _pathLock(path), None  # (end: where the last look found the part to end within a line)
 	while True:
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
@@ -5580,7 +5982,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 				_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
 				_lockFile(f, mode=_APPEND)
 				try:
-					return _appendStamped(f, payload, _parsePartName(path).codec, header, end, reporter, fsync, memberSize)
+					return _appendStamped(f, payload, name.codec, header, end, reporter, fsync, memberSize)
 				finally:
 					try:
 						_seekRawStart(f)
@@ -5628,27 +6030,7 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _matchOwner(fd, st):
-	"""Give a new copy the owner and group of the file ``st`` describes. Where that is not allowed,
-	a copy left in another group loses its group bits, so no one reads it who could not read the file."""
-	if not hasattr(os, 'fchown'):
-		return
-	for uid in (st.st_uid, -1):
-		try:
-			os.fchown(fd, uid, st.st_gid)
-			return
-		except OSError:
-			pass
-	created = os.fstat(fd)
-	if created.st_gid != st.st_gid:
-		os.fchmod(fd, created.st_mode & 0o7707)  # what the umask left, without the group bits
-
-
-class _AppendedMeanwhile(Exception):
-	"""A program that takes no lock appended to the file while it was rewritten (_specRewriteInPlace): the old bytes are back, its row behind them."""
-
-
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -5660,16 +6042,16 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	bytes, what other writers have appended since goes behind the new content, byte for byte, and the stamp
 	returned is None, as the caller does not know those rows. They read there as they did: ``content`` leaves a reader in the
 	state that the bytes read left it in, as for any row that is appended after a rewrite (spec §19.4; _legacyCompact keeps the lines
-	that a reader's column count comes from). When it begins otherwise, is no longer than it was, ends within a line or a member, or a program that takes
-	no lock appends during the rewrite, the file stays as it was and None is returned.
+	that a reader's column count comes from). The same goes for what a program that takes no lock appends during the rewrite. When it begins
+	otherwise, is no longer than it was, or ends within a line or a member, the file stays as it was and None is returned.
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
-	and the write. ``keep``: called with the file's descriptor just before its bytes are changed; nothing is written where it gives False.
+	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
-	raw = None if build else _compressBytes(codec, content, memberSize=memberSize) if codec else content  # (nothing: one empty member)
 	begun, rest = expect, b''
+	pieces = None if build else list(_pieces((content,), codec, memberSize))  # (before the lock)
 	if known and not known[1]:
 		known = None  # (nothing was read: every file begins with that, one that another program has begun since too)
 	if expect is not None and _specFileStamp(path) != expect:
@@ -5688,7 +6070,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 				_lockFile(f, mode=_REWRITE)
 				try:
 					st = os.fstat(f.fileno())
-					size, stamp = st.st_size, _specStamp(st)
+					size, stamp, torn = st.st_size, _specStamp(st), 0
 					if expect is not None and stamp != expect:
 						found = _readAfter(f, known)
 						if found is None:
@@ -5701,99 +6083,32 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						# the cut would split what it writes there.
 						return None
 					if rest:
-						raw, stamp = raw + rest, None
+						size, stamp = known[1], None
+					elif known and not codec and known[1] < size:  # (a .tsvz part ends within a line, which was never committed)
+						if _settled(f) > size:
+							return None  # (a program that takes no lock was writing it just now)
+						torn = size - known[1]
 					if build:
+						size = size if codec else _settled(f)
 						content = build(f)
 						if content is None:
 							return False, stamp
-						raw = _compressBytes(codec, content, memberSize=memberSize) if codec else content
-					fd = f.fileno()
-					# Read unbuffered, as the file is written below: a read-ahead in f would leave it a stale position to
-					# close at. What a failed rewrite puts back is kept: the bytes the write overwrites (from the start to
-					# the shorter end) and the old size to cut back to. A clear of a huge file reads none of it.
-					old = _readFrom0(fd, min(size, len(raw)))
-					if size == len(raw) and old == raw:
-						return False, stamp
-					if keep is not None and not keep(fd):
-						return False, stamp
-					# Under the lock only a program that takes none (`>>`) still appends. Its row would be written over where the file grows, or
-					# cut off: where one has come, nothing is written either. (Only one that comes between such a look and the next call is lost.)
-					if expect is not None and os.fstat(fd).st_size > size:
+						pieces = _pieces((content,), codec, memberSize)
+					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
+									  expect is not None and not codec)
+					if done is None:
 						return None
-					try:
-						_reserveSpace(fd, len(raw))  # spec §19.8: a full disk refuses the rewrite before any byte changes
-						_writeFrom0(fd, raw)
-						if len(raw) < size:
-							os.lseek(fd, 0, os.SEEK_SET)
-							os.write(fd, raw[:1])  # (as it is there: an append that has waited for the write goes before this one)
-							if expect is not None and os.fstat(fd).st_size > size:
-								raise _AppendedMeanwhile
-							os.ftruncate(fd, len(raw))
-					except BaseException as e:
-						# Once the cut is made the rewrite is done: only the cut makes the file shorter, and it follows the
-						# whole write, so the new bytes are complete (what was cut off is not kept to put back).
-						if os.fstat(fd).st_size < size:
-							raise
-						# Put the old bytes back rather than leave a half-rewritten part (or one that a
-						# reservation lengthened): the write left what it did not overwrite as it was.
-						try:
-							os.lseek(fd, 0, os.SEEK_SET)
-							_writeAll(fd, old)
-							if len(raw) > size:
-								os.ftruncate(fd, size)
-							_fsync(fd)
-						except OSError as undo:
-							damaged = '{}: the rewrite failed ({!r}) and the old bytes could not be put back ({}): the part is damaged'.format(
-								path, e, undo)
-							if isinstance(e, (OSError, _AppendedMeanwhile)):
-								raise OSError(getattr(e, 'errno', None) or undo.errno, damaged)
-							_warn('TSVZ warning: ' + damaged)  # an interrupt stays an interrupt
-						raise
-					_fsync(fd)
-					return True, stamp and _specStamp(os.fstat(fd))
+					written, _, more = done
+					return written, stamp if not written else None if more else stamp and _specStamp(os.fstat(f.fileno()))
 				finally:
 					try:
 						_seekRawStart(f)  # msvcrt unlocks from the raw position: the range it locked
 					except OSError:
 						pass
 					_unlockFile(f)
-	except _AppendedMeanwhile:
-		return None
 	except BaseException:
 		lock.letGo()
 		raise
-
-
-def _reserveSpace(fd, length):
-	"""Reserve ``length`` bytes from the start of the file before it is rewritten in place (spec
-	§19.8). Where the platform or the file system cannot reserve space, nothing is reserved."""
-	fallocate = getattr(os, 'posix_fallocate', None)
-	if fallocate is None or length <= 0:
-		return
-	try:
-		fallocate(fd, 0, length)
-	except OSError as e:
-		if e.errno not in (errno.EOPNOTSUPP, getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP), errno.ENOSYS, errno.EINVAL):
-			raise
-
-
-def _readFrom0(fd, length):
-	"""Up to ``length`` bytes from the start of the file (unbuffered)."""
-	os.lseek(fd, 0, os.SEEK_SET)
-	chunks = []
-	while length > 0:
-		chunk = os.read(fd, length)
-		if not chunk:
-			break
-		chunks.append(chunk)
-		length -= len(chunk)
-	return b''.join(chunks)
-
-
-def _writeFrom0(fd, data):
-	"""Write ``data`` over the file from offset 0 (unbuffered)."""
-	os.lseek(fd, 0, os.SEEK_SET)
-	_writeAll(fd, data)
 
 
 def _specPreamble(state, delimiter, compensate=False, version=True):
@@ -5911,7 +6226,7 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 		lines = _specFirstLines(parts[0])
 		try:
 			for raw in lines:
-				text = _decodeLine(raw, reporter, None)
+				text = _decodeLine(raw, reporter, None).lstrip('\ufeff')  # (a byte order mark, as an editor leaves, spec §4.7)
 				if text.strip() and not _MARKER_RE.match(text.split(delimiter, 1)[0]):
 					line = text
 					break
@@ -6021,8 +6336,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 		if name.ordinal is not None or name.rotated:
 			reporter.note('fragment', None, 'clear skipped: {} names one part of a multi-part store; clear the store path instead; nothing was written'.format(fileName))
 			return False, None
-		if not _specEnsureStore(fileName, True, header, [DEFAULTS_INDICATOR_KEY], False, teeLogger, delimiter, errors):
-			raise FileNotFoundError("Something catastrophic happened! File still not found after creation")
+		_specEnsureStore(fileName, True, header, [DEFAULTS_INDICATOR_KEY], True, teeLogger, delimiter, errors)
 		headerChecked = False
 		for _ in range(_SPEC_REWRITE_ATTEMPTS):
 			attempt = _Reporter(fileName, teeLogger)  # only the last read reports its tolerance events
@@ -6199,12 +6513,14 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 
 			def keep(fd):
 				try:
-					return _specBackupPart(load.parts[0], fd, reporter)
+					return _specBackupPart(load.parts[0], fd, teeLogger)
 				except OSError as e:
 					attempt.note('refused', None, 'scrub skipped: could not keep a copy of the damaged part ({}); nothing was written'.format(e))
 			# (damaged data is not in what is written, or only unverified, spec §4.10, §16.6: the original bytes are kept)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),
-									   expect=stamp, memberSize=state.memberSize, known=info.known, keep=keep if info.lost or info.damaged else None)
+									   expect=stamp, memberSize=state.memberSize, known=info.known, keep=keep if info.lost or info.damaged or attempt.has('utf8') or attempt.has('checksum') else None,
+									   says=_encodeText('#_strip_trailing_whites_#\n#_fill_empty_with_default_#\n{}\n'.format(
+										   _specFormatRecord(initial, delimiter, marker=True)), 'utf-8', 'replace'))
 			if done is None:
 				continue  # another program rewrote the part after the read
 			if attempt.has('refused'):
@@ -7963,8 +8279,8 @@ memoryOnly:{self.memoryOnly}
 	_damaged = False
 	_readWhole = False  # setDefaults() gave memory defaults the file may not hold: its next change is read whole
 	_widthOpen = False  # the last whole read took no column count from the file: its first keyed line will set it
-	# A read under the file lock met damage another writer left (a compressed file: every read of it stops there, L5).
-	# Rows appended after it would be lost to the next read, so the next commit makes the file again from memory.
+	# A read under the file lock met damage another writer left in a compressed file. It can have held the header, and 5.30 and older read nothing
+	# behind such a first member (L5), so the next commit makes the file again from memory and keeps a copy of it.
 	_remake = False
 	# The last whole read took line 1 for a widening of this store's header (_legacyExtendsHeader): the file reads loose, what
 	# is appended to it too, and a narrower set is padded. Set by that read alone, and every whole read sets it again.
@@ -8359,7 +8675,9 @@ memoryOnly:{self.memoryOnly}
 					return False
 				if getattr(f, '_tsvzMade', False):
 					removed()  # (since that look: this open made it)
+				codec = _fileCodec(self._fileName)
 				for attempt in range(3):
+					size = os.fstat(f.fileno()).st_size if codec else _settled(f)  # (what a program with no lock appends behind it stays)
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
 					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
@@ -8371,18 +8689,24 @@ memoryOnly:{self.memoryOnly}
 						break
 					# A writer that takes no lock appended while the rows were taken: taken in too, and taken again.
 					header = lines = None
+				if self._remake and not snapshot and size:  # (memory holds what a read took: the rest goes)
+					try:
+						_specBackupPart(self._fileName, f.fileno(), self.teeLogger)
+						self._remake, self._damaged = False, True  # (kept once: a try that fails from here on makes no second copy)
+					except OSError as e:
+						if not self._damaged:
+							raise
+						# A try at it has failed already and memory holds the only good copy: a folder that takes no new file would keep it damaged for good.
+						_warn(f'TSVZ warning: {self._fileName}: no copy of it could be kept ({e}); it is written all the same', self.teeLogger)
 				started = True
 				self.dirty = self._damaged = True
 				f.seek(0)
-				# Written whole over what the file holds, then cut to its end (spec §19.8): a reader that takes no lock
-				# never meets it emptied, and a write cut short leaves the old bytes after the new ones. (5.5: always;
-				# 5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
-				_writeLines(f, header, lines, codec=_fileCodec(self._fileName))
-				if stat.S_ISREG(os.fstat(f.fileno()).st_mode):  # /dev/null cannot be cut
-					f.truncate()
-				f.flush()
-				_fsync(f.fileno())
-				end = f.tell()  # its own bytes end here: a writer that takes no lock may append after them
+				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every
+				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
+				end = _writeLines(f, header, lines, size, codec=codec, headed=self.verifyHeader and any(self.header),
+								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
+								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding))  # (as its next start reads)
+				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)
 				self._damaged = self._remake = False
 				self.dirty = self.deSynced = False
 				# (in one C call: a Ctrl-C caught here, after close(), leaves all of them queued, or none)
@@ -8525,7 +8849,7 @@ memoryOnly:{self.memoryOnly}
 		damage = None
 		try:  # what it notes is reported however it ends
 			if codec:
-				rest, damage = _decodeMembers(codec, rest, first=not size)
+				rest, damage = _decodeMembers(codec, rest)
 				if damage:
 					reporter.note('damaged', None, 'compressed stream another process appended is damaged ({}); the rest is '
 								  'read'.format('; '.join(damage)))
@@ -9057,7 +9381,7 @@ memoryOnly:{self.memoryOnly}
 		"""commitAppendToFile() for a legacy file, under writeLock and the file lock. The rows stay queued until they are
 		on disk (a merge keeps memory's row for a queued key). When the file held what _known says, what it appended
 		is known too and its time noted; else another process's change is still to be taken in (in a compressed file,
-		what it appended is first looked at for damage every read stops at: then the file is made again from memory)."""
+		what it appended is first looked at for damage: then the file is made again from memory)."""
 		if self._commitOnce() == 'remake':
 			self._commitOnce()  # the lock let go of: the file is made again from memory
 		return self
@@ -9099,7 +9423,7 @@ memoryOnly:{self.memoryOnly}
 		if missing or self._remakeDue() or (dropping and self._rewriteAllowed()):
 			# Removed (rm, a log rotation): memory is the only copy, so the file is made again from it, as a rewrite
 			# makes it, not begun with these rows alone (the next read would then drop every other row from memory).
-			# Damaged where every read stops (_remake): made again too; a rewrite refused, these rows are appended.
+			# Damaged (_remake): made again too; a rewrite refused, these rows are appended.
 			# A drop item says what no line can: the rewrite takes its key's lines out (and writes the queue).
 			if self._hardMapToFile(sync=self.monitor_external_changes if dropping and not missing else True, commit=True):
 				self._worked('append')
@@ -9129,9 +9453,10 @@ memoryOnly:{self.memoryOnly}
 					return self
 				known = None if self._changedSince(f) else self._known
 				if known is None and codec and not self._damaged and self.monitor_external_changes:
-					# Every read stops at damage in a compressed file (L5): rows appended after it would be read by no
-					# one. What another process appended after the bytes this store knows is looked at; damaged (or
-					# not after them), the file is read now, under the lock, and made again from memory (_remakeDue).
+					# Damage in the first member of a compressed file stops the reads of 5.30 and older (L5): rows appended after it would
+					# be read by none of them. What another process appended after the
+					# bytes this store knows is looked at; damaged (or not after them), the file is read now, under the lock,
+					# and made again from memory (_remakeDue).
 					# With no damage the mark moves past what was looked at and what this commit writes (below), the
 					# change still unread (_unseen: the next read is whole), so the next commit looks only at what is
 					# appended after it, and at nothing where the file kept still. It looked from the old mark every
@@ -9152,7 +9477,7 @@ memoryOnly:{self.memoryOnly}
 						else:
 							looked = found[1]
 				if self._remake and not self._damaged and not self._refusalPending():
-					# Appended after damage every read stops at, the file not made again (that failed, or waits out its
+					# Appended after damage, the file not made again (that failed, or waits out its
 					# back-off): memory holds the only good copy, as after a rewrite that fails part way (the merge rule).
 					self.dirty = self.deSynced = True
 					self._damaged, self._unseen = True, False
@@ -10622,7 +10947,7 @@ class _ServeStore(object):
 	def _legacyHeader(self, line, log):
 		"""The header in effect for a loose file whose first line is ``line``: the one rule of ``--x-header``.
 
-		``line`` is None when the file is missing, holds nothing, or its first line cannot be read. With a header
+		``line`` is None when the file is missing, holds nothing, or its first line cannot be read or was in a damaged member. With a header
 		given, line 1 is the header when it is that header (``_isHeaderLine``: the same cells, each without the
 		whitespace around it), or when there is no line 1 yet (a write puts the header first). Otherwise 3.39's
 		"Header mismatch" is printed and strict raises (nothing is written); loose, the file has no header and line 1
@@ -10714,7 +11039,7 @@ class _ServeStore(object):
 								raise
 							reporter.note('damaged', None, _streamDamage(e))
 							return
-						if raw and any(self._legacyHeader(raw.decode('utf8', errors='replace'), log)):
+						if raw and any(self._legacyHeader(None if getattr(f, 'headless', False) else raw.decode('utf8', errors='replace'), log)):
 							self.width, self.lineNo = len(self.header), 1  # the header: not a row
 						elif raw:
 							self._apply(raw, reporter)  # line 1 is a row

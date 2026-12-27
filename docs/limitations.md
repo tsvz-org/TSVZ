@@ -15,7 +15,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     `tsvz scrub` and `tsvz clear` from 3.39 to 5.0, `TSVZedLite` before 5.1, and other tools. A 5.3 reader can meet
     such a file empty (an empty store) or half written (a compressed one then usually reads as damage and is read
     again under the lock; a plain one does not);
-  - the reader is TSVZ 5.2 or older, or tsvz-rs: it takes no lock and can see a 5.3 rewrite part way, as before.
+  - the reader is TSVZ 5.2 or older, or tsvz-rs: it takes no lock and can see a 5.3 rewrite part way, as before (but a 5.31
+    rewrite of a file that is not compressed says every row at each step, to it too).
     Restarting the program on 5.3 ends it;
   - where only `lockf` works (on Linux, a kernel or file system that refuses open file description locks: a kernel
     before 3.15, or a RHEL/CentOS 7 kernel older than 3.10.0-704, i.e. 7.0 to 7.4's own: the backport is in
@@ -99,16 +100,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a program that exits while a `TSVZed` rewrites a `.tsv`-family file waits for the write;
   a Ctrl-C then prints "TSVZ: the write to X is being finished; Ctrl-C again to abandon it". A second Ctrl-C ends
-  the program at once and cuts the rewrite where it is: a plain file is left with the rows not yet rewritten
-  padded or duplicated, a compressed file can be left unreadable, and memory, the good copy, goes with the
-  process. A `kill -9` or a power cut during any in-place rewrite does the same (spec §19.8: an in-place rewrite
-  is not crash-atomic).
+  the program at once and cuts the rewrite where it is, and memory, the good copy, goes with the process. From 5.31
+  the file then still says every row that it held, and is only longer until its next rewrite (read a compressed one with 5.31:
+  older versions stop at that place); what was set since the last append can be missing. Where the disk had no room for the
+  text a second time, rows can be lost, or two mixed, as up to 5.30. A `kill -9` or a power cut during a rewrite does the same.
 - Why: an operator who presses Ctrl-C twice wants out now, and an exit that refuses it blocks a clear intent.
   Writing a temporary file and renaming it over the store would survive it, but was rejected for the reasons in
   f329717 (mode, owner, links and other processes' writes lost).
 - Revisit when: someone loses a store this way.
 - Approved: 2026-10-24, the user chose "One writer thread (Recommended)", whose description said "At exit the
-  program finishes a write in progress, and a second Ctrl-C abandons it."
+  program finishes a write in progress, and a second Ctrl-C abandons it." Narrowed in 5.31.
 
 ### A commit after close(), or in a forked child, that is cut just after its write writes its rows twice
 - Kind: known limitation
@@ -161,12 +162,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `TSVZed` has no writer thread once it is closed, nor in a child that `fork()` made, so
   a `rewrite()`, `mapToFile()` or `hardMapToFile()` called there runs in the caller's thread, as in 4.9. A Ctrl-C
-  during it can leave a `.tsv`-family file damaged, a compressed one unreadable; if the program goes on, the next
-  rewrite makes it again from memory under the merge rule.
+  cuts the write where it is; if the program goes on, the next rewrite makes the file again from memory under the merge rule.
+  From 5.31 the file says each of its rows wherever the write is cut (read a compressed one with 5.31: older versions stop at
+  that place), but where the disk had no room for the text a second time.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)".
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31.
 
 ### A Ctrl-C in a store's clear() after close(), or in a forked child, can leave memory empty and the file full
 - Kind: known limitation
@@ -329,46 +331,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### After a parent's failed rewrite, a forked child no longer mends the file
 - Kind: known limitation
-- What the operator sees: a store's rewrite fails part way (a full disk, an I/O error) and leaves the file damaged, with
-  memory the only good copy. The program forks, and the parent ends without getting a rewrite through (a daemon's
-  `os._exit`, a kill). The child sets a row and ends by `close()` or its normal exit.
-  - 5.16: the child's close took the parent's failed rewrite to try again and made the file from its memory: all 9 rows
-    of the probe read right, in 6 of 6 `.tsv.gz` cases.
-  - 5.17: the child only appends after the damage (where the parent appended nothing after it: see the bullet that
-    starts "Where the parent appended after the damage"), so a `.tsv.gz` file stays damaged, every read stops at the
-    damage, and none of the 9 rows reads right, the child's own included, in 4 of 6 cases (close or exit, with or without
-    `rewrite_on_exit` given to the parent's store). The other 2 are a child that sets `rewrite_on_exit` again, which
-    mends the file as before. A plain `.tsv` read right in both builds in the probe. (The 5.17 final review's
-    `daemon.py`, Python 3.14 and 3.6.)
-  - With the parent alive and its rewrite getting through, 5.17 keeps the child's row in 6 of 6 cases (`.tsv` and
-    `.tsv.gz`), where 5.16 lost it in 6 of 6 (`alive.py`): the parent, still damaged, took the child's remake for a change
-    it could not merge and wrote over it.
-  - Where the parent appended after the damage (the same setup, the parent setting `p2` and committing after the fork,
-    before the child goes on), the child's exit does not only append. The damaged file is another writer's change to it:
-    the child's exit reads the file, which reads as empty (the first member does not decode), and makes the file again
-    from that read, so what the read did not get goes. That is the README's documented rule for another writer's damage;
-    the child now takes the parent for another writer. The child's memory held `a` to `h` and its own `c2` at its exit
-    hook (9 rows); the file ends with `c2` alone, and `a` to `h` are gone, and the parent's `p2` with them. Setting
-    `rewrite_on_exit` again gives the same, and a header only (25 bytes) where it ends by `close()`. 5.16 the same or
-    worse, header only on close:
-
-    | Child, `.tsv.gz`, the parent appended `p2` after the damage | 5.16 | 5.17 |
-    |---|---|---|
-    | Sets `rewrite_on_exit` again, ends by close | header only (25 bytes) | header only (25 bytes) |
-    | Sets `rewrite_on_exit` again, ends by exit | `c2` alone | `c2` alone |
-    | As forked, ends by exit | `c2` alone | `c2` alone |
-    | As forked, ends by close | header only (25 bytes) | the damage kept (199 bytes), still unreadable |
-
-    (The 5.17 re-review's `daemon_p2.py`, Python 3.14; a plain `.tsv` read right in every case.)
-  - To have a child mend the file, call `rewrite(force=True)` in the child (the README's advice to a daemon; up to 5.28 it was to set
-    `rewrite_on_exit` again there, which a later version will ignore). Opening the
-    store after the fork mends nothing: it reads what the damaged file still yields.
-    The call, as that setting did, mends a `.tsv.gz` file only where the parent appended nothing after the damage: with a
-    row the parent appended after it, that setting's rewrite left it reading as empty (close) or as the child's row alone
-    (exit), in 5.16 as well (the bullet above; a variant of `daemon.py`, Python 3.14), and the call, made after the child
-    had committed its row, a header alone (25 bytes) either way (5.29, the same variant). A plain `.tsv` read right in each.
-  - The suite pins it (`test_a_forked_child_does_not_mend_a_compressed_file_its_parent_failed_to_rewrite_unless_it_sets_rewrite_on_exit_again`):
-    a change that ends it fails there, and this entry changes with it.
+- What the operator sees: a store's rewrite fails (a full disk, an I/O error), the program forks, and the parent ends without getting
+  one through (a daemon's `os._exit`, a kill). The child's `close()` or normal exit only appends its own rows; 5.16's made the file
+  again from its memory. From 5.31 the file then says every row that it held, as a rewrite puts its text behind the old one before it
+  writes over that. It can still be damaged where the disk had no room for the text a second time and an I/O error came as it was
+  written over the old one, or where a parent on 5.30 or older failed: a read of a compressed file then gets some rows as they were before that rewrite, and misses others.
+- The way out: call `rewrite(force=True)` in the child (up to 5.28: set `rewrite_on_exit` again there). It mends a compressed file
+  only where the parent appended nothing after the damage. Opening the store after the fork mends nothing.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
   (Recommended)"): the parent writes the file too, and a child that took the failed rewrite to try again made the parent
   overwrite the child's rows. The child cannot tell a parent that will mend the file from one that will not.
@@ -376,13 +345,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   the two are designed together.
 - Approved: 2026-11-11, the user chose "Known limitation (Recommended)" on the 5.17 final review's question: after a
   parent's failed rewrite, a forked child no longer mends the file; the README and its upgrade note say so, with the
-  workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". (What the widening added: the
-  bullet "Where the parent appended after the damage", the as-forked exit case, and the reach of the workaround in the
-  bullet after it.)
+  workaround. Widened 2026-11-12: the user chose "Widen W1 with the facts (Recommended)". Narrowed in 5.31, which ends
+  the cases that it added.
 
 ### A forked child keeps the remake its parent's failed rewrite left, and makes the file again over a live parent's
 - Kind: known limitation
-- What the operator sees: another writer leaves damage in a `.tsv.gz` file, which every read stops at. The store makes the
+- What the operator sees: another writer leaves damage in a `.tsv.gz` file. The store makes the
   file again from memory, and that fails part way (a full disk), and the program then forks. The child sets a row, and its
   commit or close makes the whole file again from its own memory.
   - A parent that still lives takes that for a change it cannot merge ("Overwriting external changes") and writes its own
@@ -479,17 +447,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program writes rows through `get_file_obj()` of a compressed store (a codec's writer over the
   locked file) and catches a Ctrl-C that lands inside that writer's close in `release_file_obj()`, part way through. The rows
   of that hold are not in the file: a small member leaves nothing, and no warning; a larger one, or a text hold (whose
-  wrapper flushes the codec first), leaves a member cut short, which later reads skip with a warning. Where it is the file's
-  first member (a `'wb'` hold, or an empty file), reads stop at it and rows appended after it are not read. The locks are let
-  go of and nothing is written after the unlock, so the program can write the rows again (with `'wb'` after a cut first
-  member). Caught Ctrl-Cs in a tight loop of small `.tsv.gz` holds, 960 a run: 138 lost their row on Python 3.14 and 81 on
+  wrapper flushes the codec first), leaves a member cut short, which later reads skip with a warning. The locks are let
+  go of and nothing is written after the unlock, so the program can write the rows again.
+  Caught Ctrl-Cs in a tight loop of small `.tsv.gz` holds, 960 a run: 138 lost their row on Python 3.14 and 81 on
   3.11, as in 5.19.
   - From 5.20, on Python 3.11 and later, a Ctrl-C anywhere else in `release_file_obj()` after its entry still writes the
     rows under the lock: a plain file's hold, and a compressed one cut before its codec writer's close began (with gzip on
     Python 3.12.10, 3.13.3 and later, also one that lands as that close marks itself closed).
 - Why: a codec writer's close (`GzipFile`, `BZ2File`, `LZMAFile`, `ZstdFile`) that a Ctrl-C cut cannot be run again: it
-  marks itself closed whatever its writes did. Writing what it left would put a member cut short in the file, which reads
-  stop at where it is the file's first. Ending it needs a codec close of TSVZ's own, or the release on another thread, which
+  marks itself closed whatever its writes did. Writing what it left would put a member cut short in the file.
+  Ending it needs a codec close of TSVZ's own, or the release on another thread, which
   waited for ever where a signal handler let go of the file inside the program's own write.
 - Revisit when: someone writes through a compressed hold.
 - Approved: chief's decision, 2026-12-22 (C1041, widened by C1062), not the user's words. To undo, the user says: "TSVZ must
@@ -535,53 +502,41 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A compressed file whose text has no final newline takes an appended member as lines of its own
 - Kind: known limitation
 - What the operator sees: a `.tsv.gz` (or `.bz2`, `.xz`, `.zst`) written by hand or by another tool whose text
-  does not end in a newline: when another process appends a member, a `TSVZed` reading it from where it left off
+  does not end in a newline: when TSVZ up to 5.30 or another tool (`gzip >>`) appends a member, a `TSVZed` reading it from where it left off
   takes the member's first line as a row of its own, where a full read joins it onto the file's last line. Memory
   then holds one row more than a reopened store, until its next full read. TSVZ always ends its lines.
-- Why: only hand-made files are affected, and TSVZ's own appends to such a file make the same join; fixing it
-  means tracking whether the decompressed text ends in a newline, in two places.
+- Why: only hand-made files are affected; fixing it means tracking whether the decompressed text ends in a newline, in two places.
 - Revisit when: someone keeps compressed stores written by another tool.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)".
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31, whose own appends to such a file begin a new line.
 
-### A multi-member compressed rewrite killed inside a later member's write can bring old rows back
+### A compressed rewrite by 5.30 or older that was killed can bring old rows back
 - Kind: known limitation
-- What the operator sees: a whole rewrite of a compressed `.tsv` file of several members (more than 1 MiB of
-  text) that is killed (kill -9, OOM, power loss) inside the write of its second or a later member leaves its
-  new members, that member cut short, and then the old file's bytes from there on. A read takes the cut member
-  for a killed append: it leaves it out and reads the old members after it, so rows come back as they were
-  before the rewrite, deleted keys included, and the next write of a `TSVZed` that read it keeps them. In probe
-  runs of 40 random cuts after the first member: gz 7, bz2 2, xz 5, zst 12. A rewrite killed inside its first
-  member stops the read (5.4), as 5.3 did.
-- Why: decoding cannot tell a killed append from a killed rewrite: both leave a member cut short followed by
-  members that decode. Rewrites write over the file in place (so a reader never meets it emptied), which is
-  what leaves the old bytes behind.
-- Revisit when: someone loses rows or sees deleted keys back after a crash during a rewrite; for example with
-  an end-of-stream check for bz2/xz, or a rewrite that cannot leave old members behind it.
-- Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)".
+- What the operator sees: a rewrite of a compressed `.tsv`-family file **by 5.30 or older** that was killed (kill -9, no memory, a power cut) leaves some
+  of its new members and then the old file's bytes from there on. A read leaves out the member at that place, with a warning, and reads the old
+  members after it. Rows then come back as they were before the rewrite, and so does a key whose delete was not in the file yet (a delete made just
+  before that rewrite, or a clear); the next write of a `TSVZed` that read them keeps them (and a copy of the file). In six rewrites of
+  160,000 keys, each cut at a random place behind its first member, 136,773 keys on average read right and 4 with an old value. Cut in its first member, which in a small store is
+  the whole text: 150 `.tsv.gz` stores of 200 to 5,000 keys gave 54% of their keys, as they were before the rewrite, where 5.30 read none. A rewrite by
+  5.31 that is cut says all its rows.
+- Why: decoding cannot tell what a killed rewrite left from a member that was damaged otherwise, behind which the members are good.
+- Revisit when: somebody meets such a file.
+- Approved: 2026-11-04, the user chose "A: stop if first member (Recommended)". Narrowed in 5.31 to what older versions left, and widened to the first member:
+  2026-12-26, the user chose "Read on (Recommended)", which reverses that pick. The question they answered said that no deleted key came back; the clause on a
+  delete that was not in the file yet, or a clear, was not part of it.
 
-### Appends that do not read the store first land after damage, where reads do not reach them
+### Behind a damaged first block, a program that gives no header can show deleted keys again
 - Kind: known limitation
-- What the operator sees: once a compressed `.tsv` file holds damage that is not a later member cut short
-  (bytes that do not decode, a member that fails its check, a first member cut short), every read stops there
-  (L5). A running `TSVZed` makes the file again from memory at its next write, so
-  its rows stay readable (not while that rewrite fails or is refused: see the README's fault tolerance), but a
-  one-shot `tsvz set`, `appendTabularFile()`, a `TSVZedLite` or a `TSVZed` opened with
-  `monitor_external_changes=False` (for damage that lands after it loaded the file; from 5.16 not in a child that
-  `fork()` made, which follows the file: the suite's test from 5.17) appends without reading the file first, so its rows land
-  after the damage, where no read reaches them, and the next `TSVZed` or scrub that makes the file again drops
-  them. 4.9 to 5.3 do the same, also after a later member cut short (a writer
-  killed mid-append), which from 5.4 reads are no longer stopped by: it is left out and the members after it
-  are read. A first member cut short still stops reads. A `TSVZed` that did read the file can meet the same:
-  a writer that takes no lock (TSVZ before 5.1, another tool) and dies mid-write in the moment between the
-  store's locked read and its append leaves damage the store did not see, and its rows land after it (2 of 400
-  stress trials).
-- Why: covering them would make every such append read the whole file first; today `tsvz set` is one append.
-  A writer that takes no lock cannot be waited for.
-- Revisit when: someone mixes one-shot appends with crashing writers on one compressed file.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)"; 2026-11-04, "Add one line to the entry
-  (Recommended)" for a writer that takes no lock and dies between a `TSVZed`'s locked read and its append. Narrowed in
-  5.16: a forked child's store follows the file whatever `monitor_external_changes` says (the user chose "Hotfix 5.16
-  with M", 2026-11-11).
+- What the operator sees: a small compressed `.tsv`-family store whose header and first rows stand in the damaged block, where the first line behind
+  it is a delete, read by a program that gives no header: the file is taken for one of a single column, and each key deleted there shows as a row
+  with no value. A `TSVZed` that writes the file again keeps those rows, and a copy of the file as it was. Each read says that a block was damaged and
+  that line 1 was in it. 5.30 reads nothing of such a file. Where no block of the file can be read at all, a `tsvz delete` without a header has
+  nothing to take the columns from either: it appends the deletion line and exits 0, and that line then reads as a row of the key, which a `popitem`
+  can give out (with the header it exits 1 and writes nothing).
+- The way out: give the header; a scrub of the file with it (`--x-header`) first.
+- Why: nothing left in the file says how many columns it has. To look further ahead takes a second pass in each reader.
+- Revisit when: someone meets it with a store whose program cannot give a header.
+- Approved: chief's decision C1545, 2026-12-26 (not the user's words; to undo: "deleted keys must not show again behind a damaged first block"). It
+  comes from the user's answer of 2026-12-26, "Read on (Recommended)". Asked for: no.
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
@@ -634,6 +589,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   blank at the end (`bob`, `bob<0xA0>` in cp1252; in latin-1 also 0x85), and a `.psv` file in cp932, GBK or Big5, some of
   whose characters hold the byte of `|`. Up to 5.28 it was so for any two keys that differ only in bytes that are not
   UTF-8. Give the scrub the file's encoding: `scrubTabularFile('f.csv', encoding='cp1252')`; the command has no option for it.
+  To the command two such keys are one: `tsvz popitem` on a job list of one column in GBK prints one job and takes out every one whose name reads the
+  same, with a warning, and `tsvz delete` does the same. There, use the library with `encoding=`.
+
+  From 5.31 a scrub or a rewrite of a file with a `#_defaults_#` line that is killed or cut between two of its writes can do it too: a program that
+  gives itself other defaults than the scrub's then reads some empty cells without its own default, or with the scrub's, and the next scrub keeps
+  that. No row is lost. Give every program of a file the same defaults.
 - Why: what is dead depends on the reader; keeping every line any reader could need would keep most of the lines a
   compaction exists to drop. For the delete: in that shape, a stand-in that keeps the count for the reader given H gives
   3.39's strict reader a row.
@@ -648,7 +609,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   covers. Narrowed in 5.10 (under a header line 1 does not hold, also kept for the readers that count from line 1). Widened
   in 5.11 (2026-11-09, the user chose "Widen it (Recommended)"): a line 5.10 kept only by its wrong model of 3.39's
   defaults can go, and a reader given no header but the scrub's defaults can then list keys in another order. The paragraph
-  on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again").
+  on a file's own encoding (5.29): chief's decision C1428, 2026-12-25 (not the user's words; to undo: "QT53 again"); its last two sentences: chief's
+  decision C1489, 2026-12-26 (not the user's words; to undo: "an encoding option for the command"). The paragraph on a scrub that is cut (5.31): chief's
+  decision C1513, 2026-12-26 (not the user's words; to undo: "a marker line for the reader's own defaults").
 
 ### A stdout nobody reads can abort or hold the exit
 - Kind: known limitation
@@ -967,13 +930,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A writer with no lock loses rows to a rewrite
 - Kind: known limitation
-- What the operator sees: `rewrite(force=True)` at 10 Hz on 10k rows beside a shell `>>` lost 229 of 1174 appended rows,
-  and a hot loop 4495 of 13313. 5.5 lost 0 on a clean store and 181 of 1175 on a dirty one. Writers that lock lost 0.
-  Such a rewrite can also take a line that is half written for a whole one (57 of 105 rewrites beside a slow writer, 5.29; `tsvz scrub` never in
-  486). That is a fault, not a part of the approval below: a mend is planned for 5.31 or the version after it.
-- Why: a rewrite replaces the file, so it cannot see an append that takes no lock.
+- What the operator sees: a shell's `>>` writes to a store while a program rewrites it (`rewrite()`, an automatic rewrite, a key deleted from a file of one
+  column). A row that it writes in the very instant in which the file is written or cut can be lost, with no message: with one rewrite after
+  the other 2 of 5,068 such rows (5.30: 1,555 of 5,260). Programs that lock the file lose none.
+- The way out: `tsvz append` in the script.
+- Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
 - Revisit when: someone needs it.
-- Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
+- Approved: 2026-11-06, the user chose "Known limitation (Recommended)". Narrowed in 5.31: up to 5.30 a rewrite lost every row that came while it ran, and could
+  take a half-written line for a whole one (5.31 takes one so only where its writer stands still within it for 10 ms or more).
 
 ### A one-column delete rewrites the whole file
 - Kind: known limitation
@@ -1366,48 +1330,81 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A program that takes no lock can lose a row to a scrub, or make it give up
 - Kind: known limitation
 - What the operator sees: a shell's `>>`, or a copy or a `>` over the store, writes while a `scrub`, or a `clear` of a `.tsvz`, runs. What
-  comes while the file is read is kept. A row written in the very instant in which the file is written or cut is lost, with no message (in
-  tests of 10 MB beside 20 rows a second: 1 row in 137 scrubs, and none in 137 after a last change to the code). In a compressed `.tsv`-family
+  comes while the file is read is kept. A row written in the very instant in which the file is written or cut can be lost, with no message (in
+  tests of 10 MB beside 100 rows a second: 2 rows in 36 scrubs). In a compressed `.tsv`-family
   file it can be worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
-  rows): what was written behind that place can no longer be read, and the next scrub drops it (on a Mac beside `gzip -c >>` 100 times a second
-  twice in 200 scrubs, then never in 56). Where that program writes
-  during each of three tries, the scrub gives up, exit 1 (`kept changing`), nothing written: at 20 MB beside 100 rows a second 46 of 50,
-  beside 20 a second none (5.27 gave up in all, and lost no row). A copy over the store that stands still meanwhile, or stands exactly at a
-  line's end, goes on behind the cut: mostly that leaves a run of zero bytes, which a default read passes over, and rows are lost where the
+  rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
+  twice in 200 scrubs, then never in 56). Where that program is within a line
+  at each of three tries, and goes on with it within 10 ms, as a local `cp` does, the scrub gives up, exit 1 (`kept changing`), nothing written
+  (a line that stands still longer is taken for a whole one, as one edited by hand is). A copy over the store that
+  stands still meanwhile, or stands exactly at a line's end, goes on behind the cut: mostly that leaves empty lines or a run of zero bytes, which
+  a default read passes over, and rows are lost where the
   scrub makes the file longer, as with a `.tsvz` that has no `#_version_#` line yet (one scrub during each slow copy: with rows of mixed
-  length 1 of 86 copies lost rows, with rows all 16 bytes long, in such a `.tsvz`, 14 of 30, two or three rows each; 5.27 none and 1). A
+  length 1 of 120 copies lost rows, up to 800 of them, with rows all 16 bytes long, in such a `.tsvz`, 38 of 40). A
   `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
   store's place with `mv`.
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
 - Revisit when: somebody loses a row so.
-- Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)".
+- Approved: 2026-12-25, the user chose "Known limitation, in the README (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15
+  of those 36, and a row that is appended as it writes its first copy stays.
 
-### A scrub or a rewrite can take a half-written line of a writer that uses no lock
-- Kind: deferred
-- What the operator sees: a program that appends without the lock (`>>`) is half way through a line while a `.tsv`-family file is scrubbed or
-  rewritten: the half is taken as it stands, so its key's row can be deleted, or keep part of its value.
-- Why: 5.29 mends the follower, the read and the open; the reads made under the lock still take the line. From the review of 5.29 (run; 5.28 the same).
-- Revisit when: 5.31.
+### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
+- Kind: known limitation
+- What the operator sees: a power cut, or a kill within an append of several pages, can leave the last line of a `.tsv`-family file cut. It is read as a
+  shortened row, or, cut before its first value, deletes its key. The way out: a `.tsvz` store, which drops such a line.
+- Why: only the missing line end tells it from a last line that somebody typed, which README promises to read.
+- Revisit when: somebody loses a row so.
+- Approved: chief's decision C1502, 2026-12-26, not the user's words. To undo, the user says: "a line without its end never deletes a key, in both tools".
+  Asked for: no.
+
+### A power cut in the moment of a rewrite can leave a row too many, or an older value
+- Kind: known limitation
+- What the operator sees, in a model of a disk that writes pages in any order (no real power cut was tried): a row too many, made of the pieces of two
+  lines; a row that was deleted before, back whole (5.30 the same); an older value in a file whose defaults were changed later; a row longer than 4 KB cut
+  short. The way out: set or delete that row.
+- Why: a disk writes pages in any order, and a rewrite syncs three or four times already.
+- Revisit when: somebody finds such a row.
+- Approved: chief's decisions C1503 and, for the deleted row, C1514, 2026-12-26, not the user's words. To undo, the user says: "a fourth sync at each
+  rewrite". Asked for: no.
+
+### Without a header, a cut rewrite can bring deleted keys back where line 1 is empty and the first row is longer than 4 KB
+- Kind: known limitation
+- What the operator sees: a `.tsv`-family file of that shape, whose rewrite is killed at one certain moment, shows keys again that were deleted. 5.30 did not
+  do so to that file. The way out: give the file a header, or use a `.tsvz` store.
+- Why: a rewrite takes the number of columns from the first page of the file; to read on for the first row would cost every rewrite of such a file more.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1515, 2026-12-26, not the user's words. To undo, the user says: "read further for the first row". Asked for: no.
+
+### A compressed .tsvz store that stops at damage does not read what is appended after a killed rewrite
+- Kind: known limitation
+- What the operator sees: in a compressed store with `#_on_corruption_#` `stop`, after a scrub or a rewrite that was killed: rows appended since are not read,
+  reads end with exit code 1, and the next scrub moves those rows into the `.damaged-<time>` copy that it keeps. The way out: scrub at once after a kill, or
+  take the rows from that copy; or leave the policy at its default, `recover`, which reads on.
+- Why: `stop` says that nothing behind a damaged place counts, and a killed rewrite leaves such a place.
+- Revisit when: somebody uses `stop` with a compressed store and loses rows so.
+- Approved: chief's decision C1516, 2026-12-26, not the user's words. To undo, the user says: "a rewrite of such a store goes over the old text at once".
+  Asked for: no.
 
 ### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
 - Kind: deferred
 - What the operator sees: the server stops as it should, but `tsvz stop` exits 1 with "a scrub or clear under way can be half done".
 - Why: the server closes the connection unanswered and leaves the pointer file, which `stop` reads as a killed server. From the review of 5.29 (run; 5.28 says
   the same).
-- Revisit when: 5.31.
+- Revisit when: 5.32.
 
 ### tsvz-rs's scrub and clear drop the line that takes the defaults off
 - Kind: deferred
 - What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
-- Revisit when: 5.31.
+- Revisit when: tsvz-rs 0.2.14.
 
-### Two old keys that hold a delimiter from U+0080 to U+00BF themselves lose a row at a scrub
+### A program that ends beside another one's appends can, very rarely, die at its very end
 - Kind: deferred
-- What the operator sees: in a file that 5.28 or older wrote with such a delimiter (`§`), the keys `x§y` and `x§z` read as one, `x`, and a scrub or
-  a rewrite keeps the last of their rows, without a word. 5.28 kept both; 5.29 and 5.30 do not.
-- The way out: copy the file first; or stay at 5.28 for it.
-- Why: those versions left the delimiter inside a cell as it was, and beside a stray character it cannot be told from a real one.
-- Revisit when: 5.31, which is to keep both rows, or to stop before the write.
-- Noted: 2026-12-26, found by the build and the reviews of 5.30; a deferral (chief's decision C1484).
+- What the operator sees: a program opens a `TSVZed` of a `.tsv`-family file while another program appends to it, and ends at once: about one run in 3,600 ends by
+  SIGABRT (exit code 134 in a shell; `malloc_consolidate(): invalid chunk size`, `double free or corruption`), once all its own work is done and written (Python 3.11 on
+  a busy machine, twelve such programs side by side; 5.30 does the same). A script that asks for the exit code then takes it for a failure.
+- The way out: `close()` the store before the program ends (none of 30,000 runs ended so).
+- Why: a store with nothing to write is let go of at the exit without a wait for its writer thread, which has hashed what it read with OpenSSL; the thread's end and
+  OpenSSL's own clean-up at the program's end can then free the same memory. Without OpenSSL none of 18,000 runs ended so, with it 5.
+- Revisit when: 5.32.
