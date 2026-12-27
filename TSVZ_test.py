@@ -33855,7 +33855,7 @@ def test_a_rewrite_holds_few_copies_of_a_large_text(tmp_path):
 		peak = tracemalloc.get_traced_memory()[1]
 	finally:
 		tracemalloc.stop()
-	assert _bytes(p) == new and peak < 3.5 * len(new), peak / len(new)  # (the copy, what takes its place, and a quarter of one for the rest)
+	assert _bytes(p) == new and peak < 2.75 * len(new), peak / len(new)  # (the copy, what takes its place, and a quarter of one for the rest; one more copy is 3)
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
