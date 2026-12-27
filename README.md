@@ -513,7 +513,7 @@ a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-a
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
 that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite needs room for the new text a second time. Without that room it
 writes over the old text at once where that takes no new room (ext4, XFS and others on a disk of their own; Windows), and puts it back where that fails; a kill or a power cut can then
-still lose rows. Elsewhere (btrfs, ZFS, a Mac, a network or FUSE mount, tmpfs, a container's own layer) it fails, and the file stays as it was (5.34).
+still lose rows. Elsewhere (btrfs, ZFS, a Mac, a network mount, a FUSE mount with no block device, tmpfs, a container's own layer), on a full disk or over a quota, it fails, and the file stays as it was (5.34).
 
 One that fails (a full disk, an I/O error), or that cannot make again a file that was removed,
 leaves memory to count as the good copy, whatever the file holds, as it does when
@@ -555,12 +555,13 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 could lose rows there where it found no room. The file formats are unchanged. Restart a running `tsvz serve`.
 
 - **If one of these failed with `File too large`, `No space left on device` or `Disk quota exceeded`, look at the store: rows can be gone or old.** It stopped half way: on 5.31 to
-  5.33 under a `ulimit -f` shorter than the file, and on btrfs with less room than the text needs. A full ext4 or XFS lost none. Only a backup has such rows, but for one case: a
-  `TSVZed` of a `.tsv` file whose own rewrite failed so, and that still runs, has every row. Give it room (`prlimit --pid PID --fsize=unlimited`) and let it write again before
-  you stop it.
-- **Such a rewrite leaves the file as it was now.** On ext4, XFS and other file systems on a disk of their own it still writes over the old text where there is no room for a second
-  one, and puts that back where it fails. On btrfs, ZFS, a Mac, a network or FUSE mount, tmpfs and a container's own layer it fails at once (`tsvz`: exit status 1), where 5.33
-  tried: a `pop` from a job list on a full share gives nothing until there is room ([known](docs/limitations.md#on-btrfs-a-mac-and-network-mounts-nothing-is-rewritten-without-room-for-the-text-twice)).
+  5.33 under a `ulimit -f` shorter than the file, and on btrfs with less room than the text needs. A full ext4 or XFS lost none;
+  ZFS, a Mac and network mounts were not run: look there too. Only a backup has such rows, but for one case: a `TSVZed` of a `.tsv` file whose own rewrite failed so, and that
+  still runs, has every row. Give it room (free space on the disk or in the quota; for a `ulimit -f`, `prlimit --pid PID --fsize=unlimited`): it writes the file again by itself
+  within a minute. Stop it only after that.
+- **Where such a rewrite fails now, the file is as it was.** On ext4, XFS and other file systems on a disk of their own it still writes over the old text where there is no room for a second
+  one, and puts that back where it fails. On btrfs, ZFS, a Mac, a network mount, a FUSE mount with no block device (sshfs, mergerfs), tmpfs and a container's own layer it fails at
+  once on a full disk or over a quota (`tsvz`: exit status 1), where 5.33 tried: a `pop` of any job but the last from a job list on a full share gives nothing until there is room ([known](docs/limitations.md#on-btrfs-a-mac-and-network-mounts-nothing-is-rewritten-without-room-for-the-text-twice)).
 
 ## Upgrading to 5.33 from 5.32
 

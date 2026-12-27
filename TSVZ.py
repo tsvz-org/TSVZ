@@ -848,7 +848,7 @@ def _lookForRoom(fd, length):
 def _writesInPlace(fd):
 	"""Whether a write over what the open file holds takes no new room, as on ext4 and XFS. btrfs and ZFS write it elsewhere first, and so may the server of a network
 	mount: on a full disk a rewrite over the old text can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). None
-	of them has a block device of its own, nor has a FUSE or overlay mount, or tmpfs (tsvz-rs, which goes by names, writes over there): on Linux such a device's major
+	of them has a block device of its own, nor has an overlay mount, a FUSE one with no block device, or tmpfs (tsvz-rs, which goes by names, writes over there): on Linux such a device's major
 	number is 0. (bcachefs shows that of its disk: taken for one that does.) A Mac's APFS writes elsewhere too, and shows nothing."""
 	return os.name == 'nt' or sys.platform.startswith('linux') and os.major(os.fstat(fd).st_dev) != 0
 

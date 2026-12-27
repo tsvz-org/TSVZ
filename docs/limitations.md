@@ -1337,12 +1337,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On btrfs, a Mac and network mounts nothing is rewritten without room for the text twice
 - Kind: known limitation
-- What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, most `clear`s, and a `delete` or `pop` in a file of one column fail (`No space left on
-  device`; `tsvz` exits 1) and the file stays as it was: on btrfs, ZFS, a Mac, a network or FUSE mount, tmpfs and a container's own layer (overlay). Up to 5.33 they wrote over the
+- What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one column, that cannot be done by
+  cutting the file alone, fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1) and the file stays as it was: on btrfs, ZFS, a Mac (and any system but Linux and
+  Windows), a network mount, a FUSE mount with no block device (sshfs, mergerfs), tmpfs and a container's own layer (overlay). Up to 5.33 they wrote over the
   old text there. On ext4, XFS and other file systems on a disk of their own they still do, and put it back where that fails.
-- The way out: make room first; the disk needs the size of the file once more.
+- The way out: make room first: room for the new text once more.
 - Why: btrfs and ZFS write each block anew, and so may the server of a mount, or what lies below an overlay: writing over the old text needs room too, and so does putting it back.
-  On a btrfs with less room than the text needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows. What a file system does is not to be asked; a device number of its own tells
-  those that write in place (bcachefs has one too, and is taken for such a one).
+  On a btrfs with less room than the text needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows. No call says how a file system writes; a device number of its own tells
+  those that write in place (bcachefs has one too, and is taken for such a one; tmpfs writes in place, has none, and fails too).
 - Revisit when: somebody has to rewrite a file on such a mount to get room.
 - Approved: @QT72@
