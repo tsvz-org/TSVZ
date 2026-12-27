@@ -551,8 +551,9 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 ## Upgrading to 5.32 from 5.31
 
 **Upgrade where a program that forks (a `multiprocessing` pool on Linux up to Python 3.13) looks rows up in a `TSVZedLite` that it opened before, or looks rows up in one
-from several threads (threads: not on Windows, where that stays): lookups of keys that are there raised `KeyError`, 4 to 20% of them in a pool of four, 3 to 6% with four
-threads.** The file formats are unchanged. Restart a running `tsvz serve`.
+from several threads (threads: not on Windows, where that stays): lookups of keys that are there raised `KeyError`, up to a third of them in a pool of four, 3 to 6% with four
+threads, and a few gave a wrong row without a word: the right key with cells of another row in it (4 to 262 of 72,000 in such a pool, at most 2 with threads).** Measured with 5.31; older
+versions read in the same way. Look again at what such a program has worked out. The file formats are unchanged. Restart a running `tsvz serve`.
 
 **Look at first**
 
