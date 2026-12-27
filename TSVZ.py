@@ -4432,7 +4432,9 @@ def _legacyScrub(fileName,teeLogger = None,header = '',createIfNotExist = False,
 		if _legacyReaderWidth(raw, formatted, consumed, matched, encoding, dlm) == 1:
 			width = 1  # (a file of one column is compacted as one, as a TSVZed rewrite does: its lone keys are rows)
 		# (a correctColumnNum given is planned too where the header's width replaced it: readers given it read at it)
-		lines = _legacyCompact(raw, width, consumed, givenDefaults, dlm, encoding, matched, (correctColumnNum,))
+		# (under an empty line 1 the header given stands, and a reader given it reads at its count)
+		named = len(formatted) if consumed and line0 is not None and not line0.strip() else 0
+		lines = _legacyCompact(raw, width, consumed, givenDefaults, dlm, encoding, matched, (correctColumnNum, named))
 		del raw
 		if any(formatted) and (not verifyHeader or not lines) and (line0 is None or not _isHeaderLine(formatted, line0, dlm)):
 			# A header given and not checked goes first when line 1 is not it (line 1 stays, as line 2); a read that met
@@ -8519,7 +8521,8 @@ memoryOnly:{self.memoryOnly}
 		# How the store's read takes these lines: the same width and strictness, or the rewrite takes rows the read kept
 		# for rows memory lacks, and adds them again.
 		wider = _legacyExtendsHeader(header, line0.decode(enc, errors='replace'), delimiter) if consumed and raw else 0
-		start = wider or (len(header) if consumed and (matched or not raw) else -1)
+		blank = consumed and bool(raw) and not raw[0].strip()  # (an empty line 1: the header given stands, and the store reads at its count)
+		start = wider or (len(header) if consumed and (matched or blank or not raw) else -1)
 		strict = self.strict and not wider
 		del line0
 		for _ in range(2):  # (twice when the lines say keys are live that are gone from memory, in a one-column file)
@@ -8531,7 +8534,7 @@ memoryOnly:{self.memoryOnly}
 			# there, the only line 3.39's strict reader takes at line 1's two (5.8).
 			# (a correctColumnNum the program gave is planned too, 5.11: the store reads at the file's count, but a reader
 			# given the store's header, defaults and count reads at it)
-			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns,))
+			kept = _legacyCompact(raw, width, consumed, defaults, delimiter, encoding, matched, (self._givenColumns, len(header) if blank else 0))
 			del raw
 			flags, diffWidth, _ = self._readLines(kept, consumed, start, strict)
 			values = [row for key, row in held.items() if flags.get(key) is not True and not str(key).startswith('#')]

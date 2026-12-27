@@ -34309,6 +34309,27 @@ def test_an_empty_line_1_stands_for_the_header_that_a_strict_program_gives(tmp_p
 	assert TSVZ.readTabularFile(p, **given) == {} and 'mismatch' not in ''.join(capsys.readouterr())
 
 
+@pytest.mark.parametrize('rows', [b'a\t1\nb\t2\n', b'a\nc\t\na\t1\t2\t\na\t3\n'], ids=['narrower-than-the-header', 'one-wide-enough-among-them'])
+@pytest.mark.parametrize('suffix', ALL_SUFFIXES)
+def test_a_rewrite_under_an_empty_line_1_keeps_what_every_reader_takes(tmp_path, suffix, rows):
+	# (the header given stands for the empty line, so a strict reader leaves a narrower row out. A strict store's rewrite took the rows that it had left out
+	# for deleted ones, and wrote a delete for each; a scrub dropped the one line of a key that such a reader takes)
+	p = str(tmp_path / ('s.' + suffix))
+
+	def read():
+		return [TSVZ.readTabularFile(p, header=header, strict=strict, verbose=False) for header in ('k\tv\tw', '') for strict in (True, False)]
+
+	def rewrite(p):
+		t = _stopped(p, header='k\tv\tw', strict=True)
+		t.rewrite(force=True)
+		t.close()
+	for change in (rewrite, functools.partial(TSVZ.scrubTabularFile, header='k\tv\tw')):
+		_touch(p, _compressedAs(suffix, b'\n' + rows))
+		before = read()
+		change(p)
+		assert read() == before
+
+
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
 def test_a_row_appended_behind_a_damaged_first_member_is_as_wide_as_the_rows_there(tmp_path, suffix):
 	# (its width came from what the damaged member decodes to, up to a hundred cells and more. Where it is the first row then, a strict reader that is given no
