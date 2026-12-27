@@ -11332,26 +11332,18 @@ class _ServeStore(object):
 						reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
 				return []
 
-			def damaged():
-				return reporter.has('damaged') or reporter.has('zero-fill')
+			def damage():  # (where the first of it is, and what)
+				return [event[1:] for kind, event in reporter.mark() if kind in ('damaged', 'zero-fill')]
 			try:
-				mismatches = look()
-				# A member cut short at the end may be an append under way, which readers take no lock against: where damage is all that was found,
-				# it is looked at once more with appenders held off (spec §18.6). Not where the file cannot be opened for writing: the first answer.
-				if damaged() and not mismatches and not reporter.incomplete() and _LOCK_KIND in ('ofd', 'flock'):
-					try:
-						held = open(_storeParts(self.path)[1] if self.spec else self.path, 'r+b')
-					except OSError:
-						pass
-					else:
-						with held:
-							_lockFile(held, _APPEND)
-							try:
-								reporter.rewind([])
-								mismatches = look()
-							finally:
-								_unlockFile(held)
-				return mismatches, not reporter.incomplete(), damaged()
+				mismatches, found = look(), None
+				# A member cut short at the end may be an append under way. Readers take no lock against those, so where damage is all that was found, it
+				# counts once a look a moment later (_HOLD_STILL) finds it at the same place.
+				while damage() not in ([], found) and not mismatches and not reporter.incomplete():
+					found = damage()
+					time.sleep(_HOLD_STILL)
+					reporter.rewind([])
+					mismatches = look()
+				return mismatches, not reporter.incomplete(), bool(damage())
 			finally:
 				reporter.flush()
 				if not self.spec:

@@ -35442,37 +35442,36 @@ def test_verify_of_a_file_that_may_not_be_read_exits_1(tmp_path, ext):
 	assert (status, out) == (1, '') and 'could not read every part' in err
 
 
-@pytest.mark.skipif(TSVZ._LOCK_KIND not in ('ofd', 'flock'), reason='the append lock')
-@pytest.mark.parametrize('writes', ['ends', 'read-only'])
+@pytest.mark.parametrize('writes', ['ends', 'ends, and the next one begins', 'stays', 'stays, the lock held'])
 @pytest.mark.parametrize('name', ['s.tsvz.gz', 's.tsv.gz'])
-def test_verify_beside_an_append_under_way_looks_again_once_it_is_over(tmp_path, monkeypatch, name, writes):
-	# (it read the half of a member that had been written, and said that a healthy store was damaged: exit status 1. In a file that cannot be
-	# opened for writing the first answer stands)
+def test_verify_beside_an_append_under_way_looks_again_a_moment_later(tmp_path, monkeypatch, name, writes):
+	# (it read the half of a member that had been written, and said that a healthy store was damaged: exit status 1. It takes no lock for that:
+	# a monitor's user may be one that can only read the store, and a suspended program can hold the lock for hours)
 	p = str(tmp_path / name)
-	member = gzip.compress(b'b\t2\n')
-	_touch(p, gzip.compress(b'a\t1\n') + member[:12])
-	real = TSVZ._lockFile
-	writer = open(p, 'ab')
-	real(writer, TSVZ._APPEND)
+	members = [gzip.compress(b'%c\t2\n' % c) for c in b'bcd'[:3 if 'next' in writes else 1]]
+	_touch(p, gzip.compress(b'a\t1\n') + members[0][:12])
+	sleep, looks = time.sleep, []
 
-	def lock(f, mode=TSVZ._REWRITE):
-		if mode == TSVZ._APPEND and not writer.closed:  # (verify asks for the lock: the append ends and lets go of it)
-			writer.write(member[12:])
-			writer.flush()
-			TSVZ._unlockFile(writer)
-			writer.close()
-		return real(f, mode)
-	monkeypatch.setattr(TSVZ, '_lockFile', lock)
-	if writes == 'read-only':
-		if os.geteuid() == 0:
-			writer.close()
-			pytest.skip('root opens a read-only file for writing')
+	def later(seconds):
+		if threading.current_thread() is not threading.main_thread():
+			return sleep(seconds)
+		looks.append(seconds)
+		if writes.startswith('ends') and members:
+			with open(p, 'ab') as f:
+				f.write(members.pop(0)[12:] + (members[0][:12] if members else b''))
+		sleep(seconds)
+	with open(p, 'r+b') as holder:
+		if 'held' in writes:
+			TSVZ._lockFile(holder, TSVZ._APPEND)
+		monkeypatch.setattr(TSVZ.time, 'sleep', later)
+		status = _run('-q', 'verify', p)[0]
+		monkeypatch.undo()
+		if 'held' in writes:
+			TSVZ._unlockFile(holder)
+	assert (status, len(looks)) == {'ends': (0, 1), 'ends, and the next one begins': (0, 3)}.get(writes, (1, 1))
+	if writes == 'ends':
 		os.chmod(p, 0o444)
-		assert _run('-q', 'verify', p)[0] == 1
-		writer.close()
-	else:
 		assert _run('-q', 'verify', p) == (0, '', '')
-		assert writer.closed
 
 
 # --------------------------------------------------------------------------
