@@ -1023,9 +1023,11 @@ def _writeWithoutCopy(fd, size, text):
 		if os.fstat(fd).st_size < size:  # (it is cut, which follows the whole text and its sync: done)
 			raise
 		try:
-			if len(text) > size:
-				_cutTo(fd, size)  # (first: what this gives back is room again)
 			_restore(fd, old + b''.join(came))  # (what was moved up can have gone over where it stood)
+			if len(text) > size:  # (last: where the old bytes cannot be put back, rows that they had can be in the text's end alone. What came behind it moves up)
+				more = _readAt(fd, len(text), os.fstat(fd).st_size - len(text))
+				_writeAt(fd, size, more)
+				_cutTo(fd, size + len(more))
 			_fsync(fd)
 		except OSError as undo:
 			damaged = 'the rewrite failed ({!r}) and the old bytes could not be put back ({}): the file is damaged'.format(e, undo)

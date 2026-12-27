@@ -36053,19 +36053,22 @@ def test_a_rewrite_with_no_room_for_a_copy_that_fails_at_any_call_leaves_the_fil
 		assert _bytes(p) == (new if done else old), (at, calls)
 
 
+@pytest.mark.parametrize('grows', [False, True], ids=['shorter', 'longer'])
 @pytest.mark.parametrize('error', [OSError(errno.EIO, 'EIO'), KeyboardInterrupt()], ids=['EIO', 'ctrl-c'])
-def test_a_rewrite_whose_old_bytes_cannot_be_put_back_says_that_the_file_is_damaged(tmp_path, monkeypatch, capsys, error):
+def test_a_rewrite_whose_old_bytes_cannot_be_put_back_says_that_the_file_is_damaged(tmp_path, monkeypatch, capsys, error, grows):
 	p = str(tmp_path / 's.tsv')
 	old = b''.join(b'k%d\told\n' % i for i in range(3000))
+	new = old.replace(b'old', b'changed' if grows else b'n')
 	_touch(p, old)
 	_no_room_for_a_copy(monkeypatch)
 	with monkeypatch.context() as m:
-		# (call 0 writes over the old text: half of it, and no write gets through after that)
-		_fail_a_call(m, p, 0, 'half', error, stays=OSError(errno.EIO, 'EIO'))
+		# (this call writes over the old text, behind which a longer one's end stands by then: half of it, and no write gets through after that)
+		_fail_a_call(m, p, int(grows), 'half', error, stays=OSError(errno.EIO, 'EIO'))
 		with pytest.raises(type(error)) as raised:
-			TSVZ._specRewriteInPlace(p, old.replace(b'old', b'n'))
+			TSVZ._specRewriteInPlace(p, new)
 	said = str(raised.value) + capsys.readouterr().err
 	assert 'the old bytes could not be put back' in said and 'the file is damaged' in said and _bytes(p) != old
+	assert not grows or _bytes(p)[len(old):] == new[len(old):]  # (no row that is there alone is cut off)
 	if isinstance(error, OSError):
 		assert raised.value.errno == errno.EIO
 
@@ -36161,6 +36164,32 @@ def test_what_a_program_without_the_lock_appends_beside_a_rewrite_that_has_no_ro
 			with pytest.raises(OSError):
 				TSVZ._specRewriteInPlace(p, new)
 			assert _bytes(p) in (old + late, new + late)
+
+
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'EIO'), KeyboardInterrupt()], ids=['EIO', 'ctrl-c'])
+@pytest.mark.parametrize('late', [b'c\t3\n', b''.join(b'c%d\t3\n' % i for i in range(9000))], ids=['one row', 'more than the text grows by'])
+@pytest.mark.parametrize('at', [0, 1, 2], ids=['behind the old text', 'over the old text', 'the sync'])
+def test_a_row_appended_as_a_longer_rewrite_that_has_no_room_for_a_copy_fails_stays(tmp_path, monkeypatch, at, late, error):
+	# (it came behind the text's end, which was cut off before the old text was put back: 5.33 cut nothing there)
+	p, old, calls = str(tmp_path / 's.tsv'), b''.join(b'k%d\told\n' % i for i in range(3000)), []
+	_touch(p, old)
+	_no_room_for_a_copy(monkeypatch)
+
+	def after(real):
+		def call(fd, *args):
+			done = real(fd, *args)
+			calls.append(real.__name__)
+			if len(calls) - 1 == at:
+				_append_external(p, late)
+				raise error
+			return done
+		return call
+	with monkeypatch.context() as m:
+		m.setattr(os, 'write', after(os.write))
+		m.setattr(os, 'fsync', after(os.fsync))
+		with pytest.raises(type(error)):
+			TSVZ._specRewriteInPlace(p, old.replace(b'old', b'changed'))
+	assert calls[at] == ('write', 'write', 'fsync')[at] and _bytes(p) == old + late
 
 
 def test_a_row_appended_as_a_longer_rewrite_that_has_no_room_for_a_copy_reads_the_old_text_stays(tmp_path, monkeypatch):

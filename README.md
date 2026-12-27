@@ -552,12 +552,12 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 ## Upgrading to 5.34 from 5.33
 
 **Upgrade if you run 5.31, 5.32 or 5.33.** A `scrub`, a `rewrite()`, or a `delete` or `pop` in a file of one column could lose rows where it found no room. **On btrfs it still can, as in
-every version so far (5.30 and 5.33 were run): make room first there.** The file formats are unchanged. Restart a running `tsvz serve`.
+5.30 and 5.33, the versions that were run: make room first there.** The file formats are unchanged. Restart a running `tsvz serve`.
 
 - **If one of these failed with `File too large`, `No space left on device` or `Disk quota exceeded`, look at the store: rows can be gone or old.** It stopped half way: on 5.31 to
   5.33 under a `ulimit -f` shorter than the file, and on btrfs with less room than the text needs. A full ext4 or XFS lost none;
   ZFS, a Mac and network mounts were not run: look there too. Only a backup has such rows, but for one case: a `TSVZed` of a `.tsv` file whose own rewrite failed so, and that
-  still runs, has every row. Give it room (free space on the disk or in the quota; for a `ulimit -f`, `prlimit --pid PID --fsize=unlimited`): it writes the file again by itself
+  still runs, has every row. Give it room (free space on the disk or in the quota; for a `ulimit -f`, `prlimit --pid PID --fsize=unlimited` as root): it writes the file again by itself
   within a minute. Stop it only after that.
 - **Where such a rewrite fails now, the old text is put back.** Where there is no room for a second one, it still writes over the old text, and undoes that if it fails.
   On btrfs, and perhaps on ZFS, a Mac and network mounts, a rewrite with less room than the text needs can still stop half way, and find no room to put the old text back either. It then

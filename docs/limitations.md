@@ -157,7 +157,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   cuts the write where it is; if the program goes on, the next rewrite makes the file again from memory under the merge rule.
   From 5.31 the file says each of its rows wherever the write is cut (read a compressed one with 5.31: older versions stop at
   that place). Where the disk had no room for the text a second time, a Ctrl-C's cut is undone from 5.34 (the old text is
-  put back); 5.31 to 5.33 could lose rows there.
+  put back; not where that needs room too, as on btrfs); 5.31 to 5.33 could lose rows there.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
