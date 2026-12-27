@@ -7398,6 +7398,34 @@ TSVZ._ServeStore._fsync = fsync
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+@pytest.mark.parametrize('command', [('set', 'b', '2'), ('--sync', 'pop', 'a')], ids=['set', 'pop'])
+def test_a_sync_that_failed_once_is_told_by_the_stop_and_by_the_server_that_ends(tmp_path, command):
+	# (Linux tells of a write that the disk did not take once: the next sync works, and the server ended with 0. The set's fails in the stop,
+	# the pop's as it pops, which gives the row)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	proc = _serve_after(tmp_path, p, """
+real, calls = TSVZ._ServeStore._fsync, []
+def fsync(self):
+	calls.append(1)
+	if len(calls) == 1:
+		raise OSError(5, 'Input/output error')
+	real(self)
+TSVZ._ServeStore._fsync = fsync
+""")
+	try:
+		connection = TSVZ._ServeConnection(TSVZ._serveLookup(p)[0])
+		assert connection.request('\t'.join(command))[2] == 0
+		connection.close()
+		status, out, err = _run('stop', p)
+		assert (status, out) == (1, '') and 'the handler stopped, but [Errno 5] Input/output error' in err
+		assert proc.wait(10) == 1
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
 def test_tsvz_stop_says_what_the_handler_says_beside_its_answer(tmp_path, served, monkeypatch):
 	# (a write that it had acknowledged, and that failed: 5.20's stop dropped the warning)
 	p = str(tmp_path / 's.tsvz')

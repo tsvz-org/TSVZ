@@ -10818,7 +10818,7 @@ class _ServeWriter(object):
 		self.unsynced = False
 		self.closing = False
 		self.failing = None  # the last write error, until a batch is written again
-		self.syncError = None  # of the sync at the close
+		self.syncError = None  # of a sync that a pop, a stop or the close made: what was written before it may not be on the disk
 		self.thread = threading.Thread(target=self._run, name='tsvz-writer')
 		self.thread.daemon = True
 		self.thread.start()
@@ -11511,8 +11511,8 @@ class _ServeStore(object):
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
-		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop syncs again, and says where it cannot)
-			self.writer.unsynced = True
+		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
+			self.writer.unsynced, self.writer.syncError = True, e
 			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
 
 		def append():
@@ -11627,7 +11627,12 @@ class _ServeStore(object):
 		self.writer.barrier()
 		with self.lock:  # (a scrub or clear under way holds it: the answer to a stop waits for that)
 			if self.writer.unsynced:  # (else there is nothing of its own to sync, and it may be a store that it can only read)
-				self._fsync()
+				try:
+					self._fsync()
+				except OSError as e:
+					self.writer.syncError = e
+			if self.writer.syncError is not None:  # (kept: Linux tells of a write that the disk did not take once, and a sync after that works)
+				raise self.writer.syncError
 
 	def close(self):
 		"""Write and fsync everything queued and stop the writer."""
@@ -13532,7 +13537,7 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 					  'store half rewritten'.format(args.store), 'error')
 		return 1
 	logger.teelog('tsvz: stopped serving {}'.format(args.store))
-	# (what it wrote may not outlast a power cut, and the sync said so: a service manager, or a `wait`, is not told that all went well)
+	# (what it wrote may not outlast a power cut, and a sync said so: a service manager, or a `wait`, is not told that all went well)
 	return 1 if handle.store is not None and handle.store.writer.syncError else 0
 
 
