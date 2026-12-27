@@ -6746,6 +6746,14 @@ def _waited(flag, timeout):
 	return flag.wait(timeout)
 
 
+#: Seconds the exit gives the writer thread of a store that has nothing to write to end (TSVZed._atExit). A thread that ends while the interpreter
+#: does can free what OpenSSL holds for it beside OpenSSL's own clean-up, and the program ends by SIGABRT once its work is done: about 1 run in
+#: 3,600 beside another program's appends (5.31, Python 3.11). The thread needs as long as the read it is in: under 1 ms to follow an append to a
+#: .tsv file, about 0.1 s for a whole read of 20,000 rows (a busy machine). A thread that waits for another program's lock holds the end up by all
+#: of it, which is still an end at once.
+_LET_GO_WAIT = 0.2
+
+
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
 #: stopped (its writer thread ended) and dropped is freed.
 _LIVE_STORES = weakref.WeakValueDictionary()
@@ -9287,7 +9295,8 @@ memoryOnly:{self.memoryOnly}
 		"""True while the writer thread runs and takes jobs: until the end of _appendWorker, not Thread.is_alive() (on
 		Python 3.9 to 3.12 a KeyboardInterrupt in Thread.join() marks a running thread stopped); False in a forked
 		child, and once the exit has let go of the store (_letGo): then every write runs in the thread that asks for
-		it (the interpreter waits for it, but for a daemon thread: _writeFile), and nothing waits for the writer thread, which may wait to read."""
+		it (the interpreter waits for it, but for a daemon thread: _writeFile), and no job waits for the writer thread, which may wait to read (the
+		exit itself gives it a moment to end, _atExit)."""
 		return not self._letGo and not self._workerDone.is_set() and self._workerPid == os.getpid()
 
 	def _unattended(self):
@@ -9712,16 +9721,18 @@ memoryOnly:{self.memoryOnly}
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
 		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
-		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file: a
-		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
-		none is cut short as the interpreter ends."""
+		with no more than a moment's wait for that thread (_LET_GO_WAIT), a daemon, which may be waiting for another
+		process's lock to read the file: a program whose store waits in its load ends at one Ctrl-C. From then on the thread
+		starts no write (_startWrite), so none is cut short as the interpreter ends."""
 		self._exiting = True
 		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
 			self._letGo = not (self.appendQueue or self._followsAtExit() or self._requests or self._writing)
 		if self._letGo:
 			self.shutdownEvent.set()
 			self._wake.set()
-			_LIVE_STORES.pop(id(self), None)
+			_LIVE_STORES.pop(id(self), None)  # (first: a Ctrl-C in the wait then finds no write of this store's to finish)
+			if self._workerPid == os.getpid():  # (a forked child has no such thread)
+				_waited(self._workerDone, _LET_GO_WAIT)
 			return None
 		return self.stopAppendThread()
 	

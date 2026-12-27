@@ -25872,11 +25872,29 @@ def test_the_exit_leaves_a_reload_another_thread_waits_for_running(tmp_path, ext
 	assert got == ['loaded'] and t['other'] == ['other', '1'] and t._workerDone.wait(30)
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_the_exit_gives_the_thread_it_lets_go_of_a_moment_to_end(tmp_path, monkeypatch, ext):
+	# (a thread still in its read ended as the interpreter did, and the program could die by SIGABRT, its work done. A forked child has none)
+	p = str(tmp_path / ('s.' + ext))
+	t = _a_store_with_a_change_to_follow(p)
+	inside, go = _hold_the_writer_thread_in(t, '_specSync' if ext == 'tsvz' else '_rewrite')
+	t._wake.set()
+	assert inside.wait(30)
+	waits, real = [], TSVZ._waited
+	monkeypatch.setattr(TSVZ, '_waited', lambda flag, timeout: waits.append(timeout) or real(flag, timeout))
+	threading.Timer(0.05, go.set).start()  # (0.05 s more of the read: well within the moment)
+	t._atExit()
+	assert t._letGo and t._workerDone.is_set() and waits == [TSVZ._LET_GO_WAIT]
+	t._workerPid = -1  # (as in a forked child)
+	t._atExit()
+	assert waits == [TSVZ._LET_GO_WAIT]
+
+
 @pytest.mark.parametrize('state', ['dirty', 'remake', 'failed'])
 def test_the_exit_does_not_wait_for_a_store_that_has_nothing_to_write(tmp_path, state):
 	# A key set twice, or damage met with no row after it: the exit writes neither, yet it waited for the writer thread,
-	# which may be waiting for another process's lock to read the file (5.19 and before). Nor does it try again a rewrite
-	# that failed in a store that holds nothing the file lacks.
+	# which may be waiting for another process's lock to read the file (5.19 and before): it waits a moment at most. Nor does it try
+	# again a rewrite that failed in a store that holds nothing the file lacks.
 	p = str(tmp_path / 's.tsv')
 	t = _a_store_with_a_change_to_follow(p, dirty=True)
 	if state != 'dirty':
