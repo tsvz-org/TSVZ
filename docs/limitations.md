@@ -1342,5 +1342,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   10,000 of 20,000 rows so. ZFS, a Mac (APFS) and network mounts may do the same: they were not run. A full ext4, XFS or tmpfs loses none.
 - The way out: make room first: room for the new text once more. A backup has the rows.
 - Why: btrfs writes each block anew, so writing over the old text needs room, and so does putting it back.
-- Revisit when: 5.35. Whether such a rewrite is to fail at once there, with the file as it was, is asked (docs/progress.md, QT72).
+- Revisit when: 5.35, in which such a rewrite fails at once on btrfs, ZFS, network mounts and a Mac, with the file as it was, and writes over as today elsewhere (the user,
+  2026-12-27: "Refuse only where unsafe (Recommended)").
 - Noted: 2026-12-27.
