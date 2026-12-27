@@ -2326,13 +2326,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		if written is not None:
 			written.append(data)
 		if fsync:
-			try:
-				_fsync(fd)
-			except OSError as e:
-				e.unsynced = True  # (all of it was written, and is read: a sync that fails leaves it)
-				raise
+			_fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
 	finally:
-		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program: _specWrite)
+		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program)
 			f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
 	return start if codec else start + len(prefix)
 
@@ -11468,17 +11464,20 @@ class _ServeStore(object):
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
+		def unsynced(e):  # (a pop's row is out of the file: its answer is its only copy)
+			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
+
 		def append():
-			try:
-				self._append(payload, durable)
-			except OSError as e:
-				if not (drops and getattr(e, 'unsynced', False)):
-					raise
-				_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')  # (a pop's row is out of the file: its answer is its only copy)
+			self._append(payload, durable and not drops)
 			if rows:  # (as after a batch of the writer's own)
 				self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
-				if self._durable(sync) and not durable:  # (what was just followed asks for it)
-					self._fsync()
+				if self._durable(sync) and (drops or not durable):  # (or what was just followed asks for it)
+					try:
+						self._fsync()
+					except OSError as e:
+						if not drops:
+							raise
+						unsynced(e)
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
@@ -11492,7 +11491,15 @@ class _ServeStore(object):
 						continue
 					first = _UNREAD
 					if rows and drops:
-						rows, first = self._dropKeys(rows, log, asNow)
+						try:
+							rows, first = self._dropKeys(rows, log, asNow)
+						except OSError as e:  # (in a file of one column: a rewrite's last sync can fail once the row is out of the file)
+							self.parts = None
+							self.sync(log)
+							if not answer or answer is _SERVE_PARTIAL or answer[0] in self.data:
+								raise
+							unsynced(e)
+							rows = []
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)

@@ -35359,6 +35359,28 @@ def test_a_pop_whose_sync_fails_gives_its_row_also_where_the_store_asks_for_the_
 	assert list(TSVZ.readTabularFile(p, verbose=False)) == ['d']
 
 
+@pytest.mark.parametrize('fails', [1, 2, 3])
+@pytest.mark.parametrize('operation', [('pop', 'job1'), ('popitem',), ('popitem', 'first')])
+@pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
+def test_a_job_popped_from_a_file_of_one_column_is_printed_or_stays_whichever_sync_fails(tmp_path, monkeypatch, ext, operation, fails):
+	# (the rewrite that takes a key out syncs up to three times: exit status 1 without the row, which was out of the file)
+	p, real, calls = str(tmp_path / ('jobs.' + ext)), TSVZ._fsync, []
+	jobs = ['job1', 'job2', 'job3']
+	_write_store(p, b'job1\njob2\njob3\n')
+
+	def sync(fd):
+		calls.append(1)
+		if len(calls) == fails:
+			raise OSError(errno.EIO, 'Input/output error')
+		real(fd)
+	monkeypatch.setattr(TSVZ, '_fsync', sync)
+	status, out, err = _run('-q', operation[0], p, *operation[1:])
+	monkeypatch.setattr(TSVZ, '_fsync', real)
+	left = list(TSVZ.readTabularFile(p, verbose=False))
+	assert (status, sorted(out.split() + left)) == (0 if out else 1, jobs), err
+	assert ('Input/output error' in err) == (len(calls) >= fails)
+
+
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
 def test_a_command_whose_sync_fails_exits_1(tmp_path, monkeypatch, ext):
 	# (it exited 0; with -q nothing was said either)
