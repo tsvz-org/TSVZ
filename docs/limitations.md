@@ -64,11 +64,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   they wait; the older writers do not know the gate, so reads by 5.3 programs that overlap without a pause
   (several processes reading the file in a loop) hold such a write off for as long as they go on. In a test with
   three 5.3 readers looping, a 5.2 rewrite waited 24 s of a 25 s run and a 5.2 append 23 s. 5.2 readers took no
-  lock, so 5.2 writers never waited for reads before.
+  lock, so 5.2 writers never waited for reads before. A tsvz-rs writer (all versions up to 0.2.13) takes the same lock
+  on the whole file, and waits the same way.
 - Why: TSVZ cannot change older programs, and their whole-file lock is what keeps them excluded from 5.3 writes.
-- Revisit when: an operator runs a 3.39 to 5.2 writer beside busy 5.3 readers and cannot upgrade it. Running the
-  writer on 5.3 ends it.
-- Approved: 2026-11-04, the user chose "Known limitation (Recommended)".
+- Revisit when: an operator runs a 3.39 to 5.2 writer beside busy 5.3 readers and cannot upgrade it (running the
+  writer on 5.3 ends it), or when tsvz-rs takes the lock in byte ranges, as TSVZ does.
+- Approved: 2026-11-04, the user chose "Known limitation (Recommended)". The sentence on tsvz-rs: 2026-12-26, chief's decision
+  C1547, not the user's words. To undo, the user says: "end it in tsvz-rs 0.2.14 by a lock on ranges".
 
 ### On macOS and other flock systems, overlapping reads can hold off a rewrite
 - Kind: known limitation
@@ -152,7 +154,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (nor those of a process forked since), and say so once: "this store is closed, and N queued change(s) are not written to
   the file (set or deleted after close(), or left by a write that failed); commitAppendToFile() writes them". (Until 5.20
   they were dropped without a word. A program that ends by `os._exit()` says nothing, and a daemon thread's very last rows
-  can go without that message.)
+  can go without that message. From 5.32 a daemon thread's `rewrite()`, `mapToFile()` or `hardMapToFile()` is not begun then:
+  `commitAppendToFile()` writes its rows, with the rewrite that a commit needs.)
 - Why: the queue holds deletes as well as rows. Written there, it would save a row set too late, but a loop that empties a
   closed store in memory (`popitem()` until it is empty) would then empty its file too, which no version has done.
 - Revisit when: someone loses a row this way although the store said so.
@@ -540,9 +543,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A rewrite without --x-header can put a row equal to H on line 1
 - Kind: known limitation
-- What the operator sees: a header-less `.tsv`-family file whose line 1 a `TSVZed` changes (after
-  a delete in a one-column store, or when it makes a damaged, removed or emptied file again) can
-  get a row equal to a header H as its line 1 (`a\t1\nid\tv\na\t\n` becomes `id\tv\n`). After that, `tsvz`
+- What the operator sees: a `TSVZed` that makes a damaged, removed or emptied header-less `.tsv`-family file again can
+  put a row equal to a header H on its line 1 (`a\t1\nid\tv\na\t\n` becomes `id\tv\n`). In a file of one column a delete, a `tsvz delete`'s
+  too, can do so where H is a single cell (`a\nid\nb\n`, delete `a`, H `id`). After that, `tsvz`
   commands with `--x-header H` take that row for the header: `tsvz keys --x-header 'id\tv'` shows nothing, though the
   row stays in the file and reads without `--x-header` show it. Scrubs (`tsvz scrub`, `scrubTabularFile`, a handler)
   and any other `TSVZed` rewrite of a healthy file never change line 1 (a scrub adds a header you pass with
@@ -550,7 +553,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a write from memory, or a delete taking line 1 out, does not know the header the CLI is given later.
 - Revisit when: an operator meets it after one of those writes.
 - Approved: 2026-11-03, the user chose "Known limitation (Recommended)". Narrowed in 5.5 (the scrub and a TSVZed
-  rewrite of a healthy file keep line 1).
+  rewrite of a healthy file keep line 1). Corrected in 5.32, not by the user: `tsvz delete` does it too.
 
 ### Readers given other arguments than the scrub's can see a different file after a scrub or a rewrite
 - Kind: known limitation
@@ -645,31 +648,24 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   changed at once.
 - Approved: 2026-11-04, the user chose "Known limitation (Recommended)".
 
-### A write by another process between a move_to_end and its commit can be lost
+### Another process's write can lose to a move or a one-column delete that waits for its commit
 - Kind: known limitation
-- What the operator sees: `move_to_end` follows the file first, so a change another process made before the call is
-  kept (5.5 without that read lost it on 8 of 8 tries). A write that lands after the call and before the move's
-  lines are committed (one tick, `append_check_delay`, 10 ms by default) can still lose: the commit order decides,
-  as for any queued line. Measured on 3.14 (40 tries each, another process writing `o2` while the store moved
-  another key to the front): a write 4 ms and 1 ms before the call, none lost; at the call, 26 lost; 1, 3, 5, 8 and
-  10 ms after it, 5, 7, 9, 13 and 11 lost; 11 and 13 ms after it, none lost. So the window is about one
-  tick, and a write in it lost in 45 of 200 tries after the call, and 26 of 40 at the call.
-- Why: the moved rows are queued from memory and written at the next tick, and a write that lands in between is
-  not read before them; closing the window would mean holding the file from the call to the commit.
+- What the operator sees: a `TSVZed` writes what it has queued at its next tick (`append_check_delay`, 10 ms by default), and the last line of
+  a key counts. So another process's write that lands within that tick loses to a queued line of the same key (writes that fail stretch the
+  tick to their next try, up to a minute after the cause is gone, in a `.tsv` store and from 5.32 in a `.tsvz` one, which tried every 10 ms;
+  `commitAppendToFile()` tries at once), and to two changes that name more than they show:
+  - a `move_to_end` of a `.tsv`-family file appends the moved rows again as memory held them, with `last=False` those of every other key. It
+    follows the file first, so what was written before the call is kept. In a test 45 of 200 writes within the tick after the call were
+    lost, and 26 of 40 at the moment of the call.
+  - a delete in a `.tsv`-family file of one column takes the key's lines out of the file as it is at the commit. A rewrite that is
+    refused stretches the tick to the refusal, and after another process's whole rewrite the order cannot be told. A write that lands after
+    the commit stays.
+- Why: a queued change goes to the file at its commit whatever came in meanwhile, and a one-column file cannot hold a deletion line (a
+  lone key is a row there), so that delete takes the key's lines out of the file as it then is; closing the window would mean holding
+  the file from the change to its commit.
 - Revisit when: someone loses a row this way.
-- Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
-
-### A one-column delete can undo another process's write that lands just before it
-- Kind: known limitation
-- What the operator sees: in a one-column `.tsv`-family file a `TSVZed` delete is not a line: the next commit
-  takes the key's lines out of the file (a whole rewrite). Another process's write of the same key that lands after
-  the delete reached the file survives; one that lands before that, within one tick (`append_check_delay`, 10 ms by
-  default), is undone by the delete, and a refused rewrite stretches that window to the refusal. After another process's
-  whole rewrite the order cannot be told. This is the rule for a queued deletion line at two or more columns too.
-- Why: a one-column file cannot write a deletion as a line (a lone key is a row there), so the delete is carried out
-  on the file as it is when the commit takes it.
-- Revisit when: someone loses a row to another process's delete or write this way.
-- Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
+- Approved: 2026-11-05, the user chose "Known limitation (Recommended)" for each of the two. Widened: 2026-12-26, chief's decision
+  C1546, not the user's words. To undo, the user says: "shorter waits for a .tsvz store". Asked for: no.
 
 ### Repeated move_to_end of a row read before the defaults grows the file
 - Kind: known limitation
@@ -690,15 +686,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   lose it. Upgrading the readers cures it.
 - Why: only 5.5's readers take a row wider than the column count whole; the move writes the row as it is.
 - Revisit when: a mixed fleet of 5.5 writers and older strict readers hits it.
-- Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
-
-### Deleting many keys of a big one-column file rewrites it once per commit
-- Kind: known limitation
-- What the operator sees: a `TSVZed` on a one-column file does one whole-file rewrite per commit however many
-  deletes that commit holds: about 1 s per commit at 100,000 keys. A program deleting all the time pays that once
-  per `append_check_delay`.
-- Why: a one-column file cannot write a deletion as a line.
-- Revisit when: someone deletes often in a big one-column store.
 - Approved: 2026-11-05, the user chose "Known limitation (Recommended)".
 
 ### A store emptied at one column, then given a wider row first, loses the lone keys after it
@@ -913,21 +900,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: a file is seen to grow this way, or the compaction is redesigned.
 - Approved: chief's decision C985, 2026-12-21, not the user's words. Until 5.20 a deferral.
 
-### No deterministic test of the read gate
-- Kind: deferred
-- What the operator sees: nothing; the gate that keeps a reader out while a rewrite is mid-way (byte 2 of the lock layout)
-  is covered by stress runs and the conformance cases, not by a test that forces the interleaving.
-- Why: nobody has written it yet. It needs no hook: a child process can hold byte 2 of the lock layout, and the test checks
-  that a read blocks until the child lets go.
-- Revisit when: the lock layout changes or a stress run fails in the gate.
-
-### legacyfuzz does not know the widening exception
-- Kind: deferred
-- What the operator sees: nothing in the library; the reviewer's fuzzer reports a mismatch when a rewrite widens line 1,
-  because it still holds the 5.5 rule that a rewrite of a healthy file only drops lines.
-- Why: the fuzzer is a development tool; the exception is documented in the README and tested directly.
-- Revisit when: the fuzzer is next used for a release.
-
 ### A writer with no lock loses rows to a rewrite
 - Kind: known limitation
 - What the operator sees: a shell's `>>` writes to a store while a program rewrites it (`rewrite()`, an automatic rewrite, a key deleted from a file of one
@@ -941,11 +913,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A one-column delete rewrites the whole file
 - Kind: known limitation
-- What the operator sees: `tsvz delete` and `TSVZedLite`'s delete on a one-column file cost one full rewrite each, because such
-  a file cannot hold a deletion line (a lone key is a row there); two-column files still append.
-- Why: correctness; a batch delete is a new API nobody needs yet.
-- Revisit when: someone deletes in bulk from a big one-column file.
-- Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
+- What the operator sees: in a one-column `.tsv`-family file each `tsvz delete` or `pop`, and each `del` or `pop` of a `TSVZedLite` or a
+  `TSVZClient`, rewrites the whole file; a `TSVZed` does so once per commit (`append_check_delay`), however many deletes it holds:
+  about 1 s at 100,000 keys. In a file of two columns or more a delete is one appended line.
+- The way out: delete many keys at once, with one `tsvz delete F K1 K2 ...` or `tsvz delete F -` (the keys on standard input), or
+  through a `TSVZed`: one rewrite a commit, for all the deletes it holds. Or give the file a second column.
+- Why: a one-column file cannot hold a deletion line, as a lone key is a row there.
+- Revisit when: someone deletes often from a big one-column file.
+- Approved: 2026-11-05 (a `TSVZed`) and 2026-11-06 (the others), the user chose "Known limitation (Recommended)" each time.
 
 ### A file of lone keys does not widen
 - Kind: known limitation
@@ -977,69 +952,38 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   under a header that line 1 isn't, a copy of the key on line 1 stays, in the header's place. From 5.11 the deleted key's own value line goes at a rewrite
   when it is as wide as the deletion (5.10 kept `c\t1` before the `c\t`: one more line per deleted key); one of another
   width stays with it (`c\t1` and `c\t\t` under defaults of three cells).
-- Why: a file that stays one column has no way to mark that deletion, so it needs a format change.
-- Revisit when: the next format change.
+- The way out: delete such a row with `tsvz delete`, or open the store without the wider defaults or header.
+- Why: a `TSVZed` writes a delete as a line as wide as it reads the file itself, and at the file's one column that line is a row. It could
+  ask the file at each commit that deletes, as the others do, for a look at its first lines each time and a whole rewrite for each such delete.
+- Revisit when: someone deletes rows this way.
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)", and "Widen the entry (Recommended)" for the wider
-  header.
+  header. The reason then given (a fix needs a format change) was wrong: it and "Revisit when" were corrected in 5.32, not by the
+  user.
 
 ### 3.39's strict reader of a one-column file sees a new row when its last lone key is deleted
 - Kind: known limitation
-- What the operator sees: a one-column file whose only lone key is deleted and only wider rows are left: `a\nb\t1\n`,
-  `tsvz delete F a` (or a `TSVZedLite` or `TSVZed` delete). 3.39's strict `readTabularFile` reads at one column and drops
-  `b\t1` as wider, so it showed only `a`; after the delete it shows `b`. 5.5 and later readers show `b` as `[b, 1]` before
-  and after. 5.6 does exactly the same (its bytes `b\t1\n`, 5.8's `b\nb\t1\n`), in the same 5,235 cases of the depth-4
-  delete sweep. From 5.11 the same reader also gains a stand-in key after a store's own delete under a header that line 1
-  is not: `TSVZed(p, header='id\tv')` (or `TSVZedLite(strict=False)`) on `id\na\n#_defaults_#\t\tQ\nb\t1\n`, delete `a`,
-  writes `id\nb\n#_defaults_#\t\tQ\nb\t1\n`, and 3.39's strict reader given no header or line 1 shows `b` as `[b]`, where it
-  showed `a`; the store and readers given the header keep `[b, 1]`. When `b`'s later line is wider than the header
-  (`b\t1\t2`), the stand-in also keeps line 1 one column at a rewrite (Q-C, "A file of lone keys does not widen").
-
-  From 5.12 the same reader given a count of one (`readTabularFile(p, strict=True, correctColumnNum=1)` with no header, or
-  with a header and `verifyHeader=False`) can also gain line 1's key after a delete under a header line 1 is not, where line
-  1 has two cells or more and line 1's key now stands in: `d\tX\nc\nd\t1\na\n`, delete `c` under `q` or `d\tX\tz`
-  (`tsvz --x-header`, `TSVZedLite(strict=False)`, a `TSVZed` delete and commit), writes `d\tX\nd\nd\t1\na\n` (5.11:
-  `d\tX\na\nd\t1\na\n`), and that reader, which takes only the one-cell lines, shows `d` as `[d]` beside `a`, where 5.11
-  left it `a` alone. In the 5.12 review's exhaustive delete sweep (123,480 files, each under two headers, through
-  `tsvz --x-header H delete`), 1,690 outputs differ from 5.11's: for this reader 720 gain a key under 5.12 and not under
-  5.11, 930 gain one under both (`d\tX\nc\nd\t1\na\t1\n`: 5.11 gives it `a`, 5.12 `d`), and 40 keep their keys but list
-  them in the store's order instead of their own (`d\tX\nc\nd\t1\na\nd\n`: `a, d` becomes `d, a`). Every other reader given
-  a count of one (3.39's loose, 5.5's and later strict or loose) reads all 1,690 as before.
-
-  From 5.14 the same reader given a count of one can also gain the key of another key's row that stands in, after a line 1
-  of two cells or more, where the deleted line had one cell and that row, which holds a value, comes first after it (past
-  defaults lines and resets too): `d\tX\nc\nb\t1\t2\na\n`, delete `c` under `q` or `d\tX\tz`, writes `d\tX\nb\nb\t1\t2\na\n`
-  (5.13: `d\tX\na\nb\t1\t2\na\n`), and that reader shows `b` as `[b]` beside `a`, where 5.13 showed it `a` alone. The
-  5.14 build's own sweep of 434,340 `tsvz --x-header H delete` runs found 3,600 where this reader gains the stand-in's key and
-  180 where it lists its keys in the store's order instead of its own; the stand-in past a reset
-  (`d\tX\nc\n#_defaults_#\t\nb\t1\t2\na\n`) adds about 2,016 more reader runs of the review's second sweep (116,676
-  files, each under two headers, 233,352 runs). In that second sweep 5.14's output differs from 5.12's in 20,536 runs, and
-  this reader, given no header or a header and `verifyHeader=False`, and any of five defaults sets, gains a key in
-  88,112 reader runs (5.14's total, line 1's key past a defaults line included) and lists the store's order in 3,840. It
-  loses no key, and no cell changes for it. Every reader from 5.5 on reads these files as 5.12 did or better.
-
-  "3.39's strict reader" in this entry stands for every strict reader before 5.5: 4.1 to 5.4 take a line only when it
-  is exactly as wide as their count, as 3.39 does, and given a count of one they gain the same keys in the same files,
-  from 5.12 (line 1's key) and from 5.14 (the stand-in's key). The 5.14 final review ran 3.39's, 4.9's, 5.2's and
-  5.4's on every output of its delete sweep that differs from 5.13's (65,070 files under three headers, seven doors,
-  2.19 million runs): 3.39's, 4.9's and 5.2's each gain a key in 41,088 reader runs and list the store's order in
-  1,080; 5.4's does when given no defaults (25,088 and 1,080; given defaults with a value it takes wider rows and
-  gains nothing). None loses a key or reads a cell otherwise.
-- Why: no layout serves both: 5.5's and later readers keep `[b, 1]` only if the file reads at one column or at two, and
-  either needs a keyed line that 3.39's strict read takes as a row of `b`. A bare `#_defaults_#` would keep one column, but
-  it is a row named `#_defaults_#` to every reader at one column. For the 5.12 delete: the stand-in must be one cell to
-  keep the count of the readers given the header, and the only keys whose one-cell line gives this reader nothing new are
-  keys with a later line without a value, which come first to the store's own readers (5.11's order change). The key it
-  gains is one the store has, and it loses none. The same holds for the 5.14 stand-in: another key's row that comes first
-  after the deleted line is the one key no reader that counts from line 1 has read, so its one-cell line deletes nothing
-  they read and keeps the store's own order; the only reader that can see it takes a one-cell line as a row. Any other
-  one-cell stand-in is a key that comes first to the store's readers (5.13's order change, which only a stand-in of this
-  kind avoids).
-- Revisit when: nothing in the format can fix it; upgrading the reader to 5.5 or later cures it.
+- What the operator sees: a strict reader of 3.39 to 5.4 takes only lines exactly as wide as its column count. After a delete (`tsvz delete`, a
+  `TSVZedLite`, a `TSVZed`) it can show a key that it did not show before, in three shapes. It loses no key and reads no cell otherwise; in a
+  few files it then lists its keys in the store's order instead of its own. Every reader from 5.5 on reads these files as before or better.
+  1. The last lone key of a one-column file goes, and only wider rows are left: `a\nb\t1\n`, delete `a`: it showed `a`, and shows `b`.
+  2. From 5.11, a store's own delete under a header that line 1 is not (`TSVZed(p, header='id\tv')`, `TSVZedLite(strict=False)`):
+     `id\na\n#_defaults_#\t\tQ\nb\t1\n`, delete `a`, writes `id\nb\n#_defaults_#\t\tQ\nb\t1\n`, and given no header or line 1 it shows `b` as
+     `[b]`. When `b`'s later line is wider than the header (`b\t1\t2`), that key also keeps line 1 one column at a rewrite ("A file of lone
+     keys does not widen").
+  3. A reader given a count of one (`correctColumnNum=1`, with no header or with `verifyHeader=False`), after a delete under a header that
+     line 1 is not, where line 1 has two cells or more: it shows line 1's key (from 5.12: `d\tX\nc\nd\t1\na\n`, delete `c` under `q`,
+     writes `d\tX\nd\nd\t1\na\n`) or that of the row which comes first after the deleted line (from 5.14: `d\tX\nc\nb\t1\t2\na\n` becomes
+     `d\tX\nb\nb\t1\t2\na\n`) beside `a`.
+- The way out: upgrade the reader to 5.5 or later.
+- Why: no layout serves both. Readers from 5.5 on, and the store, keep their rows and their order only where a line of one cell takes the
+  deleted line's place, and an old strict reader at one column takes such a line for a row. A bare `#_defaults_#` would be a row of that name to
+  every reader at one column. The key that stands in is one the store has, chosen so that no reader loses a row (5.14).
+- Revisit when: nothing in the format can fix it.
 - Approved: 2026-11-07, the user chose "Known limitation (Recommended)". The store's own delete: 2026-11-08, Q-A, the user
   chose "A: stand-in in the store's own delete (Recommended)". The delete under a header after a line 1 of two cells or
   more (5.12): 2026-11-09, the user chose "Keep, widen the KL (Recommended)". The stand-in of another key's row (5.14):
   2026-11-09, the user chose "Widen it, keep the fix (Recommended)". Every strict reader before 5.5 (4.1 to 5.4) named in
-  this entry: 2026-11-10, the user chose "Name them in the entry (Recommended)".
+  this entry: 2026-11-10, the user chose "Name them in the entry (Recommended)". The figures of the sweeps behind it: this file as of 5.28.
 
 ### A TSVZed shows a .tsv file's key that ends in a line break as the key without it
 - Kind: known limitation
@@ -1104,22 +1048,32 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: someone hits it.
 - Approved: 2026-11-06, the user chose "Known limitation (Recommended)".
 
-### A .tsvz commit can still land below a part another process has just begun
+### A .tsvz store of several parts can lose or hide rows
 - Kind: known limitation
-- What the operator sees: another program, or a person, begins a higher `.tsvz` part beside an open store (neither TSVZ nor
-  tsvz-rs ever begins one above the part appends go to). A row that the store then commits before it has found that part goes
-  to the older one, where the new part's row for the same key, or its snapshot, wins: the row is lost. A `TSVZed` in use
-  finds the part at its next look, 10 ms later at most, and moves to it once no row is queued (an idle one looks for it before it
-  writes); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look, and a
-  `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is
-  made (NFS caches it; a pooled file system can show one disk's), only an idle store's look before it writes
-  may find it. 5.19 has no such look, and is otherwise the same. And two `pop`s at that moment can be given the same row.
-- Why: no program is known to begin such a part. 5.20 first had each commit ask for the highest part, and took it out again:
-  the question had to be made cheap beside many files, and what made it cheap was wrong in one case after another
-  (docs/lessons-full.md, 2026-12-21).
-- Revisit when: a program that begins parts beside an open store turns up.
-- Approved: chief's decisions C1077, 2026-12-22, and C1172 (the two `pop`s), 2026-12-23, not the user's words. To undo, the user says:
-  "TSVZ must look for the highest part at every write".
+- What the operator sees: a `.tsvz` store can be several files (`s.tsvz`, `s.tsvz.1` and so on). No program known to us begins a second
+  one, and neither TSVZ nor tsvz-rs ever begins one above the part appends go to; another program, or a person, may.
+  1. **A higher part is begun beside an open store.** A row that the store commits before it has found that part goes to the older one,
+     where the new part's row for the same key, or its snapshot, wins: the row is lost. Two `pop`s at that moment can be given the same
+     row. A `TSVZed` in use finds the part at its next look, 10 ms later at most, and moves to it once no row is queued (an idle one looks
+     before it writes; 5.19 did not); one that is closed, in a forked child or opened with `monitor_external_changes=False` does not look,
+     and a `TSVZedLite` finds it only when it is read again. Where the directory's time does not move for this machine as the part is made
+     (NFS caches it; a pooled file system can show one disk's), only an idle store's look may find it.
+  2. **An earlier part cannot be read** (an I/O error, no permission). A `TSVZed`, a `TSVZedLite` and `readTabularFile()` give the other
+     parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. A `TSVZClient` raises (its
+     reads from 5.23 on). Where the last part, or a store of one, cannot be read, the other three raise too (from 5.22 on).
+  3. **Its directory may be entered but not listed** (`chmod 711` for another user), or the listing fails for another reason than a lack
+     of file descriptors or memory. The store then reads as the named file alone, without a word, and rows written go into that file,
+     below the later parts, whose rows for the same keys still win. A `TSVZedLite` opened while the directory could still be listed keeps
+     its rows, and its `reload()` raises.
+- The way out: 2: mend the part, then `reload()`. 3: give the reader the right to list the directory (`chmod o+r`).
+- Why: 1: 5.20 first had each commit ask for the highest part, and took it out again: the question had to be made cheap beside many
+  files, and what made it cheap was wrong in one case after another (docs/lessons-full.md, 2026-12-21). 2: the other parts' rows stay
+  usable (not through a `TSVZClient`: a mapping cannot say that rows are missing). 3: such a directory cannot be told from one that holds
+  a store of one file, and refusing every store there would stop stores that work today.
+- Revisit when: a program begins such parts.
+- Approved: chief's decisions, not the user's words; none asked for. 1: C1077, 2026-12-22, and C1172 (the two `pop`s), 2026-12-23; to undo,
+  the user says: "TSVZ must look for the highest part at every write". 2: C1173, 2026-12-23; to undo: "raise when any part can't be
+  read". 3: C1142, 2026-12-23; to undo: "warn when a store's directory can't be listed".
 
 ### A pop or popitem through a handler can lose its row when a process is killed at the wrong moment
 - Kind: known limitation
@@ -1223,28 +1177,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A disk that gives a read error can cost a .tsv file the lines that memory does not hold
 - Kind: known limitation
-- What the operator sees: a `TSVZed` rewrites its `.tsv`-family file (`mapToFile()`, `hardMapToFile()`, a scrub of its own) on a disk that
-  gives an I/O error as the file is read: what memory holds is written over the file. A row that a `strict=True` store leaves out for
-  its width is gone then. So is, under `mapToFile()` or `hardMapToFile()`, a row that another program appended and the store had not read
-  yet, with the warning that it overwrites external changes; a scrub of its own writes nothing then. 5.21 and before the same.
+- What the operator sees: a `TSVZed` rewrites its `.tsv`-family file (`mapToFile()`, `hardMapToFile()`, `rewrite(force=True)`, the
+  automatic rewrites (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`), a delete in a file of one column) on a disk that gives
+  an I/O error as the file is read: what memory holds is written over the file. A row that a `strict=True` store leaves out for its width
+  is gone then. So are the file's comment lines, but for a header the store was given. So is, under `mapToFile()` or `hardMapToFile()`, a
+  row that another program appended and the store had not read yet, with the warning that it overwrites external changes; the others
+  write nothing then. 5.21 and before the same.
 - The way out: before a rewrite on a disk that gives errors, copy the file to another one; what the copy holds can be added later.
 - Why: a rewrite that raised there would leave a program on a failing disk no way to save the rows it holds.
 - Revisit when: someone loses such a line.
 - Approved: chief's decision C1141, 2026-12-23, not the user's words. To undo, the user says: "a rewrite must stop when the disk
-  gives a read error". Asked for: no.
-
-### A .tsvz store of several parts in a directory that cannot be listed is its named file alone
-- Kind: known limitation
-- What the operator sees: the store's directory may be entered but not listed (`chmod 711` for another user), or its listing fails for another
-  reason than a lack of file descriptors or memory. The store then reads as the named file alone, without a word, and rows written go
-  into that file, below the later parts, whose rows for the same keys still win. A `TSVZedLite` opened while the directory could still
-  be listed keeps its rows, and its `reload()` raises.
-- The way out: give the reader the right to list the directory (`chmod o+r`).
-- Why: such a directory cannot be told from one that holds a store of one file, and refusing every store there would stop stores that
-  work today. No program known to us begins a second part.
-- Revisit when: a program begins a second part.
-- Approved: chief's decision C1142, 2026-12-23, not the user's words. To undo, the user says: "warn when a store's directory
-  can't be listed". Asked for: no.
+  gives a read error". Asked for: no. Corrected in 5.32, not by the user: the automatic rewrites and the comment lines.
 
 ### A signal handler that uses the TSVZClient whose request it interrupted can wait for ever
 - Kind: known limitation
@@ -1280,20 +1223,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   appends.
 - Revisit when: someone meets it.
 - Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
-  Asked for: no.
-
-### A part before the last that cannot be read is left out of a .tsvz store
-- Kind: known limitation
-- What the operator sees: a store of several parts, one of the earlier ones with an I/O error or no permission. A `TSVZed`, a `TSVZedLite` and
-  `readTabularFile()` give the other parts' rows, with a warning, and a row set for a key that is missing that way wins over the hidden one. 5.21
-  the same. Where the last part, or a store of one, cannot be read, these three raise, from 5.22 on. A `TSVZClient`'s `pop` and `setdefault`
-  raise in both cases, and from 5.23 on so do its reads (before, `get` and `in` found no key at all there, and `c[key]`, `keys()` and
-  `items()` gave the other parts' rows).
-- The way out: mend the part, then `reload()`.
-- Why: the other parts' rows stay usable (but not through a `TSVZClient`: a mapping cannot say that rows are missing). No program known to
-  us begins a second part.
-- Revisit when: a program begins a second part.
-- Approved: chief's decision C1173, 2026-12-23, not the user's words. To undo, the user says: "raise when any part can't be read".
   Asked for: no.
 
 ### A strict reader given a comment header can miss a row where the file's first row has another width
@@ -1385,13 +1314,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1516, 2026-12-26, not the user's words. To undo, the user says: "a rewrite of such a store goes over the old text at once".
   Asked for: no.
 
-### tsvz stop after its store's folder is renamed says that a scrub or clear can be half done
-- Kind: deferred
-- What the operator sees: the server stops as it should, but `tsvz stop` exits 1 with "a scrub or clear under way can be half done".
-- Why: the server closes the connection unanswered and leaves the pointer file, which `stop` reads as a killed server. From the review of 5.29 (run; 5.28 says
-  the same).
-- Revisit when: 5.32.
-
 ### tsvz-rs's scrub and clear drop the line that takes the defaults off
 - Kind: deferred
 - What the operator sees: after `scrub` or `clear` by tsvz-rs of a file whose defaults a program took off, a `TSVZed` given `defaults=` fills
@@ -1399,12 +1321,32 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
 - Revisit when: tsvz-rs 0.2.14.
 
-### A program that ends beside another one's appends can, very rarely, die at its very end
+### A pop from a file of one column whose rewrite fails can lose its row
 - Kind: deferred
-- What the operator sees: a program opens a `TSVZed` of a `.tsv`-family file while another program appends to it, and ends at once: about one run in 3,600 ends by
-  SIGABRT (exit code 134 in a shell; `malloc_consolidate(): invalid chunk size`, `double free or corruption`), once all its own work is done and written (Python 3.11 on
-  a busy machine, twelve such programs side by side; 5.30 does the same). A script that asks for the exit code then takes it for a failure.
-- The way out: `close()` the store before the program ends (none of 30,000 runs ended so).
-- Why: a store with nothing to write is let go of at the exit without a wait for its writer thread, which has hashed what it read with OpenSSL; the thread's end and
-  OpenSSL's own clean-up at the program's end can then free the same memory. Without OpenSSL none of 18,000 runs ended so, with it 5.
-- Revisit when: 5.32.
+- What the operator sees: a `pop` or `popitem` (`tsvz`, or a `TSVZClient`) takes a row out of a `.tsv`-family file of one column by rewriting the file. Where a write or a
+  sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, which can be out of the file by then: the job is in neither place. 5.31 does the same.
+- The way out: a list with a second column (`job1<TAB>-`): a `pop` from it appends a line, and prints its row where only the sync fails.
+- Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Two builds of 5.32 asked the file afterwards: the first gave out a job
+  that was still in the list, the second exited 0 over a half-written list.
+- The plan: the write itself marks the error of a sync that came once its whole text stood in the file (`_writeText`), and the row is given only then.
+- Revisit when: 5.33.
+
+### On Windows, a TSVZedLite that several threads read can miss keys that are there
+- Kind: deferred
+- What the operator sees: on Windows, a lookup in one `TSVZedLite` that several threads use can raise `KeyError` for a key that is there or, rarely, give cells of another row, as up to 5.31 everywhere: one thread
+  moves the file's position between another's seek and its read.
+- The way out: a `TSVZedLite` for each thread, or a `TSVZed`.
+- Why: Windows has no read that leaves the file's position alone (`os.pread`), which ends it elsewhere.
+- Revisit when: 5.33 (a lock around the seek and the read, on Windows alone).
+
+### A program that ends while its store still reads can, very rarely, die at its very end
+- Kind: deferred
+- What the operator sees: a program with a `TSVZed` of a `.tsv`-family file ends while the store's writer thread is in a read that takes more than 0.2 s then (a file of
+  more than about 20,000 rows on a busy machine), or as it gets another program's lock: it can end by SIGABRT (exit code 134 in a shell) once all its work is done and written. 5.31
+  did so in about one of 4,000 runs beside another program's appends, also with small files; 5.32, which gives the thread 0.2 s to end, in none of 41,000, and in none of 2,000 with
+  such long reads.
+- The way out: `close()` the store before the program ends.
+- Why: the thread hashes what it reads with OpenSSL; its end and OpenSSL's own clean-up as the program ends can free the same memory. A longer wait would hold up every program whose
+  store waits for another one's lock.
+- The plan: hash with BLAKE2 from Python's own module, which keeps OpenSSL out of that thread; the wait goes then too.
+- Revisit when: 5.33.

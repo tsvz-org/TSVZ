@@ -1152,7 +1152,7 @@ def _segments(data):
 def test_digests_in_the_corpus_are_right():
 	checked = 0
 	for case in READER_CASES:
-		if len(case.files) != 1 or 'verify' not in case.expect or case.id.startswith('15.3-unclaimed'):
+		if list(case.files) != ['s.tsvz'] or 'verify' not in case.expect or case.id.startswith('15.3-unclaimed'):
 			continue
 		data = tc.content_bytes(case.files['s.tsvz'])
 		lines = {(l[2], int(l[1])): l for l in case.expect['verify']['lines']}

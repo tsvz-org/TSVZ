@@ -1484,3 +1484,37 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it noted that a compressed file's last line "is not looked at", as that costs a read, and left out what that means for the row.
 - Lesson: what holds for the plain form of a file holds for its compressed form. A look that is left out there because it costs something is a loss that nobody is
   told of; ask first whether the end alone answers it.
+
+## 2026-12-26 TSVZ 5.32: a set of a .tsvz row changes only what a reader of the store changes
+- Changed: a set in a `TSVZed`, a `TSVZedLite` or a `TSVZClient` of a `.tsvz` store takes off a cell the spaces and tabs at its end alone, and only while the store
+  strips; an empty cell stays empty unless `#_fill_empty_with_default_#` is true. The key, a marker's cells and every cell of a `.tsv`-family file are taken
+  as before, but that a `TSVZClient` of a `.tsvz` store keeps the white space at a key's end that a reader keeps (it takes off spaces, tabs and line ends alone). A row given
+  as text loses its line end.
+- Why we had to change: a program that read a row, changed one cell and set it again changed the others too: a line break or a no-break space at a cell's end went, in a store
+  that strips nothing as well, and a cell that `tsvz set` had stored empty took the column's default, without a word (the user, 2026-12-25: "Only what a reader
+  strips (Recommended)").
+- Original design was wrong because: the classes took over what 3.39 did to a value for a `.tsv` file, where a cell cannot hold a line break and an empty one reads as
+  the default. The new format can say both, and only the command was built to it.
+- Lesson: what a program reads and hands back unchanged comes out as it went in. A set normalises by the rule that the format's own reader applies, in the same function, and by no other; a default is
+  for what was left out, never for what was given empty.
+
+## 2026-12-26 TSVZ 5.32: tsvz verify exits 1 where its read met damage
+- Changed: `tsvz verify` exits 1, with one line that `-q` keeps, where no digest differs and its read met damaged data: zero bytes in a line of a `.tsvz` store, or a
+  compressed member that is cut short or fails its check, in a compressed `.tsv`-family file too. Damage counts once a second read, 10 ms later,
+  finds it at the same place, as a member being appended reads as cut short; a file that cannot be read is exit 1 too. The specification says so (§20.2.3, §20.6).
+- Why we had to change: `tsvz -q verify s.tsvz.gz || alert` never alerted. The rows of a damaged block were passed over with a warning, which `-q` drops, and exit code 0
+  (the user, 2026-12-25: "Exit 1 on damage (Recommended)").
+- Original design was wrong because: `verify` answered the question "does a digest differ" where its caller asks "is this store sound". A read may go on behind damage; a check
+  that saw it has its answer.
+- Lesson: the exit code of a check stands for everything the check saw. What only a warning says, no script hears.
+
+## 2026-12-26 TSVZ 5.32: a write that no read would give back, or that the disk did not sync, has failed
+- Changed: `tsvz set`, `append` and `setdefault`, a server and a `TSVZClient` refuse a key that begins with `#` for a `.tsv`-family file (exit 1, `OSError`), also with no VALUE, at any
+  width, before the file is made, as tsvz-rs does. A command on the files whose sync fails exits 1, and so do `tsvz stop` and `tsvz serve` where the sync of the stop, or of a `pop` that the server answered, fails; a `pop` or
+  `popitem`, alone or served, prints the row, its only copy, with exit 0 and the error, where a store with `#_write_ack_#` `disk` had them exit 1 without it. (Not from a file of one column, which it rewrites: an
+  error there can mean that the other rows are half written, which exit 0 must not hide.)
+- Why we had to change: `tsvz set jobs.tsv '#general' 5` exited 0 and wrote a comment, which no `get` finds. And after an I/O error at the sync the command
+  exited 0, and with `-q` said nothing.
+- Original design was wrong because: a write counted as done once the bytes were handed over, whatever a reader makes of them; and the sync came after the answer.
+- Lesson: the exit code of a write promises that a read gives it back: refuse what the format takes for something else, and answer after the last step that can fail. Where the
+  answer itself is the only copy of a thing, hand it over and say the failure beside it.

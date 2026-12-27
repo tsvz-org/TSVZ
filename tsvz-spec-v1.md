@@ -802,8 +802,8 @@ in order, as one stream, by these rules:
 Zero bytes before a gzip member are padding, as gzip tools treat them: the reader
 skips them, and they are neither a member nor damage.
 
-A member cut short is not an error, though a reader MAY warn about it; a corrupt
-member is handled and reported as §4.10 says. A tool that rewrites a part holding a
+A member cut short is not an error, though a reader MAY warn about it (`verify`
+does report it, §20.2.3); a corrupt member is handled and reported as §4.10 says. A tool that rewrites a part holding a
 corrupt member (a snapshot, §19) SHOULD keep the original bytes first: what it
 writes has none of that member's data, or, under `recover`, its unverified output
 under a valid checksum.
@@ -1255,11 +1255,20 @@ store as a part at the `STORE` path. `read`, `get`, `scrub`, `verify`, `parts`,
 `has`, `len`, `keys`, `pop` and `popitem` on a missing store MUST NOT create it and
 MUST exit with status 1.
 
-20.2.3 `verify` of a store that contains no `#_checksum_<algo>_#` markers succeeds.
+20.2.3 `verify` of a store that contains no `#_checksum_<algo>_#` markers succeeds,
+unless it holds damaged data. Where no digest differs and the replay met damaged
+data (§4.10, a compressed member cut short included, §16.6), whatever the
+corruption policy, `verify` exits with status 1. An uncommitted tail (§4.3) and
+bytes that are not UTF-8 are no damage to it. Where a digest differs, the status
+is 4, unless the read stopped (§4.10) or a part could not be read (§16.5): then it
+is 1. A member cut short at the end of the last part may be an append under way: a
+tool SHOULD look at it again a moment later, and report it from `verify` only
+where it is still there.
 
 20.2.4 **Loose variants.** Every operation is available for the loose extensions
 (§5.2); their data semantics are implementation-defined. On a loose file, `verify`
-has nothing to check and `parts` lists the file itself.
+has no digest to check, and exits with status 1 where a compressed one holds a
+damaged member; `parts` lists the file itself.
 
 20.2.5 `pop`, `popitem` and `setdefault` read and then write, and so can `delete`
 (§20.2.7). A tool that performs a `pop`, `popitem` or `setdefault` on the files
@@ -1345,7 +1354,7 @@ to standard error. The text of diagnostics is implementation-defined.
 | Status | Meaning |
 |---|---|
 | 0 | The operation completed. Tolerance warnings may have been printed. |
-| 1 | The operation failed or was refused, or its read stopped at damaged data (§4.10), a `scrub` that rewrote such a store included. When `clear` or `scrub` is refused, nothing was written. |
+| 1 | The operation failed or was refused, or its read stopped at damaged data (§4.10), a `scrub` that rewrote such a store included, or `verify` met damaged data and no digest differs (§20.2.3). When `clear` or `scrub` is refused, nothing was written. |
 | 2 | Usage error: invalid arguments, unknown operation, unknown option. |
 | 3 | `get`: at least one requested key is missing. |
 | 4 | `verify`: at least one checksum mismatch. |
@@ -1431,11 +1440,17 @@ start while another process holds that lock. It never writes through a symbolic
 link or into a file it did not create: it takes over a stale pointer file by
 locking it, removing it and creating a new one exclusively. Its pointer file is
 never writable by users other than its owner, and it removes the file when it
-stops cleanly.
+stops cleanly. Before it takes a request it looks whether its pointer file's path,
+as it was given, still names the file it holds. Where it names none or another (the
+file removed or replaced, or a directory on the path renamed), it MUST NOT answer
+the request, and it stops, as it would else go on with whatever is at that path
+now.
 
 21.2.4 A client MUST NOT use a pointer file that:
 
-- is not a regular file;
+- is not a regular file, or has a second name (a hard link);
+- no process holds locked (§21.2.3): its handler was killed, or it is a copy, whose
+  address is that of the original store's handler;
 - is owned by a user other than the client's user and the store's owner, or may
   be written by users other than its owner;
 - does not begin with `tsvz-handler<TAB>1`, or has control characters in a value;
@@ -1445,7 +1460,10 @@ stops cleanly.
 - or whose handler does not accept a connection.
 
 A client SHOULD warn when it ignores a pointer file for one of these reasons. Such
-a pointer is stale until a handler obtains the lock and replaces it.
+a pointer is stale until a handler obtains the lock and replaces it. To look
+whether the lock is held, a client MUST ask for a shared one without waiting, and
+let go of it at once; a handler that finds only shared locks as it starts SHOULD
+try again for a moment before it refuses.
 
 ### 21.3 Transport
 
@@ -1535,7 +1553,8 @@ writer (§18.6).
 21.8.5 The handler's state is what a conformant reader returns for the store's
 files at that moment. When a part cannot be read, or the read stops at damaged
 data (§4.10), `read`, `get`, `has`, `len`, `keys` and `verify` answer with status
-1 and still return what could be read.
+1 and still return what could be read. Where no digest differs, `verify` also
+answers with status 1 for any other damaged data (§20.2.3).
 
 ### 21.9 Acknowledgement
 
@@ -1544,7 +1563,9 @@ once it is in its batch buffer, and SHOULD write the batch without deliberate
 delay.
 
 21.9.2 While `#_write_ack_#` is `disk`, or when the request carries `--sync`, the
-handler acknowledges a write only after its batch is written and `fsync`'d.
+handler acknowledges a write only after its batch is written and `fsync`'d. The one
+exception is a `pop` or `popitem` whose tombstone is written but whose sync fails:
+the answer carries the row, its only copy, with status 0 and a diagnostic line.
 
 21.9.3 `stop` and a clean shutdown make every acknowledged write durable first.
 A handler that cannot SHOULD answer `stop` with status 1, and MAY where it has
@@ -1601,7 +1622,9 @@ Operations beginning with `x-`, options beginning with `--x-`, and exit statuses
 
 21.13.1 `serve STORE` starts a handler for STORE in the foreground. It creates a
 missing store as `set` does, exits with status 1 when another handler holds the
-pointer lock, and exits with status 0 after a clean stop.
+pointer lock, and exits with status 0 after a clean stop, or 1 where the sync that it
+makes as it stops, or that of a `pop` or `popitem` it answered (§21.9.2), failed, even
+where a later one worked.
 
 21.13.2 `stop STORE` sends `stop` to the handler of STORE and waits until it is
 gone (§21.9.3). It then exits with status 0, whether the handler replied `#0` or,
@@ -1788,10 +1811,10 @@ A handler (§21), driven from the shell:
 
 ```
 $ tsvz serve people.tsvz &
-tsvz: serving people.tsvz at unix:/run/user/1000/tsvz-k3x9/s (pid 41234)
+tsvz: serving people.tsvz at unix:/tmp/tsvz-k3x9/s (pid 41234)
 $ tsvz get people.tsvz alice              # answered by the handler
 alice	Alice	30
-$ printf 'get\talice\nlen\n' | socat - UNIX-CONNECT:/run/user/1000/tsvz-k3x9/s
+$ printf 'get\talice\nlen\n' | socat - UNIX-CONNECT:/tmp/tsvz-k3x9/s
 alice	Alice	30
 #0
 2

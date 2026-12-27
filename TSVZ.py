@@ -47,7 +47,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.31'
+version = '5.32'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-26'
@@ -2328,7 +2328,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		if fsync:
 			_fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
 	finally:
-		f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
+		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program)
+			f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
 	return start if codec else start + len(prefix)
 
 
@@ -5752,17 +5753,26 @@ def _specReplayQueued(load, records, delimiter):
 				load.data[key] = row
 
 
-def _setCells(key, value, delimiter, nameKey):
-	"""``(key, cells)`` as a class's set takes them (as 3.39 did): the key and every cell right-stripped, the key first.
+def _setCells(key, value, delimiter, nameKey, strip=None):
+	"""``(key, cells)`` as a class's set takes them: the key right-stripped and first, and the cells: in a legacy file right-stripped too (as
+	3.39 did); in a .tsvz store, whose stripping is ``strip``, as a reader gives them once they are written (5.32): only the spaces and tabs at
+	a cell's end go, and only while it strips. (A marker's cells: as in a legacy file. ``strip`` False: a TSVZClient's, whose store strips.)
 	A key the strip changes is the one ``nameKey`` gives. A store's _keyToSet: the live key a reader makes of it, if there is
 	one (_keyNames), so a set and a get of one spelling meet, and ``t[k] = v`` for each ``k`` of ``t`` sets k's own row. A
 	TSVZClient's: the stripped key (_cells)."""
 	given = str(key)
 	key = given.rstrip()
-	if isinstance(value, str):
-		value = value.split(delimiter)
-	cells = _textCells(value)
-	if not cells or cells[0] != key:
+	if strip is None or _MARKER_RE.match(key):
+		cells = _textCells(value.split(delimiter) if isinstance(value, str) else value)
+	else:
+		if isinstance(value, str):
+			value = value.rstrip('\r\n').split(delimiter)  # (a line of a file: its end is no part of the last cell)
+		cells = [str(cell) if cell or cell == 0 else '' for cell in value]
+		if strip:
+			cells = [_keyAsRead(cell, delimiter, True) if cell.endswith((' ', '\t')) else cell for cell in cells]
+	if cells and cells[0].rstrip() == key:
+		cells[0] = key  # (given as a line break or a blank behind it, too)
+	else:
 		cells = [key] + cells
 	if key != given:
 		key = cells[0] = nameKey(given)
@@ -5770,7 +5780,7 @@ def _setCells(key, value, delimiter, nameKey):
 
 
 def _specFill(cells, defaults):
-	"""Fill a set row's empty cells with ``defaults`` in place, as it is written (design §5.2)."""
+	"""Fill a set row's empty cells with ``defaults`` in place, as a reader of the record does while the store fills (spec §12.4)."""
 	for i in range(1, min(len(cells), len(defaults))):
 		if not cells[i] and defaults[i]:
 			cells[i] = defaults[i]
@@ -5986,7 +5996,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 				finally:
 					try:
 						_seekRawStart(f)
-					except OSError:
+					except (OSError, ValueError):  # (ValueError: a signal handler closed a TSVZedLite inside its set, to end the program)
 						pass  # a failed write is already propagating; the lock must still be released
 					_unlockFile(f)
 		except _EndsInLine as e:
@@ -6721,6 +6731,23 @@ def _waited(flag, timeout):
 	return flag.wait(timeout)
 
 
+#: Seconds the exit gives the writer threads of the stores that have nothing to write to end, all together (_giveAMoment). A thread that ends while the interpreter
+#: does can free what OpenSSL holds for it beside OpenSSL's own clean-up, and the program ends by SIGABRT once its work is done: about 1 run in
+#: 3,600 beside another program's appends (5.31, Python 3.11). The thread needs as long as the read it is in: under 1 ms to follow an append to a
+#: .tsv file, about 0.1 s for a whole read of 20,000 rows (a busy machine). A thread that waits for another program's lock holds the end up by all
+#: of it, which is still an end at once.
+_LET_GO_WAIT = 0.2
+
+
+def _giveAMoment(stores):
+	"""Wait until the writer threads of those of ``stores`` that the exit has let go of have ended, _LET_GO_WAIT at most for all of them: each has been told to end,
+	so they do side by side (one wait after another, 50 stores beside held locks took 10 s to end)."""
+	by = time.monotonic() + _LET_GO_WAIT
+	for store in stores:
+		if isinstance(store, TSVZed) and store._letGo and store._workerPid == os.getpid():  # (a forked child has no such thread)
+			_waited(store._workerDone, max(by - time.monotonic(), 0))
+
+
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
 #: stopped (its writer thread ended) and dropped is freed.
 _LIVE_STORES = weakref.WeakValueDictionary()
@@ -6783,7 +6810,8 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 		while True:  # (once more after a first Ctrl-C, through the stores still live: a stopped one has left _LIVE_STORES)
 			try:
 				_exitArmed = True
-				for store in reversed(list(_LIVE_STORES.values())):  # the last made first, as atexit runs its own
+				stores = list(_LIVE_STORES.values())
+				for store in reversed(stores):  # the last made first, as atexit runs its own
 					if store is cut and isinstance(store, TSVZed) and store._workerRuns():
 						# (the store whose stop the first Ctrl-C cut: what is queued and under way, finished. One with no writer thread, a
 						# TSVZedLite or a forked child's, is stopped anew, 5.29)
@@ -6791,6 +6819,7 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 					else:
 						cut = store
 						store._atExit()
+				_giveAMoment(stores)  # (a Ctrl-C here ends it: no store is left to go through)
 				abandoned = False
 				return
 			except (KeyboardInterrupt, SystemExit):  # (SystemExit: a SIGTERM whose handler ends the program as usual, sys.exit(), 5.29)
@@ -7222,7 +7251,7 @@ class TSVZed(OrderedDict):
 		self.memoryOnly = False
 		self.writeLock = threading.Lock()
 		self._memLock = _StoreLock()  # a section of the writer thread's holds it; a change passes its gate (a set, a delete)
-		self._failures = {}  # legacy writes that fail, by kind: when each is tried again, see _failed()
+		self._failures = {}  # writes that fail, by kind: when each is tried again, see _failed()
 		self._reported = {}  # and the failures of each kind reported since it last went through
 		self.shutdownEvent = _Flag()
 		if self._spec:
@@ -7230,7 +7259,6 @@ class TSVZed(OrderedDict):
 			self._parts = []
 			self._activePath = self._fileName
 			self._dirMtimeNs = _dirMtimeNs(fileName)
-			self._writeFailing = False
 			self._specTornAt = self._specTornWait = 0.0  # when a failed or torn read is made again (_specSync)
 			self._specBusyUntil = 0.0  # while rows are always queued, no read of another process's change begins before (_specSync)
 			self._specLoaded = False
@@ -7238,13 +7266,21 @@ class TSVZed(OrderedDict):
 		self._wake = _Flag()  # set when one is handed: the thread does not wait out its tick
 		self._workerDone = _Flag()  # set as the writer thread ends (_workerRuns)
 		self._workerPid = os.getpid()
+		began = False
 		self.appendThread  = threading.Thread(target=self._appendWorker,daemon=True)
-		self.appendThread.start()
-		_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
-		try:
+		try:  # (no call before it: a Ctrl-C there left a store with a thread that never began, whose end waited for it for ever)
+			_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
+			self.appendThread.start()
+			began = True
 			self.load()
-		except Exception:
-			self._finish()  # it did not load: nothing of it is written at exit
+		except BaseException:
+			if not began:
+				self._workerDone.set()  # (no thread can start, at a limit: none is waited for)
+			# It did not load: nothing of it is written at exit. As at the exit, a write under way (rewrite_on_load) is waited for, and a load that
+			# waits for another program's lock is not: a Ctrl-C ends that wait, and so does what a signal handler raises (a time limit's).
+			self.rewrite_on_exit = False
+			self._atExit()
+			_giveAMoment([self])
 			raise
 		self._constructed = True
 
@@ -7361,6 +7397,11 @@ class TSVZed(OrderedDict):
 					load = _specLoad(self._fileName, self.delimiter, header=self.header, verifyHeader=self.verifyHeader,
 									 strict=self.strict, defaults=self._constructorDefaults, taskDic=OrderedDict(),
 									 reporter=reporter, teeLogger=self.teeLogger, verbose=self.verbose, now=lambda: self._fileName)
+				elif self._specLoaded and not os.path.isdir(os.path.dirname(self._fileName) or '.'):
+					# No part is there, and the folder is not either (renamed, or gone with a mount above it): memory keeps its rows. (A file that alone
+					# was removed is an empty store, and so is one right at a mount point whose mount is away.)
+					self._specNoteSeen(None)  # (looked at again once a part is there)
+					return dirMtime, False
 				unreadable = reporter.incomplete()
 				torn = reporter.has('torn')
 			finally:
@@ -7434,9 +7475,14 @@ class TSVZed(OrderedDict):
 		if reloadInternalFromFile:
 			try:
 				if commit:
-					self.commitAppendToFile()
-					if self.appendQueue and (self._writeFailing or _specClock() < self._specBusyUntil):
+					if not self._failing('append'):  # (else it stays queued: the store follows the file also where its writes fail)
+						self.commitAppendToFile()
+					if self.appendQueue and _specClock() < self._specBusyUntil:
 						return False  # keep the queue in memory, retry next tick
+				# Rows wait and no part of the store is there (its folder renamed or removed, so its writes fail): a read would find none, and take
+				# every other row out of memory. 5.31 read nothing while writes failed.
+				if self.appendQueue and _specFileStamp(self._activePath) is None and not _storeParts(self._fileName)[0]:
+					return False
 				start = _specClock()
 				try:
 					self.reload()
@@ -7755,7 +7801,9 @@ class TSVZed(OrderedDict):
 		if not again:
 			given = value if type(value) is list or isinstance(value, str) else tuple(value)
 			value = seen = given[:]
-		key, cells = _setCells(name, value, self.delimiter, self._keyToSet)
+		lock = self._memLock
+		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
+		key, cells = _setCells(name, value, self.delimiter, self._keyToSet, self._specState.strip)
 		if not key:
 			self.__teePrintOrNot('Key cannot be empty','error')
 			return
@@ -7766,15 +7814,13 @@ class TSVZed(OrderedDict):
 			del self[key]
 			return None if seen == given else again or self._setAlone(name, given)  # (as in __setitem__)
 		self._checkWritable(cells)
-		lock = self._memLock
-		gate = lock.gate or lock.open()  # (before the looks: _StoreLock)
 		columns = self.correctColumnNum
 		if self.strict and columns > 0 and len(cells) != columns:
 			self.__teePrintOrNot(f"Value {cells} does not have the correct number of columns: {columns}. Refuse adding key...",'error')
 			return
-		row = list(cells)
-		_specFill(row, self.defaults)
-		record = _specFormatRecord(row, self.delimiter)
+		row, record = list(cells), _specFormatRecord(cells, self.delimiter)
+		if self._specState.fillEmpty:
+			_specFill(row, self.defaults)  # (as a reader fills it: written, a default would lose the blanks at its end)
 		width = _specPadRow(row, self._specState, columns if columns > 0 else -1)
 		held = dict.get(self, key, _NO_ROW)
 		if held is not _NO_ROW:
@@ -7832,8 +7878,8 @@ class TSVZed(OrderedDict):
 	def _specCommit(self):
 		"""Append the queued records to the active part (design §5.4).
 
-		Records stay queued until the write succeeds; a failure is reported once
-		and retried on the next tick. Nothing raised here may reach the worker.
+		Records stay queued until the write succeeds; a failure is reported once, and the worker waits
+		before it tries again (_failed). Nothing raised here may reach the worker.
 		"""
 		# (nothing queued, or the exit let go of the store: no write starts that the interpreter's end could cut)
 		if not self.appendQueue or not self._startWrite():
@@ -7876,14 +7922,11 @@ class TSVZed(OrderedDict):
 			_, before, after = written
 			if before == self._specSeen:
 				self._specNoteSeen(after)  # else another writer changed the part first: the next check reloads
-			if self._writeFailing:
-				self._writeFailing = False
+			if 'append' in self._failures:
+				self._worked('append')
 				_warn(f'TSVZ warning: {self._fileName}: writes recovered', self.teeLogger)
 		except Exception as e:
-			if not self._writeFailing:
-				self._writeFailing = True
-				self.__teePrintOrNot(f"Failed to write at commitAppendToFile to {part}: {e}; will retry",'error')
-				self.__teePrintOrNot(_traceText(),'error')
+			self._failed('append', f"Failed to write at commitAppendToFile to {part}: {e}")
 			reporter.flush()
 			return False
 		reporter.flush()
@@ -7955,6 +7998,7 @@ class TSVZed(OrderedDict):
 		def emptied():
 			lines = []
 			with self._memLock:
+				self._dirty = self._dirty and 'listed'  # (as _snapshotForRewrite)
 				if dropRows or not self:
 					OrderedDict.clear(self)
 					self.appendQueue.clear()
@@ -8258,14 +8302,15 @@ memoryOnly:{self.memoryOnly}
 		return (self._unseen or self.externalFileUpdateTime != _updateTimeNs(st)  # (earlier: an older copy put in its place, 5.29)
 				or (self._known is not None and st.st_size != self._known[1]))
 
-	# dirty's two halves: _dirty, this store changed or deleted a row the file holds, or a write of its own failed; _twice, a read
+	# dirty's two halves: _dirty, this store changed or deleted a row the file holds, or a write of its own failed ('listed' for True while a
+	# rewrite writes all that made it so); _twice, a read
 	# found a key a second time in a file that is whole. A read alone is a reason to write for rewrite_interval only (5.27): a store
 	# that sets nothing follows another program's change and leaves a damaged file as it is, whatever its file holds.
 	_twice = False
 
 	@property
 	def dirty(self):
-		return self._dirty or self._twice
+		return bool(self._dirty or self._twice)
 
 	@dirty.setter
 	def dirty(self, value):
@@ -8365,7 +8410,7 @@ memoryOnly:{self.memoryOnly}
 		self._refusalReported = False
 
 	def _failed(self, kind, message, trace=True, retry=True):
-		"""A legacy write of ``kind`` ('append', 'rewrite' or 'sync') failed: report ``message`` unless it was since that
+		"""A write of ``kind`` ('append', 'rewrite' or 'sync') failed: report ``message`` unless it was since that
 		kind last went through, and (``retry``) have the background writer wait before it tries that kind again, 0.1 s
 		doubling to a minute. ``retry=False``: the write goes on another way (mapToFile() falls back on
 		hardMapToFile()), which counts the try. True when it was reported.
@@ -8384,7 +8429,7 @@ memoryOnly:{self.memoryOnly}
 		return True
 
 	def _worked(self, kind):
-		"""A legacy write of ``kind`` went through: the next failure is reported, and retried soon."""
+		"""A write of ``kind`` went through: the next failure is reported, and retried soon."""
 		self._failures.pop(kind, None)
 		self._reported.pop(kind, None)
 
@@ -8480,9 +8525,11 @@ memoryOnly:{self.memoryOnly}
 		raw = self._fileLines(f)
 		remade = raw is None
 		# (the queue, memory in its order and the defaults: listed in one C call, so that a change is in all of them or in
-		# none, as _StoreLock says)
-		queued, held, want = next(zip(map(list, (self.appendQueue,)), map(dict, map(OrderedDict.items, (self,))),
-									  map(list, map(getattr, (self,), ('defaults',)))))
+		# none, as _StoreLock says; in a section, so that one that is in none makes _dirty True after this)
+		with self._memLock:
+			queued, held, want = next(zip(map(list, (self.appendQueue,)), map(dict, map(OrderedDict.items, (self,))),
+										  map(list, map(getattr, (self,), ('defaults',)))))
+			self._dirty = self._dirty and 'listed'
 		dropAt = {}  # key -> the lines of it before this index go (a drop item: its lines so far, not a later row's)
 		if remade:
 			raw, queuedLines = self._remadeLines(f), ()
@@ -8634,8 +8681,11 @@ memoryOnly:{self.memoryOnly}
 				or (known[0][1] is not None and _fileIdentity(st) != known[0]))
 
 	def _writeFile(self, sync=True, snapshot=None, commit=False):
-		"""_writeFileStarted, unless the exit has let go of the store (False: nothing is written)."""
-		if not self._startWrite():
+		"""_writeFileStarted, unless the exit has let go of the store (False: nothing is written). Nor does a daemon thread of the program's
+		begin a rewrite that it asks for by name once the exit is done with the store: nothing would wait for it, and the interpreter's end
+		would cut it. What a commit or a clear() needs is written as before: without it rows stayed unwritten, or in the file."""
+		if (snapshot is None and not commit and self._exiting and not self._workerRuns() and threading.current_thread().daemon
+				or not self._startWrite()):
 			return False
 		try:
 			return self._writeFileStarted(sync, snapshot, commit)
@@ -8698,8 +8748,7 @@ memoryOnly:{self.memoryOnly}
 							raise
 						# A try at it has failed already and memory holds the only good copy: a folder that takes no new file would keep it damaged for good.
 						_warn(f'TSVZ warning: {self._fileName}: no copy of it could be kept ({e}); it is written all the same', self.teeLogger)
-				started = True
-				self.dirty = self._damaged = True
+				started = self._damaged = True
 				f.seek(0)
 				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every
 				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
@@ -8707,8 +8756,8 @@ memoryOnly:{self.memoryOnly}
 								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
 								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding))  # (as its next start reads)
 				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)
-				self._damaged = self._remake = False
-				self.dirty = self.deSynced = False
+				self._damaged = self._remake = self.deSynced = False
+				self.dirty = self._dirty is True  # (by a row deleted or set again since the lines were listed: its line comes behind them)
 				# (in one C call: a Ctrl-C caught here, after close(), leaves all of them queued, or none)
 				deque(itertools.islice(iter(self.appendQueue.popleft, None), len(queued)), maxlen=0)
 				if getattr(lines, 'widened', False) or not self:
@@ -9247,7 +9296,8 @@ memoryOnly:{self.memoryOnly}
 		"""True while the writer thread runs and takes jobs: until the end of _appendWorker, not Thread.is_alive() (on
 		Python 3.9 to 3.12 a KeyboardInterrupt in Thread.join() marks a running thread stopped); False in a forked
 		child, and once the exit has let go of the store (_letGo): then every write runs in the thread that asks for
-		it, which the interpreter waits for, and nothing waits for the writer thread, which may wait to read."""
+		it (the interpreter waits for it, but for a daemon thread: _writeFile), and no job waits for the writer thread, which may wait to read (the
+		exit itself gives it a moment to end, _giveAMoment)."""
 		return not self._letGo and not self._workerDone.is_set() and self._workerPid == os.getpid()
 
 	def _unattended(self):
@@ -9259,7 +9309,7 @@ memoryOnly:{self.memoryOnly}
 	def _startWrite(self):
 		"""Note a write job or a write starting, so the exit waits for it (_atExit); False, and nothing noted, on the
 		writer thread once the exit has let go of the store (_unattended). A write another thread asks for after that
-		runs in that thread (_workerRuns) and is written. It takes _memLock and shuts no gate, as _endWrite does: nothing
+		runs in that thread (_workerRuns) and is written, but for a daemon thread's rewrite (_writeFile). It takes _memLock and shuts no gate, as _endWrite does: nothing
 		a change is made from changes here, and a gate shut at every commit would have changes made again (_StoreLock)."""
 		lock = self._memLock
 		_SectionLock.__enter__(lock)
@@ -9330,7 +9380,7 @@ memoryOnly:{self.memoryOnly}
 				# Also to a file a failed rewrite damaged: the rewrite that makes it again merges them back as they
 				# are, in their order among another process's appends (the last writer wins). And what was queued before memoryOnly was
 				# set: written at the close, it would go over what another process has set since (5.29).
-				if self._spec or not self._failing('append'):
+				if not self._failing('append'):
 					self.commitAppendToFile()
 			except Exception as e:
 				self._failed('sync', f"Failed to write at sync() to {self._fileName}: {e}")
@@ -9635,8 +9685,6 @@ memoryOnly:{self.memoryOnly}
 		self._damaged = False
 		self._failures, self._reported = {}, {}  # (the parent's failed writes are the parent's to try again)
 		self._accepted()  # (and its refused rewrite's back-off)
-		if self._spec:
-			self._writeFailing = False  # (a failure the parent reported: the child's own is reported anew)
 		self.monitor_external_changes = True  # another process, the parent, writes this file: the child follows it
 		self.rewrite_on_exit, self.rewrite_interval = False, 0  # (compacting the file is the parent's, which writes it too)
 		self._forkReset = os.getpid()
@@ -9674,9 +9722,9 @@ memoryOnly:{self.memoryOnly}
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
 		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
-		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file: a
-		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
-		none is cut short as the interpreter ends."""
+		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file (it gets a
+		moment once every store is done with, _giveAMoment): a program whose store waits in its load ends at one Ctrl-C. From then
+		on the thread starts no write (_startWrite), so none is cut short as the interpreter ends."""
 		self._exiting = True
 		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
 			self._letGo = not (self.appendQueue or self._followsAtExit() or self._requests or self._writing)
@@ -9834,7 +9882,7 @@ class TSVZedLite(MutableMapping):
 	column serving as the key. The class maintains an in-memory index of file positions for efficient
 	random access while keeping the actual data on disk.
 	TSVZedLite is designed for light memory footprint and forgoes some features from TSVZed, Notably,
-	- Does not support simultaneous multi-process access.
+	- Does not support simultaneous multi-process access, but for lookups in threads and in children that fork() made (5.32; not on Windows).
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
@@ -9859,7 +9907,8 @@ class TSVZedLite(MutableMapping):
 	- The application can tolerate the lack of concurrency control. (single process access only)
 	- Underlying file system is fast and can do constant time random seek (e.g., SSD).
 
-	Note: It is possible to load a custom dict like object for indexes (like TSVZed or pre-built dict)
+	Note: It is possible to load a custom dict like object for indexes (a pre-built dict, or another mapping
+	that keeps an int as its value; a TSVZed keeps rows)
 	to avoid reading the entire data file to load the indexes at startup. 
 	Index consistency is not enforced in this case.
 	Will raise error if mismatch happen (only checkes key exist in file) and strict mode is enabled.
@@ -9914,7 +9963,7 @@ class TSVZedLite(MutableMapping):
 	-----
 	- Keys starting with '#' are stored in memory only and not written to file.
 	- The special key DEFAULTS_INDICATOR_KEY is used to store and retrieve default column values.
-	- Empty values in rows are automatically filled with defaults if available.
+	- Empty cells take the defaults: in a .tsv-family file when set, in a .tsvz store only while #_fill_empty_with_default_# is true (false unless set).
 	- The class implements the MutableMapping interface, providing dict-like operations.
 	- File operations are buffered and written immediately (append-only for updates).
 	- Deleted entries are marked by writing a row with only the key (empty values), except in a one-column file, where
@@ -10056,10 +10105,27 @@ class TSVZedLite(MutableMapping):
 			self._pendingDefaults = False
 			self._specWriteMarker(DEFAULTS_INDICATOR_KEY, list(self._constructorDefaults))
 
+	def _lineAt(self, pos):
+		"""The line at ``pos`` of the file, as it is now. The file's one position is not used: threads and the processes that fork() made share it,
+		and one that moved it between another's seek and its read had that one miss a key that is there (5.32)."""
+		f = self.fileObj
+		# (another file object is read as it gives its bytes: its descriptor, if it has one, may hold other ones, a gzip.open()'s the compressed)
+		if isinstance(getattr(f, 'raw', None), io.FileIO):
+			if hasattr(os, 'pread'):
+				line = os.pread(f.fileno(), 1 << 12, pos)  # (a page: nearly every line is whole in the first look)
+				while b'\n' not in line:  # (a longer one, twice as much at each look; or the file's last, with no end)
+					more = os.pread(f.fileno(), len(line) or 1, pos + len(line))
+					if not more:
+						return line
+					line += more
+				return line[:line.index(b'\n') + 1]
+			f.seek(0, os.SEEK_END)  # (Windows: drops what it had read ahead, as the row may have been written through another descriptor)
+		f.seek(pos)
+		return f.readline()
+
 	def _specReadAt(self, pos, key=...):
 		"""Read the row at ``pos`` under the marker state in force there (found by bisection)."""
-		self.fileObj.seek(pos)
-		raw = self.fileObj.readline()
+		raw = self._lineAt(pos)
 		index = bisect.bisect_right(self._transOffsets, pos) - 1
 		rowState = self._transStates[index] if index >= 0 else self._specState.rowState
 		state = _SpecState.fromRowState(rowState)
@@ -10094,7 +10160,7 @@ class TSVZedLite(MutableMapping):
 
 	def _specSetItem(self, key, value):
 		"""__setitem__ for .tsvz: as TSVZed's, written immediately."""
-		key, value = _setCells(key, value, self.delimiter, self._keyToSet)
+		key, value = _setCells(key, value, self.delimiter, self._keyToSet, self._specState.strip)
 		if not key:
 			eprint('Error: Key cannot be empty')
 			return
@@ -10108,8 +10174,9 @@ class TSVZedLite(MutableMapping):
 		if self.strict and self.correctColumnNum > 0 and len(value) != self.correctColumnNum:
 			eprint(f"Error: Value {value} does not have the correct number of columns: {self.correctColumnNum}. Refuse adding key...")
 			return
-		_specFill(value, self.defaults)
 		offset = self._specWrite(_specFormatRecord(value, self.delimiter))
+		if self._specState.fillEmpty:
+			_specFill(value, self.defaults)
 		self.correctColumnNum = _specPadRow(value, self._specState, self.correctColumnNum if self.correctColumnNum > 0 else -1)
 		self.indexes[key] = value if offset is None else offset  # a row of a compressed part is held, as a read holds it
 
@@ -10134,7 +10201,7 @@ class TSVZedLite(MutableMapping):
 		Lite closed, and its own clear_file() and other processes' appends waited). It does so only while the path still names
 		the file the Lite keeps open, since a row's offset is read through that file (_specAppendOwn): once the path names
 		another (a rename, a removal or a replace; not an os.chdir(), from 5.20) the append goes through the kept
-		file, as 5.17's did, until a reload() opens the other (_hold). The kept fileObj drops what it read ahead."""
+		file, as 5.17's did, until a reload() opens the other (_hold)."""
 		data = _encodeText(line + '\n', 'utf-8', self.errors)
 		reporter = _Reporter(self._activePath)
 
@@ -10146,11 +10213,7 @@ class TSVZedLite(MutableMapping):
 				return None
 			size = self._specAppendOwn(data, reporter, header)
 		finally:
-			try:
-				if self.fileObj is not None:
-					self.fileObj.seek(0, os.SEEK_END)  # (drops what it had read ahead: the append may have been made through another descriptor)
-			finally:
-				reporter.flush()
+			reporter.flush()
 		if not self._transStates or self._specState.rowState is not self._transStates[-1]:
 			self._transOffsets.append(size)
 			self._transStates.append(self._specState.rowState)
@@ -10245,7 +10308,7 @@ class TSVZedLite(MutableMapping):
 
 	def _hold(self, path):
 		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
-		it), less what was read ahead, as the file may have been written anew in place; else that one is closed once the
+		it); else that one is closed once the
 		other is open (another program's mv or editor, another part begun). None for a compressed file, whose rows are in
 		memory. What a row set in it is padded to is asked of it anew."""
 		self._wide = _storeWide(self)
@@ -10255,10 +10318,9 @@ class TSVZedLite(MutableMapping):
 		elif held is None or held.closed or not os.path.samestat(os.stat(path), os.fstat(held.fileno())):
 			self.fileObj = open(path, 'r+b')
 		else:
-			held.seek(0, os.SEEK_END)
 			return
 		if held is not None:
-			held.close()
+			self._letGoOf(held)
 
 	def positions(self):
 		return self.indexes.values()
@@ -10390,8 +10452,7 @@ class TSVZedLite(MutableMapping):
 	def __readValuesAtPos(self,pos,key = ...):
 		if self._spec:
 			return self._specReadAt(pos, key)
-		self.fileObj.seek(pos)
-		line = self.fileObj.readline().decode(self.encoding,errors='replace')
+		line = self._lineAt(pos).decode(self.encoding,errors='replace')
 		held = {}
 		self.correctColumnNum, segments = _processLine(
 						line=line,
@@ -10646,8 +10707,8 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
-		Changes in one will affect the other.
-		There is likely very little reason to copy a TSVZedLite instance unless you are immadiately then calling switchFile() on it.
+		Changes in one will affect the other, and a switchFile() of one leaves the other without its file and its rows:
+		for another file, open a new TSVZedLite.
 		""")
 		return new
 
@@ -10680,10 +10741,21 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 			self.fileObj.close()
 		return self
 
-	_atExit = close  # what _stopLiveStores does with a store left open at exit
+	def _letGoOf(self, f):
+		"""Close ``f``, the file this Lite held, where no caller can do anything about an error (NFS tells of a full quota at the close): it is
+		said. Raised, it kept the exit from the other stores (_stopLiveStores), and a reload() from the index of the file it holds now."""
+		try:
+			f.close()
+		except OSError as e:
+			_warn('TSVZ error: {}: {}'.format(self._fileName, e), level='error')
+
+	def _atExit(self):
+		"""What _stopLiveStores does with a store left open at exit."""
+		if self.fileObj is not None:
+			self._letGoOf(self.fileObj)
 
 	def _afterFork(self):
-		pass  # (no queue and no thread: nothing a forked child inherits needs a reset, _storesAfterFork)
+		pass  # (no queue and no thread, and no position of the file's that a read moves, _lineAt: nothing a forked child inherits needs a reset)
 
 	def __exit__(self,exc_type,exc_value,traceback):
 		self.close()  # (None: an exception raised in the with block goes on to the caller, as TSVZed's)
@@ -10757,6 +10829,7 @@ class _ServeWriter(object):
 		self.unsynced = False
 		self.closing = False
 		self.failing = None  # the last write error, until a batch is written again
+		self.syncError = None  # of a sync that a pop, a stop or the close made: what was written before it may not be on the disk
 		self.thread = threading.Thread(target=self._run, name='tsvz-writer')
 		self.thread.daemon = True
 		self.thread.start()
@@ -10860,7 +10933,8 @@ class _ServeWriter(object):
 			try:
 				self.store._fsync()
 			except Exception as e:
-				_warn('TSVZ error: {}: fsync failed: {}'.format(self.store.path, e), self.store.teeLogger)
+				self.syncError = e
+				_warn('TSVZ error: {}: fsync failed: {}'.format(self.store.path, e), self.store.teeLogger, 'error')
 
 
 class _ServeStore(object):
@@ -11250,17 +11324,41 @@ class _ServeStore(object):
 			return list(self.data)
 
 	def verify(self, log):
-		"""Checksum mismatches (spec §15) and whether every part could be read."""
+		"""Checksum mismatches (spec §15), whether every part could be read, and whether that read met damaged data (§4.10). A loose file has
+		no checksums; of a compressed one the members have their own."""
 		with self.lock:
 			self.writer.barrier()
-			if not self.spec:
-				return [], True
 			reporter = _Reporter(self.path, log)
+
+			def look():
+				if self.spec:
+					return _specVerify(self.path, self.delimiter, reporter)
+				if _isCompressedFile(self.path):
+					self._loadLegacy(reporter, log)
+				else:  # (a plain file has nothing to check but that it can be read: one that this user may not read is not sound)
+					try:
+						with open(self.path, 'rb'):
+							pass
+					except OSError as e:
+						reporter.failure(e, 'could not read {} ({})'.format(self.path, e))
+				return []
+
+			def damage():  # (where the first of it is, and what)
+				return [event[1:] for kind, event in reporter.mark() if kind in ('damaged', 'zero-fill')]
 			try:
-				mismatches = _specVerify(self.path, self.delimiter, reporter)
-				return mismatches, not reporter.incomplete()
+				mismatches, found = look(), None
+				# A member cut short at the end may be an append under way. Readers take no lock against those, so where damage is all that was found, it
+				# counts once a look a moment later (_HOLD_STILL) finds it at the same place.
+				while damage() not in ([], found) and not mismatches and not reporter.incomplete():
+					found = damage()
+					time.sleep(_HOLD_STILL)
+					reporter.rewind([])
+					mismatches = look()
+				return mismatches, not reporter.incomplete(), bool(damage())
 			finally:
 				reporter.flush()
+				if not self.spec:
+					self.parts = None  # (what that read made of the view is not taken over: the next request reads it, as reload() does)
 
 	def partRows(self, log):
 		with self.lock:
@@ -11416,12 +11514,21 @@ class _ServeStore(object):
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
 			return asNow(f) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
+		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
+			self.writer.unsynced, self.writer.syncError = True, e
+			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
+
 		def append():
-			self._append(payload, durable)
+			self._append(payload, durable and not drops)
 			if rows:  # (as after a batch of the writer's own)
 				self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
-				if self._durable(sync) and not durable:  # (what was just followed asks for it)
-					self._fsync()
+				if self._durable(sync) and (drops or not durable):  # (or what was just followed asks for it)
+					try:
+						self._fsync()
+					except OSError as e:
+						if not drops:
+							raise
+						notSynced(e)
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
@@ -11435,6 +11542,8 @@ class _ServeStore(object):
 						continue
 					first = _UNREAD
 					if rows and drops:
+						# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
+						# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews.)
 						rows, first = self._dropKeys(rows, log, asNow)
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
@@ -11516,7 +11625,12 @@ class _ServeStore(object):
 		self.writer.barrier()
 		with self.lock:  # (a scrub or clear under way holds it: the answer to a stop waits for that)
 			if self.writer.unsynced:  # (else there is nothing of its own to sync, and it may be a store that it can only read)
-				self._fsync()
+				try:
+					self._fsync()
+				except OSError as e:
+					self.writer.syncError = e
+			if self.writer.syncError is not None:  # (kept: Linux tells of a write that the disk did not take once, and a sync after that works)
+				raise self.writer.syncError
 
 	def close(self):
 		"""Write and fsync everything queued and stop the writer."""
@@ -11668,8 +11782,27 @@ def _serveDispatch(store, line, bulk, log):
 		raise _ServeUsage('a KEY must not be empty')
 	if operation in _SERVE_NEED_STORE and store.missing(log):
 		return 1, [], _SERVE_MISSING  # spec §20.2.2
-	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec and _noFile(store.path):
-		store._create()  # (removed since: made as a command makes it, with a line 1, or a key deleted would be that line, a row)
+	if operation in ('set', 'append', 'delete'):
+		if isBulk:
+			reporter = _Reporter('<request>', log)
+			try:
+				rows = _parseRecordLines(bulk or [], '\t', True, operation == 'delete', reporter)
+			finally:
+				reporter.flush()
+		elif operation == 'delete':
+			rows = [([key], bool(_MARKER_RE.match(field))) for key, field in zip(args, raw)]
+		else:
+			rows = [(args, bool(_MARKER_RE.match(raw[0])))]
+	elif operation == 'setdefault':
+		if _MARKER_RE.match(raw[0]):
+			raise _ServeUsage('setdefault takes a data KEY, not a marker')
+		rows = [(args, False)]
+	if operation in ('set', 'append', 'delete', 'setdefault') and not store.spec:
+		for cells, marker in rows:
+			if operation != 'delete' and cells[0].startswith('#') and not cells[0].startswith(DEFAULTS_INDICATOR_KEY):  # (as a reader takes the line; tsvz-rs too)
+				return 1, [], 'the key {!r} begins with #: in a .tsv-family file its line is a comment, which no read gives; nothing was written'.format(cells[0])
+		if _noFile(store.path):
+			store._create()  # (made with a line 1, or a key deleted would be that line, a row)
 	if operation in ('read', 'get', 'has', 'len', 'keys'):
 		# The status is taken under the store lock the read ran under: another request's reload may change
 		# ``unreadable`` once the lock is free.
@@ -11689,18 +11822,7 @@ def _serveDispatch(store, line, bulk, log):
 				return 1, rows, _SERVE_UNREADABLE
 		return (3 if missing else 0), rows, ''
 	if operation in ('set', 'append', 'delete'):
-		keysOnly = operation == 'delete'
-		if isBulk:
-			reporter = _Reporter('<request>', log)
-			try:
-				rows = _parseRecordLines(bulk or [], '\t', True, keysOnly, reporter)
-			finally:
-				reporter.flush()
-		elif keysOnly:
-			rows = [([key], bool(_MARKER_RE.match(field))) for key, field in zip(args, raw)]
-		else:
-			rows = [(args, bool(_MARKER_RE.match(raw[0])))]
-		if not keysOnly:
+		if operation != 'delete':
 			store.write(rows, sync, log, written)
 		elif not store.delete(rows, sync, log, written):
 			return 1, [], _SERVE_UNREADABLE + '; nothing was written'
@@ -11716,8 +11838,6 @@ def _serveDispatch(store, line, bulk, log):
 			return 1, [], _SERVE_UNREADABLE
 		return (3, [], '') if row is None else (0, [row], '')
 	if operation == 'setdefault':
-		if _MARKER_RE.match(raw[0]):
-			raise _ServeUsage('setdefault takes a data KEY, not a marker')
 		row = store.setdefault(args, sync, log)
 		if row is _SERVE_PARTIAL:
 			return 1, [], _SERVE_UNREADABLE
@@ -11729,9 +11849,11 @@ def _serveDispatch(store, line, bulk, log):
 						   'was read, and the original part was kept as a .damaged- copy')
 		return (0, [], '') if done else (1, [], '{} refused; nothing was written'.format(operation))
 	if operation == 'verify':
-		mismatches, readable = store.verify(log)
+		mismatches, readable, damaged = store.verify(log)
 		rows = [[str(field) for field in entry] for entry in mismatches]
-		return (1 if not readable else 4 if rows else 0), rows, '' if readable else _SERVE_UNREADABLE
+		if readable and (rows or not damaged):
+			return (4 if rows else 0), rows, ''
+		return 1, rows, 'the store holds damaged data, which reads pass over' if readable else _SERVE_UNREADABLE
 	if operation == 'parts':
 		return 0, store.partRows(log), ''
 	store.flush()  # stop, the one operation left (spec §21.9.3): a store that cannot be synced is answered with status 1
@@ -12227,11 +12349,9 @@ class _ServeHandle(object):
 		classes = _serveClasses()
 		gid = _serveGroup(self.group)
 		mode = self.mode if self.mode is not None else (0o660 if gid is not None else 0o600)
-		shared = self.group is not None or self.mode is not None
-		base = os.environ.get('XDG_RUNTIME_DIR', '')
-		if shared or not base or not os.path.isdir(base) or not os.access(base, os.W_OK):
-			base = tempfile.gettempdir()  # others cannot enter a private runtime directory
-		self.socketDir = tempfile.mkdtemp(prefix='tsvz-', dir=base)
+		base = tempfile.gettempdir()  # (not $XDG_RUNTIME_DIR, which goes as its user's last session ends)
+		# (a socket's path holds 107 bytes, on a Mac 103, and 16 of them are the folder's name and the socket's)
+		self.socketDir = tempfile.mkdtemp(prefix='tsvz-', dir=base if len(os.fsencode(base)) <= 87 else '/tmp')
 		path = os.path.join(self.socketDir, 's')
 		self.server = classes['unix'](path, classes['handler'])
 		if gid is not None:
@@ -12480,8 +12600,8 @@ class TSVZClient(MutableMapping):
 	  no key; a damaged one has the rows that could be read, but for one whose
 	  ``#_on_corruption_#`` is ``stop``, which raises.
 	- ``c[key] = value`` right-strips ``key`` and normalises ``value`` as
-	  ``TSVZed`` does (a string is split on the delimiter, cells are
-	  right-stripped, the key goes first).
+	  ``TSVZed`` does (a string is split on the delimiter, the key goes first,
+	  the cells of a ``.tsv``-family file are right-stripped).
 	- ``sync=True`` acknowledges every write only after it is on disk.
 	- ``timeout``: seconds to wait for each answer (None: no limit).
 	- ``fileName``: a relative path is taken as ``TSVZed`` takes it.
@@ -12586,7 +12706,7 @@ class TSVZClient(MutableMapping):
 			self._lock.letGo()
 			raise
 		for text in diagnostics:
-			_warn(text, self.teeLogger)
+			_warn(text, self.teeLogger, 'error' if text.startswith('TSVZ error:') else 'warning')
 		if status == 2:
 			raise ValueError(message)
 		if status == 1 and (write or message != _SERVE_MISSING):
@@ -12605,10 +12725,15 @@ class TSVZClient(MutableMapping):
 		"""``text`` as this client's ``errors=`` handler turns it into UTF-8 text: what a writer would store."""
 		return _encodeText(text, 'utf-8', self._errors).decode('utf-8', 'replace')
 
+	def _bare(self, key):
+		"""``key`` right-stripped: in a .tsvz store of its spaces, tabs and line ends alone, as a reader of one keeps other white space
+		(spec §10.2): a row set back with that stripped was a second row, and a delete of it could take the row of the stripped key."""
+		return key.rstrip(' \t\r\n') if self._spec else key.rstrip()
+
 	def _cells(self, key, value):
-		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells."""
-		return _setCells(key, value, self.delimiter, str.rstrip)[1]
+		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped (_bare): whether ``key``
+		itself is live only a look at the store tells. (The cells of a .tsvz store's as given: every reader strips them as the store says.)"""
+		return _setCells(key, value, self.delimiter, self._bare, False if self._spec else None)[1]
 
 	@staticmethod
 	def _fields(cells):
@@ -12633,13 +12758,15 @@ class TSVZClient(MutableMapping):
 		first of two _keyNames): there the handler is asked first which of them is live.
 		"""
 		key = str(key)
+		if not key:
+			return key, True  # (as in the other classes; a request with an empty KEY is a usage error)
 		try:
 			key.encode('utf-8')
 		except UnicodeEncodeError:
 			if self._errors == 'strict':
 				return key, True
 			key = self._encoded(key)
-		stripped = key.rstrip() or key  # (an empty KEY is a usage error)
+		stripped = self._bare(key) or key
 		if stripped != key and (self._spec or (delete and len(_keyNames(key, self.delimiter)) > 1)):
 			lines, status, _ = self._request(['get', _serveEncode(key)])
 			if status == 0 and lines:
@@ -12659,7 +12786,7 @@ class TSVZClient(MutableMapping):
 			if not lines:
 				raise KeyError(key)
 			row = _serveDecodeLine(lines[0])
-			row[0] = name.rstrip()
+			row[0] = self._bare(name)
 			return row
 		lines = self._request(['get', _serveEncode(name)])[0]
 		if not lines:
@@ -12740,6 +12867,9 @@ class TSVZClient(MutableMapping):
 		cells = self._cells(key, default)
 		if len(cells) < 2:
 			return self.get(key)
+		if not cells[0]:  # (no store holds it: a set says so and writes nothing, and the default is given back, as a TSVZed does)
+			self[key] = default
+			return default
 		if str(key) != cells[0]:
 			# cells[0] is stripped as set strips it; a live key equal to ``key`` wins first (spec §20.2.7).
 			row = self.get(key)
@@ -12782,8 +12912,9 @@ class TSVZClient(MutableMapping):
 		cells = _textCells(defaults or [])
 		if not cells or cells[0] != DEFAULTS_INDICATOR_KEY:
 			cells = [DEFAULTS_INDICATOR_KEY] + cells
-		if (self._spec or '' not in cells[1:] or not any(cells[1:])
-				or _legacyWidthNow(self._fileName, (), False, 'utf8', self.delimiter) == 1):  # (where the reset below would be a row)
+		width = 1 if self._spec or not any(cells[1:]) else _legacyWidthNow(self._fileName, (), False, 'utf8', self.delimiter)
+		cells += [''] * (width - len(cells))  # (a loose file's column that they leave out has none)
+		if width == 1 or '' not in cells[1:]:  # (1: where the reset below would be a row)
 			self._request(['set'] + self._fields(cells), write=True)
 		else:  # (a cell that a loose file's defaults line leaves empty is the one before it: a reset as wide goes first, 5.29)
 			reset = cells[:1] + [''] * (len(cells) - 1)
@@ -12864,6 +12995,7 @@ operations:
                                markers, a .tsv the --x-header it is given
   scrub STORE                  compact the store in place (archival maintenance)
   verify STORE                 check #_checksum_*_# segments (exit 4 on a mismatch)
+                               and look for damaged data (exit 1)
   parts STORE                  list the parts of a multi-part store
   has STORE KEY                exit 0 if KEY is live, 3 if not
   len STORE                    print the number of live keys
@@ -13241,8 +13373,8 @@ def _cliEmitServed(args, delimiter, logger, stdout, response, header=None):
 	"""Print a response (``(rows, diagnostics, status, message)``) as the operation prints on the files (§20.8);
 	return the exit status. ``header``: a loose file's header line in effect (``read``'s table shows it)."""
 	rows, diagnostics, status, message = response
-	for text in diagnostics:
-		logger.teelog(text, 'warning')
+	for text in diagnostics:  # (an error of the handler's is one here too: -q shows it, as on the files)
+		logger.teelog(text, 'error' if text.startswith('TSVZ error:') else 'warning')
 	spec = _isSpecPath(args.store)
 	operation = args.operation
 	if operation in ('read', 'get', 'keys', 'pop', 'popitem', 'setdefault'):
@@ -13334,7 +13466,7 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 		bulk = _cliBulk(args, delimiter, logger, stdin)
 	store = _ServeStore(args.store, delimiter=delimiter, header=args.header, defaults=args.defaults,
 						strict=args.strict, teeLogger=logger, verbose=args.verbose,
-						create=not exists and operation != 'clear',  # clear creates the store itself
+						create=not exists and operation != 'clear' and _isSpecPath(args.store),  # (clear creates it itself; a loose file: _serveDispatch)
 						createDefaults=None if operation == 'setdefault' else [], lazy=True)
 
 	def request(line, bulk=None):
@@ -13349,10 +13481,12 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 			return _cliSetdefaultLookup(args, delimiter, logger, stdout, request)
 		written = ['--x-written'] if operation in ('set', 'append', 'delete') else []  # a failed write fails
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
-		return _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
-							 header=store.header if any(store.header) else None)
+		status = _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
+							   header=store.header if any(store.header) else None)
 	finally:
 		store.close()
+	# (a write that may not outlast a power cut has failed, but for a pop's: its row is printed, and a script that took it for failed would drop it)
+	return 1 if store.writer.syncError and operation not in ('pop', 'popitem') else status
 
 
 def _cliServe(args, delimiter, logger, stdin, stdout):
@@ -13401,7 +13535,8 @@ def _cliServe(args, delimiter, logger, stdin, stdout):
 					  'store half rewritten'.format(args.store), 'error')
 		return 1
 	logger.teelog('tsvz: stopped serving {}'.format(args.store))
-	return 0
+	# (what it wrote may not outlast a power cut, and a sync said so: a service manager, or a `wait`, is not told that all went well)
+	return 1 if handle.store is not None and handle.store.writer.syncError else 0
 
 
 def _cliStop(args, delimiter, logger, stdin, stdout):
@@ -13429,7 +13564,8 @@ def _cliStop(args, delimiter, logger, stdin, stdout):
 			args.store, info.get('pid'), _SERVE_STOP_WAIT, ' ({})'.format(why) if why else ''), 'error')
 		return 1
 	if not status and (_serveLookup(args.store)[0] or {}).get('address') == info['address']:  # (one that stops removes it)
-		status, why = 1, 'left its pointer file, as one that is killed does: a scrub or clear under way can be half done'
+		status, why = 1, ('left its pointer file: the folder of the store was renamed while it ran, or it was killed or a Ctrl-C ended its wait, '
+						  'and then a scrub or clear under way can be half done')
 	if status:
 		logger.teelog('tsvz: {}: the handler stopped, but {}'.format(args.store, why), 'error')
 	return 1 if status else 0
