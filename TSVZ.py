@@ -12707,8 +12707,11 @@ class TSVZClient(MutableMapping):
 
 	def _cells(self, key, value):
 		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells. (The cells of a .tsvz store's as given: every reader strips them as the store says.)"""
-		return _setCells(key, value, self.delimiter, str.rstrip, False if self._spec else None)[1]
+		itself is live only a look at the store tells. A .tsvz store's key loses its spaces, tabs and line ends alone: a reader of one keeps other
+		white space (spec §10.2), and a row set back with it stripped was a second row. (The cells of a .tsvz store's as given: every reader
+		strips them as the store says.)"""
+		nameKey = (lambda given: given.rstrip(' \t\r\n')) if self._spec else str.rstrip
+		return _setCells(key, value, self.delimiter, nameKey, False if self._spec else None)[1]
 
 	@staticmethod
 	def _fields(cells):
@@ -12842,6 +12845,9 @@ class TSVZClient(MutableMapping):
 		cells = self._cells(key, default)
 		if len(cells) < 2:
 			return self.get(key)
+		if not cells[0]:  # (no store holds it: a set says so and writes nothing, and the default is given back, as a TSVZed does)
+			self[key] = default
+			return default
 		if str(key) != cells[0]:
 			# cells[0] is stripped as set strips it; a live key equal to ``key`` wins first (spec §20.2.7).
 			row = self.get(key)

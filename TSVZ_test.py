@@ -35629,6 +35629,7 @@ def test_the_empty_key_is_a_missing_key_to_a_client_too(tmp_path, ext):
 		_touch(p, b'a\t1\n')
 		t = getattr(TSVZ, cls)(p)
 		assert '' not in t and t.get('') is None and t.get('', 'none') == 'none' and t.pop('', 'none') == 'none'
+		assert t.setdefault('', ['', 'x']) == ['', 'x']  # (a client raised ValueError: "a KEY must not be empty")
 		del t['']
 		if ext == 'tsv':
 			with pytest.raises(KeyError):
@@ -35639,6 +35640,19 @@ def test_the_empty_key_is_a_missing_key_to_a_client_too(tmp_path, ext):
 			t.pop('')
 		t.close()
 		assert _bytes(p) == b'a\t1\n'
+
+
+@pytest.mark.parametrize('space', ['\xa0', '\u3000', '\x0c'])
+def test_a_client_sets_back_a_row_whose_key_ends_in_white_space_that_a_tsvz_reader_keeps(tmp_path, space):
+	# (the client stripped it, and the row set back was a second one, beside the old)
+	p, key = str(tmp_path / 's.tsvz'), 'a' + space
+	_touch(p, (key + '\t1\n').encode())
+	with TSVZ.TSVZClient(p) as client:
+		row = client[key]
+		row[1] = '2'
+		client[key] = row
+		client.update({'new' + space: ['x']})
+	assert TSVZ.readTabularFile(p, verbose=False) == {key: [key, '2'], 'new' + space: ['new' + space, 'x']}
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
