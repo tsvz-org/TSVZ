@@ -1338,3 +1338,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: a `TSVZedLite` for each thread, or a `TSVZed`.
 - Why: Windows has no read that leaves the file's position alone (`os.pread`), which ends it elsewhere.
 - Revisit when: 5.33 (a lock around the seek and the read, on Windows alone).
+
+### A program that ends while its store still reads can, very rarely, die at its very end
+- Kind: deferred
+- What the operator sees: a program with a `TSVZed` of a `.tsv`-family file ends while the store's writer thread is in a read that takes more than 0.2 s then (a file of
+  more than about 20,000 rows on a busy machine), or as it gets another program's lock: it can end by SIGABRT (exit code 134 in a shell) once all its work is done and written. 5.31
+  did so in about one of 4,000 runs beside another program's appends, also with small files; 5.32, which gives the thread 0.2 s to end, in none of 41,000, and in none of 2,000 with
+  such long reads.
+- The way out: `close()` the store before the program ends.
+- Why: the thread hashes what it reads with OpenSSL; its end and OpenSSL's own clean-up as the program ends can free the same memory. A longer wait would hold up every program whose
+  store waits for another one's lock.
+- The plan: hash with BLAKE2 from Python's own module, which keeps OpenSSL out of that thread; the wait goes then too.
+- Revisit when: 5.33.
