@@ -1073,7 +1073,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
 		copy = text[known:] + (behind if codec else behind[torn:behind.rfind(b'\n') + 1])
 		if codec and copy:
-			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text), codec, []))) else b''  # (as _inPages has it)
+			# (as _inPages has it: a line that says so in what stands behind counts too, which another program may have appended since the read)
+			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text + behind), codec, []))) else b''
 			lead = _compressBytes(codec, b'\n' + said) if said or not ends else b''
 			copy = lead + copy
 			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)

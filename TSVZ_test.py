@@ -36080,3 +36080,25 @@ def test_a_rewrite_whose_copy_fails_leaves_no_part_of_it_where_what_came_behind_
 		with pytest.raises(OSError):
 			TSVZ._writeText(f.fileno(), len(old), [b'a\t9\nb\t2\n'])
 	assert _bytes(p) == old + late
+
+
+@pytest.mark.parametrize('ext', ['.tsv.gz', '.tsvz.gz'])
+def test_a_defaults_line_appended_between_a_scrubs_read_and_its_lock_changes_no_row_wherever_the_scrub_is_cut(tmp_path, monkeypatch, ext):
+	# (a compressed file that has no line of its own that says how its rows are read: the first copy had none in front that took the new one off them)
+	p, q = str(tmp_path / ('s' + ext)), str(tmp_path / ('q' + ext))
+	head, cell = ('', '') if ext == '.tsvz.gz' else ('id\tv\tw\n', '\t')
+	_touch(p, gzip.compress((head + ''.join('k%d\t%d%s\n' % (i % 100, i, cell) for i in range(300))).encode()))
+	real, seen = TSVZ._specRewriteInPlace, []
+
+	def late(*args, **kwargs):
+		_append_external(p, gzip.compress(b'#_defaults_#\tx\ty\n'))
+		seen.extend([_bytes(p), TSVZ.readTabularFile(p, verbose=False, verifyHeader=False)])
+		with _writes_of(p) as made:
+			seen.append(made)
+			return real(*args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_specRewriteInPlace', late)
+	TSVZ.scrubTabularFile(p, verbose=False, verifyHeader=False)
+	state, want, made = seen
+	for cut in _states(state, made, TSVZ._PAGE):
+		_touch(q, cut)
+		assert TSVZ.readTabularFile(q, verbose=False, verifyHeader=False) == want
