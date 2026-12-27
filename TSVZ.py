@@ -9912,7 +9912,7 @@ class TSVZedLite(MutableMapping):
 	column serving as the key. The class maintains an in-memory index of file positions for efficient
 	random access while keeping the actual data on disk.
 	TSVZedLite is designed for light memory footprint and forgoes some features from TSVZed, Notably,
-	- Does not support simultaneous multi-process access, but for lookups in threads and in children that fork() made (5.32; not on Windows).
+	- Does not support simultaneous multi-process access, but for lookups in threads and in children that fork() made (5.32; on Windows 5.33).
 	- Does not support compressed file formats.
 	- Does not support automatic file rewriting on load / exit / periodically.
 	- Does not support append worker thread for background writes.
@@ -10053,6 +10053,7 @@ class TSVZedLite(MutableMapping):
 			_warnOnce(self, 'compressed', fileName, 'compressed file: TSVZedLite keeps rows in memory and appends new compressed members')
 		self.indexes = dict() if indexes is ... else indexes
 		self.fileObj = None if fileObj is ... else fileObj
+		self._seeking = _SectionLock()  # of the file object's one position, where a read moves it (_lineAt); a copy() shares both
 		if self._spec or indexes is ...:
 			index = self._read(hold=fileObj is ...)  # (a .tsvz store given an index too: its markers say how its rows read)
 			if indexes is ...:
@@ -10140,18 +10141,20 @@ class TSVZedLite(MutableMapping):
 		and one that moved it between another's seek and its read had that one miss a key that is there (5.32)."""
 		f = self.fileObj
 		# (another file object is read as it gives its bytes: its descriptor, if it has one, may hold other ones, a gzip.open()'s the compressed)
-		if isinstance(getattr(f, 'raw', None), io.FileIO):
-			if hasattr(os, 'pread'):
-				line = os.pread(f.fileno(), 1 << 12, pos)  # (a page: nearly every line is whole in the first look)
-				while b'\n' not in line:  # (a longer one, twice as much at each look; or the file's last, with no end)
-					more = os.pread(f.fileno(), len(line) or 1, pos + len(line))
-					if not more:
-						return line
-					line += more
-				return line[:line.index(b'\n') + 1]
-			f.seek(0, os.SEEK_END)  # (Windows: drops what it had read ahead, as the row may have been written through another descriptor)
-		f.seek(pos)
-		return f.readline()
+		plain = isinstance(getattr(f, 'raw', None), io.FileIO)
+		if plain and hasattr(os, 'pread'):
+			line = os.pread(f.fileno(), 1 << 12, pos)  # (a page: nearly every line is whole in the first look)
+			while b'\n' not in line:  # (a longer one, twice as much at each look; or the file's last, with no end)
+				more = os.pread(f.fileno(), len(line) or 1, pos + len(line))
+				if not more:
+					return line
+				line += more
+			return line[:line.index(b'\n') + 1]
+		with self._seeking:  # (Windows, or another file object: a seek and its read are one step for the threads that share the position, 5.33)
+			if plain:
+				f.seek(0, os.SEEK_END)  # (drops what it had read ahead, as the row may have been written through another descriptor)
+			f.seek(pos)
+			return f.readline()
 
 	def _specReadAt(self, pos, key=...):
 		"""Read the row at ``pos`` under the marker state in force there (found by bisection)."""
@@ -10735,6 +10738,7 @@ file_descriptor:{None if self.fileObj is None or self.fileObj.closed else self.f
 		if not self._spec:  # (a .tsvz copy has read the file's)
 			new.defaults, new._defaultsBefore = self.defaults, self._defaultsBefore
 		new._keptName = self._keptName  # (not bound again from the directory of now: a rename takes the copy along too)
+		new._seeking = self._seeking
 		eprint("""
 		Warning: Copying TSVZedLite will share the same file object and indexes. 
 		Changes in one will affect the other, and a switchFile() of one leaves the other without its file and its rows:

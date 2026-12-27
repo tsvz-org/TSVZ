@@ -35061,6 +35061,49 @@ def test_a_lites_lookup_leaves_the_files_one_position_alone(tmp_path, ext, held)
 		lite['a']
 
 
+class _HeldInItsRead(object):
+	"""The open file ``f``, whose first readline() waits, once it said so (``inside``), for another lookup's readline(): a moment, as that one may wait for it."""
+
+	def __init__(self, f):
+		self.f, self.raw, self.reads = f, getattr(f, 'raw', None), []
+		self.inside, self.other = threading.Event(), threading.Event()
+
+	def __getattr__(self, name):
+		return getattr(self.f, name)
+
+	def readline(self):
+		self.reads.append(1)
+		if len(self.reads) == 1:
+			self.inside.set()
+			self.other.wait(0.5)
+			return self.f.readline()
+		try:
+			return self.f.readline()
+		finally:
+			self.other.set()
+
+
+@pytest.mark.parametrize('who', ['the same', 'a copy'])
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz', 'bytes'])
+def test_two_threads_look_up_in_one_lite_where_only_the_files_position_says_where(tmp_path, monkeypatch, ext, who):
+	# (Windows has no os.pread, and another file object than a plain file has its position alone: one thread moved it between the other's seek and its read,
+	# which then missed a key that is there)
+	if hasattr(os, 'pread'):
+		monkeypatch.delattr(os, 'pread')
+	p, data = str(tmp_path / 's.tsv{}'.format('z' * (ext == 'tsvz'))), b'a\t1\nb\t2\nc\t3\n'
+	_touch(p, data)
+	lite = TSVZ.TSVZedLite(p) if ext != 'bytes' else TSVZ.TSVZedLite(p, indexes={'a': 0, 'b': 4, 'c': 8}, fileObj=io.BytesIO(data))
+	held = lite.fileObj = _HeldInItsRead(lite.fileObj)
+	other, got = lite if who == 'the same' else lite.copy(), []
+	first = threading.Thread(target=lambda: got.append(lite.get('a')))
+	first.start()
+	assert held.inside.wait(30)
+	assert other['c'] == ['c', '3']
+	first.join(30)
+	assert got == [['a', '1']] and lite['b'] == ['b', '2']
+	lite.close()
+
+
 @pytest.mark.parametrize('held', ['bytes', 'gzip', 'buffered gzip'])
 def test_a_lite_reads_through_a_file_object_that_is_no_plain_file(tmp_path, held):
 	# (its descriptor, if it has one, holds other bytes than it gives, and it may refuse a seek from the end)
