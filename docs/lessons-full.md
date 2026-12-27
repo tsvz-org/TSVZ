@@ -1518,3 +1518,9 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a write counted as done once the bytes were handed over, whatever a reader makes of them; and the sync came after the answer.
 - Lesson: the exit code of a write promises that a read gives it back: refuse what the format takes for something else, and answer after the last step that can fail. Where the
   answer itself is the only copy of a thing, hand it over and say the failure beside it.
+
+## 2026-12-27 TSVZ 5.34: a rewrite that finds no room puts the old text back
+- Changed: where a rewrite has no room for its text a second time, writes over the old one, and that fails (a file size limit, a full disk, an I/O error, a Ctrl-C), the old bytes are put back, as up to 5.30; where even that fails, the error says that the file is damaged. A copy that fails is cut off before what stood behind the text is written again.
+- Why we had to change: 5.31 to 5.33 stopped half way. A `scrub` of a store that others had made longer than its own `ulimit -f` allows left 652 of 900 rows gone at a limit of 10,000 bytes; 5.30 left the file as it was.
+- Original design was wrong because: 5.31 took out 5.30's reserve and put-back, since a copy behind the old text covers every failure where there is room for one. The branch without a copy kept 5.30's write and lost its guard. Its test made that rewrite fail only at the write behind the old text, never at the write over it.
+- Lesson: when a change takes a guard out, list each failure that the guard stood for, and run the program against each, in every branch that still writes the old way.

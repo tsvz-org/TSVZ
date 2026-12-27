@@ -512,7 +512,7 @@ older stops at such a place: read it with 5.31. A power cut can leave a row too 
 a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-appended-to-a-tsv-file-is-read-as-a-shorter-row-or-deletes-its-key)); a `.tsvz` store drops it.
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
 that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite needs room for the new text a second time. Without that room it
-writes over the old text at once, and a cut can then lose rows.
+writes over the old text at once, and puts it back where that fails (5.34); a kill or a power cut can then still lose rows.
 
 One that fails (a full disk, an I/O error), or that cannot make again a file that was removed,
 leaves memory to count as the good copy, whatever the file holds, as it does when
@@ -547,6 +547,13 @@ a script gives: a count, a date, `date +%s` (5.31).
 Where a copy has taken rows so, do not remove it: it holds every row since. Stop the programs that write to the store, `gunzip` the copy where it is
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
+
+## Upgrading to 5.34 from 5.33
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+**Where a `scrub` or another rewrite on 5.31 to 5.33 failed with `File too large`, `No space left on device` or `Disk quota exceeded` (`tsvz`: exit status 1), look at the store: rows can be
+gone or old, and only a backup has them.** It had no room for the new text a second time (a full disk, a file longer than `ulimit -f`) and stopped half way through the old one. 5.34 puts the old text back.
 
 ## Upgrading to 5.33 from 5.32
 

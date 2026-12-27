@@ -156,11 +156,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a `rewrite()`, `mapToFile()` or `hardMapToFile()` called there runs in the caller's thread, as in 4.9. A Ctrl-C
   cuts the write where it is; if the program goes on, the next rewrite makes the file again from memory under the merge rule.
   From 5.31 the file says each of its rows wherever the write is cut (read a compressed one with 5.31: older versions stop at
-  that place), but where the disk had no room for the text a second time.
+  that place). Where the disk had no room for the text a second time, a Ctrl-C's cut is undone from 5.34 (the old text is
+  put back); 5.31 to 5.33 could lose rows there.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31.
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31 and 5.34.
 
 ### A Ctrl-C in a store's clear() after close(), or in a forked child, can leave memory empty and the file full
 - Kind: known limitation
@@ -326,8 +327,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a store's rewrite fails (a full disk, an I/O error), the program forks, and the parent ends without getting
   one through (a daemon's `os._exit`, a kill). The child's `close()` or normal exit only appends its own rows; 5.16's made the file
   again from its memory. From 5.31 the file then says every row that it held, as a rewrite puts its text behind the old one before it
-  writes over that. It can still be damaged where the disk had no room for the text a second time and an I/O error came as it was
-  written over the old one, or where a parent on 5.30 or older failed: a read of a compressed file then gets some rows as they were before that rewrite, and misses others.
+  writes over that. It can still be damaged where the disk had no room for the text a second time, an I/O error came as it was
+  written over the old one and the old text could not be put back either (5.34, and the error then says so; 5.31 to 5.33 did not
+  try), or where a parent on 5.30 or older failed: a read of a compressed file then gets some rows as they were before that rewrite, and misses others.
 - The way out: call `rewrite(force=True)` in the child (up to 5.28: set `rewrite_on_exit` again there). It mends a compressed file
   only where the parent appended nothing after the damage. Opening the store after the fork mends nothing.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2

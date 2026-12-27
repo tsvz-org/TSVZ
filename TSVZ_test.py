@@ -35954,3 +35954,129 @@ def test_defaults_of_fewer_cells_take_the_place_of_all_that_a_file_had(tmp_path,
 	assert TSVZ.readTabularFile(p, verbose=False)['s'] == ['s', '1', '', '']
 	with TSVZ.TSVZed(p, verbose=False) as t:
 		assert t.defaults[:2] == ['#_defaults_#', 'X'] and not any(t.defaults[2:])
+
+
+# ==========================================================================
+# 5.34: a rewrite that finds no room for a copy, and fails, leaves the file as it was
+# ==========================================================================
+@pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_FSIZE')
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz', '.tsvz.gz'])
+def test_a_scrub_of_a_store_longer_than_the_file_size_limit_leaves_it_as_it_was(tmp_path, ext):
+	# (a job under `ulimit -f`, on a store that others have made longer than that: 5.31 to 5.33 wrote over the old text until the limit stopped them,
+	# and rows were gone or old)
+	p = str(tmp_path / ('s' + ext))
+	rows = b''.join(b'k%04d\t%s\n' % (i, hashlib.sha256(b'%d' % i).hexdigest().encode()) for i in range(600))
+	data = rows.replace(b'\t', b'\t0') + rows  # (every key set again: the scrub's text is about half as long)
+	_touch(p, gzip.compress(data) if ext.endswith('.gz') else data)
+	code = '\n'.join([
+		'import errno, resource, signal, sys',
+		'sys.path.insert(0, sys.argv[1])',
+		'import TSVZ',
+		'signal.signal(signal.SIGXFSZ, signal.SIG_IGN)',
+		'p = sys.argv[2]',
+		'old = open(p, "rb").read()',
+		'TSVZ.scrubTabularFile(p, verbose=False)',
+		'new = len(open(p, "rb").read())',
+		'for limit in (new - 1, new // 2, 4096, 100):',
+		'    open(p, "wb").write(old)',
+		'    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, resource.RLIM_INFINITY))',
+		'    try:',
+		'        TSVZ.scrubTabularFile(p, verbose=False)',
+		'        said = "made"',
+		'    except OSError as e:',
+		'        said = errno.errorcode[e.errno] + (" damaged" if "damaged" in str(e) else "")',
+		'    resource.setrlimit(resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY,) * 2)',
+		'    print(said, open(p, "rb").read() == old)'])
+	done = subprocess.run([sys.executable, '-c', code, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+	assert done.stdout.splitlines() == ['EFBIG True'] * 4, (done.stdout, done.stderr)
+
+
+def _no_room_for_a_copy(monkeypatch):
+	def full(fd, length):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	monkeypatch.setattr(TSVZ, '_lookForRoom', full)
+
+
+def _fail_a_call(monkeypatch, p, at, how='before', error=None, stays=None):
+	"""Return a list that gets each write, cut and sync of the file ``p``. The one numbered ``at`` (None: none) raises ``error``: in place of the call,
+	with half of a write made, or after it. ``stays``: what every later write raises."""
+	made, st = [], os.stat(p)
+
+	def patched(name, real):
+		def call(fd, *args):
+			now = os.fstat(fd)
+			if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+				return real(fd, *args)
+			made.append(name)
+			if at is None or len(made) - 1 < at:
+				return real(fd, *args)
+			if len(made) - 1 > at:
+				if stays is not None and name == 'write':
+					raise stays
+				return real(fd, *args)
+			if how == 'half' and name == 'write':
+				real(fd, bytes(args[0][:len(args[0]) // 2]))
+			elif how == 'after':
+				real(fd, *args)
+			raise error
+		return call
+	for name in ('write', 'ftruncate', 'fsync'):
+		monkeypatch.setattr(os, name, patched(name, getattr(os, name)))
+	return made
+
+
+_FAILURES = [OSError(getattr(errno, name, errno.ENOSPC), name) for name in ('ENOSPC', 'EDQUOT', 'EFBIG', 'EIO')] + [KeyboardInterrupt()]
+
+
+@pytest.mark.parametrize('error', _FAILURES, ids=['ENOSPC', 'EDQUOT', 'EFBIG', 'EIO', 'ctrl-c'])
+@pytest.mark.parametrize('how', ['before', 'half', 'after'])
+@pytest.mark.parametrize('grows', [False, True], ids=['shorter', 'longer'])
+def test_a_rewrite_with_no_room_for_a_copy_that_fails_at_any_call_leaves_the_file_as_it_was(tmp_path, monkeypatch, grows, how, error):
+	p = str(tmp_path / 's.tsv')
+	old = b''.join(b'k%d\told\n' % i for i in range(3000))
+	new = old.replace(b'old', b'changed' if grows else b'n')
+	_no_room_for_a_copy(monkeypatch)
+	_touch(p, old)
+	with monkeypatch.context() as m:
+		made = _fail_a_call(m, p, None)
+		TSVZ._specRewriteInPlace(p, new)
+	calls = list(made)
+	assert _bytes(p) == new and calls.count('fsync') >= 2 and calls.count('write') >= 1
+	for at in range(len(calls)):
+		_touch(p, old)
+		with monkeypatch.context() as m:
+			_fail_a_call(m, p, at, how, error)
+			with pytest.raises(type(error)):
+				TSVZ._specRewriteInPlace(p, new)
+		# (the last sync, and before it the cut once it is made, follow the whole text and its sync: the new one stays)
+		done = at == len(calls) - 1 or not grows and how == 'after' and at == len(calls) - 2
+		assert _bytes(p) == (new if done else old), (at, calls)
+
+
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'EIO'), KeyboardInterrupt()], ids=['EIO', 'ctrl-c'])
+def test_a_rewrite_whose_old_bytes_cannot_be_put_back_says_that_the_file_is_damaged(tmp_path, monkeypatch, capsys, error):
+	p = str(tmp_path / 's.tsv')
+	old = b''.join(b'k%d\told\n' % i for i in range(3000))
+	_touch(p, old)
+	_no_room_for_a_copy(monkeypatch)
+	with monkeypatch.context() as m:
+		# (call 0 takes off what there is of a copy; call 1 writes over the old text: half of it, and no write gets through after that)
+		_fail_a_call(m, p, 1, 'half', error, stays=OSError(errno.EIO, 'EIO'))
+		with pytest.raises(type(error)) as raised:
+			TSVZ._specRewriteInPlace(p, old.replace(b'old', b'n'))
+	said = str(raised.value) + capsys.readouterr().err
+	assert 'the old bytes could not be put back' in said and 'the file is damaged' in said and _bytes(p) != old
+	if isinstance(error, OSError):
+		assert raised.value.errno == errno.EIO
+
+
+def test_a_rewrite_whose_copy_fails_leaves_no_part_of_it_where_what_came_behind_cannot_be_written_again(tmp_path, monkeypatch):
+	# (a part of a copy can end within a line, which would be a row with another value)
+	p = str(tmp_path / 's.tsv')
+	old, late = b'a\t1\nb\t2\n', b'c\t3\n'  # (late: appended since the writer's look)
+	_touch(p, old + late)
+	with open(p, 'r+b') as f, monkeypatch.context() as m:
+		_fail_a_call(m, p, 0, 'half', OSError(errno.EIO, 'EIO'), stays=OSError(errno.EIO, 'EIO'))
+		with pytest.raises(OSError):
+			TSVZ._writeText(f.fileno(), len(old), [b'a\t9\nb\t2\n'])
+	assert _bytes(p) == old + late
