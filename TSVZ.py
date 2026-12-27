@@ -7242,22 +7242,20 @@ class TSVZed(OrderedDict):
 		self._wake = _Flag()  # set when one is handed: the thread does not wait out its tick
 		self._workerDone = _Flag()  # set as the writer thread ends (_workerRuns)
 		self._workerPid = os.getpid()
-		self.appendThread  = threading.Thread(target=self._appendWorker,daemon=True)
-		_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
 		began = False
-		try:
+		self.appendThread  = threading.Thread(target=self._appendWorker,daemon=True)
+		try:  # (no call before it: a Ctrl-C there left a store with a thread that never began, whose end waited for it for ever)
+			_STORES[id(self)] = _LIVE_STORES[id(self)] = self  # before load(): what it writes is finished at exit, whatever ends the program
 			self.appendThread.start()
 			began = True
 			self.load()
-		except BaseException as e:
+		except BaseException:
 			if not began:
 				self._workerDone.set()  # (no thread can start, at a limit: none is waited for)
-			if isinstance(e, Exception):
-				self._finish()  # it did not load: nothing of it is written at exit
-			else:
-				# A Ctrl-C: as at the exit, which waits for a write under way (rewrite_on_load), not for a load that waits for another program's lock.
-				self.rewrite_on_exit = False
-				self._atExit()
+			# It did not load: nothing of it is written at exit. As at the exit, a write under way (rewrite_on_load) is waited for, and a load that
+			# waits for another program's lock is not: a Ctrl-C ends that wait, and so does what a signal handler raises (a time limit's).
+			self.rewrite_on_exit = False
+			self._atExit()
 			raise
 		self._constructed = True
 

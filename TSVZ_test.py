@@ -35561,25 +35561,45 @@ def test_an_open_whose_writer_thread_cannot_start_raises_and_leaves_nothing_to_w
 	assert (done.returncode, done.stdout, done.stderr) == (0, "can't start new thread\n0\n", '')
 
 
+@pytest.mark.parametrize('stopped', [KeyboardInterrupt, SystemExit, TimeoutError])
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_a_ctrl_c_in_an_open_that_the_program_catches_leaves_no_store_behind(tmp_path, monkeypatch, ext):
+def test_a_ctrl_c_in_an_open_that_the_program_catches_leaves_no_store_behind(tmp_path, monkeypatch, ext, stopped):
 	# (its thread went on reading the file, and the exit waited for the store)
 	p, made = str(tmp_path / ('s.' + ext)), []
 	_touch(p, b'a\t1\n')
 
 	def load(self):
 		made.append(self)
-		raise KeyboardInterrupt
+		raise stopped
 	monkeypatch.setattr(TSVZ.TSVZed, 'load', load)
-	with pytest.raises(KeyboardInterrupt):
+	with pytest.raises(stopped):
 		TSVZ.TSVZed(p, verbose=False)
 	assert id(made[0]) not in TSVZ._LIVE_STORES
 	made[0].appendThread.join(60)
 	assert not made[0].appendThread.is_alive()
 
 
+@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
+def test_a_ctrl_c_before_the_writer_thread_begins_leaves_nothing_to_wait_for(tmp_path, monkeypatch, ext):
+	# (between the making of the thread and its start: the program hung as the store was collected, or at its end)
+	p, made = str(tmp_path / ('s.' + ext)), []
+
+	class Cut(dict):
+		def __setitem__(self, key, store):
+			made.append(store)
+			raise KeyboardInterrupt
+	monkeypatch.setattr(TSVZ, '_LIVE_STORES', Cut())
+	with pytest.raises(KeyboardInterrupt):
+		TSVZ.TSVZed(p, verbose=False)
+	runs = made[0]._workerRuns()
+	made[0]._workerDone.set()  # (or it would hang here as it is collected)
+	assert len(made) == 1 and not runs
+
+
 @pytest.mark.skipif(not _UNIX, reason='a lock that another open of the file excludes')
-def test_a_ctrl_c_in_an_open_that_waits_for_another_programs_lock_ends_it_at_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stopped', [KeyboardInterrupt, TimeoutError])
+def test_a_signal_in_an_open_that_waits_for_another_programs_lock_ends_it_at_once(tmp_path, monkeypatch, stopped):
+	# (a Ctrl-C, and a handler that raises an error of its own, as a time limit's does: that one waited for the lock all the same)
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'id\tv\na\t1\n')
 	real, began = TSVZ.TSVZed._reload, threading.Event()
@@ -35593,11 +35613,16 @@ def test_a_ctrl_c_in_an_open_that_waits_for_another_programs_lock_ends_it_at_onc
 		freed = threading.Timer(60, TSVZ._unlockFile, (f,))  # (a wait for the lock ends then, and fails here)
 		freed.start()
 
+		waited, calls = TSVZ._waited, []
+
 		def interrupted(flag, timeout):
 			assert began.wait(60)
-			raise KeyboardInterrupt
+			calls.append(1)
+			if len(calls) == 1:
+				raise stopped
+			return waited(flag, timeout)
 		monkeypatch.setattr(TSVZ, '_waited', interrupted)
-		with pytest.raises(KeyboardInterrupt):
+		with pytest.raises(stopped):
 			TSVZ.TSVZed(p, verbose=False)
 		assert freed.is_alive()
 		freed.cancel()
