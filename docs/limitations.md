@@ -156,11 +156,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   a `rewrite()`, `mapToFile()` or `hardMapToFile()` called there runs in the caller's thread, as in 4.9. A Ctrl-C
   cuts the write where it is; if the program goes on, the next rewrite makes the file again from memory under the merge rule.
   From 5.31 the file says each of its rows wherever the write is cut (read a compressed one with 5.31: older versions stop at
-  that place), but where the disk had no room for the text a second time.
+  that place). Where the disk had no room for the text a second time, a Ctrl-C's cut is undone from 5.34 (the old text is
+  put back; not where that needs room too, as on btrfs); 5.31 to 5.33 could lose rows there.
 - Why: calls after `close()` and writes from forked children are rare, and covering them means starting a writer
   thread again in both cases, with its lifetime to get right.
 - Revisit when: someone writes through a closed store or from a forked child and hits it.
-- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31.
+- Approved: 2026-10-29, the user chose "Known limitation (Recommended)". Narrowed in 5.31 and 5.34.
 
 ### A Ctrl-C in a store's clear() after close(), or in a forked child, can leave memory empty and the file full
 - Kind: known limitation
@@ -326,8 +327,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a store's rewrite fails (a full disk, an I/O error), the program forks, and the parent ends without getting
   one through (a daemon's `os._exit`, a kill). The child's `close()` or normal exit only appends its own rows; 5.16's made the file
   again from its memory. From 5.31 the file then says every row that it held, as a rewrite puts its text behind the old one before it
-  writes over that. It can still be damaged where the disk had no room for the text a second time and an I/O error came as it was
-  written over the old one, or where a parent on 5.30 or older failed: a read of a compressed file then gets some rows as they were before that rewrite, and misses others.
+  writes over that. It can still be damaged where the disk had no room for the text a second time, an I/O error came as it was
+  written over the old one and the old text could not be put back either (5.34, and the error then says so; 5.31 to 5.33 did not
+  try), or where a parent on 5.30 or older failed: a read of a compressed file then gets some rows as they were before that rewrite, and misses others.
 - The way out: call `rewrite(force=True)` in the child (up to 5.28: set `rewrite_on_exit` again there). It mends a compressed file
   only where the parent appended nothing after the damage. Opening the store after the fork mends nothing.
 - Why: a forked child takes none of its parent's duties to the file (the 5.17 design check; the user's pick "Take H2
@@ -1332,3 +1334,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   mode no BLAKE2, so the wait has to stay for them; and where the processor has instructions for SHA-256, to follow another program's append took the thread 1.5 to 2.8 times as long.
 - Revisit when: somebody sees it.
 - Approved: chief's decision C1625, 2026-12-27, not the user's words. The user did not ask for it. To undo, the user says: "a longer wait at the end".
+
+### On btrfs a rewrite that finds no room can lose rows
+- Kind: deferred
+- What the operator sees: on a btrfs with less free room (or less left of a quota) than the new text needs, a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one
+  column, that cannot be done by cutting the file alone, can stop half way: `tsvz` exits 1, the error says that the file is damaged, and rows are gone or old. 5.30 and 5.33 lost 3,493 to
+  10,000 of 20,000 rows so. ZFS, a Mac (APFS) and network mounts may do the same: they were not run. A full ext4, XFS or tmpfs loses none.
+- The way out: make room first: room for the new text once more. A backup has the rows.
+- Why: btrfs writes each block anew, so writing over the old text needs room, and so does putting it back.
+- Revisit when: 5.35. Whether such a rewrite is to fail at once there, with the file as it was, is asked (docs/progress.md, QT72).
+- Noted: 2026-12-27.

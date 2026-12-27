@@ -47,7 +47,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.33'
+version = '5.34'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-27'
@@ -853,17 +853,27 @@ def _writeAt(fd, at, data):
 
 def _writeAtEnd(fd, end, data):
 	"""Write ``data`` behind the file, which a look found ``end`` bytes long, and not over what a program that takes no lock has appended since: with O_APPEND
-	(Windows has no way to set it on an open file: there it goes where the file is seen to end just before). Returns where ``data`` begins."""
-	if os.name == 'posix':
-		flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-		fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
-		try:
-			_writeAt(fd, end, data)
-		finally:
+	(Windows has no way to set it on an open file: there it goes where the file is seen to end just before). Returns where ``data`` begins. Where the write
+	fails, what there is of it is cut off again, and no row that came before it."""
+	flags, begun = fcntl.fcntl(fd, fcntl.F_GETFL) if os.name == 'posix' else None, None
+	try:
+		if flags is None:
+			end = os.fstat(fd).st_size
+		else:
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
+		os.lseek(fd, end, os.SEEK_SET)
+		made = os.write(fd, data)
+		begun = os.lseek(fd, 0, os.SEEK_CUR) - made
+		_writeAll(fd, memoryview(data)[made:])
+	except BaseException:
+		now = os.lseek(fd, 0, os.SEEK_CUR)
+		if now > end:  # (else there is nothing of it)
+			_cutTo(fd, max(now - len(data), end) if begun is None else begun)  # (None: a Ctrl-C right behind the first write)
+		raise
+	finally:
+		if flags is not None:
 			fcntl.fcntl(fd, fcntl.F_SETFL, flags)
-	else:
-		_writeAt(fd, os.fstat(fd).st_size, data)
-	return os.lseek(fd, 0, os.SEEK_CUR) - len(data)
+	return begun
 
 
 def _readAt(fd, at, length):
@@ -964,6 +974,71 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
+def _cutTo(fd, end):
+	"""Cut the file to ``end`` bytes where it is longer. (Under a file size limit a Mac refuses a cut to more bytes than that, also one that cuts nothing.)"""
+	if os.fstat(fd).st_size > end:
+		os.ftruncate(fd, end)
+
+
+def _restore(fd, old):
+	"""Make the file begin with the bytes ``old`` again, after a write over them that failed: page by page, the last one first, and only where it holds others.
+	(What stopped that write stops this one too. A size limit, no sooner: nothing is left to undo behind it. A full disk that writes each block anew (btrfs) can stop
+	it anywhere: the file is then as if that write had stopped sooner.)"""
+	for at in range((len(old) - 1) // _PAGE * _PAGE, -1, -_PAGE):
+		page = old[at:at + _PAGE]
+		if _readAt(fd, at, len(page)) != page:
+			try:
+				_writeAt(fd, at, page)
+			except OSError:
+				if _readAt(fd, at, len(page)) != page:
+					raise
+
+
+def _cutBehind(fd, end, stop, came):
+	"""Cut the open file at ``stop``, behind the new text. What a program that takes no lock has appended behind ``end`` is moved up to there first, and
+	added to the list ``came``."""
+	_writeAt(fd, 0, _readAt(fd, 0, 1))  # (as it is there: an append that has waited for a write goes before this one)
+	while True:  # (moved up until the file has stopped growing: what comes between the last look and the cut is cut off)
+		more = _readAt(fd, end, os.fstat(fd).st_size - end)
+		if not more:
+			break
+		came.append(more)
+		_writeAt(fd, stop, more)
+		end, stop = end + len(more), stop + len(more)
+	os.ftruncate(fd, stop)
+
+
+def _writeWithoutCopy(fd, size, text):
+	"""Write ``text`` over the open file, of which ``size`` bytes are looked at, where there is no room for a copy of it behind them; sync and cut. Where
+	that fails, the old bytes are put back, as up to 5.30, and it raises. Returns whether a program that takes no lock has appended meanwhile (_cutBehind)."""
+	old, came = b'', []
+	try:
+		_writeAt(fd, size, text[size:])  # (all the room it needs)
+		old = _readAt(fd, 0, size)  # (before the first change of it, and no sooner: what is appended before that write is lost under it)
+		_writeAt(fd, 0, text[:size])
+		_fsync(fd)  # (a network file system may say only here that there is no room; and before the cut, which the disk may else take first)
+		if size > len(text):
+			_cutBehind(fd, size, len(text), came)
+	except BaseException as e:
+		if os.fstat(fd).st_size < size:  # (it is cut, which follows the whole text and its sync: done)
+			raise
+		try:
+			_restore(fd, old + b''.join(came))  # (what was moved up can have gone over where it stood)
+			if len(text) > size:  # (last: where the old bytes cannot be put back, rows that they had can be in the text's end alone. What came behind it moves up)
+				more = _readAt(fd, len(text), os.fstat(fd).st_size - len(text))
+				_writeAt(fd, size, more)
+				_cutTo(fd, size + len(more))
+			_fsync(fd)
+		except OSError as undo:
+			damaged = 'the rewrite failed ({!r}) and the old bytes could not be put back ({}): the file is damaged'.format(e, undo)
+			if isinstance(e, Exception):
+				raise OSError(getattr(e, 'errno', None) or undo.errno, damaged) from e
+			_warn('TSVZ warning: ' + damaged)  # (an interrupt stays an interrupt)
+		raise
+	_fsync(fd)
+	return bool(came)
+
+
 def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
@@ -975,7 +1050,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
 	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
-	the text twice, it is written over the old one at once, as up to 5.30, or, longer than that and with no room either, not at all.
+	the text twice, it is written over the old one at once, and what was there is put back where that fails, as up to 5.30 (_writeWithoutCopy).
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
@@ -1026,7 +1101,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
 		copy = text[known:] + (behind if codec else behind[torn:behind.rfind(b'\n') + 1])
 		if codec and copy:
-			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text), codec, []))) else b''  # (as _inPages has it)
+			# (as _inPages has it: a line that says so in what stands behind counts too, which another program may have appended since the read)
+			said = says if says and any(map(_SAYS.search, _checkedMembers(io.BytesIO(text + behind), codec, []))) else b''
 			lead = _compressBytes(codec, b'\n' + said) if said or not ends else b''
 			copy = lead + copy
 			copy *= 1 + max(-((size - at) // len(copy)), 0)  # (the last one stands behind where the text will end)
@@ -1048,10 +1124,12 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			return None
 		late = behind[torn:]
 		stop = at + len(late)
+		own = None  # (where what is written behind the file begins, once it is: a failure cuts that off, and no row that came before it)
 		try:
 			if codec and copy:
 				begin, past = end, end + len(copy)
 				_lookForRoom(fd, len(copy))
+				own = end
 				_writeAt(fd, begin, lead)  # (first: what is there of the copy without it would go on a last line that has no end, or read under other defaults)
 				_fillIn(fd, begin, copy)
 			elif copy:
@@ -1065,7 +1143,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				if end > whole:
 					_writeAt(fd, whole, b'\n' * (end - whole))
 				# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it.
-				landed = _writeAtEnd(fd, end, line[lead - gap:] if gap <= lead else b'\n' * (gap - lead) + line)
+				landed = own = _writeAtEnd(fd, end, line[lead - gap:] if gap <= lead else b'\n' * (gap - lead) + line)
 				line, past = None, landed + gap + len(copy)
 				if landed > end:  # (such a row came: it is one more behind the text, and the copy goes to the first whole page that leaves it there)
 					more = _readAt(fd, end, landed - end)
@@ -1077,18 +1155,20 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				_fsync(fd)
 				end, copied = past, True
 		except BaseException as e:
-			_writeAt(fd, began, behind)
-			os.ftruncate(fd, end)
+			if own is not None:
+				_cutTo(fd, own)  # (first: it needs no room, and no part of a copy is to stay where the next write fails)
+			try:
+				_writeAt(fd, began, behind)
+			except OSError as undo:  # (a size limit stops a write of what is there already, and one of a text that fits not. No room for it: none to write over the old text either)
+				if undo.errno != errno.EFBIG or _readAt(fd, began, len(behind)) != behind:
+					raise
 			if getattr(e, 'errno', None) not in _NO_ROOM:
 				raise
 		text += late
 		if copy and not copied:
-			try:
-				_writeAt(fd, end, text[end:])  # (all the room it needs)
-			except BaseException:
-				os.ftruncate(fd, end)
-				raise
-			_writeAt(fd, 0, text[:end])
+			copy = line = None  # (let go of before the old bytes are read)
+			more = _readAt(fd, end, os.fstat(fd).st_size - end)  # (rows that came since the last look)
+			return True, at, _writeWithoutCopy(fd, end + len(more), text + more) or bool(late or more)
 		elif codec:
 			if lone:  # (a row can be in it: it is on the disk before the member that held it goes)
 				_writeAt(fd, 0, first)
@@ -1118,17 +1198,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				_writeAt(fd, begin + i, blank * len(piece))
 			_fsync(fd)
 			return True, at, True
+	came = []
 	if end > stop:
-		_writeAt(fd, 0, _readAt(fd, 0, 1))  # (as it is there: an append that has waited for a write goes before this one)
-		while True:  # (moved up until the file has stopped growing: what comes between the last look and the cut is cut off)
-			more = _readAt(fd, end, os.fstat(fd).st_size - end)
-			if not more:
-				break
-			_writeAt(fd, stop, more)
-			late, end, stop = late + more, end + len(more), stop + len(more)
-		os.ftruncate(fd, stop)
+		_cutBehind(fd, end, stop, came)
 	_fsync(fd)
-	return True, at, bool(late)
+	return True, at, bool(late or came)
 
 
 def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
@@ -6384,7 +6458,7 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 					__teePrintOrNot(f'Warning: Header mismatch in {fileName}. Keeping original header in file...','warning',teeLogger)
 			lines = _specKeptHeader(load, header, delimiter, errors) + _specPreamble(load.state, delimiter, version=False)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),
-									   expect=stamp, memberSize=load.state.memberSize, known=load.infos[0].known)
+									   expect=stamp, memberSize=load.state.memberSize, known=load.infos[0].known, says=_specSays(_normalizeDefaults(defaults, delimiter), delimiter))
 			if done is not None:
 				cleared, seen = True, done[1]
 				break
@@ -6397,6 +6471,12 @@ def _specClear(fileName, teeLogger=None, header='', verifyHeader=False, verbose=
 	if verbose and cleared:
 		__teePrintOrNot(f"Cleared {fileName}",teeLogger=teeLogger)
 	return cleared, seen
+
+
+def _specSays(given, delimiter):
+	"""The marker lines after which a reader of its own defaults ``given`` (a list, _normalizeDefaults) reads rows as if it had met no marker before (_inPages)."""
+	lines = '#_strip_trailing_whites_#\n#_fill_empty_with_default_#\n{}\n'.format(_specFormatRecord(given, delimiter, marker=True))
+	return _encodeText(lines, 'utf-8', 'replace')
 
 
 def _specPostamble(state, delimiter):
@@ -6529,8 +6609,7 @@ def _specScrub(fileName, teeLogger=None, header='', createIfNotExist=False, veri
 			# (damaged data is not in what is written, or only unverified, spec §4.10, §16.6: the original bytes are kept)
 			done = _specRewriteInPlace(load.parts[0], _encodeText(''.join(line + '\n' for line in lines), 'utf-8', errors),
 									   expect=stamp, memberSize=state.memberSize, known=info.known, keep=keep if info.lost or info.damaged or attempt.has('utf8') or attempt.has('checksum') else None,
-									   says=_encodeText('#_strip_trailing_whites_#\n#_fill_empty_with_default_#\n{}\n'.format(
-										   _specFormatRecord(initial, delimiter, marker=True)), 'utf-8', 'replace'))
+									   says=_specSays(initial, delimiter))
 			if done is None:
 				continue  # another program rewrote the part after the read
 			if attempt.has('refused'):
