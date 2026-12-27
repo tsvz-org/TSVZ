@@ -1487,8 +1487,9 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-26 TSVZ 5.32: a set of a .tsvz row changes only what a reader of the store changes
 - Changed: a set in a `TSVZed`, a `TSVZedLite` or a `TSVZClient` of a `.tsvz` store takes off a cell the spaces and tabs at its end alone, and only while the store
-  strips; an empty cell stays empty unless `#_fill_empty_with_default_#` is true. The key, and a marker's cells, are taken as before, but that a `TSVZClient` keeps the
-  white space at a key's end that a reader keeps (it takes spaces, tabs and line ends), and so is every cell of a `.tsv`-family file. A row given as text loses its line end.
+  strips; an empty cell stays empty unless `#_fill_empty_with_default_#` is true. The key, a marker's cells and every cell of a `.tsv`-family file are taken
+  as before, but that a `TSVZClient` of a `.tsvz` store keeps the white space at a key's end that a reader keeps (it takes off spaces, tabs and line ends alone). A row given
+  as text loses its line end.
 - Why we had to change: a program that read a row, changed one cell and set it again changed the others too: a line break or a no-break space at a cell's end went, in a store
   that strips nothing as well, and a cell that `tsvz set` had stored empty took the column's default, without a word (the user, 2026-12-25: "Only what a reader
   strips (Recommended)").
@@ -1499,8 +1500,8 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-26 TSVZ 5.32: tsvz verify exits 1 where its read met damage
 - Changed: `tsvz verify` exits 1, with one line that `-q` keeps, where no digest differs and its read met damaged data: zero bytes in a line of a `.tsvz` store, or a
-  compressed member that is cut short or fails its check, in a compressed `.tsv`-family file too. Where damage is all it finds, it looks again with appenders held off,
-  as a member being appended reads as cut short; a file that cannot be read is exit 1 too. The specification says so (§20.2.3, §20.6).
+  compressed member that is cut short or fails its check, in a compressed `.tsv`-family file too. Damage counts once a second read, 10 ms later,
+  finds it at the same place, as a member being appended reads as cut short; a file that cannot be read is exit 1 too. The specification says so (§20.2.3, §20.6).
 - Why we had to change: `tsvz -q verify s.tsvz.gz || alert` never alerted. The rows of a damaged block were passed over with a warning, which `-q` drops, and exit code 0
   (the user, 2026-12-25: "Exit 1 on damage (Recommended)").
 - Original design was wrong because: `verify` answered the question "does a digest differ" where its caller asks "is this store sound". A read may go on behind damage; a check
@@ -1508,8 +1509,8 @@ entries go last, in the same commit as the change:
 - Lesson: the exit code of a check stands for everything the check saw. What only a warning says, no script hears.
 
 ## 2026-12-26 TSVZ 5.32: a write that no read would give back, or that the disk did not sync, has failed
-- Changed: `tsvz set`, `append` and `setdefault`, a server and a `TSVZClient` refuse a key that begins with `#` for a `.tsv`-family file (exit 1, `OSError`), also alone, in a file of
-  one column, before the file is made, as tsvz-rs does. A command on the files whose sync fails exits 1, and so does `tsvz serve` whose last sync fails; a `pop` or
+- Changed: `tsvz set`, `append` and `setdefault`, a server and a `TSVZClient` refuse a key that begins with `#` for a `.tsv`-family file (exit 1, `OSError`), also with no VALUE, at any
+  width, before the file is made, as tsvz-rs does. A command on the files whose sync fails exits 1, and so do `tsvz stop` and `tsvz serve` where writes that the server had answered could not be synced; a `pop` or
   `popitem`, alone or served, prints the row, its only copy, with exit 0 and the error, where a store with `#_write_ack_#` `disk` had them exit 1 without it.
 - Why we had to change: `tsvz set jobs.tsv '#general' 5` exited 0 and wrote a comment, which no `get` finds. And after an I/O error at the sync the command
   exited 0, and with `-q` said nothing.

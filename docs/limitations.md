@@ -70,7 +70,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: an operator runs a 3.39 to 5.2 writer beside busy 5.3 readers and cannot upgrade it (running the
   writer on 5.3 ends it), or when tsvz-rs takes the lock in byte ranges, as TSVZ does.
 - Approved: 2026-11-04, the user chose "Known limitation (Recommended)". The sentence on tsvz-rs: 2026-12-26, chief's decision
-  C1547, not the user's words.
+  C1547, not the user's words. To undo, the user says: "end it in tsvz-rs 0.2.14 by a lock on ranges".
 
 ### On macOS and other flock systems, overlapping reads can hold off a rewrite
 - Kind: known limitation
@@ -553,7 +553,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a write from memory, or a delete taking line 1 out, does not know the header the CLI is given later.
 - Revisit when: an operator meets it after one of those writes.
 - Approved: 2026-11-03, the user chose "Known limitation (Recommended)". Narrowed in 5.5 (the scrub and a TSVZed
-  rewrite of a healthy file keep line 1). Corrected in 5.32: `tsvz delete` does it too.
+  rewrite of a healthy file keep line 1). Corrected in 5.32, not by the user: `tsvz delete` does it too.
 
 ### Readers given other arguments than the scrub's can see a different file after a scrub or a rewrite
 - Kind: known limitation
@@ -651,15 +651,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Another process's write can lose to a move or a one-column delete that waits for its commit
 - Kind: known limitation
 - What the operator sees: a `TSVZed` writes what it has queued at its next tick (`append_check_delay`, 10 ms by default), and the last line of
-  a key counts. So another process's write that lands within that tick loses to a queued line of the same key, and to two changes that
-  name more than they show:
+  a key counts. So another process's write that lands within that tick loses to a queued line of the same key (writes that fail stretch the
+  tick to their next try, up to a minute after the cause is gone, in a `.tsv` store and from 5.32 in a `.tsvz` one, which tried every 10 ms;
+  `commitAppendToFile()` tries at once), and to two changes that name more than they show:
   - a `move_to_end` of a `.tsv`-family file appends the moved rows again as memory held them, with `last=False` those of every other key. It
     follows the file first, so what was written before the call is kept. In a test 45 of 200 writes within the tick after the call were
     lost, and 26 of 40 at the moment of the call.
   - a delete in a `.tsv`-family file of one column takes the key's lines out of the file as it is at the commit. A rewrite that is
-    refused stretches the tick to the refusal, writes that fail stretch it to their next try, up to a minute after the cause is gone
-    (from 5.32 in a `.tsvz` store too), and after another process's whole rewrite the order cannot be told. A write that lands after the
-    commit stays.
+    refused stretches the tick to the refusal, and after another process's whole rewrite the order cannot be told. A write that lands after
+    the commit stays.
 - Why: a queued change goes to the file at its commit whatever came in meanwhile, and a one-column file cannot hold a deletion line (a
   lone key is a row there), so that delete takes the key's lines out of the file as it then is; closing the window would mean holding
   the file from the change to its commit.
@@ -1187,7 +1187,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a rewrite that raised there would leave a program on a failing disk no way to save the rows it holds.
 - Revisit when: someone loses such a line.
 - Approved: chief's decision C1141, 2026-12-23, not the user's words. To undo, the user says: "a rewrite must stop when the disk
-  gives a read error". Asked for: no.
+  gives a read error". Asked for: no. Corrected in 5.32, not by the user: the automatic rewrites and the comment lines.
 
 ### A signal handler that uses the TSVZClient whose request it interrupted can wait for ever
 - Kind: known limitation
@@ -1320,13 +1320,3 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   empty cells with them again.
 - Why: the fix belongs in tsvz-rs. From the review of 5.29 (run).
 - Revisit when: tsvz-rs 0.2.14.
-
-### A program that ends beside another one's appends can, very rarely, die at its very end
-- Kind: deferred
-- What the operator sees: a program opens a `TSVZed` of a `.tsv`-family file while another program appends to it, and ends at once: about one run in 3,600 ends by
-  SIGABRT (exit code 134 in a shell; `malloc_consolidate(): invalid chunk size`, `double free or corruption`), once all its own work is done and written (Python 3.11 on
-  a busy machine, twelve such programs side by side; 5.30 does the same). A script that asks for the exit code then takes it for a failure.
-- The way out: `close()` the store before the program ends (none of 30,000 runs ended so).
-- Why: a store with nothing to write is let go of at the exit without a wait for its writer thread, which has hashed what it read with OpenSSL; the thread's end and
-  OpenSSL's own clean-up at the program's end can then free the same memory. Without OpenSSL none of 18,000 runs ended so, with it 5.
-- Revisit when: 5.32.

@@ -98,10 +98,11 @@ tsvz -V
   unreadable older part.
 - **Writes** one file: the named file, or the highest-numbered part of a
   multi-part store. Rows are written as given (no padding); a lone key is a
-  tombstone; a row of empty cells (`k\t\t`) is a live row. A cell loses only what
+  tombstone; a row of empty cells (`k\t\t`) is a live row. A value cell loses only what
   every read of the store takes off it: the spaces at its end (and tabs where the
   delimiter is not a tab: a `.tsvz` store keeps a tab, written `<sep>`), while
-  `#_strip_trailing_whites_#` is true (its default).
+  `#_strip_trailing_whites_#` is true (its default). A `TSVZed` or `TSVZedLite` right-strips
+  the key it sets, and a marker's cells, of all white space, as before.
 - **Compaction is manual.** `scrubTabularFile` / `tsvz scrub f.tsvz` rewrites a
   single-part store in place (same inode). Rows that other programs append after
   its read stay, behind the rows it compacted; those programs wait while the file
@@ -169,7 +170,7 @@ named like an operation then needs a path prefix (`./read`).
     be read (the rows of the other parts are still printed), a file that `verify` cannot read, a write
     that the disk could not sync before the command ended (a popped row is printed, with exit 0 and the
     error; a server answers a write to a store whose `#_write_ack_#` is `memory`, the default, before it
-    syncs, and `tsvz stop` and `tsvz serve` exit 1 where it cannot), and a `verify` that met damaged data:
+    syncs, and `tsvz stop` and `tsvz serve` exit 1 where a sync failed), and a `verify` that met damaged data:
     zero bytes in a line of a `.tsvz` store, or a compressed block that is cut short or fails its check.
   - 2: usage error.
   - 3: `get` found a missing key.
@@ -248,7 +249,7 @@ status stay the same.
   requests under way; where the server could not sync the store, did not stop
   cleanly (killed, or a Ctrl-C ended its wait), left `STORE.serve` in a renamed
   folder, or is still there 30 s after it answered, it says so and exits 1. `serve` itself exits
-  1 where its last sync failed (5.32). While a server
+  1 where it could not sync writes that it had answered (5.32). While a server
   is suspended (Ctrl-Z, `kill -STOP`) commands wait until it goes on; `--x-direct` uses the files.
   `--x-defaults D` is what a `.tsvz` store that the server makes begins with: set those of any other with
   `tsvz set STORE '#_defaults_#' D1 D2`.
@@ -306,8 +307,8 @@ with TSVZ.TSVZClient('people.tsvz') as people:  # served, or in this process whe
 `setDefaults`, but for a key that ends in a line break (in a `.tsv` or `.tsvz` file, also a tab): its set
 always right-strips it, and in a `.tsv`-family file its lookups and `pop` do too, also where
 the file holds the key with it ([known](docs/limitations.md#a-tsvzclients-set-writes-the-key-without-its-line-break-even-where-the-file-holds-the-key-with-it)).
-In a `.tsvz` store its set keeps other white space at a key's end (a no-break space), as `tsvz set` does, where a `TSVZed`
-takes it off a new key (5.32).
+In a `.tsvz` store its sets and lookups keep other white space at a key's end (a no-break space), as the `tsvz` command does, where a
+`TSVZed` takes it off a new key (5.32).
 Its `clear` of a `.tsv`-family file is `tsvz clear`'s: it leaves the header its server was given, if any, and no defaults.
 Its writes return once they are written (raising `OSError` if they
 cannot be), one client may be shared between threads, and without a server it
@@ -382,7 +383,7 @@ for the next commit), and a load stops, leaving memory as it was (the call still
 raises `KeyboardInterrupt`). At exit a write in progress is
 finished: a Ctrl-C (or a `sys.exit()` from a signal handler, 5.29) then says so and keeps
 waiting, and a second one abandons it. Once the end of the program is done with a store, a daemon thread's
-`rewrite(force=True)`, `mapToFile()` or `hardMapToFile()` of it is not begun, since nothing would wait for its end (5.32);
+`rewrite()`, `mapToFile()` or `hardMapToFile()` of it is not begun, since nothing would wait for its end (5.32);
 `clear()`, and a rewrite that a commit needs, are made as before. The
 thread's own read of another process's change is not stopped, and the end of the program can
 wait for it on a big store
@@ -550,8 +551,8 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 ## Upgrading to 5.32 from 5.31
 
 **Upgrade where a program that forks (a `multiprocessing` pool on Linux up to Python 3.13) looks rows up in a `TSVZedLite` that it opened before, or looks rows up in one
-from several threads: lookups of keys that are there raised `KeyError`, 4 to 20% of them in a pool of four, 2 to 6% with four threads.** The file formats are unchanged. Restart a
-running `tsvz serve`.
+from several threads (threads: not on Windows, where that stays): lookups of keys that are there raised `KeyError`, 4 to 20% of them in a pool of four, 3 to 6% with four
+threads.** The file formats are unchanged. Restart a running `tsvz serve`.
 
 **Look at first**
 
@@ -566,14 +567,16 @@ running `tsvz serve`.
   - `t[k] = line.split('\t')` keeps the line break of the last cell. Set the line itself (`t[k] = line`), which loses its line end as before, or
     `line.rstrip('\n').split('\t')`.
 - **`tsvz verify` exits 1 where the store holds damaged data:** zero bytes in a line of a `.tsvz` store, or a compressed block that is cut short or fails its check, in a
-  `.tsv.gz` file too. It exited 0 (for a `.tsvz` store with a warning that `-q` drops). A `.tsv`-family file is not checked for zero bytes, but `verify` exits 1
-  where it cannot be read. A checksum that does not match is still 4. A script that looks for 4 alone misses it: test for any code but 0.
+  compressed `.tsv`-family file too. It exited 0 (for a `.tsvz` store with a warning that `-q` drops). A `.tsv`-family file is not checked for zero bytes, but `verify`
+  exits 1 where it cannot be read. Half of an append under way reads as damage too, so damage counts once a second read, 10 ms later, finds it at the same place; an
+  append that stands still half-written for longer (a suspended program) still counts. No lock is taken for that. A checksum that does not match is still 4. A script
+  that looks for 4 alone misses it: test for any code but 0.
 - **A key that begins with `#` is refused for a `.tsv`-family file** by `tsvz set`, `append` and `setdefault` (exit 1), and a `TSVZClient` raises `OSError`; where one of
   several rows has such a key (`client.update()`), none is written. It was written as a comment, which no read gives. `#_defaults_#` is taken as before, and
   `appendTabularFile()` still writes comments.
-- **A command on the files whose write the disk could not sync exits 1,** and so does `tsvz serve` whose last sync failed; they exited 0 (a command in a `disk`
-  store exited 1 already). `pop` and `popitem` print their row and exit 0, with the error, also from such a store: there they exited 1 without the row, which was
-  gone.
+- **A command on the files whose write the disk could not sync exits 1,** and so does `tsvz serve` that could not sync writes it had answered; they exited 0 (a command in a `disk`
+  store exited 1 already). `tsvz stop` exits 1 then, also where a later sync worked. `pop` and `popitem` print their row and exit 0, with the error, also from such a
+  store: there they exited 1 without the row, which was gone.
 
 **Also**
 
@@ -591,7 +594,12 @@ running `tsvz serve`.
   and no command reached the server any more. `tsvz stop` names the causes that leave `STORE.serve` behind: a renamed folder, a killed server, a Ctrl-C that ended its wait.
 - A `TSVZClient` takes the empty key for a missing one (`'' in client`, `get('')`; `setdefault()` gives the default), where it raised `ValueError`, and its `setDefaults()` with
   fewer cells than a `.tsv` file has columns no longer leaves the file's own in the others. In a `.tsvz` store it keeps the white space at a key's end that a reader keeps (a
-  no-break space): it took it off, so a row read and set back became a second row.
+  no-break space): it took it off, so a row read and set back became a second row. Where 5.31's client wrote such a key without the space, that spelling no longer finds
+  the row: strip the key in the program.
+- A `.tsvz` store keeps its rows while its folder is not there (renamed, a mount that is away), also with no row waiting: it emptied itself in memory, and a `setdefault()`
+  once the folder was back could go over a row.
+- A program that ended while its `TSVZed`'s writer thread was still reading could die by `SIGABRT` once its work was done, rarely, beside another program's appends. The end
+  now gives that thread up to 0.2 s, so a program whose store waits for another program's lock ends 0.2 s later.
 
 ## Upgrading to 5.31 from 5.30
 
