@@ -35812,7 +35812,12 @@ def test_a_client_sets_back_a_row_whose_key_ends_in_white_space_that_a_tsvz_read
 		row[1] = '2'
 		client[key] = row
 		client.update({'new' + space: ['x']})
-	assert TSVZ.readTabularFile(p, verbose=False) == {key: [key, '2'], 'new' + space: ['new' + space, 'x']}
+		assert TSVZ.readTabularFile(p, verbose=False) == {key: [key, '2'], 'new' + space: ['new' + space, 'x']}
+		client['a'] = ['a', '3']
+		for _ in range(2):  # (the second finds none: it took the row 'a')
+			del client[key]
+		assert key not in client and client.get(key) is None and client.pop(key, None) is None
+		assert client.pop('new' + space) == ['new' + space, 'x'] and dict(client.items()) == {'a': ['a', '3']}
 
 
 @pytest.mark.parametrize('ext', ['tsv', 'tsvz'])

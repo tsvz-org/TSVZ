@@ -12722,13 +12722,15 @@ class TSVZClient(MutableMapping):
 		"""``text`` as this client's ``errors=`` handler turns it into UTF-8 text: what a writer would store."""
 		return _encodeText(text, 'utf-8', self._errors).decode('utf-8', 'replace')
 
+	def _bare(self, key):
+		"""``key`` right-stripped: in a .tsvz store of its spaces, tabs and line ends alone, as a reader of one keeps other white space
+		(spec §10.2): a row set back with that stripped was a second row, and a delete of it could take the row of the stripped key."""
+		return key.rstrip(' \t\r\n') if self._spec else key.rstrip()
+
 	def _cells(self, key, value):
-		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped: whether ``key``
-		itself is live only a look at the store tells. A .tsvz store's key loses its spaces, tabs and line ends alone: a reader of one keeps other
-		white space (spec §10.2), and a row set back with it stripped was a second row. (The cells of a .tsvz store's as given: every reader
-		strips them as the store says.)"""
-		nameKey = (lambda given: given.rstrip(' \t\r\n')) if self._spec else str.rstrip
-		return _setCells(key, value, self.delimiter, nameKey, False if self._spec else None)[1]
+		"""``value`` normalised as ``TSVZed.__setitem__`` does, with ``key`` first, always right-stripped (_bare): whether ``key``
+		itself is live only a look at the store tells. (The cells of a .tsvz store's as given: every reader strips them as the store says.)"""
+		return _setCells(key, value, self.delimiter, self._bare, False if self._spec else None)[1]
 
 	@staticmethod
 	def _fields(cells):
@@ -12761,7 +12763,7 @@ class TSVZClient(MutableMapping):
 			if self._errors == 'strict':
 				return key, True
 			key = self._encoded(key)
-		stripped = key.rstrip() or key
+		stripped = self._bare(key) or key
 		if stripped != key and (self._spec or (delete and len(_keyNames(key, self.delimiter)) > 1)):
 			lines, status, _ = self._request(['get', _serveEncode(key)])
 			if status == 0 and lines:
@@ -12781,7 +12783,7 @@ class TSVZClient(MutableMapping):
 			if not lines:
 				raise KeyError(key)
 			row = _serveDecodeLine(lines[0])
-			row[0] = name.rstrip()
+			row[0] = self._bare(name)
 			return row
 		lines = self._request(['get', _serveEncode(name)])[0]
 		if not lines:
