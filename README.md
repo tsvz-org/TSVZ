@@ -178,8 +178,8 @@ named like an operation then needs a path prefix (`./read`).
     around it is taken off (a trailing empty cell counts: `id\tv\t` is not `id\tv`; a UTF-8
     byte order mark before line 1, as Excel writes one, is skipped). It
     is then never a key, row or count, `scrub` and `clear` keep it, and
-    `read --format table` shows it above the rows. When line 1 differs, the file has no
-    header and line 1 is a row, with 3.39's "Header mismatch" warning (`--x-strict`: an
+    `read --format table` shows it above the rows. When line 1 differs (an empty one does
+    not: it names no header, and H stands for it), the file has no header and line 1 is a row, with 3.39's "Header mismatch" warning (`--x-strict`: an
     error, exit 1, nothing written). A missing or empty file gets H first. Without
     `--x-header`, line 1 is a row, as in 3.39. (The library's own header check, a
     `header=` given to `readTabularFile`, `appendTabularFile`, `clearTabularFile`,
@@ -534,8 +534,10 @@ automatic rewrite or a delete in a file of one column that was cut could lose ro
   file without them. Read files that a warning named again. A program that gives its header reads such a file also where the header itself is gone; one that
   gives none does not see that it is, and where the first line behind the damage is a delete it takes the file for one of one column, and each key deleted
   there for a row. **Give a scrub of such a file the header (`--x-header`).** One without it, or a `TSVZed` without it that writes the file again, leaves
-  line 1 empty, and a strict read or append that gives the header (`readTabularFile()`, `appendTabularFile()` and `TSVZedLite`, unless told otherwise) then
-  raises "Header mismatch", until `scrubTabularFile(file, header=..., verifyHeader=False)` has put it back.
+  line 1 empty.
+- **An empty line 1 is no "Header mismatch" any more,** also with `strict=True` and `--x-strict`, which raised. It names no header, so the one that a program
+  gives stands, with its number of columns: a file made with no header begins so. Where that header has more columns than a row, a loose read pads the row, a
+  strict one leaves it out, and a line with a key alone deletes that key.
 - **Two shapes of files that a killed rewrite can still leave wrong:** a `.tsv` file without a header whose line 1 is empty and whose first row is longer than 4 KB
   can show deleted keys again, which 5.30 did not do ([known](docs/limitations.md#without-a-header-a-cut-rewrite-can-bring-deleted-keys-back-where-line-1-is-empty-and-the-first-row-is-longer-than-4-kb)):
   give it a header. A compressed `.tsvz` store that stops at damage does not read what is appended after the kill

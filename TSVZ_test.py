@@ -34287,6 +34287,28 @@ def test_a_header_that_was_in_the_damaged_member_is_the_one_given(tmp_path, caps
 	assert TSVZ._decodeMembers(codec, _bytes(p)) == (b'key\tval\n', [])
 
 
+@pytest.mark.parametrize('suffix', ALL_SUFFIXES)
+def test_an_empty_line_1_stands_for_the_header_that_a_strict_program_gives(tmp_path, capsys, suffix):
+	# (a store made with no header begins so, and so does what a scrub without the header leaves where the header was in a damaged member: every strict program
+	# that gives the header raised "Header mismatch" from then on)
+	p, given = str(tmp_path / ('s.' + suffix)), dict(header='key\tval', strict=True)
+	_touch(p, _compressedAs(suffix, b'\na\t1\n'))
+	TSVZ.appendTabularFile(p, ['b', '2'], **given)
+	with TSVZ.TSVZedLite(p, **given) as lite:
+		assert list(lite) == ['a', 'b']
+	t = _stopped(p, **given)
+	t['c'] = ['c', '3']
+	t.rewrite(force=True)
+	t.close()
+	assert _run('set', p, 'd', '4', '--x-header', 'key\tval', '--x-strict') == (0, '', '')
+	TSVZ.scrubTabularFile(p, **given)
+	assert TSVZ.readTabularFile(p, **given) == {key: [key, str(i)] for i, key in enumerate('abcd', 1)} and 'mismatch' not in ''.join(capsys.readouterr())
+	text = _bytes(p) if suffix == 'tsv' else TSVZ._decodeMembers(suffix.rpartition('.')[2], _bytes(p))[0]
+	assert text.startswith(b'\na\t1\n')  # (it stays: a header there would be a row to a program that gives none)
+	TSVZ.clearTabularFile(p, verifyHeader=True, **given)  # (and a clear of it says and raises nothing)
+	assert TSVZ.readTabularFile(p, **given) == {} and 'mismatch' not in ''.join(capsys.readouterr())
+
+
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
 def test_a_row_appended_behind_a_damaged_first_member_is_as_wide_as_the_rows_there(tmp_path, suffix):
 	# (its width came from what the damaged member decodes to, up to a hundred cells and more. Where it is the first row then, a strict reader that is given no
@@ -34324,6 +34346,14 @@ def test_a_job_list_of_which_a_member_is_damaged_gives_each_job_once(tmp_path, s
 	with TSVZ.TSVZedLite(p, header=header or '') as lite:
 		del lite[jobs[2]]
 	assert list(TSVZ.readTabularFile(p, header=header or '')) == jobs[:2] + jobs[3:]
+
+
+def test_a_delete_in_a_damaged_job_list_puts_the_header_only_where_the_damage_took_it(tmp_path):
+	# (a list made with no header begins with an empty line: a header written there would be a job to a program that gives none)
+	p = str(tmp_path / 'q.tsv.gz')
+	_touch(p, _member('tsv.gz', b'\n') + _member('tsv.gz', b'j1\n') + _member('tsv.gz', b'j2\n')[:-5] + _member('tsv.gz', b'j3\n'))
+	assert _run('delete', p, 'j1', '--x-header', 'job')[0] == 0
+	assert _run('keys', p)[:2] == (0, 'j3\n')
 
 
 @pytest.mark.parametrize('command', [['popitem'], ['delete', 'j2']], ids=['popitem', 'delete'])
