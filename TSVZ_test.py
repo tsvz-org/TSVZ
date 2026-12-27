@@ -6418,6 +6418,18 @@ def test_serve_puts_no_socket_in_a_private_runtime_dir(tmp_path, served, monkeyp
 
 
 @pytest.mark.skipif(not _UNIX, reason='Unix sockets')
+def test_a_server_whose_temporary_directory_has_a_long_path_puts_its_socket_in_tmp(tmp_path, served, monkeypatch):
+	# (a socket's path holds some 100 bytes. Up to 5.31 $XDG_RUNTIME_DIR stood in, where there was one)
+	deep = tmp_path / ('d' * 100)
+	deep.mkdir()
+	monkeypatch.setattr(tempfile, 'tempdir', str(deep))
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	assert served(p).address.startswith('unix:/tmp/tsvz-') and os.listdir(str(deep)) == []
+	assert _run('get', p, 'a') == (0, 'a\t1\n', '')
+
+
+@pytest.mark.skipif(not _UNIX, reason='Unix sockets')
 def test_serve_accepts_a_burst_of_connections(tmp_path, served):
 	"""I7: many clients connecting at the same moment are all served, none falls back."""
 	p = str(tmp_path / 'burst.tsvz')

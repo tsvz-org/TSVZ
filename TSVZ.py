@@ -12329,7 +12329,9 @@ class _ServeHandle(object):
 		classes = _serveClasses()
 		gid = _serveGroup(self.group)
 		mode = self.mode if self.mode is not None else (0o660 if gid is not None else 0o600)
-		self.socketDir = tempfile.mkdtemp(prefix='tsvz-')  # (not in $XDG_RUNTIME_DIR, which goes as its user's last session ends)
+		base = tempfile.gettempdir()  # (not $XDG_RUNTIME_DIR, which goes as its user's last session ends)
+		# (a socket's path holds 107 bytes, on a Mac 103, and 16 of them are the folder's name and the socket's)
+		self.socketDir = tempfile.mkdtemp(prefix='tsvz-', dir=base if len(os.fsencode(base)) <= 87 else '/tmp')
 		path = os.path.join(self.socketDir, 's')
 		self.server = classes['unix'](path, classes['handler'])
 		if gid is not None:
