@@ -686,9 +686,21 @@ def _sha256():
 	return hashlib.sha256()
 
 
+def _blake2b():
+	"""_sha256's for a TSVZed (its _known, never stored), by Python's own BLAKE2. The exit waits for no writer thread that has nothing to write, and one that ended
+	as the interpreter did freed what OpenSSL held for it beside OpenSSL's own clean-up: the program ended by SIGABRT once its work was done, about 1 run in
+	3,600 beside another program's appends (5.31). To read and compare 100 MB takes 0.09 s on Python 3.11 and 0.16 s on 3.14, by SHA-256 0.055 s where the
+	processor has instructions for it, on that thread, where nobody waits for it."""
+	try:
+		from _blake2 import blake2b
+	except ImportError:  # (a Python built without it)
+		return _sha256()
+	return blake2b(digest_size=32)
+
+
 def _knownNothing():
 	"""What a legacy store knows its file holds (TSVZed._known) when it knows the file holds nothing, whichever file it is."""
-	return (None, None), 0, _sha256()
+	return (None, None), 0, _blake2b()
 
 
 class _LoadStopped(BaseException):
@@ -757,12 +769,12 @@ class _HashingReader(object):
 
 
 def _fileKnown(fd, end=None):
-	"""``(identity, size, sha256)`` of the first ``end`` bytes (default: all) the open file descriptor ``fd`` holds,
+	"""``(identity, size, digest)`` of the first ``end`` bytes (default: all) the open file descriptor ``fd`` holds,
 	read through it: a buffer over it, which a failed write may have left holding bytes, is not flushed (the file is
 	closed right after)."""
 	st = os.fstat(fd)
 	end = st.st_size if end is None else end
-	digest = _sha256()
+	digest = _blake2b()
 	size = 0
 	os.lseek(fd, 0, os.SEEK_SET)
 	while size < end:
@@ -784,7 +796,7 @@ def _readAfter(f, known):
 	identity, size, digest = known
 	if identity[1] is not None and _fileIdentity(os.fstat(f.fileno())) != identity:
 		return None
-	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else None)
+	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else _blake2b() if digest.name == 'blake2b' else None)
 	f.seek(0)
 	last = b''
 	while reader.size < size:
@@ -4808,6 +4820,9 @@ def _newDigest(algo):
 	"""Return a fresh accumulator for ``algo`` (spec §15), or None if unsupported."""
 	if algo == 'crc32':
 		return _Crc32()
+	if algo == 'sha256':  # (the spec's other one, §15.2.1: by Python's own module, for the reason that _blake2b gives)
+		with contextlib.suppress(ImportError):
+			return __import__('_sha2' if sys.version_info >= (3, 12) else '_sha256').sha256()
 	import hashlib  # (as _sha256's)
 	if algo not in map(str.lower, hashlib.algorithms_available):
 		return None
@@ -6761,23 +6776,6 @@ def _waited(flag, timeout):
 	return flag.wait(timeout)
 
 
-#: Seconds the exit gives the writer threads of the stores that have nothing to write to end, all together (_giveAMoment). A thread that ends while the interpreter
-#: does can free what OpenSSL holds for it beside OpenSSL's own clean-up, and the program ends by SIGABRT once its work is done: about 1 run in
-#: 3,600 beside another program's appends (5.31, Python 3.11). The thread needs as long as the read it is in: under 1 ms to follow an append to a
-#: .tsv file, about 0.1 s for a whole read of 20,000 rows (a busy machine). A thread that waits for another program's lock holds the end up by all
-#: of it, which is still an end at once.
-_LET_GO_WAIT = 0.2
-
-
-def _giveAMoment(stores):
-	"""Wait until the writer threads of those of ``stores`` that the exit has let go of have ended, _LET_GO_WAIT at most for all of them: each has been told to end,
-	so they do side by side (one wait after another, 50 stores beside held locks took 10 s to end)."""
-	by = time.monotonic() + _LET_GO_WAIT
-	for store in stores:
-		if isinstance(store, TSVZed) and store._letGo and store._workerPid == os.getpid():  # (a forked child has no such thread)
-			_waited(store._workerDone, max(by - time.monotonic(), 0))
-
-
 #: Every TSVZed and TSVZedLite not yet stopped, by id(): _stopLiveStores stops them at exit. Weak: a store
 #: stopped (its writer thread ended) and dropped is freed.
 _LIVE_STORES = weakref.WeakValueDictionary()
@@ -6840,8 +6838,7 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 		while True:  # (once more after a first Ctrl-C, through the stores still live: a stopped one has left _LIVE_STORES)
 			try:
 				_exitArmed = True
-				stores = list(_LIVE_STORES.values())
-				for store in reversed(stores):  # the last made first, as atexit runs its own
+				for store in reversed(list(_LIVE_STORES.values())):  # the last made first, as atexit runs its own
 					if store is cut and isinstance(store, TSVZed) and store._workerRuns():
 						# (the store whose stop the first Ctrl-C cut: what is queued and under way, finished. One with no writer thread, a
 						# TSVZedLite or a forked child's, is stopped anew, 5.29)
@@ -6849,7 +6846,6 @@ def _stopLiveStores(interrupted=False, cut=None, abandoned=True):
 					else:
 						cut = store
 						store._atExit()
-				_giveAMoment(stores)  # (a Ctrl-C here ends it: no store is left to go through)
 				abandoned = False
 				return
 			except (KeyboardInterrupt, SystemExit):  # (SystemExit: a SIGTERM whose handler ends the program as usual, sys.exit(), 5.29)
@@ -7185,7 +7181,7 @@ class TSVZed(OrderedDict):
 	  another process's rewrite under the file lock is waited out, never met part way; its appends take the
 	  append lock (which, on Linux, readers do not wait for) and its rewrites the rewrite lock (_lockFile).
 	- Another process's change to a legacy file that leaves the bytes this store knows it holds where they
-	  were (the same file, size and SHA-256) is read from there on and applied to memory; any other change
+	  were (the same file, size and digest) is read from there on and applied to memory; any other change
 	  reloads the file, with the queued rows replayed on it.
 	- A rewrite of a legacy file that fails part way (a full disk, an I/O error), or cannot make again a
 	  removed file, leaves the file damaged and memory the only good copy. Until a rewrite gets through, the
@@ -7310,7 +7306,6 @@ class TSVZed(OrderedDict):
 			# waits for another program's lock is not: a Ctrl-C ends that wait, and so does what a signal handler raises (a time limit's).
 			self.rewrite_on_exit = False
 			self._atExit()
-			_giveAMoment([self])
 			raise
 		self._constructed = True
 
@@ -8348,7 +8343,7 @@ memoryOnly:{self.memoryOnly}
 	def dirty(self, value):
 		self._dirty, self._twice = value, False
 
-	# ``(identity, size, sha256)`` of the bytes this store last read or wrote in its legacy file; None when not known.
+	# ``(identity, size, digest)`` of the bytes this store last read or wrote in its legacy file; None when not known.
 	_known = None
 	# True from when a rewrite starts changing the file until all of it is on disk. While a failed one leaves it True,
 	# memory holds the only good copy: the file is never read over it, and the next rewrite makes it again, merging
@@ -9000,7 +8995,7 @@ memoryOnly:{self.memoryOnly}
 		widened = False
 		if f is not None:
 			codec = _fileCodec(self._fileName)
-			reader = _HashingReader(f)
+			reader = _HashingReader(f, _blake2b())
 			job = self._loadJob
 			if job is not None:  # (reload()'s job: _call swaps the reader's file for _STOPPED once its waiter left)
 				self._loadReader = reader
@@ -9328,8 +9323,7 @@ memoryOnly:{self.memoryOnly}
 		"""True while the writer thread runs and takes jobs: until the end of _appendWorker, not Thread.is_alive() (on
 		Python 3.9 to 3.12 a KeyboardInterrupt in Thread.join() marks a running thread stopped); False in a forked
 		child, and once the exit has let go of the store (_letGo): then every write runs in the thread that asks for
-		it (the interpreter waits for it, but for a daemon thread: _writeFile), and no job waits for the writer thread, which may wait to read (the
-		exit itself gives it a moment to end, _giveAMoment)."""
+		it (the interpreter waits for it, but for a daemon thread: _writeFile), and nothing waits for the writer thread, which may wait to read."""
 		return not self._letGo and not self._workerDone.is_set() and self._workerPid == os.getpid()
 
 	def _unattended(self):
@@ -9754,9 +9748,9 @@ memoryOnly:{self.memoryOnly}
 	def _atExit(self):
 		"""What _stopLiveStores does with a store left running at exit. A store with nothing to write (nothing queued, no
 		write job handed to its writer thread or under way there, and no rewrite to make: _followsAtExit) is let go of
-		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file (it gets a
-		moment once every store is done with, _giveAMoment): a program whose store waits in its load ends at one Ctrl-C. From then
-		on the thread starts no write (_startWrite), so none is cut short as the interpreter ends."""
+		without waiting for that thread, a daemon, which may be waiting for another process's lock to read the file: a
+		program whose store waits in its load ends at one Ctrl-C. From then on the thread starts no write (_startWrite), so
+		none is cut short as the interpreter ends."""
 		self._exiting = True
 		with self._memLock:  # (a write ends under it, _endWrite: one that failed has left its flags for this look)
 			self._letGo = not (self.appendQueue or self._followsAtExit() or self._requests or self._writing)

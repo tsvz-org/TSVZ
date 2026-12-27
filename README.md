@@ -483,7 +483,7 @@ next rewrite that gets through. `close()` tries the rewrite once more, whatever
 store first, such as `tsvz set`, appended there.) Where only the copy cannot be made (a folder that takes no new file), the rewrite is refused until a row has been appended;
 the next one then writes the file without the copy, with a warning: what could not be read is then gone.
 
-It knows the size and SHA-256 of the bytes it last read or wrote. When another process
+It knows the size and a digest of the bytes it last read or wrote. When another process
 has changed the file, and it is the same file (device and inode) and still begins with
 those bytes, nothing this store set is still waiting to be written, and
 `setDefaults()` has not changed its defaults in memory alone since, only what follows is read and

@@ -1046,7 +1046,9 @@ def test_spec_digests():
 	crc = TSVZ._newDigest('crc32')
 	crc.update(b'abc')
 	assert crc.hexdigest() == '352441c2'
-	assert TSVZ._newDigest('sha256') is not None
+	sha = TSVZ._newDigest('sha256')
+	sha.update(b'abc')
+	assert sha.hexdigest() == hashlib.sha256(b'abc').hexdigest()
 	assert TSVZ._newDigest('shake_128') is None and TSVZ._newDigest('crc32c') is None and TSVZ._newDigest('blake3') is None
 	assert TSVZ._digestSupported('md5') and not TSVZ._digestSupported('nope')
 
@@ -10054,7 +10056,7 @@ def test_tsvzed_legacy_compressed_rewrite_cut_short_mid_stream_then_appended_to_
 	monkeypatch.undo()
 	assert t.deSynced and dict(t) == rows
 	cut = _bytes(p)
-	assert t._known[1:2] == (len(cut),) and t._known[2].digest() == __import__('hashlib').sha256(cut).digest()
+	assert t._known[1:2] == (len(cut),) and t._known[2].digest() == __import__('hashlib').blake2b(cut, digest_size=32).digest()
 	member = TSVZ._compressBytes(codec, b'ext\tB\nk2\t\n')
 	_append_external(p, member)  # space is back: another process appends a member
 	whole = _bytes(p)
@@ -10103,7 +10105,7 @@ t.hardMapToFile()  # runs out of room mid-stream
 TSVZ._writeLines = real
 os.remove(filler)
 cut = open(p, 'rb').read()
-result = {'deSynced': t.deSynced, 'cut': len(cut), 'damage': [t._known[1], t._known[2].digest() == hashlib.sha256(cut).digest()]}
+result = {'deSynced': t.deSynced, 'cut': len(cut), 'damage': [t._known[1], t._known[2].digest() == hashlib.blake2b(cut, digest_size=32).digest()]}
 member = TSVZ._compressBytes(codec, b'ext\tB\nk2\t\n')
 with open(p, 'ab') as g:
 	g.write(member)
@@ -25874,63 +25876,6 @@ def test_the_exit_leaves_a_reload_another_thread_waits_for_running(tmp_path, ext
 	assert got == ['loaded'] and t['other'] == ['other', '1'] and t._workerDone.wait(30)
 
 
-def _stores_let_go_of_in_a_read(monkeypatch, folder, ext, count):
-	"""``count`` stores that alone are live, with nothing to write, whose writer threads are held in a read: them, and what lets each go on."""
-	stores, held = [], []
-	for n in range(count):
-		stores.append(_a_store_with_a_change_to_follow(str(folder / '{}.{}'.format(n, ext))))
-		held.append(_hold_the_writer_thread_in(stores[-1], '_specSync' if ext == 'tsvz' else '_rewrite'))
-		stores[-1]._wake.set()
-		assert held[-1][0].wait(30)
-	monkeypatch.setattr(TSVZ, '_LIVE_STORES', {id(t): t for t in stores})
-	monkeypatch.setattr(TSVZ, '_daemonsOut', False)
-	monkeypatch.setattr(TSVZ, '_daemonsPrinting', set())
-	return stores, [go for _, go in held]
-
-
-@pytest.mark.parametrize('ext', ['tsv', 'tsvz'])
-def test_the_exit_gives_the_threads_it_lets_go_of_a_moment_to_end(tmp_path, monkeypatch, ext):
-	# (a thread still in its read ended as the interpreter did, and the program could die by SIGABRT, its work done)
-	stores, held = _stores_let_go_of_in_a_read(monkeypatch, tmp_path, ext, 2)
-	monkeypatch.setattr(TSVZ, '_LET_GO_WAIT', 30)  # (a busy machine: what is tested is that it waits for the threads, and no longer)
-	for go in held:
-		threading.Timer(0.05, go.set).start()
-	begun = time.monotonic()
-	TSVZ._stopLiveStores()
-	assert all(t._letGo and t._workerDone.is_set() for t in stores) and time.monotonic() - begun < 30
-
-
-def test_the_exits_moment_is_one_for_all_stores_and_none_in_a_forked_child(tmp_path, monkeypatch):
-	# (a wait for each store, one after another: a program with 50 of them beside held locks took 10 s to end)
-	stores, held = _stores_let_go_of_in_a_read(monkeypatch, tmp_path, 'tsv', 4)
-	monkeypatch.setattr(TSVZ, '_LET_GO_WAIT', 1)  # (a busy machine: the first wait is to find some of it left)
-	stores[0]._workerPid = -1  # (as in a forked child, which has no such thread)
-	waits = []
-
-	def waited(flag, timeout):
-		waits.append(timeout)
-		time.sleep(timeout)  # (another program holds the lock that the thread waits for)
-		return flag.is_set()
-	with monkeypatch.context() as patch:
-		patch.setattr(TSVZ, '_waited', waited)
-		TSVZ._stopLiveStores()
-	for go in held:
-		go.set()
-	assert len(waits) == 3 and 0 < waits[0] <= TSVZ._LET_GO_WAIT and sum(waits[1:]) < 0.01
-	assert all(t._workerDone.wait(30) for t in stores)
-
-
-def test_an_open_that_fails_gives_its_thread_the_same_moment(tmp_path, monkeypatch):
-	# (a program that ends on that error does so while the thread may still read)
-	p, waits, real = str(tmp_path / 's.tsv'), [], TSVZ._waited
-	_touch(p, b'x\ty\na\t1\n')
-	monkeypatch.setattr(TSVZ, '_LET_GO_WAIT', 30)
-	monkeypatch.setattr(TSVZ, '_waited', lambda flag, timeout: waits.append(timeout) or real(flag, timeout))
-	with pytest.raises(ValueError):
-		TSVZ.TSVZed(p, header='id\tv', strict=True, verbose=False)
-	assert 20 < waits[-1] <= 30
-
-
 @pytest.mark.parametrize('how', ['close', 'close, a row queued', '_atExit, a row queued', 'rewrite'])
 def test_a_tsvz_store_that_ends_while_it_reads_a_change_reads_it_once(tmp_path, monkeypatch, how):
 	# (it looked whether it was behind before it waited for its writer thread, which was reading that very change: a second whole read, 5.32)
@@ -25958,8 +25903,8 @@ def test_a_tsvz_store_that_ends_while_it_reads_a_change_reads_it_once(tmp_path, 
 @pytest.mark.parametrize('state', ['dirty', 'remake', 'failed'])
 def test_the_exit_does_not_wait_for_a_store_that_has_nothing_to_write(tmp_path, state):
 	# A key set twice, or damage met with no row after it: the exit writes neither, yet it waited for the writer thread,
-	# which may be waiting for another process's lock to read the file (5.19 and before): it waits a moment at most. Nor does it try
-	# again a rewrite that failed in a store that holds nothing the file lacks.
+	# which may be waiting for another process's lock to read the file (5.19 and before). Nor does it try again a rewrite
+	# that failed in a store that holds nothing the file lacks.
 	p = str(tmp_path / 's.tsv')
 	t = _a_store_with_a_change_to_follow(p, dirty=True)
 	if state != 'dirty':
@@ -32249,9 +32194,10 @@ def test_dirty_follows_what_another_program_does_to_the_file(tmp_path):
 	('s.tsvz', 'TSVZ.readTabularFile(p); TSVZ.appendTabularFile(p, ["b", "2"])', []),
 	('s.tsvz', 't = TSVZ.TSVZed(p); t["b"] = ["b", "2"]; t["#_defaults_#"] = ["#_defaults_#", "D"]; t.close()', []),
 	('s.tsvz', 'open(p, "ab").write(b"#_checksum_crc32_#\\nb\\t2\\n#_checksum_crc32_#\\t0\\n"); TSVZ.readTabularFile(p)', []),
-	('s.tsvz', 'open(p, "ab").write(b"#_checksum_sha256_#\\nb\\t2\\n#_checksum_sha256_#\\t0\\n"); TSVZ.readTabularFile(p)', ['hashlib']),
+	('s.tsvz', 'open(p, "ab").write(b"#_checksum_sha256_#\\nb\\t2\\n#_checksum_sha256_#\\t0\\n"); TSVZ.readTabularFile(p)', []),
 	# (it follows what other programs append, and compares what it read by a digest)
-	('s.tsv', 't = TSVZ.TSVZed(p, header="id\\tv"); t["b"] = ["b", "2"]; t.close()', ['hashlib']),
+	('s.tsv', 't = TSVZ.TSVZed(p, header="id\\tv"); t["b"] = ["b", "2"]; t.close()', []),  # (nor does its writer thread, which can still be at work as the program ends: that one could abort, 5.31)
+	('s.tsv', 't = TSVZ.TSVZed(p, header="id\\tv"); open(p, "a").write("b\\t2\\n"); t.checkExternalChanges(); t.rewrite(); assert "b" in t; t.rewrite(force=True); t.close()', []),
 	('s.tsvz', 's = TSVZ._ServeStore(p); s.close()', ['hashlib']),
 	('s.tsv', 'TSVZ.scrubTabularFile(p, header="id\\tv")', ['hashlib']),
 	('s.tsvz', 'TSVZ.clearTabularFile(p)', ['hashlib']),
@@ -32263,6 +32209,24 @@ def test_what_a_program_does_not_use_is_not_loaded(tmp_path, store, does, loads)
 					  'print("loaded", *sorted({"hashlib", "shutil", "copy", "bz2", "lzma", "traceback"} & (set(sys.modules) - before)))'])
 	out = subprocess.check_output([sys.executable, '-c', code, HERE, p]).decode().splitlines()
 	assert out[-1].split() == ['loaded'] + loads
+
+
+def test_a_python_built_without_digests_of_its_own_takes_those_of_openssl(tmp_path, monkeypatch):
+	for module in ('_blake2', '_sha2', '_sha256'):
+		monkeypatch.setitem(sys.modules, module, None)  # (its import raises ImportError)
+	assert TSVZ._blake2b().name == 'sha256'
+	digest = TSVZ._newDigest('sha256')
+	digest.update(b'abc')
+	assert digest.hexdigest() == hashlib.sha256(b'abc').hexdigest()
+	p, reads, real = str(tmp_path / 's.tsv'), [], TSVZ.TSVZed._readFrom
+	_touch(p, b'id\tv\na\t1\n')
+	t = TSVZ.TSVZed(p, header='id\tv', verbose=False, append_check_delay=60)
+	monkeypatch.setattr(TSVZ.TSVZed, '_readFrom', lambda self, *args, **kwargs: reads.append(1) or real(self, *args, **kwargs))
+	_append_external(p, b'b\t2\n')
+	t.checkExternalChanges()
+	t.rewrite()
+	assert t['b'] == ['b', '2'] and not reads  # (it read on from where it was)
+	t.close()
 # 5.29: the three automatic rewrites are to go: each says once which call to make, and goes on working
 # --------------------------------------------------------------------------
 _AUTOMATIC = [('rewrite_on_load', True, 'after the open'), ('rewrite_on_exit', True, 'before close()'),
