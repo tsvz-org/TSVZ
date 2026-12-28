@@ -512,14 +512,15 @@ older stops at such a place: read it with 5.31. A power cut can leave a row too 
 ([known](docs/limitations.md#a-power-cut-in-the-moment-of-a-rewrite-can-leave-a-row-too-many-or-an-older-value)), and a cut append to a `.tsv` file half a last line, read as
 a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-appended-to-a-tsv-file-is-read-as-a-shorter-row-or-deletes-its-key)); a `.tsvz` store drops it.
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
-that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite needs room for the new text a second time. Without that room it
-writes over the old text at once, and puts it back where that fails (5.34); a kill or a power cut can then still lose rows. Where writing over the
-old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and the file stays as it was
-(one that is not compressed and has no last line end gets one)
+that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite that fails (an I/O error, no room) puts back what the file held, and
+leaves what other programs have appended meanwhile (5.35); a file that is not compressed and had no last line end keeps the one that it got. Where only the last sync fails, the new text stays, and it is
+an error all the same. What cannot be cut off behind the text is passed over by every reader, until the next rewrite.
+A rewrite needs room for the new text a second time. Without that room it writes over the old text at once; a kill or a power cut can then still lose rows.
+Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it
 ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
 
 A store's rewrite that fails and leaves the file as it was is tried again, and until then the store follows the file as before (5.34).
-One that fails part way (an I/O error), any of a file that is not compressed and had no last line end, any that fails with `monitor_external_changes=False` or that was to write memory over
+One whose old text could not be put back, one whose last sync alone failed, any that fails with `monitor_external_changes=False` or that was to write memory over
 what another program wrote (`rewrite(reloadInternalFromFile=False)`), a `mapToFile()` or `hardMapToFile()` that fails (memory can hold a row
 changed in place), a `clear()` of a `.tsv`-family store that fails, or a rewrite that cannot make again a file that was removed,
 leaves memory to count as the good copy, whatever the file holds, as it does when
@@ -557,8 +558,15 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 ## Upgrading to 5.35 from 5.34
 
-The file formats are unchanged. Restart a running `tsvz serve`.
+**Upgrade if programs append with a shell's `>>` to a store that you scrub or rewrite, or pop jobs from a list of one column, or if a disk can fail or fill up under a store.** The file formats
+are unchanged. Restart a running `tsvz serve`.
 
+- **A rewrite that fails puts back what the file held, wherever it fails.** An error as the new text went over the old one left both in the file, and a `tsvz pop` from a job list that failed so
+  could lose the job. Now the job is still in the list, and the error says so. Two cases are left: a disk that takes no write after the first one that failed, and an error of the last sync alone, where the
+  new text is there. Exit status 1, and the error names the job, as before ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)).
+- **Rows that a shell's `>>` appends beside a rewrite are safer.** Those that come while a rewrite fails stay. Where some came while a scrub read or wrote, the file is cut right behind one of them, which it waits for up
+  to 10 ms, and beside a program that never pauses for a gap, up to 1 s: beside 1,000 to 4,000 rows a second 9,000 rewrites of a small store lost 3 rows, where 5.34 lost 71. The way to lose none is `tsvz append`, as before.
+- On btrfs, ZFS, network mounts and a Mac a rewrite looks for room for the new text twice, and fails before it writes anything where there is less.
 - A read of a file that is not compressed ends where the file ended as it was opened. Beside a program that appended without a pause, a `read`, a `get` or a `scrub` went on for as long as that
   program did. A row that is appended while a read runs is in the next one.
 - A `clear` or a `scrub` behind a rewrite that was killed just before leaves what it says: nothing, or each row once.

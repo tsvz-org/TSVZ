@@ -1531,3 +1531,15 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a file was read until nothing more came, which is its end only where nobody else writes. A row that comes during a read could be in it or not before, too:
   no caller could rely on it.
 - Lesson: a loop that goes on until there is nothing more ends when others let it. What is to be done is fixed as it begins; what comes meanwhile is for the next round.
+
+## 2026-12-28 TSVZ 5.35: a rewrite that fails puts back what was there
+- Changed: a rewrite in place that fails puts the old text back and cuts off what it wrote itself, wherever it fails, with a copy behind the old text and without one; the error then has the attribute
+  `unchanged`, and a `pop` that failed says that the row is in the file. It did so only where there was no room for the copy, or as the copy was written. The place of the copy is one write of lines that every
+  reader passes over, longer than the copy: rows that come before the copy is there go into it. What cannot be cut off is passed over by every reader and is no error; an error of the last sync still is one. The
+  cut comes right behind a row of a program that appends beside the rewrite, not at any time.
+- Why we had to change: the rewrite had two forms, with a copy and without one, and five rounds of review of 5.34 each found a fault in how one of them ended. An error in the middle left a job neither
+  in the list nor given: at 8 to 21 of some 20 to 40 calls that could fail. 9,000 rewrites beside programs that append 1,000 to 4,000 rows a second lost 71 rows at the cut, which came at any time; right behind a row it took 3.
+- Original design was wrong because: 5.31's copy made a kill harmless, and an error was treated as a kill: it was left as it was, though the program still ran and could undo it.
+- Lesson: a kill and an error are two things: after a kill the file has to be right as it stands, after an error the program is there to put it back. Give every way out of a change the same end, and
+  the second form goes. Where a moment cannot be closed to others, put it where they are least likely to come: right behind something that they did. And measure such a moment call by call: one `fstat` in
+  it was a third of its length.
