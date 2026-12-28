@@ -519,8 +519,8 @@ old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, a
 
 A store's rewrite that fails and leaves the file as it was is tried again, and until then the store follows the file as before (5.34).
 One that fails part way (an I/O error), any of a file that is not compressed and had no last line end, any that fails with `monitor_external_changes=False` or that was to write memory over
-what another program wrote (`rewrite(reloadInternalFromFile=False)`, `mapToFile()`), a `clear()` of a `.tsv`-family
-store that fails, or a rewrite that cannot make again a file that was removed,
+what another program wrote (`rewrite(reloadInternalFromFile=False)`), a `mapToFile()` or `hardMapToFile()` that fails (memory can hold a row
+changed in place), a `clear()` of a `.tsv`-family store that fails, or a rewrite that cannot make again a file that was removed,
 leaves memory to count as the good copy, whatever the file holds, as it does when
 the store appends after damage another writer left that it cannot make the file again
 over yet (that rewrite failed, or waits out a failed one's back-off). Until a rewrite gets through, the file is not
@@ -571,7 +571,7 @@ column could lose rows where it found no room. The file formats are unchanged. R
   ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice), with all the mounts).
 - **Everywhere else (ext4, XFS, tmpfs) it still writes over the old text, and now puts that back where it fails.** So a `scrub` that does not make the file longer still goes through on a full disk.
 - A `TSVZed` whose rewrite failed and left the file as it was still takes in what other programs change there. 5.33 took its memory for the only good copy: rows that another program had
-  removed since came back.
+  removed since came back. After a `mapToFile()` or `hardMapToFile()` that failed, memory still counts as the good copy, as in 5.33: it can hold a row changed in place.
 
 ## Upgrading to 5.33 from 5.32
 

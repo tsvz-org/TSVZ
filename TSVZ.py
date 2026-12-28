@@ -7277,10 +7277,11 @@ class TSVZed(OrderedDict):
 	  reloads the file, with the queued rows replayed on it.
 	- A rewrite of a legacy file that fails and leaves the file as it was (a full disk) is tried again, and the
 	  file is followed as before (5.34). One that fails part way (an I/O error), one of a file that is not
-	  compressed and had no last line end (it keeps the one that it got), or one that cannot make again a
-	  removed file, leaves the file counted as damaged and memory the only good copy. Until a rewrite gets through, the
-	  file is not reloaded over memory (the background writer still appends the rows set meanwhile, merged
-	  back as they are); the next rewrite makes it again from memory. Another process's change made
+	  compressed and had no last line end (it keeps the one that it got), a failed mapToFile() or
+	  hardMapToFile(), or one that cannot make again a removed file, leaves the file counted as damaged and
+	  memory the only good copy. Until a rewrite gets through, the file is not reloaded over memory (the
+	  background writer still appends the rows set meanwhile, merged back as they are); the next rewrite
+	  makes it again from memory. Another process's change made
 	  meanwhile is merged into memory first when it can have been only appended: the file is the same one
 	  (device and inode) and still begins with exactly the bytes the failed rewrite left (a file left empty
 	  must then begin with this store's header); otherwise memory is kept and that change is overwritten,
@@ -8442,6 +8443,7 @@ memoryOnly:{self.memoryOnly}
 	# memory holds the only good copy: the file is never read over it, and the next rewrite makes it again, merging
 	# another process's appends (the merge rule, _syncFrom); _known is then what the file held when it stopped.
 	# One that failed and left the file as it was (_writeText) leaves this and _known as they were too, in a store that follows the file: it does so as before.
+	# Not a mapToFile() or hardMapToFile(): memory can hold a row changed in place there, which is nowhere else.
 	_damaged = False
 	_readWhole = False  # setDefaults() gave memory defaults the file may not hold: its next change is read whole
 	_widthOpen = False  # the last whole read took no column count from the file: its first keyed line will set it
@@ -8822,8 +8824,8 @@ memoryOnly:{self.memoryOnly}
 		in first (``sync``; 'appended': only what was appended, _takeAppended; False: overwritten with a warning; None, a
 		clear: not looked for) and again if it lands while the rows are taken; while the file is damaged it is merged by the
 		merge rule (_syncFrom). What stops the write leaves dirty and deSynced set, and _damaged too, but where it left a file
-		that was not damaged as it was (_writeText), the store follows the file and this was not to go over a change of it. The queued rows it writes stay queued until they are
-		on disk, so that a write cut anywhere drops none.
+		that was not damaged as it was (_writeText), the store follows the file, and this was not to go over a change of it and was no mapToFile() or
+		hardMapToFile(). The queued rows it writes stay queued until they are on disk, so that a write cut anywhere drops none.
 		"""
 		def write(sync):
 			def removed():
@@ -8870,8 +8872,8 @@ memoryOnly:{self.memoryOnly}
 							raise
 						# A try at it has failed already and memory holds the only good copy: a folder that takes no new file would keep it damaged for good.
 						_warn(f'TSVZ warning: {self._fileName}: no copy of it could be kept ({e}); it is written all the same', self.teeLogger)
-				whole = sync and self.monitor_external_changes and not self._damaged  # (memory is no better a copy than the file. Not where it is to go over
-				# what others did there, or a clear has emptied it)
+				whole = sync and sync != 'appended' and self.monitor_external_changes and not self._damaged  # (memory is no better a copy than the file. Not where it
+				# is to go over what others did there, or a clear has emptied it, nor for mapToFile(): that keeps a row changed in place, which a read would take away)
 				started = self._damaged = True
 				f.seek(0)
 				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every

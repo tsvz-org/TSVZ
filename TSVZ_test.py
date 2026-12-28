@@ -36386,6 +36386,30 @@ def test_another_programs_change_that_mapToFile_was_to_write_over_is_written_ove
 	assert TSVZ.readTabularFile(p, verbose=False) == dict(t) == want
 
 
+@pytest.mark.parametrize('then', ['compacted', 'appended as a row waits'])
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+def test_a_row_changed_in_place_stays_after_a_mapToFile_that_found_no_room(tmp_path, monkeypatch, method, then):
+	# (the store followed the file as after another rewrite that fails: read whole for what came after, it took the row away. 5.33 kept it)
+	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%04d\t1\n' % i for i in range(1500))
+	_touch(p, rows + rows)
+	t = _stopped(p, header='')
+	t['k0001'][1] = 'X'
+	full = OSError(errno.ENOSPC, 'No space left on device')
+	with monkeypatch.context() as m:
+		_no_room_for_a_copy(m, inPlace=False)
+		_fail_a_call(m, p, 0, error=full, stays=full)  # (nor does a write over the file go through: 5.33 made one, and failed there)
+		getattr(t, method)()
+	assert _bytes(p) == rows + rows
+	if then == 'compacted':
+		_touch(p, rows.replace(b'k0002\t1\n', b''))
+	else:
+		t['k0003'] = ['k0003', '7']
+		_append_external(p)
+	assert t.rewrite()
+	t.close()
+	assert t['k0001'] == ['k0001', 'X'] and TSVZ.readTabularFile(p, verbose=False) == dict(t) and ('ext' in t) == (then != 'compacted')
+
+
 @pytest.mark.parametrize('how', [{'rewrite_on_exit': True}, {'rewrite_interval': 0.01}], ids=['at the close', 'now and then'])
 def test_a_store_that_is_to_rewrite_a_file_that_has_no_room_for_it_appends_its_rows(tmp_path, monkeypatch, capsys, how):
 	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%04d\t1\n' % (i % 1500) for i in range(3000))
