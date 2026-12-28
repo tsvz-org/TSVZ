@@ -1348,7 +1348,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay), or on a
   FUSE mount that is not named here, that lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
   chroot that is no mount of its own or has no `/proc`; and on systems other than Linux and a Mac (ZFS on FreeBSD, a share on Windows). And under a `ulimit -f` that stops the second text,
-  together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system.
+  together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system. So it is on a full disk
+  too where the limit is no larger than a file that is not compressed and has no last line end: the line end that it gets first fails, before the room is looked at.
 - On a btrfs without one free block what a cut alone does fails too, as up to 5.33.
 - The way out: make room first, room for the new text once more, on btrfs and ZFS twice: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
 - Why: btrfs and ZFS write each block anew, and so may the server of a mount: writing over the old text needs room too, and so does putting it back. On a btrfs with less room than the text
