@@ -1543,3 +1543,10 @@ entries go last, in the same commit as the change:
 - Lesson: a kill and an error are two things: after a kill the file has to be right as it stands, after an error the program is there to put it back. Give every way out of a change the same end, and
   the second form goes. Where a moment cannot be closed to others, put it where they are least likely to come: right behind something that they did. And measure such a moment call by call: one `fstat` in
   it was a third of its length.
+
+## 2026-12-28 TSVZ 5.35: room is tried, not asked for
+- Changed: where a write over the old text needs new room (btrfs, ZFS, network mounts, a Mac), a rewrite first writes as many bytes as it needs, of its own text, into a file beside the store, syncs it and lets it go. An
+  error of that is the refusal. It asked `fstatvfs`, which decides now only where no such file can be made.
+- Why we had to change: over a user's quota on an NFS share the figure said that there was room. The `scrub` was refused only as it wrote, and in 39 of 40 runs the file was longer then, which took the rest of the quota.
+- Original design was wrong because: a file system's free room is an answer to another question than whether this user may write so much here now: it leaves out quotas, counts what is kept back for root, and an NFS client rounds it up.
+- Lesson: ask the system for the thing itself: whether a write goes through, only a write says. Make it where a failure costs nothing, before the first change of what matters.

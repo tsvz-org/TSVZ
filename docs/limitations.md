@@ -1251,7 +1251,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   stands still meanwhile, or stands exactly at a line's end, goes on behind the cut: mostly that leaves empty lines or a run of zero bytes, which
   a default read passes over, and rows are lost where the
   scrub makes the file longer, as with a `.tsvz` that has no `#_version_#` line yet (one scrub during each slow copy: with rows of mixed
-  length 1 of 120 copies lost rows, up to 800 of them, with rows all 16 bytes long, in such a `.tsvz`, 38 of 40). A
+  length 1 of 120 copies lost rows, up to 800 of them, with rows all 16 bytes long, in such a `.tsvz`, 38 of 40). A whole `cp` over a store while a `scrub` of it
+  runs can be lost, or mixed with old rows: `mv` a new file into its place. A
   `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
   store's place with `mv`.
 - Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
@@ -1259,7 +1260,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: a rewrite: 2026-11-06, the user chose "Known limitation (Recommended)"; a scrub: 2026-12-25, the user chose "Known limitation, in the README
   (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first
   copy stays; up to 5.30 a rewrite lost every row that came while it ran, and could take a half-written line for a whole one (5.31 takes one so only where its
-  writer stands still within it for 10 ms or more). Two entries up to 5.32.
+  writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
+  "the scrub compares the old text once more before it writes".
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
@@ -1343,6 +1345,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1), and the file stays as it was (one that is not compressed and has no last line end gets one): on Linux on btrfs, ZFS, bcachefs and a network mount (NFS, SMB,
   Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, Weka, PanFS, sshfs, GlusterFS, 9p, virtiofs), and on a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote
   over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs) they still do, and put it back where that fails.
+- The room is tried first, in a file beside the store that is gone before the store is written to (5.35). Where another program takes the last of it between the two, or no file can be made there and a quota is used up, which the
+  file system's own figure does not show, such a rewrite fails only as it writes (exit status 1): it puts the file back as it was, or, where that needs room too, leaves it longer with every row in it.
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
 - On btrfs and ZFS room for the new text once is too little: such a rewrite can then fail once the second text is there (exit status 1), as in 5.33. The file is longer and has every row, but
@@ -1352,7 +1356,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   chroot that is no mount of its own or has no `/proc`; and on systems other than Linux and a Mac (ZFS on FreeBSD, a share on Windows). And under a `ulimit -f` that stops the second text,
   together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system.
 - On a btrfs without one free block what a cut alone does fails too, as up to 5.33.
-- The way out: make room first, room for the new text once more, on btrfs and ZFS twice: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
+- The way out: make room first, room for the new text twice: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
 - Why: btrfs and ZFS write each block anew, and so may the server of a mount: writing over the old text needs room too, and so does putting it back. On a btrfs with less room than the text
   needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows, and 5.33 up to as many on an overlay and on a mergerfs over one; a full ext4, XFS, F2FS or tmpfs lost none. The others were not
   run. The list of names is `_WRITES_ANEW` in TSVZ.py.
@@ -1372,3 +1376,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: from 5.34 on a store goes on following a file that a failed rewrite left as it was, so that rows which others removed do not come back.
 - Revisit when: 5.36: whether what is left of it is worth a fix, or is a known limitation.
 - Noted: 2026-12-28, found by the last reading of 5.34; narrowed in 5.35.
+
+### The next append to a compressed .tsvz store makes a row of a last line that has no end
+- Kind: known limitation
+- What the operator sees: the last line of a `.tsvz.gz` (or `.bz2`, `.xz`, `.zst`) store has no end. Such a file comes from a store that was half written when it was compressed, or from
+  `printf ... | gzip`. A read leaves that line out; the next append ends it, and from then on it is a row, which can be half a value over a whole one. A `scrub` that is killed part way can show it too, until the next
+  one. In a `.tsvz` store that is not compressed an append takes such a line away.
+- The way out: `scrub` the store first, which drops the line; or, where it is meant to be a row, compress the text with its last line end.
+- Why: nobody can tell there whether the line was cut or is whole.
+- Revisit when: somebody meets it.
+- Approved: chief's decision C1754, 2026-12-28, not the user's words. To undo, the user says: "the last piece of a compressed file is written anew at an append".

@@ -840,15 +840,56 @@ _SAYS = re.compile(br'^[\xef\xbb\xbf\0]*#_(?:defaults|strip_trailing_whites|fill
 _HEAD = re.compile(br'(?:(?:#(?!_defaults_#)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n')
 
 
-def _lookForRoom(fd, length, again):
-	"""Raise ENOSPC where the file system of the open file says that it has no ``length`` bytes free, or not ``again`` more where a write over what the file holds
-	needs new room too. A write finds that out only once it has taken all that there is, and what other programs write there just then fails. (A quota shows in the
-	write alone.)"""
+def _tryRoom(fd, path, pieces):
+	"""Write ``pieces`` into a file of their own beside the file ``path``, open as ``fd``, sync it and let it go: an error of that is raised, before a byte of ``path`` has
+	changed. Returns False where that says nothing: no file can be made there, or it is on another file system, or a size limit stops it. A user's quota on a server, what a
+	disk keeps back for root and what a client rounds up show in no figure, only in a write. The file has no name while it is written, so a kill leaves nothing."""
+	try:
+		path = os.path.realpath(path)
+		with contextlib.suppress(OSError, AttributeError):  # (mergerfs joins several file systems, and would make it on any of them)
+			path = os.fsdecode(os.getxattr(fd, 'user.mergerfs.fullpath'))
+		device, name = os.stat(path).st_dev, os.path.join(os.path.dirname(path), '.tsvz-room-' + os.urandom(8).hex())  # (no name of a part, spec §17)
+		trial = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+	except OSError:
+		return False
+	left = True
+	try:
+		with os.fdopen(trial, 'wb') as f:  # (closed at its end: NFS keeps the room of a removed file until then, and can say only then that there was none)
+			with contextlib.suppress(OSError):  # (some SMB servers remove no open file)
+				os.unlink(name)
+				left = False
+			st = os.fstat(fd)
+			with contextlib.suppress(OSError):  # (whose quota it is; only root may give a file away)
+				os.fchown(trial, st.st_uid, st.st_gid)
+			if os.fstat(trial).st_dev != device:
+				return False
+			f.writelines(pieces)
+			f.flush()
+			_fsync(trial)
+	except OSError as e:
+		if e.errno == errno.EFBIG:
+			return False
+		raise
+	finally:
+		if left:
+			with contextlib.suppress(OSError):
+				os.unlink(name)
+	return True
+
+
+def _lookForRoom(fd, path, pieces, again):
+	"""Raise ENOSPC where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, or, where a write over that needs new room too, not for ``again``
+	as well: there the room is tried (_tryRoom), else the file system's own figure decides. A write finds out only once it has taken all that there is, and what other programs
+	write there just then fails."""
+	if not _writesInPlace(fd):
+		pieces = pieces + [again]
+		if path and _tryRoom(fd, path, pieces):
+			return
 	look = getattr(os, 'fstatvfs', None)  # (Windows has none)
 	room = look and look(fd)
 	if room and room.f_blocks:  # (some network and FUSE file systems count nothing)
 		free = (room.f_bavail - 1) * room.f_frsize  # (an NFS client counts in blocks of its write size, and rounds up: one less is what there is for sure)
-		if free < length or free < length + again and not _writesInPlace(fd):
+		if free < sum(map(len, pieces)):
 			raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
 
@@ -1088,7 +1129,7 @@ def _putBack(fd, e, old, began, behind, stays, past, codec, copied):
 		_warn('TSVZ warning: ' + damaged)  # (an interrupt stays an interrupt)
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -1099,7 +1140,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
 	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
-	the text twice, it is written over the old one at once; where even that may need room (_writesInPlace) nothing is. What fails, puts back what was there
+	the text twice, it is written over the old one at once; where even that may need room (_writesInPlace) nothing is, and the room is tried first beside ``path`` (_tryRoom). What fails, puts back what was there
 	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) The last sync alone, behind the cut, undoes nothing: the text is
 	on the disk by then.
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
@@ -1180,19 +1221,21 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		blank, align, lead = (b'\0', 1, _compressBytes(codec, b'\n' + says)) if codec else (b'\n', _PAGE, b'')
 		ahead = max(at - size, 0) + len(lead) + 2
 		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy)
-		place = b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE]) if copy else b''  # (made before the last look: that and its write are some 30 us apart)
-		stays = past = os.fstat(fd).st_size  # (where what others have appended ends, and where all ends that this process has written)
-		behind += _readAt(fd, began + len(behind), stays - began - len(behind))
-		if wholeLines and stays > size and (torn or not behind.endswith(b'\n')):
-			return None
+		place = b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE]) if copy else b''
+		stays = past = began + len(behind)  # (where what others have appended ends, and where all ends that this process has written)
 		copied = False
 		for twice in (True, False) if copy else (False,):
 			old = None
 			try:
 				if twice:
+					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text)
+				behind += _readAt(fd, stays, os.fstat(fd).st_size - stays)  # (the last look: some 30 us before the write)
+				stays = past = began + len(behind)
+				if wholeLines and stays > size and (torn or not behind.endswith(b'\n')):
+					return None
+				if twice:
 					end, begin = stays, -(-(stays + ahead) // align) * align
 					place = memoryview(place)[gap - (begin - end):]
-					_lookForRoom(fd, len(place), len(text))
 					if not codec and not behind.endswith(b'\n') and end > began:  # (a line that is not whole is put aside)
 						aside = began + behind.rfind(b'\n') + 1
 						_writeAt(fd, aside, b'\n' * (end - aside))
@@ -1213,9 +1256,6 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 					_fillIn(fd, begin, copy, not codec)
 					_fsync(fd)
 					copied = True
-				else:
-					behind += _readAt(fd, stays, os.fstat(fd).st_size - stays)  # (rows that came since the last look)
-					stays = past = began + len(behind)
 				late = behind[torn:]
 				text += late
 				stop = len(text)
@@ -6260,7 +6300,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
 					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
-									  expect is not None and not codec)
+									  expect is not None and not codec, path)
 					if done is None:
 						return None
 					written, _, more = done
@@ -8920,7 +8960,7 @@ memoryOnly:{self.memoryOnly}
 				f.seek(0)
 				# In place, over what the file holds (_writeText): no reader meets it emptied, and wherever the write is cut the file says every
 				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
-				end = _writeLines(f, header, lines, size, codec=codec, headed=self.verifyHeader and any(self.header),
+				end = _writeLines(f, header, lines, size, codec=codec, path=self._fileName, headed=self.verifyHeader and any(self.header),
 								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
 								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding))  # (as its next start reads)
 				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)

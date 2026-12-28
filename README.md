@@ -516,7 +516,8 @@ that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over bot
 leaves what other programs have appended meanwhile (5.35); a file that is not compressed and had no last line end keeps the one that it got. Where only the last sync fails, the new text stays, and it is
 an error all the same. What cannot be cut off behind the text is passed over by every reader, until the next rewrite.
 A rewrite needs room for the new text a second time. Without that room it writes over the old text at once; a kill or a power cut can then still lose rows.
-Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it
+Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it.
+There it tries the room first (5.35), in a file beside the store that is gone before the store is written to: a quota shows in a write alone
 ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
 
 A store's rewrite that fails and leaves the file as it was is tried again, and until then the store follows the file as before (5.34).
@@ -566,7 +567,9 @@ are unchanged. Restart a running `tsvz serve`.
   new text is there. Exit status 1, and the error names the job, as before ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)).
 - **Rows that a shell's `>>` appends beside a rewrite are safer.** Those that come while a rewrite fails stay. Where some came while a scrub read or wrote, the file is cut right behind one of them, which it waits for up
   to 10 ms, and beside a program that never pauses for a gap, up to 1 s: beside 1,000 to 4,000 rows a second 9,000 rewrites of a small store lost 3 rows, where 5.34 lost 71. The way to lose none is `tsvz append`, as before.
-- On btrfs, ZFS, network mounts and a Mac a rewrite looks for room for the new text twice, and fails before it writes anything where there is less.
+- **On btrfs, ZFS, network mounts and a Mac a rewrite tries first whether there is room for the new text twice,** in a file beside the store that is gone again before the store is written to. Over a
+  user's quota on an NFS share, which shows in a write alone, a `scrub` in 5.34 was refused but left the file longer, up to twice its length, and took the rest of the quota. Now the file stays as it was. The price: it writes its text
+  twice more. For a store of 100 MB with each row twice that is 100 MB, 0.15 s on a fast local disk. In a folder that the program may not write in, the file system's own figure decides, as before.
 - A read of a file that is not compressed ends where the file ended as it was opened. Beside a program that appended without a pause, a `read`, a `get` or a `scrub` went on for as long as that
   program did. A row that is appended while a read runs is in the next one.
 - A `clear` or a `scrub` behind a rewrite that was killed just before leaves what it says: nothing, or each row once.

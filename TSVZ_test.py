@@ -9584,7 +9584,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 	calls = []
 
 	def fsync(fd):
-		calls.append(fd)
+		calls.append(os.fstat(fd).st_nlink)  # (0: the file in which the room is tried, where a write over the old text needs some)
 		raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
 
 	monkeypatch.setattr(TSVZ.os, 'fsync', fsync)
@@ -9604,7 +9604,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 			assert t.deSynced, 'a rewrite whose fsync failed was taken for done'
 		return
 	assert 'Failed' not in out and 'rror' not in out, out
-	assert not t.deSynced and len(calls) == (3 if method in ('rewrite', 'hardMapToFile') else 1), calls  # (a rewrite: each of its two writes, and the cut; the header's member is there, byte for byte)
+	assert not t.deSynced and sum(calls) == (3 if method in ('rewrite', 'hardMapToFile') else 1), calls  # (a rewrite: each of its two writes, and the cut; the header's member is there, byte for byte)
 	assert t.dirty == (method == 'append')  # the append leaves the file holding a twice, as it did
 	assert _back(p) == ({} if method == 'clear_file' else dict(t))
 
@@ -36878,6 +36878,7 @@ def test_an_overlay_on_a_file_system_that_counts_no_inodes_is_taken_for_a_btrfs(
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
 def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room_for_two_texts(tmp_path, monkeypatch, ext):
 	# (with room for one the copy was made, and the write over the old text then failed)
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: False)  # (no file can be made beside it: the figure decides)
 	p = str(tmp_path / ('s' + ext))
 	begin = b''.join(b'k%d\t%s\n' % (i % 900, hashlib.sha256(b'%d' % i).hexdigest().encode()) for i in range(1800))
 	begin = gzip.compress(begin) if ext.endswith('.gz') else begin
@@ -36991,6 +36992,7 @@ def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tm
 						 ids=['one block', 'one block, written anew', 'rounded up', 'room'])
 def test_the_last_free_block_is_not_counted_as_room(tmp_path, monkeypatch, ext, rows, block, free, inPlace, made):
 	# (an NFS client counts in blocks of its write size and rounds up: a copy began that the server had no room for)
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: False)  # (no file can be made beside it: the figure decides)
 	p = str(tmp_path / ('s' + ext))
 	begin = b''.join(b'k%05d\tvalue %d of this row\n' % (i, j) for j in range(2) for i in range(rows))
 	_touch(p, begin)
@@ -37058,8 +37060,170 @@ def test_a_row_appended_behind_a_line_that_was_never_ended_stays_a_row_where_the
 	def fail(*args):
 		raise OSError(errno.EIO, 'Input/output error')
 	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_writesInPlace', lambda fd: True)
 		m.setattr(TSVZ, '_writeAtEnd', lands)
 		m.setattr(TSVZ, step, fail)
 		with pytest.raises(OSError, match='Input/output error'):
 			TSVZ.scrubTabularFile(p, verbose=False)
 	assert TSVZ.readTabularFile(p, verbose=False) == want
+
+
+# --------------------------------------------------------------------------
+# 5.35: where a write over the old text needs new room, the room is tried in a file beside the store first
+# --------------------------------------------------------------------------
+def _sync_of_the_trial(monkeypatch, act):
+	"""``act()`` is called before the sync of a file that has no name any more, or is not a store's: the trial's."""
+	real = os.fsync
+
+	def sync(fd):
+		if stat.S_ISREG(os.fstat(fd).st_mode) and not os.fstat(fd).st_nlink:
+			act(fd)
+		return real(fd)
+	monkeypatch.setattr(os, 'fsync', sync)
+
+
+def _plenty(monkeypatch, blocks=1 << 30):
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=1 << 30, f_bavail=blocks, f_frsize=4096, f_files=9), raising=False)
+
+
+_ROOM_STORES = {'s.tsv': b'', 's.csv': b'', 's.tsvz': b'', 's.tsv.gz': b'', 's.tsvz.gz': b'', 'jobs.tsv': b'one column'}
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('error', ['ENOSPC', 'EDQUOT', 'EIO'])
+@pytest.mark.parametrize('name', sorted(_ROOM_STORES))
+def test_a_rewrite_that_finds_no_room_at_the_trial_has_not_touched_the_file(tmp_path, monkeypatch, name, error):
+	# (a user's quota on a server: the file system's figure says that there is room, and only a write finds out)
+	p, rows = str(tmp_path / name), _both(_ROWS).replace(b'\t', b'-' if name == 'jobs.tsv' else b',' if name == 's.csv' else b'\t')
+	_touch(p, gzip.compress(rows) if name.endswith('.gz') else rows)
+	os.utime(p, (1, 1))
+	begin, before = _bytes(p), os.stat(p)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	_plenty(monkeypatch)
+	seen = []
+
+	def full(fd):
+		seen.append((os.fstat(fd).st_size, sorted(os.listdir(str(tmp_path)))))
+		raise OSError(getattr(errno, error), error)
+	with monkeypatch.context() as m, _writes_of(p) as made:
+		_sync_of_the_trial(m, full)
+		status, out, err = _run('pop', p, 'key7-v7') if name == 'jobs.tsv' else _run('scrub', p)
+	assert (status, out) == (1, '') and error in err
+	assert _bytes(p) == begin and os.stat(p).st_mtime_ns == before.st_mtime_ns and not made
+	(size, names), = seen  # (it has no name as it is written, and is as long as all that the rewrite needs at once)
+	assert names == [name] == os.listdir(str(tmp_path))
+	assert _run('scrub', p)[0] == 0
+	assert os.listdir(str(tmp_path)) == [name] and size >= len(begin if name == 'jobs.tsv' else _bytes(p)) * 2
+	assert name != 'jobs.tsv' or 'key7-v7 was not given, and is in the file' in err
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='a folder that the user may not write in')
+@pytest.mark.parametrize('blocks, done', [(1 << 20, True), (1, False)])
+def test_where_no_file_can_be_made_beside_the_store_the_file_systems_figure_decides(tmp_path, monkeypatch, blocks, done):
+	folder = tmp_path / 'd'
+	folder.mkdir()
+	p = str(folder / 's.tsvz')
+	_touch(p, _both(_ROWS))
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	_plenty(monkeypatch, blocks)
+	os.chmod(str(folder), 0o555)
+	try:
+		assert _run('scrub', p)[0] == (0 if done else 1)
+	finally:
+		os.chmod(str(folder), 0o755)
+	assert (_bytes(p) == _both(_ROWS)) is not done and os.listdir(str(folder)) == ['s.tsvz']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+def test_the_trial_is_made_only_where_a_write_over_the_old_text_needs_room_and_beside_the_file_itself(tmp_path, monkeypatch):
+	(tmp_path / 'real').mkdir()
+	p, link = str(tmp_path / 'real' / 's.tsv'), str(tmp_path / 's.tsv')
+	os.symlink(p, link)
+	made, real = [], os.open
+
+	def opens(path, *args, **kwargs):
+		if '.tsvz-room-' in str(path):
+			made.append(os.path.dirname(path))
+		return real(path, *args, **kwargs)
+	monkeypatch.setattr(TSVZ.os, 'open', opens)
+	for inPlace, want in (True, []), (False, [os.path.realpath(str(tmp_path / 'real'))]):
+		monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
+		_touch(p, _both(_ROWS))
+		TSVZ.scrubTabularFile(link, header='', verbose=False)
+		assert made == want
+		t = _stopped(p, header='')
+		t.rewrite(force=True)  # (nothing to change: no trial)
+		t['key7'] = ['key7', 'x']
+		t.commitAppendToFile()
+		t.rewrite(force=True)
+		t.close()
+		assert made == want * 2
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+def test_a_trial_file_that_cannot_be_removed_while_it_is_open_goes_behind_its_close(tmp_path, monkeypatch):
+	p, real, refused = str(tmp_path / 's.tsvz'), os.unlink, []
+
+	def unlink(path, *args, **kwargs):
+		if not refused:
+			refused.append(path)
+			raise OSError(errno.EBUSY, 'Device or resource busy')
+		return real(path, *args, **kwargs)
+	_touch(p, _both(_ROWS))
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	monkeypatch.setattr(TSVZ.os, 'unlink', unlink)
+	want = TSVZ.readTabularFile(p, verbose=False)
+	seen, look = [], TSVZ._fsync
+
+	def sync(fd):  # (a reader and a writer beside it take it for no part of the store)
+		if not seen:
+			seen.append(TSVZ.readTabularFile(p, verbose=False))
+			seen.append([os.path.basename(part) for part in TSVZ._storeParts(p)[0]])
+			seen.append(len(os.listdir(str(tmp_path))))
+		look(fd)
+	monkeypatch.setattr(TSVZ, '_fsync', sync)
+	TSVZ.scrubTabularFile(p, verbose=False)
+	assert refused and seen == [want, ['s.tsvz'], 2] and os.listdir(str(tmp_path)) == ['s.tsvz']
+	assert TSVZ.readTabularFile(p, verbose=False) == want
+
+
+def test_a_row_that_comes_while_the_room_is_tried_is_in_the_copy(tmp_path, monkeypatch):
+	# (a trial of a large text takes seconds: the last look comes behind it)
+	p, look = str(tmp_path / 's.tsv'), []
+	_touch(p, _both(_ROWS))
+
+	def tries(*args):
+		if not look:
+			_append_external(p, b'key7\tlate\n')
+			look.append(_bytes(p))
+	monkeypatch.setattr(TSVZ, '_lookForRoom', tries)
+	want = dict(TSVZ.readTabularFile(p, header='', verbose=False), key7=['key7', 'late'])
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header='', verbose=False)
+	for n, state in enumerate(_states(look[0], made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p, header='', verbose=False) == want, n
+
+
+@pytest.mark.skipif(not hasattr(signal, 'SIGKILL'), reason='needs SIGKILL')
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
+def test_a_kill_as_the_room_is_tried_leaves_the_store_as_it_was_and_nothing_beside_it(tmp_path, ext):
+	p, rows = str(tmp_path / ('s' + ext)), _both(_ROWS)
+	_touch(p, gzip.compress(rows) if ext.endswith('.gz') else rows)
+	begin = _bytes(p)
+	code = '\n'.join([
+		'import os, signal, sys',
+		'sys.path.insert(0, sys.argv[1])',
+		'import TSVZ',
+		'TSVZ._writesInPlace = lambda fd: False',
+		'real = os.fsync',
+		'def sync(fd):',
+		'    if not os.fstat(fd).st_nlink:',
+		'        print(os.fstat(fd).st_size, flush=True)',
+		'        os.kill(os.getpid(), signal.SIGKILL)',
+		'    real(fd)',
+		'os.fsync = sync',
+		'TSVZ.scrubTabularFile(sys.argv[2], verbose=False)'])
+	done = subprocess.run([sys.executable, '-c', code, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+	assert done.returncode == -signal.SIGKILL and int(done.stdout.split()[-1]) > 0, (done.stdout, done.stderr)
+	assert _bytes(p) == begin and os.listdir(str(tmp_path)) == [os.path.basename(p)]
