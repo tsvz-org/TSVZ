@@ -1357,3 +1357,4 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody has to rewrite a file on such a mount to get room, or loses rows on a mount that the list does not name.
 - Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)". The option as they saw it: refuse a rewrite without room only on btrfs, ZFS, network mounts and a Mac, by type;
   write over elsewhere (tmpfs, mergerfs, ext4, XFS) as today; the price is a short list of names to keep.
+  That a `TSVZed` still gives the row: chief's decision C1674, 2026-12-27, not the user's words. To undo, the user says: "popitem raises on a full share".
