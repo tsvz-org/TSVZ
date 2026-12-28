@@ -1337,15 +1337,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On btrfs, ZFS, network mounts and a Mac nothing is rewritten without room for the text twice
 - Kind: known limitation
-- What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one column, that cannot be done by cutting the file alone,
-  fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1), and the file stays as it was: on btrfs, ZFS, bcachefs, a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph,
-  AFS, 9p, sshfs, GlusterFS) and a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs)
-  they still do, and put it back where that fails.
+- What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one column, that a cut alone cannot do,
+  fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1), and the file stays as it was: on Linux on btrfs, ZFS, bcachefs and a network mount (NFS, SMB,
+  Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, Weka, PanFS, sshfs, GlusterFS, 9p, virtiofs), and on a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote
+  over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs) they still do, and put it back where that fails.
+- A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
+  sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
+- On btrfs and ZFS room for the new text once is too little: such a rewrite can then fail once the second text is there (exit status 1), as in 5.33. The file is longer and has every row, but
+  one whose `delete` or `pop` failed so can be out of it; a `pop`'s error names it.
 - Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay), or on a
-  FUSE mount that is not named here, that lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); and on Linux before 3.15 (CentOS 7 before 7.2). And
-  under a `ulimit -f` that stops the second text, together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on
-  every file system.
-- The way out: make room first: room for the new text once more.
+  FUSE mount that is not named here, that lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
+  chroot that is no mount of its own or has no `/proc`; and on systems other than Linux and a Mac (ZFS on FreeBSD, a share on Windows). And under a `ulimit -f` that stops the second text,
+  together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system.
+- On a btrfs without one free block what a cut alone does fails too, as up to 5.33.
+- The way out: make room first, room for the new text once more, on btrfs and ZFS twice: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
 - Why: btrfs and ZFS write each block anew, and so may the server of a mount: writing over the old text needs room too, and so does putting it back. On a btrfs with less room than the text
   needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows, and 5.33 up to as many on an overlay and on a mergerfs over one; a full ext4, XFS, F2FS or tmpfs lost none. The others were not
   run. The list of names is `_WRITES_ANEW` in TSVZ.py.

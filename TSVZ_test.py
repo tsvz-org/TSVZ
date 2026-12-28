@@ -36243,6 +36243,55 @@ def test_a_pop_from_a_job_list_with_no_room_for_a_copy_leaves_it_where_a_write_o
 	assert (status, out, _bytes(p)) == (1, '', b'job1\njob2\njob3\n') and 'No space left on device (job1 was not given, and is in the file)' in err
 
 
+@pytest.mark.parametrize('own', [False, True], ids=['a clean store', 'a row of its own'])
+def test_a_row_appended_after_a_failed_rewrite_stays_in_a_store_that_does_not_follow_the_file(tmp_path, monkeypatch, own):
+	# (the rewrite that was tried again wrote over it. Up to 5.33 the store took it in, as after any rewrite that fails)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b''.join(b'k%04d\t%d\n' % (i % 1500, i) for i in range(3000)))
+	t = _stopped(p, header='', monitor_external_changes=False)
+	if own:
+		t['k0001'] = ['k0001', 'own']
+	with monkeypatch.context() as m:
+		_no_room_for_a_copy(m, inPlace=False)
+		assert not t.rewrite(force=True)
+	_append_external(p)
+	assert t.rewrite()
+	t.close()
+	got = TSVZ.readTabularFile(p, verbose=False)
+	assert got == dict(t) and got['ext'] == ['ext', 'B'] and got['k0001'] == ['k0001', 'own' if own else '1501'] and len(got) == 1501
+
+
+@pytest.mark.parametrize('where, error', [('_lookForRoom', 'ENOSPC'), ('_fillIn', 'EDQUOT'), ('_fillIn', 'EIO')])
+def test_a_failed_rewrite_of_a_file_with_no_last_line_end_leaves_none_there(tmp_path, monkeypatch, where, error):
+	# (the store took it for another program's change, read the file again, and a row changed in place was the old one)
+	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%04d\t%d\n' % (i % 1500, i) for i in range(3000))[:-1]
+	_touch(p, rows)
+	t = _stopped(p, header='')
+	t['k0001'][1] = 'in place'
+
+	def fail(*args):
+		raise OSError(getattr(errno, error), error)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+		m.setattr(TSVZ, where, fail)
+		assert not t.rewrite(force=True)
+	assert _bytes(p) == rows
+	assert t.rewrite()
+	t.close()
+	assert TSVZ.readTabularFile(p, verbose=False) == dict(t) and t['k0001'] == ['k0001', 'in place']
+
+
+def test_a_file_with_no_last_line_end_has_none_once_it_is_put_back(tmp_path, monkeypatch):
+	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%d\told\n' % i for i in range(3000))[:-1]
+	_touch(p, rows)
+	with monkeypatch.context() as m:
+		_no_room_for_a_copy(m)
+		made = _fail_a_call(m, p, 3, 'half', OSError(errno.EIO, 'Input/output error'))  # (after the line end, its sync and its cut)
+		with pytest.raises(OSError):
+			TSVZ._specRewriteInPlace(p, rows.replace(b'old', b'n') + b'\n')
+	assert _bytes(p) == rows and made[:4] == ['write', 'fsync', 'ftruncate', 'write']
+
+
 @pytest.mark.parametrize('ext', ['.tsv', '.tsv.gz'])
 @pytest.mark.parametrize('how', ['nothing written', 'put back'])
 def test_a_store_whose_rewrite_left_the_file_as_it_was_follows_what_another_program_does_then(tmp_path, monkeypatch, capsys, ext, how):
@@ -36383,7 +36432,8 @@ def test_a_copy_that_runs_out_of_room_anywhere_is_cut_off_where_a_write_over_the
 
 
 @pytest.mark.parametrize('system, kind, inPlace', [('linux', kind, False) for kind in (
-	'btrfs', 'zfs', 'bcachefs', 'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'afs', '9p', 'fuse.sshfs', 'fuse.glusterfs')] + [
+	'btrfs', 'zfs', 'bcachefs', 'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs',
+	'fuse.glusterfs', '9p', 'virtiofs')] + [
 	('linux', kind, True) for kind in ('ext4', 'xfs', 'f2fs', 'tmpfs', 'overlay', 'fuse.bindfs', 'fuseblk', None)] + [('darwin', None, False), ('win32', None, True)])
 def test_a_scrub_with_no_room_for_a_copy_writes_over_the_old_text_but_where_that_needs_room_too(tmp_path, monkeypatch, system, kind, inPlace):
 	p, rows = str(tmp_path / 's.tsv'), b'x\t0\na\t1\nb\t2\na\t3\n'
@@ -36460,6 +36510,8 @@ def test_the_type_of_a_real_files_mount_is_found(tmp_path):
 			os.close(fd)
 		device = b'%d:%d' % (os.major(device), os.minor(device))
 		kinds = [line.split(b' - ')[1].split()[0].decode() for line in mounts if line.split()[2] == device]
+		if 'fuse.mergerfs' in kinds or not any(line.split()[4] == b'/' for line in mounts):
+			continue  # (it gives the type of the branch, or none where that is not seen here; and in a chroot that is no mount of its own nothing names that one)
 		assert kind and (kind in kinds or not kinds), path
 		assert path != '/proc/self/status' or kind == 'proc'
 

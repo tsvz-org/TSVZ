@@ -512,11 +512,13 @@ older stops at such a place: read it with 5.31. A power cut can leave a row too 
 a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-appended-to-a-tsv-file-is-read-as-a-shorter-row-or-deletes-its-key)); a `.tsvz` store drops it.
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
 that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite needs room for the new text a second time. Without that room it
-writes over the old text at once, and puts it back where that fails (5.34); a kill or a power cut can then still lose rows. On btrfs, ZFS, bcachefs, a network mount and a Mac, where
-writing over the old text needs room too, it fails instead, and the file stays as it was ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
+writes over the old text at once, and puts it back where that fails (5.34); a kill or a power cut can then still lose rows. Where writing over the
+old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and the file stays as it was
+([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
 
 A store's rewrite that fails and leaves the file as it was is tried again, and until then the store follows the file as before (5.34).
-One that fails part way (an I/O error), a `clear()` that fails, or a rewrite that cannot make again a file that was removed,
+One that fails part way (an I/O error), any that fails with `monitor_external_changes=False`, a `clear()` of a `.tsv`-family
+store that fails, or a rewrite that cannot make again a file that was removed,
 leaves memory to count as the good copy, whatever the file holds, as it does when
 the store appends after damage another writer left that it cannot make the file again
 over yet (that rewrite failed, or waits out a failed one's back-off). Until a rewrite gets through, the file is not
@@ -560,10 +562,11 @@ column could lose rows where it found no room. The file formats are unchanged. R
   ZFS, a Mac and network mounts were not run: look there too. Only a backup has such rows, but for one case: a `TSVZed` of a `.tsv` file whose own rewrite failed so, and that
   still runs, has every row. Give it room (free space on the disk or in the quota; for a `ulimit -f`, `prlimit --pid PID --fsize=unlimited` as root): it writes the file again by itself
   within a minute. Stop it only after that.
-- **On btrfs, ZFS, bcachefs, a network mount and a Mac such a rewrite now fails at once on a full disk or over a quota** (`tsvz`: exit status 1), and the file stays as it was; 5.33 wrote over the
-  old text there. So a `pop` of any job but the last from a job list on a full share gives nothing until there is room. Network mounts are NFS, SMB, Lustre, GPFS, BeeGFS, Ceph, AFS, 9p,
-  sshfs and GlusterFS; on mergerfs the file system counts that has the file. In a container's own layer (overlay) that lies on btrfs or ZFS, rows can still be lost: make room first there
-  ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
+- **On Linux on btrfs, ZFS, bcachefs and a network mount (NFS, SMB, Lustre, GPFS, BeeGFS, Ceph and others), and on a Mac, such a rewrite now fails at once on a full disk or over a quota**
+  (`tsvz`: exit status 1), and the file stays as it was; 5.33 wrote over the old text there. So a `tsvz pop` from a job list on a full share gives nothing until there is room, and
+  a `clear` can fail too: remove or cut another file first. A `TSVZed` still gives the job, from memory: it stays in the file until there is room, so another program can take it again. What a cut
+  alone does (a `pop` of the last job) is done as before. In a container's own layer (overlay) that lies on btrfs or ZFS, rows can still be lost: make room first there
+  ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice), with all the mounts).
 - **Everywhere else (ext4, XFS, tmpfs) it still writes over the old text, and now puts that back where it fails.** So a `scrub` still goes through on a full disk.
 - A `TSVZed` whose rewrite failed and left the file as it was still takes in what other programs change there. 5.33 took its memory for the only good copy: rows that another program had
   removed since came back.
