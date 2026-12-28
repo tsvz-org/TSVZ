@@ -1338,7 +1338,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### On btrfs, ZFS, network mounts and a Mac nothing is rewritten without room for the text twice
 - Kind: known limitation
 - What the operator sees: on a full disk or over a quota a `scrub`, a `rewrite()`, and a `clear`, or a `delete` or `pop` in a file of one column, that a cut alone cannot do,
-  fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1), and the file stays as it was: on Linux on btrfs, ZFS, bcachefs and a network mount (NFS, SMB,
+  fail (`No space left on device` or `Disk quota exceeded`; `tsvz` exits 1), and the file stays as it was (one that is not compressed and has no last line end gets one): on Linux on btrfs, ZFS, bcachefs and a network mount (NFS, SMB,
   Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, Weka, PanFS, sshfs, GlusterFS, 9p, virtiofs), and on a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote
   over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs) they still do, and put it back where that fails.
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store

@@ -36261,9 +36261,10 @@ def test_a_row_appended_after_a_failed_rewrite_stays_in_a_store_that_does_not_fo
 	assert got == dict(t) and got['ext'] == ['ext', 'B'] and got['k0001'] == ['k0001', 'own' if own else '1501'] and len(got) == 1501
 
 
-@pytest.mark.parametrize('where, error', [('_lookForRoom', 'ENOSPC'), ('_fillIn', 'EDQUOT'), ('_fillIn', 'EIO')])
-def test_a_failed_rewrite_of_a_file_with_no_last_line_end_leaves_none_there(tmp_path, monkeypatch, where, error):
-	# (the store took it for another program's change, read the file again, and a row changed in place was the old one)
+@pytest.mark.parametrize('where, error', [('_lookForRoom', 'ENOSPC'), ('_fsync', 'EIO'), ('_fillIn', 'EDQUOT'), ('_fillIn', 'EIO')])
+def test_a_failed_rewrite_of_a_file_with_no_last_line_end_takes_no_row_away(tmp_path, monkeypatch, where, error):
+	# (the line end that it gets stays. The store took that for another program's change, read the file again, and a row changed in place was the old one;
+	# cut off again, it left the next `>>` on the last row)
 	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%04d\t%d\n' % (i % 1500, i) for i in range(3000))[:-1]
 	_touch(p, rows)
 	t = _stopped(p, header='')
@@ -36275,21 +36276,31 @@ def test_a_failed_rewrite_of_a_file_with_no_last_line_end_leaves_none_there(tmp_
 		m.setattr(TSVZ, '_writesInPlace', lambda fd: False)
 		m.setattr(TSVZ, where, fail)
 		assert not t.rewrite(force=True)
-	assert _bytes(p) == rows
+	assert _bytes(p) == rows + b'\n'
+	_append_external(p)
 	assert t.rewrite()
 	t.close()
-	assert TSVZ.readTabularFile(p, verbose=False) == dict(t) and t['k0001'] == ['k0001', 'in place']
+	got = TSVZ.readTabularFile(p, verbose=False)
+	assert got == dict(t) and got['k0001'] == ['k0001', 'in place'] and got['ext'] == ['ext', 'B'] and got['k1499'] == ['k1499', '2999'] and len(got) == 1501
 
 
-def test_a_file_with_no_last_line_end_has_none_once_it_is_put_back(tmp_path, monkeypatch):
-	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%d\told\n' % i for i in range(3000))[:-1]
-	_touch(p, rows)
+def test_no_piece_of_another_line_goes_on_the_last_row_of_a_file_with_no_last_line_end(tmp_path, monkeypatch):
+	# (what is longer goes behind the old text first: a kill as that is written over, or a put-back that fails, leaves it there)
+	p, rows = str(tmp_path / 's.tsv'), [b'k%d\told\n' % i for i in range(3000)]
+	new = b''.join([b'new%d\tnew\n' % i for i in range(9)] + rows[-1:] + rows[:-1])  # (what goes behind begins within a line)
+	_no_room_for_a_copy(monkeypatch)
+	_touch(p, b''.join(rows)[:-1])
 	with monkeypatch.context() as m:
-		_no_room_for_a_copy(m)
-		made = _fail_a_call(m, p, 3, 'half', OSError(errno.EIO, 'Input/output error'))  # (after the line end, its sync and its cut)
-		with pytest.raises(OSError):
-			TSVZ._specRewriteInPlace(p, rows.replace(b'old', b'n') + b'\n')
-	assert _bytes(p) == rows and made[:4] == ['write', 'fsync', 'ftruncate', 'write']
+		calls = _fail_a_call(m, p, None)
+		TSVZ._specRewriteInPlace(p, new)
+	for at in range(len(calls)):
+		_touch(p, b''.join(rows)[:-1])
+		with monkeypatch.context() as m:
+			_fail_a_call(m, p, at, 'half', OSError(errno.EIO, 'EIO'), stays=OSError(errno.EIO, 'EIO'))
+			with pytest.raises(OSError) as raised:
+				TSVZ._specRewriteInPlace(p, new)
+		assert TSVZ.readTabularFile(p, verbose=False)['k2999'] == ['k2999', 'old'], at
+		assert not getattr(raised.value, 'unchanged', False) or _bytes(p) == b''.join(rows)[:-1], at
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsv.gz'])

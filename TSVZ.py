@@ -846,8 +846,8 @@ def _lookForRoom(fd, length):
 
 
 #: The file systems where a write over what a file holds needs new room, by the type that Linux gives their mounts. On a full disk a rewrite over the old text
-#: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs, by
-#: statfs(2)'s numbers): change both. Not in it: other FUSE mounts and an overlay, which hand a write on to a file system that they do not name (mergerfs does).
+#: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs):
+#: change both. Not in it: other FUSE mounts and an overlay, which hand a write on to a file system that they do not name (mergerfs does).
 _WRITES_ANEW = frozenset((
 	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
 	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
@@ -1038,9 +1038,10 @@ def _cutBehind(fd, end, stop, came):
 	os.ftruncate(fd, stop)
 
 
-def _writeWithoutCopy(fd, size, text):
+def _writeWithoutCopy(fd, size, text, same=True):
 	"""Write ``text`` over the open file, of which ``size`` bytes are looked at, where there is no room for a copy of it behind them; sync and cut. Where
-	that fails, the old bytes are put back, as up to 5.30, and it raises. Returns whether a program that takes no lock has appended meanwhile (_cutBehind)."""
+	that fails, the old bytes are put back, as up to 5.30, and it raises (``same``: the file is then as _writeText found it). Returns whether a program that takes
+	no lock has appended meanwhile (_cutBehind)."""
 	old, came = b'', []
 	try:
 		_writeAt(fd, size, text[size:])  # (all the room it needs)
@@ -1059,7 +1060,7 @@ def _writeWithoutCopy(fd, size, text):
 				_writeAt(fd, size, more)
 				_cutTo(fd, size + len(more))
 			_fsync(fd)
-			e.unchanged = True  # (_writeText's)
+			e.unchanged = same  # (_writeText's)
 		except OSError as undo:
 			damaged = 'the rewrite failed ({!r}) and the old bytes could not be put back ({}): the file is damaged'.format(e, undo)
 			if isinstance(e, Exception):
@@ -1083,7 +1084,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
 	the text twice, it is written over the old one at once, and what was there is put back where that fails, as up to 5.30 (_writeWithoutCopy); where even that
 	may need room (_writesInPlace) nothing is written over, and it raises. An error that leaves the file as it was, but for what others have appended, says so: it
-	has the attribute ``unchanged``.
+	has the attribute ``unchanged``. (Not where the old text had no last line end: it keeps the one that it got.)
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
@@ -1198,18 +1199,15 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				undo.unchanged = _readAt(fd, began, len(behind)) == behind
 				if undo.errno != errno.EFBIG or not undo.unchanged:
 					raise
-			if began > size and os.fstat(fd).st_size == began:  # (the line end that it gave the old text goes too: a store would take it for another program's change)
-				os.ftruncate(fd, size)
-				began = end = size
 			code = getattr(e, 'errno', None)
 			if code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd):  # (a size limit says nothing of the room, which was looked for)
-				e.unchanged = True
+				e.unchanged = began <= size  # (else the old text has a line end now: a store would take that for another program's change)
 				raise
 		text += late
 		if copy and not copied:
 			copy = line = None  # (let go of before the old bytes are read)
 			more = _readAt(fd, end, os.fstat(fd).st_size - end)  # (rows that came since the last look)
-			return True, at, _writeWithoutCopy(fd, end + len(more), text + more) or bool(late or more)
+			return True, at, _writeWithoutCopy(fd, end + len(more), text + more, began <= size) or bool(late or more)
 		elif codec:
 			if lone:  # (a row can be in it: it is on the disk before the member that held it goes)
 				_writeAt(fd, 0, first)
@@ -7278,8 +7276,9 @@ class TSVZed(OrderedDict):
 	  were (the same file, size and SHA-256) is read from there on and applied to memory; any other change
 	  reloads the file, with the queued rows replayed on it.
 	- A rewrite of a legacy file that fails and leaves the file as it was (a full disk) is tried again, and the
-	  file is followed as before (5.34). One that fails part way (an I/O error), or cannot make again a
-	  removed file, leaves the file damaged and memory the only good copy. Until a rewrite gets through, the
+	  file is followed as before (5.34). One that fails part way (an I/O error), one of a file that is not
+	  compressed and had no last line end (it keeps the one that it got), or one that cannot make again a
+	  removed file, leaves the file counted as damaged and memory the only good copy. Until a rewrite gets through, the
 	  file is not reloaded over memory (the background writer still appends the rows set meanwhile, merged
 	  back as they are); the next rewrite makes it again from memory. Another process's change made
 	  meanwhile is merged into memory first when it can have been only appended: the file is the same one
