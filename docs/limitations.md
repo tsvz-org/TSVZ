@@ -1359,3 +1359,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)". The option as they saw it: refuse a rewrite without room only on btrfs, ZFS, network mounts and a Mac, by type;
   write over elsewhere (tmpfs, mergerfs, ext4, XFS) as today; the price is a short list of names to keep.
   That a `TSVZed` still gives the row: chief's decision C1674, 2026-12-27, not the user's words. To undo, the user says: "popitem raises on a full share".
+
+### After a rewrite that failed, a `>>` behind a last line without an end can take that row along
+- Kind: deferred
+- What the operator sees: the last line of a file has no end, a rewrite of the file fails (no room, or an I/O error), and another program appends a row with `>>` before the next try. The two
+  are one line in the file then, as in every version; a `TSVZed` that is open reads it so from 5.34 on: the appended row is missing and the last row is changed (`k1199ext` in a job list),
+  where 5.33 still had its own last row in memory and wrote that back. It takes a file that is not compressed on a disk without one byte free, or a `.tsv.gz` while a row of the store's
+  own waits.
+- The way out: `tsvz append`, or any append of TSVZ's own, ends the line first.
+- Why: from 5.34 on a store goes on following a file that a failed rewrite left as it was, so that rows which others removed do not come back.
+- Revisit when: 5.35: such a file is given its last line end before the rewrite, and is followed as any other.
+- Noted: 2026-12-28, found by the last reading of 5.34.

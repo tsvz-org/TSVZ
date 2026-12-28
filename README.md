@@ -571,7 +571,9 @@ column could lose rows where it found no room. The file formats are unchanged. R
   ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice), with all the mounts).
 - **Everywhere else (ext4, XFS, tmpfs) it still writes over the old text, and now puts that back where it fails.** So a `scrub` that does not make the file longer still goes through on a full disk.
 - A `TSVZed` whose rewrite failed and left the file as it was still takes in what other programs change there. 5.33 took its memory for the only good copy: rows that another program had
-  removed since came back. After a `mapToFile()` or `hardMapToFile()` that failed, memory still counts as the good copy, as in 5.33: it can hold a row changed in place.
+  removed since came back. A row changed in place and not set can now go with such a change ([known](docs/limitations.md#a-row-changed-in-place-and-not-set-can-be-lost-when-the-store-follows-another-processs-change)).
+  After a `mapToFile()` or `hardMapToFile()` that failed (memory can hold a row changed in place), or where the file is not compressed and had no last line end, memory still
+  counts as the good copy, as in 5.33: a row that another program removes meanwhile comes back, and one that it set is lost if it rewrote the file too.
 
 ## Upgrading to 5.33 from 5.32
 
