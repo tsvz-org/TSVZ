@@ -36414,7 +36414,8 @@ def test_a_row_changed_in_place_stays_after_a_mapToFile_that_found_no_room(tmp_p
 
 @pytest.mark.parametrize('how', [{'rewrite_on_exit': True}, {'rewrite_interval': 0.01}], ids=['at the close', 'now and then'])
 def test_a_store_that_is_to_rewrite_a_file_that_has_no_room_for_it_appends_its_rows(tmp_path, monkeypatch, capsys, how):
-	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%04d\t1\n' % (i % 1500) for i in range(3000))
+	# (each key's two values differ: a compaction before the first set, as on a loaded machine, is then no mere cut, which needs no room)
+	p, rows = str(tmp_path / 's.tsv'), b''.join(b'k%04d\t%d\n' % (i % 1500, i // 1500) for i in range(3000))
 	_touch(p, rows)
 	with monkeypatch.context() as m:
 		_no_room_for_a_copy(m, inPlace=False)
