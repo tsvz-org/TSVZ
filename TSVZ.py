@@ -740,6 +740,9 @@ class _HashingReader(object):
 	def readline(self, size=-1):
 		return self._took(self.f.readline(size))
 
+	def fileno(self):
+		return self.f.fileno()
+
 	def __iter__(self):
 		return self
 
@@ -776,8 +779,9 @@ def _fileKnown(fd, end=None):
 
 def _readAfter(f, known):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
-	size, digest)``) says it holds, what is known of it once that is read, and whether those bytes end a line (or
-	are none). None when ``known`` is None, or the file is not one that begins with them: another file (an
+	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
+	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. None when
+	``known`` is None, or the file is not one that begins with them: another file (an
 	identity of None stands for any), shorter, or other bytes there."""
 	if known is None:
 		return None
@@ -795,7 +799,7 @@ def _readAfter(f, known):
 	if reader.digest.digest() != digest.digest():
 		return None
 	rest = reader.read()
-	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n'
+	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or b'\n' in (last, rest[:1])
 
 
 def _decodeMembers(codec, data):
@@ -3237,8 +3241,9 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 	Returns ``(correctColumnNum, committed, lineNo)``: the column count after
 	the last line, the offset just past the last line that ends in b'\\n'
 	(decompressed bytes for a compressed file) and the number of lines read. ``waits``: a last line with no line break may be one that
-	another program is appending just now (_lineWhole).
+	another program is appending just now (_lineWhole). A file that is not compressed is read to where it ends now (_asItIs).
 	"""
+	upto = os.fstat(file.fileno()).st_size if fileName and not _isCompressedFile(fileName) else 0  # (a pipe says 0)
 	committed = file.tell()
 	lines = iter(file)
 	while True:
@@ -3268,6 +3273,8 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 			committed = position
 		elif not _isCompressedFile(fileName):  # (a compressed one's reader has the damage it met still to say)
 			break  # (the file's last line: what another process appends to it meanwhile is its rest, no line of its own)
+		if upto and position >= upto:
+			break
 	return correctColumnNum, committed, lineNo
 
 def appendTSV(fileName,lineToAppend,teeLogger = None,header = '',createIfNotExist = False,verifyHeader = True,verbose = False,encoding = 'utf8', strict = True, delimiter = '\t', errors = 'strict'):
@@ -4446,6 +4453,9 @@ class _RawTap(object):
 	def readline(self, *args):
 		return self._keep(self.f.readline(*args))
 
+	def fileno(self):
+		return self.f.fileno()
+
 	def __iter__(self):
 		return self
 
@@ -5254,6 +5264,20 @@ def _decompressChunks(f, info):
 		src.seek(following)  # the next member, damaged or not; the search moved the file
 
 
+def _asItIs(f):
+	"""The bytes that the open file ``f`` holds now, in pieces, and the rest of the line that they end within: read on to its end, a file would keep
+	its reader for as long as another program appends to it faster than its rows are read."""
+	left, piece = os.fstat(f.fileno()).st_size or float('inf'), b'\n'  # (a pipe says 0)
+	while left > 0:
+		piece = f.read(min(_CHUNK, left))
+		if not piece:
+			return
+		left -= len(piece)
+		yield piece
+	if not piece.endswith(b'\n'):
+		yield f.readline()
+
+
 def _iterPartLines(info, reporter, label=''):
 	"""Yield ``(rawLine, offset)`` for each committed line of one part (spec §4.3).
 
@@ -5280,7 +5304,7 @@ def _iterPartLines(info, reporter, label=''):
 	digest = _sha256() if reporter.follows else _Crc32()  # (which loads no OpenSSL) of info.seen
 	with f:
 		raw = _HashingReader(f, digest) if info.codec else f
-		chunks = _decompressChunks(raw, info) if info.codec else iter(lambda: f.read(_CHUNK), b'')
+		chunks = _decompressChunks(raw, info) if info.codec else _asItIs(f)
 		offset = 0
 		try:
 			for chunk in chunks:
@@ -6205,6 +6229,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						# there again first where it brings a newer version of the file, or is within a line or a member. It goes on where it was:
 						# the cut would split what it writes there.
 						return None
+					if (b'\0' if codec else b'\n') * _PAGE in rest:
+						return None  # (the first copy of a rewrite that was killed since the read, no rows of another program: _writeText)
 					if rest:
 						size, stamp = known[1], None
 					elif known and not codec and known[1] < size:  # (a .tsvz part ends within a line, which was never committed)
@@ -8997,7 +9023,7 @@ memoryOnly:{self.memoryOnly}
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
 			found = _readAfter(f, known) if self.monitor_external_changes else None
-			if found and (found[2] or codec or found[0][:1] in (b'', b'\n')):  # (else it may go on the last line)
+			if found and (found[2] or codec or not found[0]):  # (else it may go on the last line)
 				f.seek(0)
 				read = f.read(known[1])
 				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and

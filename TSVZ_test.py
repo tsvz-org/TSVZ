@@ -1444,17 +1444,9 @@ def test_spec_a_read_stopped_by_an_io_error_raises_it_and_no_header_mismatch(tmp
 	p = str(tmp_path / 'm.tsvz')
 	_touch(p, b'a\t1\n')
 
-	class Failing(object):
-		def __init__(self, path, mode):
-			pass
+	class Failing(io.FileIO):
 		def read(self, size=-1):
 			raise OSError(5, 'Input/output error')
-		def close(self):
-			pass
-		def __enter__(self):
-			return self
-		def __exit__(self, *exc):
-			self.close()
 
 	monkeypatch.setattr(TSVZ, 'open', Failing, raising=False)
 	with pytest.raises(OSError, match='Input/output error') as raised:
@@ -4371,9 +4363,11 @@ def test_spec_records_appended_while_the_store_is_read_do_not_make_it_read_again
 	appends = [[['n', 'new']]]
 	reads = _during_reads(monkeypatch, p, lambda: appends and TSVZ.appendLinesTabularFile(p, appends.pop()),
 						  afterLines=1)
-	assert TSVZ.readTabularFile(p) == {'a': ['a', '1'], 'b': ['b', '2'], 'n': ['n', 'new']}
-	assert len(reads) == 1
+	got, late = TSVZ.readTabularFile(p), ['n', 'new']
+	assert got.pop('n', None) == (late if name.endswith('.gz') else None)  # (one that is not compressed is read to where it ended as it was opened)
+	assert got == {'a': ['a', '1'], 'b': ['b', '2']} and len(reads) == 1
 	assert not _tsvz_warnings(capsys)
+	assert TSVZ.readTabularFile(p) == dict(got, n=late)
 
 
 def test_spec_a_single_part_rewritten_under_every_read_is_torn_and_scrub_and_clear_refuse(tmp_path, monkeypatch, capsys):
@@ -36675,3 +36669,85 @@ def test_a_scrub_whose_text_fits_the_file_size_limit_goes_through_where_what_sta
 		'TSVZ.scrubTabularFile(sys.argv[2], verbose=False)'])
 	done = subprocess.run([sys.executable, '-c', code, HERE, p, str(len(rows) + 1000)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 	assert (done.returncode, _bytes(p)) == (0, b'#_version_#\t1\n' + rows), done.stderr
+
+
+# ==========================================================================
+# 5.35: reads that end, and the first copy of a killed rewrite is no append
+# ==========================================================================
+@pytest.mark.parametrize('ext', ['.tsv', '.csv', '.tsvz'])
+def test_a_read_beside_a_program_that_appends_faster_than_rows_are_read_ends_where_the_file_ended(tmp_path, monkeypatch, ext):
+	# (it went on for as long as that program did: a scrub of 8 KB for minutes)
+	p, real, left = str(tmp_path / ('s' + ext)), open, [1000]
+	rows = b''.join(b'k%d\t%d\n' % (i, i) for i in range(50)).replace(b'\t', b',' if ext == '.csv' else b'\t')
+
+	class Growing(io.BufferedReader):
+		def _more(self):
+			left[0] -= 1
+			assert left[0], 'this read does not end'
+			_append_external(p, b'late%d%s1\n' % (left[0], b',' if ext == '.csv' else b'\t'))
+
+		def read(self, size=-1):
+			self._more()
+			return super(Growing, self).read(size)
+
+		def readline(self, *args):
+			self._more()
+			return super(Growing, self).readline(*args)
+
+		def __next__(self):
+			self._more()
+			return super(Growing, self).__next__()
+
+	def stand_in(path, mode='r', *args, **kwargs):
+		return Growing(io.FileIO(path), 1) if path == p and mode == 'rb' else real(path, mode, *args, **kwargs)
+	for data in rows, rows + rows[:4]:  # (the second ends within a line: that is read to its end)
+		_touch(p, data)
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ, 'open', stand_in, raising=False)
+			got = TSVZ.readTabularFile(p, header='', verbose=False)
+		assert [key for key in got if key[:1] == 'k'] == ['k%d' % i for i in range(50)] and len(got) < 60
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+@pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, TSVZ.clearTabularFile], ids=['scrub', 'clear'])
+def test_a_scrub_or_a_clear_behind_a_rewrite_that_was_killed_leaves_what_it_says(tmp_path, monkeypatch, ext, change):
+	# (one that has read the store by then, and waits for the lock: what stands behind the rows that it read is no append of another program)
+	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	begin = pack(_both(_ROWS))
+	_touch(p, begin)
+	want = TSVZ.readTabularFile(p, verbose=False) if change is TSVZ.scrubTabularFile else {}
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, verbose=False)
+	killed = [state for state in _states(begin, made, TSVZ._PAGE) if state.startswith(begin) and len(state) > len(begin)]
+	assert len(killed) >= 3
+	real = TSVZ._specRewriteInPlace
+	for n, state in enumerate(killed):
+		_touch(p, begin)
+		kills = [state]
+
+		def late(*args, **kwargs):
+			if kills:
+				_touch(p, kills.pop())
+			return real(*args, **kwargs)
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ, '_specRewriteInPlace', late)
+			change(p, verbose=False)
+		text = (gzip.decompress if ext.endswith('.gz') else bytes)(_bytes(p))
+		assert not kills and TSVZ.readTabularFile(p, verbose=False) == want and text.count(b'\nkey7\t') == len(want) // 200, n
+
+
+def test_a_store_follows_an_append_that_ends_the_last_line_first(tmp_path):
+	# (the file was read whole for it, and a row changed in place was the old one again)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\nb\t2')
+	t = _stopped(p, header='')
+	t['a'][1] = 'in place'
+	_append_external(p, b'\nc\t3\n')
+	t._call(t._syncFile)
+	assert dict(t) == {'a': ['a', 'in place'], 'b': ['b', '2'], 'c': ['c', '3']}
+	_touch(p, b'a\t1\nb\t2')
+	t.reload()
+	_append_external(p, b'2\nc\t3\n')  # (it goes on that line)
+	t._call(t._syncFile)
+	assert dict(t) == {'a': ['a', '1'], 'b': ['b', '22'], 'c': ['c', '3']}
+	t.close()

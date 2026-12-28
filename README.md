@@ -95,7 +95,8 @@ tsvz -V
   `verify` and `parts` still read every part. A store whose parts change while
   they are read (another tool's in-place scrub) is read again, up to three
   times; a read still changing then is incomplete, as is one that leaves out an
-  unreadable older part.
+  unreadable older part. Of a file that is not compressed, of any format, a read takes
+  what was there as the file was opened: rows appended meanwhile are for the next one (5.35).
 - **Writes** one file: the named file, or the highest-numbered part of a
   multi-part store. Rows are written as given (no padding); a lone key is a
   tombstone; a row of empty cells (`k\t\t`) is a live row. A value cell loses only what
@@ -553,6 +554,15 @@ a script gives: a count, a date, `date +%s` (5.31).
 Where a copy has taken rows so, do not remove it: it holds every row since. Stop the programs that write to the store, `gunzip` the copy where it is
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
+
+## Upgrading to 5.35 from 5.34
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+- A read of a file that is not compressed ends where the file ended as it was opened. Beside a program that appended without a pause, a `read`, a `get` or a `scrub` went on for as long as that
+  program did. A row that is appended while a read runs is in the next one.
+- A `clear` or a `scrub` behind a rewrite that was killed just before leaves what it says: nothing, or each row once.
+- A `TSVZed` follows an append to a file whose last line had no end as it follows any other: it read the whole file again, and a row changed in place and not set was the old one.
 
 ## Upgrading to 5.34 from 5.33
 
