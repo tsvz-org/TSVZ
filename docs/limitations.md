@@ -1359,6 +1359,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: the user, 2026-12-27: "Refuse only where unsafe (Recommended)". The option as they saw it: refuse a rewrite without room only on btrfs, ZFS, network mounts and a Mac, by type;
   write over elsewhere (tmpfs, mergerfs, ext4, XFS) as today; the price is a short list of names to keep.
   That a `TSVZed` still gives the row: chief's decision C1674, 2026-12-27, not the user's words. To undo, the user says: "popitem raises on a full share".
+  The case of a full disk with a `ulimit -f` no larger than the file: chief's decision C1725, 2026-12-28, not the user's words. To undo, the user says: "look for the room before the line end is
+  written".
 
 ### After a rewrite that failed, a `>>` behind a last line without an end can take that row along
 - Kind: deferred
