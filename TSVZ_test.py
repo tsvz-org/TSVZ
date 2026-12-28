@@ -35717,7 +35717,7 @@ def test_a_client_whose_pop_from_a_job_list_fails_is_told_which_row_it_was(tmp_p
 	with TSVZ.TSVZClient(p) as client:
 		assert client.keys() == ['job1', 'job2', 'job3']
 		monkeypatch.setattr(TSVZ, '_fsync', failing)
-		with pytest.raises(OSError, match=r'Input/output error \(job1 was not given, (but can be out of|and is in) the file\)'):
+		with pytest.raises(OSError, match=r'Input/output error \(job1 was not given, and is in the file\)'):  # (the sync of the copy: it is undone)
 			client.popitem(last=False)
 		monkeypatch.undo()
 		monkeypatch.setattr(TSVZ, '_specRewriteInPlace', refused)  # (an open that fails has taken none)
@@ -35742,24 +35742,26 @@ def test_a_pop_of_a_job_list_whose_write_fails_anywhere_exits_1_and_keeps_every_
 		_touch(p, begin)
 		st, calls = os.stat(p), []
 
-		def fail(real):
+		def fail(function, real):
 			def call(fd, *rest):
 				now = os.fstat(fd)
 				if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-					calls.append(1)
+					calls.append(function)
 					if len(calls) == failing + 1:
 						raise OSError(errno.EIO, 'Input/output error')
 				return real(fd, *rest)
 			return call
 		for function in ('write', 'ftruncate', 'fsync'):
-			monkeypatch.setattr(TSVZ.os, function, fail(getattr(os, function)))
+			monkeypatch.setattr(TSVZ.os, function, fail(function, getattr(os, function)))
 		status, out, err = _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))
 		monkeypatch.undo()
 		left = set(TSVZ.readTabularFile(p, header=header, verbose=False)) - ({'job'} if damaged else set())
 		assert left - {'j2'} == {'j0', 'j1', 'j3', 'j4'}, (failing, err)
 		if len(calls) <= failing:  # (nothing failed: the last)
 			break
-		assert (status, out) == (1, '') and re.search('j2 was not given, (but can be out of|and is in) the file', err), (failing, err)
+		# (up to the first sync, that of the copy, the file is put back; behind it the old text is written over, and the job can be out)
+		where = 'but can be out of' if 'fsync' in calls[:failing] else 'and is in'
+		assert (status, out) == (1, '') and 'j2 was not given, {} the file'.format(where) in err, (failing, err)
 	assert 0 < len(calls) <= failing and (status, out) == (0, 'j2\n') and 'j2' not in left
 	_touch(p, begin)  # (and cut by a kill at each write: no job is lost, and the header is no job)
 	with _writes_of(p) as made:
