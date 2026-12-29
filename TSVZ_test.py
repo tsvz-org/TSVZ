@@ -38535,3 +38535,62 @@ def test_a_try_without_a_copy_does_not_count_the_copy_of_the_try_before_it(tmp_p
 	monkeypatch.setattr(TSVZ, '_fsync', first)
 	TSVZ.scrubTabularFile(p, header='', verbose=False)
 	assert len(synced) == 2 and TSVZ.readTabularFile(p, header='', verbose=False) == want
+
+
+@pytest.mark.parametrize('operation', [('popitem', 'last'), ('popitem', 'first'), ('pop', 'j2')], ids=['popitem', 'popitem first', 'pop'])
+@pytest.mark.parametrize('name', ['jobs.tsv', 'jobs.tsv.gz', 'jobs.tsvz'])
+def test_a_job_that_comes_as_a_pop_looks_at_the_list_is_given_once(tmp_path, monkeypatch, name, operation):
+	# (`>>` takes no lock. A job that came behind the last look at the file's end and before the read was given, and stayed in the file as another program's: the next popitem gave it again)
+	p, real, late = str(tmp_path / name), TSVZ._ServeStore._current, []
+	_touch(p, _member(name, b'j1\nj2\n' if name != 'jobs.tsvz' else b'j1\t1\nj2\t1\n'))
+
+	def looks(store, log, f=None):
+		if f is not None and not late:  # (under the lock, with the end measured)
+			late.append(b'late\t1\n' if name == 'jobs.tsvz' else b'late\n')
+			_append_external(p, _member(name, late[-1]))
+		return real(store, log, f)
+	monkeypatch.setattr(TSVZ._ServeStore, '_current', looks)
+	given = [_run(operation[0], p, *operation[1:])]
+	monkeypatch.undo()
+	assert late
+	while given[-1][0] == 0:
+		given.append(_run('popitem', p))
+	jobs = [out.split('\t')[0].strip() for status, out, err in given[:-1]]
+	assert sorted(jobs) == ['j1', 'j2', 'late'] and given[-1][:2] == (3, '')
+
+
+def test_a_handler_shows_the_jobs_that_came_while_a_pop_failed(tmp_path, monkeypatch):
+	# (that pop read the list as far as it went at its last look, and the store took the file for read whole: what came behind that look was not shown until the next change)
+	p, real, late = str(tmp_path / 'jobs.tsv'), TSVZ._ServeStore._current, []
+	_touch(p, b'j1\nj2\n')
+	store = TSVZ._ServeStore(p)
+	assert store.read(None) == [['j1'], ['j2']]
+
+	def looks(store, log, f=None):
+		if f is not None and not late:
+			_append_external(p, b'new\n')  # (seen before the lock: what follows is then read)
+			late.append(_append_external(p, b'late\n'))
+		return real(store, log, f)
+
+	def failing(*args):
+		raise OSError(errno.EIO, 'Input/output error')
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ._ServeStore, '_current', looks)
+		m.setattr(TSVZ, '_legacyLinesIn', failing)
+		with pytest.raises(OSError):
+			store.pop('j1', False, None)
+	assert late and store.read(None) == [['j1'], ['j2'], ['new'], ['late']]
+	store.close()
+
+
+def test_the_first_bytes_of_a_file_are_read_as_a_file_that_ends_there(tmp_path):
+	p, data = str(tmp_path / 'f'), b'line %d\n' * 3000
+	_touch(p, data)
+	with open(p, 'r+b') as whole:
+		f = io.BufferedReader(TSVZ._UpTo(whole, 10001), 100)
+		assert f.read() == data[:10001] and f.read() == b'' and f.seek(0, os.SEEK_END) == 10001 and f.seek(20000) == 20000 and f.read(5) == b''
+		assert f.seek(9990) == 9990 and f.read(100) == data[9990:10001] and f.tell() == 10001 and f.fileno() == whole.fileno()
+		f.seek(0)
+		assert list(f) == io.BytesIO(data[:10001]).readlines()
+		f.close()
+		assert whole.seek(0) == 0 and whole.read() == data

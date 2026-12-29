@@ -1467,6 +1467,27 @@ def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
 	return end
 
 
+class _UpTo(io.RawIOBase):
+	"""The first ``size`` bytes of the open file ``f``, to be read through an io.BufferedReader. Closing it leaves ``f`` open."""
+
+	def __init__(self, f, size):
+		self.f, self.size = f.raw, size
+
+	def readable(self):
+		return True
+
+	seekable = readable
+
+	def fileno(self):
+		return self.f.fileno()
+
+	def seek(self, offset, whence=io.SEEK_SET):
+		return self.f.seek(offset, whence) if whence != io.SEEK_END else self.f.seek(self.size + offset)
+
+	def readinto(self, b):
+		return self.f.readinto(memoryview(b)[:max(self.size - self.f.tell(), 0)])
+
+
 def _settled(f):
 	"""The size of the open file ``f`` once its last line has its end, or has stood still for _HOLD_STILL (then a program or an editor left it so): a program
 	that takes no lock may be writing it just now, and half a line is another row."""
@@ -6389,7 +6410,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	otherwise, is no longer than it was, or ends within a line or a member, the file stays as it was and None is returned.
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
-	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
+	and the write. It reads as far as the file went at the last look before (_UpTo): what a program that takes no lock appends from then on stays, and is
+	not given by a pop, which gave it twice (5.36). ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
@@ -6436,7 +6458,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					if expect is None and not codec:
 						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
-						content = build(f)
+						content = build(io.BufferedReader(_UpTo(f, size), 1 << 16))  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
@@ -11536,6 +11558,7 @@ class _ServeStore(object):
 		if (codec or not self.spec) and end < len(data):
 			return False  # 3.39 reads an unterminated last line as a record; a reload does too (a member's may go on in the next)
 		took = raw if codec else raw[:end]  # (a plain .tsvz part's unfinished last line is read again)
+		size = self.known[1] + len(raw)
 		known = (None, None), self.known[1] + len(took), self.known[2].copy()
 		known[2].update(took)
 		parts, self.parts = self.parts, None  # (until all of it is done: after an error, or a Ctrl-C that the program catches, it is read whole)
@@ -11554,7 +11577,8 @@ class _ServeStore(object):
 			reporter.flush()
 		self.offset += end
 		self.known = known
-		self.stamps[path] = self.mine = stamp
+		self.mine = stamp
+		self.stamps[path] = stamp[:1] + (min(stamp[1], size),) + stamp[2:]  # (``f`` can end before the file does, _UpTo: the next look goes on there)
 		self.parts = parts
 		return True
 
