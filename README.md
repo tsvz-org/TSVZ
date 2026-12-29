@@ -512,7 +512,7 @@ older stops at such a place: read it with 5.31. A power cut can leave a row too 
 ([known](docs/limitations.md#a-power-cut-in-the-moment-of-a-rewrite-can-leave-a-row-too-many-or-an-older-value)), and a cut append to a `.tsv` file half a last line, read as
 a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-appended-to-a-tsv-file-is-read-as-a-shorter-row-or-deletes-its-key)); a `.tsvz` store drops it.
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
-that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite that fails (an I/O error, no room) puts back what the file held, and
+that begin with `#` (`#_rewriting_#`, or the rest of an old line), and on a share a line of zero bytes (5.35): pass over all of them; `tsvz read` gives each row once. A rewrite that fails (an I/O error, no room) puts back what the file held, and
 leaves what other programs have appended meanwhile (5.35); a file that is not compressed and had no last line end keeps the one that it got. Where only the last sync fails, the new text stays, and it is
 an error all the same. So it is where the cut fails: what was not cut off then stands behind the new text until the next rewrite. It changes no row, but one that was taken out of a file of one column can be there still, and after a `clear` the rows of before can be.
 A rewrite needs room for the new text a second time. Without that room it writes over the old text at once, in one write; a kill or a power cut can then still lose rows,
@@ -566,29 +566,33 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **Upgrade if programs append with a shell's `>>` to a store that you scrub or rewrite, or pop jobs from a list of one column, or if a disk can fail or fill up under a store.** The file formats
 are unchanged. Restart a running `tsvz serve`.
 
-- **A rewrite that fails puts back what the file held**, and a failed `tsvz pop` leaves its job in the list (exit status 1). Up to 5.34 an I/O error could leave old and new text both in the file and lose the job. Not so where the disk
-  takes no further write, on [a nearly full share whose server writes each block anew](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way), or where only the last sync or the cut
-  behind the new text fails (what was not cut off stays until the next rewrite): there the job that the error names
+**Worse than in 5.34, each told below:** a `scrub` beside some 4,000 to 10,000 `>>` rows a second; a Ctrl-C while a `pop` waits; on a share a longer lock, a long block of the scrubbing host's own `>>`, and what a
+kill can leave; rewrites that are refused with little room on btrfs, ZFS, a share and a Mac.
+
+- **A rewrite that fails puts back what the file held**, and a failed `tsvz pop` leaves its job in the list (exit status 1). Up to 5.34 an I/O error could leave old and new text both in the file and lose the job. The exceptions: where the
+  disk takes no further write, on [a nearly full share whose server writes each block anew](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way), or where only the last sync or the cut
+  behind the new text fails (what was not cut off stays until the next rewrite), the job that the error names
   [can be out of the list](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row).
-- **Rows that a shell's `>>` appends beside a rewrite are safer, but for one case** (`tsvz append` still loses none). Where some came during a scrub, the file is cut
-  [in a pause between them](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up). In tests of scrubs of 8 KB beside shell loops, Python's logging and bursts with 2 to 100 ms between, and beside
-  single rows at up to 2,000 a second, 2 of 4,800 lost a row, in 5.34 81; beside a program that never pauses 7 of 60, in 5.34 25. **Beside some 4,000 to 10,000 single rows a second it is worse than 5.34:** about 27 of 1,000 scrubs lost a row, in 5.34 10, and
-  others can wait up to 1 s for the lock. Beside a program that leaves no pause, others wait for it 1 to 2 s, at times much longer (3 s were seen beside 16 programs that never pause, in 5.34 1.5 s; over 10 s where other threads compute, as in 5.34), and on a slow
-  FUSE mount longer too. Rows that come while a rewrite fails stay, though after a failed cut, last sync or putting back a `TSVZed`'s next write can leave them out.
+- **Rows that a shell's `>>` appends beside a rewrite are safer in most cases** (`tsvz append` still loses none). Where some came during a scrub, the file is cut
+  [in a pause between them](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up). In tests with scrubs of 8 KB beside shell loops, Python's logging, bursts and up to 2,000
+  single rows a second 2 of 4,800 lost a row, in 5.34 81; beside a program that never pauses 7 of 60, in 5.34 25. **Beside some 4,000 to 10,000 single rows a second it is worse than 5.34:** about 27 of 1,000 lost a row, in 5.34 10, and
+  others can wait up to 1 s for the lock. Beside a program that leaves no pause others wait 1 to 2 s, at times much longer, and on a slow FUSE mount too. A Ctrl-C in that wait of a `pop` (exit 130)
+  [can take the job out without naming it](docs/limitations.md#a-ctrl-c-while-a-pop-waits-before-its-cut-can-lose-the-job-unnamed) (5.34 too, more rarely). Rows that come while a rewrite fails stay, though after a failed cut, last sync or
+  putting back a `TSVZed`'s next write can leave them out.
 - **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` now asks the server where the file ends: beside 20 rows a second of another host 4 of 260 scrubs of 1 MB lost a row,
-  in 5.34 50. Two hosts that use `>>` also write over each other. In jobs on many nodes write with `tsvz append`, whose lock all nodes see, or `scrub` when none runs. Where `>>`, from any host, appends more than a
-  rewrite on such a share has room for (some 12 KB, more for a large store) just as it writes, it now fails, exit 1: run it again. Of a block longer than the store by some 20 KB or more a page can be lost all the same; where this host appended it, 5.34 lost nothing of it.
-- **On a share mounted `sync` or `noac`** a rewrite writes in larger pieces: on an NFS share one of 1 MB holds the lock 0.2 s, in 5.34 4 s. In one case this is worse than 5.34: a kill within a write can leave a line made of two, in a job list
-  a job that nobody wrote. A `scrub` keeps it: delete it by hand, before the next `pop` ([entry](docs/limitations.md#on-a-share-that-is-mounted-sync-a-killed-rewrite-can-leave-a-line-that-nobody-wrote)).
-- **Without room for a copy, a rewrite writes over the old text in one write.** Up to 5.34 a kill could then leave a row that nobody wrote.
+  in 5.34 50. Two hosts that use `>>` also write over each other. In jobs on many nodes write with `tsvz append`, whose lock all nodes see, or `scrub` when none runs.
+- **A block that `>>` appends on a share just as a rewrite begins to write,** from any host and of some 12 KB or more (more for a large store), makes the rewrite fail now, exit 1: run it again. Of a block some 20 KB longer than the store a page
+  can be lost all the same; where the scrubbing host itself appended it, 5.34 lost nothing of it.
+- **On a share a rewrite holds the lock longer:** for 1 MB about 0.1 s on NFS (5.34: 0.05 to 0.07) and 0.1 to 0.2 s on SMB (5.34: 0.03 to 0.06). On one mounted `sync` or `noac` it is 0.2 s, in 5.34 3 to 4 s, as it writes in larger pieces.
+- **A kill on a share can leave more:** where a rewrite had just begun, [a line of zero bytes](docs/limitations.md#on-a-share-a-killed-rewrite-can-leave-a-line-of-zero-bytes), which loses no row, but `awk` takes it for one; and on a mount with `sync` or `noac` a line
+  made of two, in a job list a job that nobody wrote. A `scrub` keeps that one: delete it by hand, before the next `pop` ([entry](docs/limitations.md#on-a-share-that-is-mounted-sync-a-killed-rewrite-can-leave-a-line-that-nobody-wrote)).
 - **On btrfs, ZFS, network mounts and a Mac a rewrite first tries the room,** in a file beside the store (`.tsvz-room-<number>`), so the new text is written once more (twice on btrfs and ZFS).
   Over an NFS quota a 5.34 `scrub` could leave the file twice as long. Now it stays as it was, except where no trial can be made, the room is taken after it
-  ([entry](docs/limitations.md#a-rewrite-that-finds-a-full-nfs-share-only-as-it-writes-can-leave-the-file-longer)) or the server writes each block anew. Where the folder is not writable, or the trial file cannot get the store's owner and
-  group, the file system's own figure decides.
-- **Some rewrites that 5.34 let through are now refused** (exit status 1, file unchanged): on btrfs, ZFS and overlay over btrfs with room for the new text once but not twice, and, where writing over the old text needs room,
-  with little more room than 5.34 needed (the copy is a few pages and a 64th larger).
-- **A read of an uncompressed file ends where it ended when opened** (an empty one is read to its end). Up to 5.34 a read beside a program that never paused went on as long as it did.
-- Also: a `clear` or `scrub` right after a killed rewrite leaves nothing, or each row once. A `TSVZed` no longer reads the file anew after an append behind a last line without an end, which undid rows changed in place and not set.
+  ([entry](docs/limitations.md#a-rewrite-that-finds-a-full-nfs-share-only-as-it-writes-can-leave-the-file-longer)) or the server writes each block anew.
+- **Some rewrites that 5.34 let through are now refused** (exit status 1, file unchanged): on a Mac with room for the new text 1.2 times (with 2.5 times all went through), on btrfs 3 of 10 `pop`s with room for it 2.5 times, and on a share with a few
+  pages and a 64th less than the copy needs. With less room on btrfs 5.34 failed too, and mostly left the file longer.
+- **A read of an uncompressed file ends where it ended when opened.** Up to 5.34 a read beside a program that never paused went on as long as it did.
+- Also: a `TSVZed` no longer reads the file anew after an append behind a last line without an end, which undid rows changed in place and not set.
   A new file that cannot be made raises its `FileNotFoundError` from the cause (`e.__cause__.errno`).
 
 ## Upgrading to 5.34 from 5.33
