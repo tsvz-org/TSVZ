@@ -986,22 +986,19 @@ def _writeAtEnd(fd, end, data, codec=None):
 	write fails, what there is of it is cut off again, and no row before or behind it."""
 	flags, begun = fcntl.fcntl(fd, fcntl.F_GETFL) if os.name == 'posix' else None, None
 	try:
-		try:
-			if flags is None:
-				end = os.fstat(fd).st_size
-			else:
-				fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
-			os.lseek(fd, end, os.SEEK_SET)
-			made = os.write(fd, data)
-			begun = os.lseek(fd, 0, os.SEEK_CUR) - made
-			_writeAll(fd, memoryview(data)[made:])
-		finally:  # (twice: a Ctrl-C can cut the first of them, and with the flag on each write of the cut below would go behind the file, again and again)
-			if flags is not None:
-				try:
-					fcntl.fcntl(fd, fcntl.F_SETFL, flags)
-				finally:
-					fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+		if flags is None:
+			end = os.fstat(fd).st_size
+		else:
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
+		os.lseek(fd, end, os.SEEK_SET)
+		made = os.write(fd, data)
+		begun = os.lseek(fd, 0, os.SEEK_CUR) - made
+		_writeAll(fd, memoryview(data)[made:])
+		if flags is not None:
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags)
 	except BaseException:
+		if flags is not None:  # (first: with the flag on each write of the cut would go behind the file, again and again)
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags)
 		now = os.lseek(fd, 0, os.SEEK_CUR)
 		if now > end:  # (else there is nothing of it)
 			with _unlessStopped():  # (an error of the clean-up does not take the place of a Ctrl-C)
@@ -1057,10 +1054,11 @@ def _passedOver(length, codec):
 
 
 def _piece(fd):
-	"""How much _fillIn and _restore write with one call: a page. On a network mount as much as the mount writes with one, a _CHUNK at the most: one that is mounted `sync` waits for
-	the server at each, and page by page a rewrite of 1 MB held the lock for 4 s. (A kill ends a write between two pages: within a piece it can leave the front of it, and so a line
-	made of the pieces of two.) tsvz-rs does the same."""
-	return min(max(os.fstatvfs(fd).f_frsize // _PAGE, 1) * _PAGE, _CHUNK) if _served(fd) else _PAGE
+	"""How much _fillIn and _restore write with one call: a page. On an NFS or SMB mount that is `sync` as much as the mount writes with one, a _CHUNK at the most: each call waits for
+	the server there, and page by page a rewrite of 1 MB held the lock for 4 s. (Nowhere else: a kill ends a write between two pages, and within a piece that leaves the front of it, and
+	so a line made of the pieces of two: in a job list one more job, which every later rewrite keeps.)"""
+	mount = os.fstatvfs(fd) if _served(fd) else None
+	return min(max(mount.f_frsize // _PAGE, 1) * _PAGE, _CHUNK) if mount and mount.f_flag & os.ST_SYNCHRONOUS else _PAGE
 
 
 def _fillIn(fd, at, text, lines=False, own=None):
@@ -1172,6 +1170,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		# (A read waits for an append at work too, in an NFS client from Linux 4.8 on, but not as well: 8 of 900 scrubs lost a row with it, none with the write. Where the write takes
 		# milliseconds, though, the next row of a program that does not pause came within it each time, and no look was empty for minutes.)
 		size = _sizeNow(fd, served if asks else None)
+		if size < stop:  # (another program has begun the file anew meanwhile, `awk ... > store`: what is there is its own, and a cut would put zero bytes behind it)
+			return True
 		if ready and size <= end and not ((asks or slow) and _readAt(fd, end, 1)):
 			os.ftruncate(fd, stop)
 			return beside

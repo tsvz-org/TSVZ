@@ -578,8 +578,8 @@ are unchanged. Restart a running `tsvz serve`.
 - **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` asks the server now where the file ends, and keeps most such rows: beside 20 rows a second of another host 3 of 300 scrubs of 1 MB
   lost a row, in 5.34 36; beside 100 a second 128 of 300 lost one or two, in 5.34 all of 60 some five. But NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In jobs on
   many nodes write with `tsvz append`, whose lock all of them see, or `scrub` when none of them runs.
-- On an NFS share that is mounted `sync` a rewrite of 1 MB held the lock for 0.2 s, in 5.34 for 4 s: it writes in pieces of what the mount writes with one call, no longer page by page. There a kill within such a write can leave a
-  line made of the pieces of two, until the next rewrite.
+- On an NFS share that is mounted `sync` a rewrite of 1 MB held the lock for 0.2 s, in 5.34 for 4 s: there it writes in pieces of what the mount writes with one call, no longer page by page. A kill within such a
+  write can leave a line made of the pieces of two, in a job list a job that nobody wrote. A `scrub` keeps it: delete it by hand.
 - **Without room for a copy, a rewrite writes over the old text in one write.** Up to 5.34 a longer text had its end written behind the old one first, from the middle of a row: a kill there left a row that
   nobody wrote.
 - **On btrfs, ZFS, network mounts and a Mac a rewrite tries first whether there is room,** in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is written to: for the new text
