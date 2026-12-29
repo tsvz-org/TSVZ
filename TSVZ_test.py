@@ -37227,3 +37227,35 @@ def test_a_kill_as_the_room_is_tried_leaves_the_store_as_it_was_and_nothing_besi
 	done = subprocess.run([sys.executable, '-c', code, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 	assert done.returncode == -signal.SIGKILL and int(done.stdout.split()[-1]) > 0, (done.stdout, done.stderr)
 	assert _bytes(p) == begin and os.listdir(str(tmp_path)) == [os.path.basename(p)]
+
+
+# --------------------------------------------------------------------------
+# 5.35: what a rewrite that fails, or that has no room, leaves
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('copy', [True, False], ids=['copy', 'no-copy'])
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), OSError(errno.ENOSPC, 'No space left on device'), KeyboardInterrupt()], ids=['EIO', 'ENOSPC', 'ctrl-c'])
+def test_a_scrub_that_fails_leaves_no_piece_of_its_text_where_an_unfinished_line_stood(tmp_path, monkeypatch, copy, error):
+	# (the text is longer than the old one here, and went over that line: what stood there of it stayed, and was a row, or took one away. The last line of the text
+	# stands there: `200<TAB>nine more`, of which the start alone is a lone key, which deletes)
+	p, rows = str(tmp_path / 's.tsvz'), b''.join(b'%d\t%d\n' % (i, i % 10) for i in range(300)) + b'1200\tnine more\n'
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
+	if not copy:
+		def full(*args):
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		monkeypatch.setattr(TSVZ, '_lookForRoom', full)
+	_touch(p, rows)
+	want = TSVZ.readTabularFile(p, verbose=False)
+	for tail in range(1, 60):
+		begin = rows + b'q' * tail
+		_touch(p, begin)
+		with monkeypatch.context() as m:
+			plan = _fail_a_call(m, p, None)
+			TSVZ.scrubTabularFile(p, verbose=False)
+		assert len(_bytes(p)) > len(rows)  # (it gets a `#_version_#` line)
+		for at in range(len(plan)):
+			_touch(p, begin)
+			with monkeypatch.context() as m, contextlib.suppress(OSError, KeyboardInterrupt):
+				_fail_a_call(m, p, at, error=error)
+				TSVZ.scrubTabularFile(p, verbose=False)
+			assert TSVZ.readTabularFile(p, verbose=False) == want, (tail, at, plan)

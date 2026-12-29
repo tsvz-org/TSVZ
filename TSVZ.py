@@ -1262,7 +1262,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				if stop > stays and not twice:
 					past = stop
 					_writeAt(fd, stays, text[stays:])  # (first: all the room that it needs)
-				old = _readAt(fd, 0, min(began, stop + 1))
+				old = _readAt(fd, 0, min(size, stop + 1))  # (all that is written over: of an unfinished line, what stands in its place by now)
 				if not twice:
 					_writeAt(fd, 0, text[:stays] + b'#' * (not codec and stays > stop))
 				elif codec:
