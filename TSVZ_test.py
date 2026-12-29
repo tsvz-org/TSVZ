@@ -19782,7 +19782,7 @@ def clientCase(d, n):
 		return None
 	notes = []
 	interrupted(error, notes, d)
-	locks = [('path', T._PATH_LOCKS.get(os.path.realpath(p)))]
+	locks = [('path', T._PATH_LOCKS.get(os.path.realpath(p), lambda: None)())]
 	if client is not None and not lite:
 		locks.append(('client', client._lock))
 		if hasattr(client._backend, 'store'):
@@ -21415,7 +21415,8 @@ def test_a_ctrl_c_that_leaves_a_paths_lock_held_is_let_go_of_by_the_call_it_goes
 	p = str(tmp_path / ('f.' + ext))
 	if call != 'create':
 		TSVZ.appendTabularFile(p, ['a', '1'], verbose=False, createIfNotExist=True)
-	leaky = TSVZ._PATH_LOCKS[os.path.realpath(p)] = _LeakyLock()
+	leaky = _LeakyLock()
+	TSVZ._PATH_LOCKS[os.path.realpath(p)] = weakref.ref(leaky)
 	leaky.where = where
 	leaky.victim = threading.current_thread()
 	try:
@@ -21435,7 +21436,8 @@ def test_a_ctrl_c_in_a_one_shot_call_does_not_stop_a_tsvz_stores_commit_of_the_s
 	t = TSVZ.TSVZed(p, verbose=False, append_check_delay=60)
 	t['a'] = ['a', '1']
 	t.commitAppendToFile()
-	leaky = TSVZ._PATH_LOCKS[os.path.realpath(p)] = _LeakyLock()
+	leaky = _LeakyLock()
+	TSVZ._PATH_LOCKS[os.path.realpath(p)] = weakref.ref(leaky)
 	leaky.victim = threading.current_thread()
 	committed = []
 
@@ -38645,3 +38647,46 @@ def test_a_ctrl_c_as_a_pop_prints_its_job_names_it(tmp_path, monkeypatch):
 	monkeypatch.setattr(TSVZ, '_cliWrite', writes)
 	assert _run('-q', 'pop', p, 'j2') == (130, '', 'tsvz: {}: interrupted (j2 was taken out, and may not have been printed)\n'.format(p))
 	assert wrote == ['j2\n'] and _bytes(p) == b'j1\n'
+
+
+def test_a_path_lock_goes_once_nobody_holds_it_or_waits_for_it(tmp_path):
+	# (a program that writes a file of a new name each time kept some 400 bytes for each, for good)
+	held = TSVZ._pathLock(str(tmp_path / 'held.tsv'))
+	for i in range(300):
+		TSVZ.appendTabularFile(str(tmp_path / 'f{}.tsv'.format(i)), ['k', 'v'], createIfNotExist=True, verbose=False)
+		assert len(TSVZ._PATH_LOCKS) <= 101 + threading.active_count()
+	assert TSVZ._pathLock(str(tmp_path / 'held.tsv')) is held
+
+
+def test_threads_that_take_a_path_lock_as_it_goes_never_hold_two(tmp_path):
+	# (its entry is dropped, and made again, all the while)
+	p, inside, both, turns, before = str(tmp_path / 's.tsv'), [], [], [0], sys.getswitchinterval()
+
+	def takes():
+		for _ in range(2000):
+			with TSVZ._pathLock(p):
+				inside.append(1)
+				if len(inside) > 1:
+					both.append(1)
+				turns[0] += 1
+				inside.pop()
+			for other in list(TSVZ._PATH_LOCKS):
+				TSVZ._dropDead(TSVZ._PATH_LOCKS, other)
+	threads = [threading.Thread(target=takes) for _ in range(6)]
+	sys.setswitchinterval(1e-6)
+	try:
+		for thread in threads:
+			thread.start()
+		for thread in threads:
+			thread.join(120)
+	finally:
+		sys.setswitchinterval(before)
+	assert not both and turns == [12000]
+
+
+def test_a_python_that_cannot_drop_a_path_lock_keeps_it(tmp_path, monkeypatch):
+	monkeypatch.setattr(TSVZ, '_dropDead', None)
+	monkeypatch.setattr(TSVZ, '_PATH_LOCKS', {})
+	for i in range(300):
+		TSVZ.appendTabularFile(str(tmp_path / 'f{}.tsv'.format(i % 150)), ['k', 'v'], createIfNotExist=True, verbose=False)
+	assert len(TSVZ._PATH_LOCKS) == 150

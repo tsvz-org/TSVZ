@@ -2227,7 +2227,9 @@ def _rewriteOption(name, when):
 	return property(lambda store: store.__dict__[name], put)
 
 
+#: path: a weak reference to its lock, which is there for as long as somebody holds it or waits for it. One that is gone leaves with the others, 100 at a time.
 _PATH_LOCKS = {}
+_dropDead = getattr(weakref, '_remove_dead_weakref', None)  # (one step: drops an entry only where its lock is gone. In every Python so far, for its WeakValueDictionary; without it the locks stay)
 
 
 def _pathLock(path):
@@ -2245,9 +2247,16 @@ def _pathLock(path):
 	at a section's start holds it from a Ctrl-C, and each site lets go of it on the way out of one
 	(``except BaseException: lock.letGo(); raise``).
 	"""
-	key = os.path.realpath(path)
-	# (setdefault: one step, where a guard lock could be left held by a Ctrl-C and stop every thread's writes, see _Flag)
-	return _PATH_LOCKS.get(key) or _PATH_LOCKS.setdefault(key, _SectionLock())
+	key, new, lock = os.path.realpath(path), _SectionLock(), None
+	if len(_PATH_LOCKS) > 100 and _dropDead:
+		for other in list(_PATH_LOCKS):
+			_dropDead(_PATH_LOCKS, other)
+	while lock is None:
+		# (each in one step, so that no two threads get two locks for one path: where a guard lock could be left held by a Ctrl-C and stop every thread's writes, see _Flag)
+		lock = _PATH_LOCKS.setdefault(key, weakref.ref(new) if _dropDead else lambda: new)()
+		if lock is None:
+			_dropDead(_PATH_LOCKS, key)
+	return lock
 
 
 #: The lock modes of ``_lockFile`` (spec §18.6): READ, taken by readers that make state out of the file, shared, for the
