@@ -1441,9 +1441,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a share a killed rewrite can leave a line of zero bytes
 - Kind: deferred
-- What the operator sees: a rewrite of a file on an NFS or SMB share is killed just as it begins to write (53 of 537 kills of a `pop` or `scrub` on NFS, 1 of 355 on SMB; in 5.34 none). Up to some 8 KB of zero bytes then stand behind the last row,
-  as a line of their own, until the next rewrite. No row is lost, and `tsvz` reads every row; `awk` takes the line for a row, a shell's `read` does not. In a `.tsvz` store a read warns of it, `tsvz verify` exits 1, and the next `scrub` leaves a copy of
-  the damaged part. One that says `#_on_corruption_#` `stop` ends each read there: what is written behind it is not shown, and that `scrub` (exit 1) keeps it in the copy alone.
+- What the operator sees: a rewrite of a file on an NFS or SMB share is killed just as it begins to write (53 of 537 kills of a `pop` or `scrub` on NFS, 1 of 355 on SMB; in 5.34 none). A run of zero bytes up to about as long as the store itself, and some 20 KB or more on top,
+  then stands behind the last row, as a line of its own, until the next rewrite. No row is lost, and `tsvz` reads every row; `awk` takes the line for a row, a shell's `read` does not. In a `.tsvz` store a read warns of it, `tsvz verify` exits 1, and the next `scrub` leaves a copy of
+  the damaged part. One that says `#_on_corruption_#` `stop` ends each read there, exit 1: a row written behind it is not shown, though `tsvz set` exits 0, and that `scrub` (exit 1) keeps it in the copy alone.
 - The way out: `scrub` after a kill, before you write to a store that says `stop`; in a script pass over lines of zero bytes.
 - Why: the last page of what a rewrite writes there goes in first, so that nothing that another host appends meanwhile is written over; the bytes in front of it are zero until the next write.
 - Revisit when: 5.36, which is to take such a line for what it is.
