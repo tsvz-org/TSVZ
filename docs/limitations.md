@@ -1266,7 +1266,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first
   copy stays; up to 5.30 a rewrite lost every row that came while it ran, and could take a half-written line for a whole one (5.31 takes one so only where its
   writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
-  "the scrub compares the old text once more before it writes". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29; no count loses more than 5.34's.
+  "the scrub compares the old text once more before it writes". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB).
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
