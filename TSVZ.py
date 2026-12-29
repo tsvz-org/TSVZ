@@ -1150,8 +1150,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	(``beside``: during the rewrite).
 
 	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes right behind one of its rows, if the one before was twice as far away, as the
-	next one will be; or once none has come for a while. Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and after as long again
-	one."""
+	next one will be; or once none has come for a while. Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and after as long again one:
+	the first that comes, which beside a program that never pauses, or while other threads compute, can be much later."""
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
 		return beside
 	served, began = _served(fd), time.monotonic()

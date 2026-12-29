@@ -1242,11 +1242,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   `clear` of a `.tsvz` runs, or a copy or a `>` over the store while a `scrub` or `clear` does. What comes while the file is read is kept. A row written in the very instant in which the file is
   written or cut can be lost, with no message, and on a busy machine all that came in some milliseconds (in tests of 10 MB beside 100 rows a second 2 rows in 36 scrubs; with one rewrite after the other
   2 of 5,068 such rows, 5.30: 1,555 of 5,260). From 5.35 on the cut comes right behind a row where some came since the file was read, if the one before it was far enough away, or once none has come for
-  10 ms; beside a program that leaves no such moment, after 1 to 2 s all the same. Beside 1,000 to 10,000 rows a second 16 of 9,300 rewrites of a store of 8 KB or 1 MB lost a row so, in 5.34 173; beside a
+  10 ms; beside a program that leaves no such moment, from 1 to 2 s on, at the first look that finds nothing new, which can be much later (7 s were seen beside 16 programs that never pause, in 5.34 1 s, and more
+  than 10 s in a program whose other threads compute, as in 5.34). Beside 1,000 to 10,000 rows a second 16 of 9,300 rewrites of a store of 8 KB or 1 MB lost a row so, in 5.34 173; beside a
   program that never pauses 31 of 1,400, in 5.34 556. (A rewrite that no row came into before its cut loses about as many as in 5.34.) Programs that lock the file lose none.
   **Over NFS what another host appends with `>>` can be lost at any time:** its client writes an append where it last saw the end of the file, so that two hosts write over each other, whatever runs. A
-  `scrub` asks the server where the file ends before it puts anything there and before it cuts it (5.35): beside 20 rows a second of another host 3 of 300 scrubs of 1 MB lost a row, in 5.34 36; beside 100
-  a second, on a server that takes some 8 ms for a sync, 128 of 300 lost one or two, in 5.34 all of 60 some five. Others can wait some 2 s longer for the lock there (on a mount that is `sync` up to 6 s were seen, in 5.34 11 s). What this host appends is nearly as safe as on a
+  `scrub` asks the server where the file ends before it puts anything there and before it cuts it (5.35; not before the cut where this host appends too, or after 2 s): beside 20 rows a second of another host 3 of 300 scrubs of 1 MB lost a row, in 5.34 36; beside 100
+  a second, on a server that takes some 8 ms for a sync, 128 of 300 lost one or two, in 5.34 all of 60 some five. Others can wait some 2 s longer for the lock there, as on a slow FUSE mount (on a mount that is `sync` up to 6 s were seen, in 5.34 11 s). Where `>>`, from this host or another, appends more than a rewrite on a share has room for (some 12 KB, more for a large store) just as it writes behind the file, the rewrite fails, exit 1, and the old text stays (5.35). Where the block reaches further than what the rewrite writes there, about a page of it is lost (of a compressed file the member that held that page), and a line made of the front of one row and the end of another can be left, a row that nobody wrote. What this host appends is nearly as safe as on a
   local disk: beside 100 rows a second none of 300 scrubs lost one, in 5.34 15. In a compressed `.tsv`-family
   file a scrub can do worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
   rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
@@ -1430,3 +1431,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: the error does not say how long the text is that the store wrote.
 - Revisit when: 5.36.
 - Noted: 2026-12-28, found by the review of 5.35.
+
+### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
+- Kind: known limitation
+- What the operator sees: a `pop` or `delete` in a file of one column on an NFS or SMB mount with the option `sync` is killed within a write. A line made of the pieces of two can then stand in the file,
+  `job-0002####...`: a job that nobody wrote, which the next `pop` can give and a `scrub` keeps. No row is gone, and in a file of more columns the whole row counts. (By a model of every page at
+  which a kill can end a write.) In this narrow case 5.35 does worse than 5.34.
+- The way out: delete that line by hand, before the next `pop`.
+- Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB held the lock for 4 s, in 5.34 too; in pieces of what the mount writes with one call 0.2 s.
+- Revisit when: somebody finds such a line.
+- Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
