@@ -37011,8 +37011,7 @@ def test_the_last_free_block_is_not_counted_as_room(tmp_path, monkeypatch, ext, 
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
-@pytest.mark.parametrize('says', ['the write', 'the sync'])
-def test_a_copy_that_fails_and_has_lengthened_the_file_all_the_same_is_cut_off(tmp_path, monkeypatch, ext, says):
+def test_a_copy_whose_sync_fails_on_a_share_that_counted_it_all_is_cut_off(tmp_path, monkeypatch, ext):
 	# (NFS on a full share: the length counts all of the write, and what did not get to the server reads as zero bytes)
 	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
 	begin, late = pack(_both(_ROWS)), pack(b'late\t1\n')
@@ -37029,8 +37028,6 @@ def test_a_copy_that_fails_and_has_lengthened_the_file_all_the_same_is_cut_off(t
 		full.append(1)
 		_append_external(p, late)
 		os.truncate(p, os.path.getsize(p) + len(data))
-		if says == 'the write':
-			raise OSError(errno.ENOSPC, 'No space left on device')
 		return os.lseek(fd, 0, os.SEEK_END) and len(data)
 
 	def sync(fd):
@@ -37044,6 +37041,36 @@ def test_a_copy_that_fails_and_has_lengthened_the_file_all_the_same_is_cut_off(t
 		with pytest.raises(OSError, match='No space left'):
 			TSVZ.scrubTabularFile(p, header='', verbose=False)
 	assert _bytes(p) == begin + late
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz', '.tsvz.gz'])
+def test_a_copy_that_a_share_refuses_after_it_has_made_the_file_longer_cuts_off_no_row_of_another_program(tmp_path, monkeypatch, ext):
+	# (NFS on a full share: the length counts all of a refused write, and nothing tells that from what another program has appended meanwhile)
+	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	begin, before = pack(_both(_ROWS)), pack(b'before\t1\n')
+	behind = pack(b''.join(b'behind%d\t1\n' % i for i in range(900)))
+	_touch(p, begin)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	want = dict(TSVZ.readTabularFile(p, header='', verbose=False), before=['before', '1'])
+	want.update(('behind%d' % i, ['behind%d' % i, '1']) for i in range(900))
+	real, full = os.write, []
+
+	def write(fd, data):
+		if full or TSVZ._fileIdentity(os.fstat(fd)) != TSVZ._fileIdentity(os.stat(p)):
+			return real(fd, data)
+		full.append(len(data))
+		_append_external(p, before)
+		os.truncate(p, os.path.getsize(p) + len(data))
+		_append_external(p, behind)
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	with monkeypatch.context() as m:
+		m.setattr(os, 'write', write)
+		with pytest.raises(OSError, match='No space left'):
+			TSVZ.scrubTabularFile(p, header='', verbose=False)
+	assert full[0] > TSVZ._PAGE and _bytes(p).startswith(begin + before) and _bytes(p).endswith(behind)
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == want
+	TSVZ.scrubTabularFile(p, header='', verbose=False)
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == want
 
 
 @pytest.mark.parametrize('step', ['_fillIn', '_fsync'])

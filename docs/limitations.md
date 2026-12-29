@@ -1386,3 +1386,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: nobody can tell there whether the line was cut or is whole.
 - Revisit when: somebody meets it.
 - Approved: chief's decision C1754, 2026-12-28, not the user's words. To undo, the user says: "the last piece of a compressed file is written anew at an append".
+
+### A rewrite that finds a full NFS share only as it writes can leave the file longer
+- Kind: deferred
+- What the operator sees: the room is tried before a rewrite writes to the store. Where another program takes the last of it after that, where the quota is that of the store's owner and somebody
+  else runs the rewrite (or one who may not give a file the store's group), or where the store's folder takes no file (some servers make none once the quota is used up), a `scrub`, another
+  rewrite, or a `delete` or `pop` in a file of one column, exits 1 and the file can be longer by up to its own length and a few pages of empty lines, comment lines and zero bytes. The rows that
+  were in it are there. A `.tsvz` store then warns as it is read; the next `scrub` with room keeps what cannot be read in a `.damaged-` copy (`.tsvz`, `.tsvz.bz2`), and in a folder that takes no
+  new file leaves those bytes in the store and goes on warning. Where the server took part of the write and that part ends within a line, a row that `>>` appends behind it can be missing from a
+  plain `.tsv` file (seen on a stand-in that cuts it within a page, not where it ends at one; no real share).
+- The way out: make room, then `scrub`.
+- Why: NFS counts a refused write in the file's length, and the write does not say how far it got: nothing tells those bytes from rows that another program appended meanwhile.
+- Revisit when: the next version.
+- Noted: 2026-12-28.

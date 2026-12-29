@@ -951,10 +951,8 @@ def _writeAtEnd(fd, end, data, codec=None):
 			if flags is not None:
 				fcntl.fcntl(fd, fcntl.F_SETFL, flags)
 	except BaseException:
-		now, size = os.lseek(fd, 0, os.SEEK_CUR), os.fstat(fd).st_size
-		if now == end and size - len(data) >= end and len(data) > _PAGE:
-			# On NFS a write that fails can have lengthened the file all the same, by all of it. (Less than a page can be another program's row.)
-			now, begun = size, size - len(data)
+		# (On NFS a write that fails can have lengthened the file all the same: nothing tells that from what others have appended, and it stays.)
+		now = os.lseek(fd, 0, os.SEEK_CUR)
 		if now > end:  # (else there is nothing of it)
 			_cutBehind(fd, now, max(now - len(data), end) if begun is None else begun, codec)  # (None: a Ctrl-C right behind the first write)
 		raise
