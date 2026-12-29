@@ -19439,7 +19439,10 @@ def test_the_exit_waits_for_the_writer_thread_through_waited(tmp_path, monkeypat
 #: handler and then the operation), memory's keys, '#' keys too, are in the order one of them leaves, and the file holds no
 #: more lines than one of them writes. A case that has not ended in 25 s is a hang (its stacks printed), and the parent goes
 #: on after it: every hang the sweeps met was a wait for ever, while a case takes 1 to 20 ms. The parent prints the failures
-#: and the counts, and exits 1 on any failure or hang.
+#: and the counts, and exits 1 on any failure or hang. A case also fails where a file of it is larger than it can rightly be (_SWEPT_MOST), and no file can grow past 16 MiB.
+#: The most that a file of a case can rightly hold. Its rows are a few, under a page. A rewrite writes behind them up to the next page, then its copy's place (three pages of
+#: room and the copy) and a page of blank lines: some six pages where an interrupted one left that behind. 16 pages leave room for a second.
+_SWEPT_MOST = 16 * 4096
 _STEP_SWEEP = r"""
 import dis, faulthandler, linecache, os, shutil, subprocess, sys, threading, time
 HERE, BASE, KIND, OP, AT = sys.argv[1:6]
@@ -19447,6 +19450,16 @@ KIND, _, STORE = KIND.partition('+')
 START, STOP = int(sys.argv[6]), int(sys.argv[7])
 sys.path.insert(0, HERE)
 import TSVZ as T
+if os.environ.get('SWEEP_ANEW'):  # (every file system taken for one that writes each block anew: a rewrite tries the room first, and has no form without a copy)
+	T._writesInPlace = lambda fd: False
+MOST = int(os.environ['SWEEP_MOST'])
+try:
+	import resource
+except ImportError:  # (Windows)
+	pass
+else:  # (a fault at one step must not fill the disk; Python ignores SIGXFSZ, so that a write past the limit fails)
+	hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+	resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 24 if hard == resource.RLIM_INFINITY else min(hard, 1 << 24), hard))
 
 # The steps: each step of TSVZ's code in the main thread, the same on every run. 3.12+: every instruction
 # (sys.monitoring; settrace's opcode events start late there). 3.7 to 3.11: settrace's opcode events, and only those (on
@@ -19992,6 +20005,8 @@ def child():
 		print('CASE %d' % n, flush=True)
 		notes = case(d, n)
 		faulthandler.cancel_dump_traceback_later()
+		if notes is not None:
+			notes += ['fail:size:%s=%d' % (name, os.path.getsize(os.path.join(d, name))) for name in sorted(os.listdir(d)) if os.path.getsize(os.path.join(d, name)) > MOST]
 		shutil.rmtree(d, ignore_errors=True)
 		if notes is None:
 			print('END %d' % n, flush=True)
@@ -20044,7 +20059,11 @@ else:
 """
 
 
-def _sweep(tmp_path, kind, op, at, start=1, stop=0):
+def _sweep(tmp_path, kind, op, at, start=1, stop=0, anew=False):
+	env = dict(os.environ, SWEEP_MOST=str(_SWEPT_MOST))
+	env.pop('SWEEP_ANEW', None)
+	if anew:
+		env['SWEEP_ANEW'] = '1'
 	script = tmp_path / 'sweep.py'
 	script.write_text(_STEP_SWEEP)
 	cases = tmp_path / 'cases'
@@ -20055,7 +20074,7 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 		# run (2026-11-13); doubled. A case that hangs is ended by its 25 s watchdog; a sweep with many stuck cases (5 s each)
 		# can also take this long, and fails either way.
 		done = subprocess.run([sys.executable, str(script), HERE, str(cases), kind, op, at, str(start), str(stop)],
-							  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=480)
+							  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=480, env=env)
 	except subprocess.TimeoutExpired as e:
 		raise AssertionError('the sweep did not end: {}'.format(e.stdout))
 	assert done.returncode == 0, done.stdout + done.stderr
@@ -20089,6 +20108,17 @@ def test_a_ctrl_c_caught_at_any_step_of_an_operation_leaves_no_lock_held_and_mem
 	# 5.13 swept a set and a commit; the 5.13 final review's own sweep of the rest was not in the repo, so a change that left
 	# a hold there passed the suite. Each step of each operation, stepped as a real signal can land (_STEP_SWEEP).
 	_sweep(tmp_path, kind, op, 'raise', start, stop)
+
+
+#: The operations of _INTERRUPT_SWEPT that write over a file's text, run again where every block is written anew: the trial of the room and its file come in then, and
+#: another path through a rewrite. The others never ask for room (_lookForRoom).
+_INTERRUPT_SWEPT_ANEW = [('tsv+one', 'del'), ('tsv+one', 'move'), ('tsv+one', 'move-first'), ('tsvz', 'oneshot-scrub')]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('kind, op', _INTERRUPT_SWEPT_ANEW, ids=['-'.join(case) for case in _INTERRUPT_SWEPT_ANEW])
+def test_a_ctrl_c_caught_at_any_step_of_a_rewrite_where_every_block_is_written_anew_leaves_no_lock_held_and_no_file_too_large(tmp_path, kind, op):
+	_sweep(tmp_path, kind, op, 'raise', anew=True)
 
 
 #: The (kind, op, handler) a signal handler is swept through: every operation that changes memory, with every kind of handler
@@ -20126,6 +20156,17 @@ def test_a_signal_handler_that_uses_the_store_at_any_step_of_an_operation_leaves
 	# clear(), a rewrite, another process's line followed (sync), a set, a delete or a move of the operation's own key or of
 	# another.
 	_sweep(tmp_path, kind, op, handler)
+
+
+#: Of those, a few in which a one-column store's rewrite (the operation) meets a handler that writes over the file too, run again where every block is written anew: a
+#: handler then lands within the trial of the room. All of _HANDLER_SWEPT that ask for room passed so (61 sweeps, about 6 minutes of CPU, 2026-12-28).
+_HANDLER_SWEPT_ANEW = [('tsv+one', op, handler) for op in ('del', 'move', 'move-first') for handler in ('rewrite', 'clear', 'sync')]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('kind, op, handler', _HANDLER_SWEPT_ANEW, ids=['-'.join(case) for case in _HANDLER_SWEPT_ANEW])
+def test_a_signal_handler_at_any_step_of_a_rewrite_where_every_block_is_written_anew_leaves_memory_and_the_file_agreeing(tmp_path, kind, op, handler):
+	_sweep(tmp_path, kind, op, handler, anew=True)
 
 
 def test_a_change_at_any_step_of_a_rewrites_listing_keeps_memorys_order_in_the_file(tmp_path):
@@ -26236,12 +26277,19 @@ class _Stepped(object):
 		return self.line
 
 
-@pytest.mark.parametrize('kind, part', [(kind, part) for kind in ('tsv', 'tsvz', 'one') for part in range(4)])  # (every line, in four parts)
-def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part):
+#: (kind, part, anew): every line, in four parts; a one-column store's once more where every block is written anew, as its queued delete is a rewrite, which tries the
+#: room then.
+_EXIT_SWEPT = [(kind, part, False) for kind in ('tsv', 'tsvz', 'one') for part in range(4)] + [('one', part, True) for part in range(4) if os.name == 'posix']
+
+
+@pytest.mark.parametrize('kind, part, anew', _EXIT_SWEPT, ids=['{}-{}{}'.format(kind, part, '-anew' if anew else '') for kind, part, anew in _EXIT_SWEPT])
+def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part, anew):
 	# The exit begins at each line of a tick that follows another process's change and then writes a queued row (one: a
 	# one-column store's queued delete, whose commit is a rewrite). The interpreter may end as soon as _atExit() returns: where it
 	# let go of the store, the file is then as it stays.
 	monkeypatch.setattr(os, 'fsync', lambda fd: None)  # (a busy disk made the sweep take 12 times as long)
+	if anew:
+		monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
 	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
 	stepped, n, reading, inReads, inWrites = _Stepped(), part + 1, [], [], []
 	raised, hook = [], getattr(threading, 'excepthook', None)
@@ -26310,6 +26358,7 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 			lines = _bytes(p).split(b'\n')
 			assert lines[-1] == b'' and [line.split(b'\t')[0] for line in lines].count(b'q') == (kind != 'one'), (n, lines)
 			assert not t.writeLock.locked() and not t._damaged and not raised, (n, raised)
+			assert os.path.getsize(p) <= _SWEPT_MOST, (n, os.path.getsize(p))
 			os.remove(p)
 			n += 4
 	finally:
