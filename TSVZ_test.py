@@ -37588,6 +37588,24 @@ def test_a_write_over_the_old_text_that_would_go_over_a_line_still_under_way_is_
 	assert _bytes(p) == begin + b'part'
 
 
+@pytest.mark.parametrize('scrubs', [None, '#_defaults_#\tx\ty'], ids=['scrub-without', 'scrub-with'])
+@pytest.mark.parametrize('reads', [None, '#_defaults_#\tX\tY'], ids=['reader-without', 'reader-with'])
+def test_a_killed_scrub_of_a_compressed_file_that_sets_no_defaults_leaves_every_reader_its_own(tmp_path, reads, scrubs):
+	# (the copy behind the old text began with a line of the scrub's own defaults, which then counted for all that stands behind it, and for good)
+	p = str(tmp_path / 's.tsv.gz')
+	begin = gzip.compress(b'id\tv\tw\n' + b''.join(b'k%d\t%s\tw%d\n' % (i % 90, b'' if i % 3 else b'v', i % 90) for i in range(180)))
+	_touch(p, begin)
+	reader = dict({'defaults': reads} if reads else {}, header='id\tv\tw', verbose=False)
+	want = TSVZ.readTabularFile(p, **reader)
+	assert want['k1'] == ['k1', 'X' if reads else '', 'w1']
+	with _writes_of(p) as made:
+		TSVZ.scrubTabularFile(p, header='id\tv\tw', verbose=False, **({'defaults': scrubs} if scrubs else {}))
+	assert TSVZ.readTabularFile(p, **reader) == want
+	for n, state in enumerate(_states(begin, made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert TSVZ.readTabularFile(p, **reader) == want, n
+
+
 def test_a_read_whose_waiter_left_stops_the_load_where_it_asks_for_the_files_number():
 	# (the read asks how long the file is before it reads a line)
 	with pytest.raises(TSVZ._LoadStopped):

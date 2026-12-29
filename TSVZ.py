@@ -1245,6 +1245,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
 		whole = len(behind) if codec else max(behind.rfind(b'\n') + 1, torn)  # (how much of it is in the copy: no piece of a line)
 		copy = text[known:] + behind[torn:whole]
+		if codec and copy and says and not any(b'#_' in part and _SAYS.search(part) for part in _checkedMembers(io.BytesIO(text + behind), codec, [])):
+			says = b''  # (as _inPages has it: the writer's own defaults would else be every reader's where a kill leaves the copy. What others have appended counts too)
 		if copy and not codec:
 			key = first[:-1].split(delimiter)[0]
 			if says and key and key[:1] != b'#':  # (at one column a lone key is a row)
