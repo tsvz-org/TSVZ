@@ -515,9 +515,11 @@ A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewr
 that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite that fails (an I/O error, no room) puts back what the file held, and
 leaves what other programs have appended meanwhile (5.35); a file that is not compressed and had no last line end keeps the one that it got. Where only the last sync fails, the new text stays, and it is
 an error all the same. What cannot be cut off behind the text is passed over by every reader, until the next rewrite.
-A rewrite needs room for the new text a second time. Without that room it writes over the old text at once; a kill or a power cut can then still lose rows.
+A rewrite needs room for the new text a second time. Without that room it writes over the old text at once, in one write; a kill or a power cut can then still lose rows,
+or leave a line made of the pieces of two. Where the new text needs a 4 KiB block more than the file has, it fails instead, and the file stays as it was (5.35).
 Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it.
-There it tries the room first (5.35), in a file beside the store that is gone before the store is written to: a quota shows in a write alone
+There it tries the room first (5.35), in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is written to: a quota shows in a write
+alone. A program that is killed as it tries can leave that file, with rows in it: the next rewrite of the store removes it
 ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
 
 A store's rewrite that fails and leaves the file as it was is tried again, and until then the store follows the file as before (5.34).
@@ -566,12 +568,18 @@ are unchanged. Restart a running `tsvz serve`.
   could lose the job. Now the job is still in the list, and the error says so. Two cases are left: a disk that takes no write after the first one that failed, and an error of the last sync alone, where the
   new text is there. Exit status 1, and the error names the job, as before ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)).
 - **Rows that a shell's `>>` appends beside a rewrite are safer.** Those that come while a rewrite fails stay. Where some came while a scrub read or wrote, the file is cut right behind one of them, which it waits for up
-  to 10 ms, and beside a program that never pauses for a gap, up to 1 s: beside 1,000 to 4,000 rows a second 9,000 rewrites of a small store lost 3 rows, where 5.34 lost 71. The way to lose none is `tsvz append`, as before.
-- **On btrfs, ZFS, network mounts and a Mac a rewrite tries first whether there is room for the new text twice,** in a file beside the store that is gone again before the store is written to. Over a
-  user's quota on an NFS share, which shows in a write alone, a `scrub` in 5.34 was refused but left the file longer, up to twice its length, and took the rest of the quota. Now the file stays as it was. The price: it writes its text
-  twice more. For a store of 100 MB with each row twice that is 100 MB, 0.15 s on a fast local disk. In a folder that the program may not write in, the file system's own figure decides, as before.
-- A read of a file that is not compressed ends where the file ended as it was opened. Beside a program that appended without a pause, a `read`, a `get` or a `scrub` went on for as long as that
-  program did. A row that is appended while a read runs is in the next one.
+  to 10 ms, and beside a program that never pauses for a gap, about 1 s, longer where much came: beside 1,000 to 4,000 rows a second 9,000 scrubs of a small store lost 3 rows, where 5.34 lost 71. The way to lose
+  none is `tsvz append`, as before.
+- **Without room for a copy, a rewrite writes over the old text in one write.** Up to 5.34 a longer text had its end written behind the old one first, from the middle of a row: a kill there left a row that
+  nobody wrote. A new text that needs a 4 KiB block more than the file has is now refused (exit status 1, the file as it was); 5.34 made such a rewrite where the disk still had the block.
+- **On btrfs, ZFS, network mounts and a Mac a rewrite tries first whether there is room for the new text twice,** in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is
+  written to. Over a user's quota on an NFS share, which shows in a write alone, a `scrub` in 5.34 was refused but left the file longer, up to twice its length, and took the rest of the quota. Now the file stays as
+  it was; where no trial can be made it can still get longer ([entry](docs/limitations.md#a-rewrite-that-finds-a-full-nfs-share-only-as-it-writes-can-leave-the-file-longer)). The price: it writes its text twice
+  more. For a store of 100 MB with each row twice that is 100 MB, 0.15 s on a fast local disk. In a folder that the program may not write in, or for another user's or group's store, the file system's own figure alone decides.
+- Over a quota or on a nearly full share with room for the text once and not twice, a rewrite that could go through in 5.34 on some servers is refused now, as a client cannot tell which servers need the room
+  twice (on one that did, a `pop` lost its job).
+- A read of a file that is not compressed ends where the file ended as it was opened (one that was empty then is still read to wherever it ends). Beside a program that appended without a pause, a `read`, a
+  `get` or a `scrub` went on for as long as that program did. A row that is appended while a read runs is in the next one.
 - A `clear` or a `scrub` behind a rewrite that was killed just before leaves what it says: nothing, or each row once.
 - A `TSVZed` follows an append to a file whose last line had no end as it follows any other: it read the whole file again, and a row changed in place and not set was the old one.
 

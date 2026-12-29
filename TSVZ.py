@@ -1259,7 +1259,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			copy = _inPages(copy, says)
 		# The copy begins ``ahead`` bytes behind what others have appended, or at the next page: behind where the text will end (and one byte more, _layOver), and a line end, or
 		# ``lead``: its first line would else go on a last one that has no end, or be read under other defaults. Its place is longer: rows that come before that is written go
-		# into the copy too, and a page of empty lines (or zeros) stays behind it, by which the copy of a killed rewrite is known (_specRewriteInPlace; tsvz-rs looks for it too).
+		# into the copy too (three pages of them and a 64th of the text, reckoned, not measured: what a program that writes 40,000 rows of 20 bytes a second adds while two large
+		# texts are tried at 100 MB a second), and a page of empty lines (or zeros) stays behind it, by which the copy of a killed rewrite is known (_specRewriteInPlace; tsvz-rs
+		# looks for it too).
 		blank, align, lead = (b'\0', 1, _compressBytes(codec, b'\n' + says)) if codec else (b'\n', _PAGE, b'')
 		ahead = max(at - size, 0) + len(lead) + 2
 		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy)
