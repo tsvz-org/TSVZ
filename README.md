@@ -514,7 +514,7 @@ a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-a
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
 that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite that fails (an I/O error, no room) puts back what the file held, and
 leaves what other programs have appended meanwhile (5.35); a file that is not compressed and had no last line end keeps the one that it got. Where only the last sync fails, the new text stays, and it is
-an error all the same. So it is where the cut fails: what was not cut off then stands behind the new text until the next rewrite. It changes no row, but one that was taken out of a file of one column can be there still.
+an error all the same. So it is where the cut fails: what was not cut off then stands behind the new text until the next rewrite. It changes no row, but one that was taken out of a file of one column can be there still, and after a `clear` the rows of before can be.
 A rewrite needs room for the new text a second time. Without that room it writes over the old text at once, in one write; a kill or a power cut can then still lose rows,
 or leave a line made of the pieces of two. Where the new text is longer and the disk has not even the blocks that it adds, it fails instead, and the file stays as it was (5.35).
 Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it.

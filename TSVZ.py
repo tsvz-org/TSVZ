@@ -1334,6 +1334,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy)
 		place = b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE]) if copy else b''
 		stays = past = began + len(behind)  # (where what others have appended ends, and where all ends that this process has written)
+		bare = not copy  # (nothing is to be copied, as in a clear: then no filler goes over the rest of the old text either, whose rows are still there where the cut fails, with an error)
 		for twice in (True, False) if copy else (False,):
 			old, copied = None, False
 			try:
@@ -1374,7 +1375,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				late = behind[torn:]
 				text += late
 				stop = len(text)
-				old = _readAt(fd, 0, min(size, stop + 1) if twice else size)  # (all that is written over: of an unfinished line, what stands in its place by now)
+				old = _readAt(fd, 0, min(size, stop + 1) if twice or bare else size)  # (all that is written over: of an unfinished line, what stands in its place by now)
 				if not twice:
 					if stop > stays:
 						pages = -(-stays // _PAGE) * _PAGE
@@ -1388,7 +1389,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 						behind, late, text, stays = behind + more, late + more, text + more, stays + len(more)
 						stop = past = len(text)
 					_writeAt(fd, 0, text + b'#' * (not codec and stays > stop))
-					if stays > stop:
+					if stays > stop and not bare:
 						with _unlessStopped():  # (over the rest of the old text, whose rows would come back were the cut to fail. A size limit can stop it)
 							_writeAt(fd, stop, b''.join(_passedOver(stays - stop, codec)))
 				elif codec:

@@ -37741,6 +37741,35 @@ def test_a_clear_that_cannot_cut_is_an_error_and_leaves_the_rows(tmp_path, monke
 	assert _bytes(p) == b''
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('ext, header', [('.tsv', 'key\tother'), ('.tsv.gz', 'key\tv')], ids=['another-header', 'gz'])
+def test_a_clear_of_a_tsv_reads_and_writes_the_new_header_and_not_the_old_text(tmp_path, monkeypatch, ext, header):
+	# (with no copy to make it read the whole old file into memory and wrote as much filler over it, under the lock: 1.1 GB took 18.5 s, in 5.34 1 s)
+	p, pack, unpack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes, gzip.decompress if ext.endswith('.gz') else bytes
+	random_ = random.Random(1)
+	rows = b''.join(b'k%d\t%x\n' % (i, random_.getrandbits(4000)) for i in range(400))
+	begin = pack(b'key\tv\n') + pack(rows)
+	_touch(p, begin)
+	read, real = [], os.read
+
+	def counted(fd, length):
+		data = real(fd, length)
+		if os.fstat(fd).st_ino == os.stat(p).st_ino:
+			read.append(len(data))
+		return data
+	with _writes_of(p) as made, monkeypatch.context() as m:
+		m.setattr(os, 'read', counted)
+		TSVZ.clearTabularFile(p, header=header, verbose=False)
+	assert unpack(_bytes(p)) == header.encode() + b'\n'
+	assert sum(read) < TSVZ._PAGE and sum(len(done[2]) for done in made if done[0] == 'w') < TSVZ._PAGE
+	_touch(p, begin)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ.os, 'ftruncate', _cut_fails)
+		with pytest.raises(OSError, match='Input/output error'):
+			TSVZ.clearTabularFile(p, header=header, verbose=False)
+	assert len(TSVZ.readTabularFile(p, header=header, verbose=False)) >= 399  # (the rows are there: the new header went over the first one)
+
+
 @pytest.mark.parametrize('policy', ['recover', 'skip', 'stop'])
 @pytest.mark.parametrize('codec', ['gz', 'bz2', 'xz', pytest.param('zst', marks=pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14'))])
 def test_what_is_appended_behind_a_cut_that_found_no_moment_is_read_whatever_the_store_says_of_damage(tmp_path, monkeypatch, codec, policy):
