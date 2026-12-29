@@ -36939,6 +36939,7 @@ def test_a_file_that_cannot_be_cut_beside_a_program_that_never_pauses_is_passed_
 	def sync(fd):
 		synced.append(fd)
 	with monkeypatch.context() as m:
+		m.setattr(TSVZ.time, 'monotonic', functools.partial(next, itertools.count(step=0.001)))  # (a host under load puts a process off for longer than the wait)
 		m.setattr(TSVZ, '_CUT_WAIT', 0.05)
 		m.setattr(TSVZ, '_fsync', sync)
 		m.setattr(TSVZ.os, 'lseek', look)
@@ -37151,7 +37152,7 @@ def test_a_rewrite_that_finds_no_room_at_the_trial_has_not_touched_the_file(tmp_
 	def full(fd):
 		seen.append((os.fstat(fd).st_size, sorted(os.listdir(str(tmp_path)))))
 		raise OSError(getattr(errno, error), error)
-	with monkeypatch.context() as m, _writes_of(p) as made:
+	with _writes_of(p) as made, monkeypatch.context() as m:  # (in this order: the other leaves os.fsync patched for every test behind this one)
 		_sync_of_the_trial(m, full)
 		status, out, err = _run('pop', p, 'key7-v7') if name == 'jobs.tsv' else _run('scrub', p)
 	assert (status, out) == (1, '') and error in err
@@ -37585,3 +37586,32 @@ def test_a_write_over_the_old_text_that_would_go_over_a_line_still_under_way_is_
 	with open(p, 'r+b') as f:
 		assert TSVZ._writeText(f.fileno(), len(begin), [b'a\t100\n'], wholeLines=True) is None
 	assert _bytes(p) == begin + b'part'
+
+
+def test_a_read_whose_waiter_left_stops_the_load_where_it_asks_for_the_files_number():
+	# (the read asks how long the file is before it reads a line)
+	with pytest.raises(TSVZ._LoadStopped):
+		TSVZ._legacyReadLoop(TSVZ._HashingReader(TSVZ._STOPPED), 's.tsv', {}, -1, 0, False, '\t', [], 0, 'utf8', None)
+
+
+def test_a_try_without_a_copy_does_not_count_the_copy_of_the_try_before_it(tmp_path, monkeypatch):
+	# (a read that found no room behind the copy, which no real one does, ended the try without a copy in a TypeError)
+	p, begin = str(tmp_path / 's.tsv'), _both(_ROWS)
+	_touch(p, begin)
+	want = TSVZ.readTabularFile(p, header='', verbose=False)
+	real, sync, synced = TSVZ._readAt, TSVZ._fsync, []
+
+	def read(fd, at, length):
+		if synced == [1] and at == 0:  # (the old text, behind the sync of the copy)
+			synced.append(1)
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		return real(fd, at, length)
+
+	def first(fd):
+		synced[:] = synced or [1]
+		sync(fd)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
+	monkeypatch.setattr(TSVZ, '_readAt', read)
+	monkeypatch.setattr(TSVZ, '_fsync', first)
+	TSVZ.scrubTabularFile(p, header='', verbose=False)
+	assert len(synced) == 2 and TSVZ.readTabularFile(p, header='', verbose=False) == want

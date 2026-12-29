@@ -704,7 +704,7 @@ class _Stopped(object):
 	def read(self, *args):
 		raise _LoadStopped
 
-	readline = seek = read  # (what _HashingReader asks of its file)
+	readline = seek = fileno = read  # (what _HashingReader, and a read loop, ask of its file)
 
 
 _STOPPED = _Stopped()
@@ -1263,9 +1263,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy)
 		place = b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE]) if copy else b''
 		stays = past = began + len(behind)  # (where what others have appended ends, and where all ends that this process has written)
-		copied = False
 		for twice in (True, False) if copy else (False,):
-			old = None
+			old, copied = None, False
 			try:
 				if twice:
 					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text)
