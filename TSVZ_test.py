@@ -37286,3 +37286,43 @@ def test_a_scrub_that_fails_leaves_no_piece_of_its_text_where_an_unfinished_line
 				_fail_a_call(m, p, at, error=error)
 				TSVZ.scrubTabularFile(p, verbose=False)
 			assert TSVZ.readTabularFile(p, verbose=False) == want, (tail, at, plan)
+
+
+def _cut_fails(fd, size):
+	raise OSError(errno.EIO, 'Input/output error')
+
+
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
+@pytest.mark.parametrize('gives_up', ['the cut fails', 'no gap'])
+def test_where_the_cut_is_given_up_a_line_that_another_program_has_written_part_of_stays_whole(tmp_path, monkeypatch, name, gives_up):
+	# (`cat big >> store` ends a block within a line: what could not be cut off was filled behind that part, and the rest of the line, when it came, was a row of its own)
+	p = str(tmp_path / name)
+	_touch(p, _both(_ROWS))
+	want = TSVZ.readTabularFile(p, header='', verbose=False)
+	real = TSVZ._cutBehind
+
+	def begins(*args):
+		_append_external(p, b'half\tab')
+		return real(*args)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_cutBehind', begins)
+		if gives_up == 'no gap':
+			m.setattr(TSVZ, '_CUT_WAIT', 0)
+		else:
+			m.setattr(TSVZ.os, 'ftruncate', _cut_fails)
+		TSVZ.scrubTabularFile(p, header='', verbose=False)
+	assert len(_bytes(p)) > len(_both(_ROWS))  # (it is not cut)
+	_append_external(p, b'cd\n')
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == dict(want, half=['half', 'abcd'])
+
+
+def test_where_a_clear_cannot_cut_what_it_leaves_is_no_header(tmp_path, monkeypatch):
+	# (a `.tsvz` store without a header: its first line that is a comment is taken for one, and was then kept by every later rewrite)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, _both(_ROWS))
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ.os, 'ftruncate', _cut_fails)
+		TSVZ.clearTabularFile(p, verbose=False)
+	assert len(_bytes(p)) == len(_both(_ROWS)) and TSVZ.readTabularFile(p, verbose=False) == {}
+	TSVZ.scrubTabularFile(p, verbose=False)
+	assert _bytes(p) == b'#_version_#\t1\n'

@@ -1063,7 +1063,8 @@ _CUT_SEES, _CUT_GAP, _CUT_WAIT = 0.01, 0.00005, 1
 def _cutBehind(fd, end, stop, codec=None, beside=False):
 	"""Cut the open file at ``stop``, once what programs that take no lock have appended behind ``end`` is moved up to there. Returns whether there was any. A row that
 	comes between the last look and the cut is cut off: beside such a program (``beside``: its rows came during the rewrite) the cut comes right behind one of its rows, as the
-	next one is the furthest away then, and behind a run of them once there is a gap. What cannot be cut (an error, or a program that never pauses) is passed over by every reader."""
+	next one is the furthest away then, and behind a run of them once there is a gap. Where it cannot be cut (an error, or a program that never pauses), the place takes what every
+	reader passes over, and a line that another program has written part of stands behind that."""
 	began = time.monotonic()
 	came, run, due = False, False, began + (_CUT_SEES if beside else 0)
 	while True:
@@ -1085,7 +1086,15 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			break
 		if now > began + _CUT_WAIT:
 			break
-	_writeAt(fd, stop, b''.join(_passedOver(end - stop, codec)))
+	held, gap = b'', end - stop
+	if codec:
+		filler = b''.join(_passedOver(gap, codec))
+	else:
+		held = _readAt(fd, max(stop - _CHUNK, 0), min(stop, _CHUNK))
+		held = held[held.rfind(b'\n') + 1:]  # (of a line that another program has written so far: it goes behind the filler, where its rest will come)
+		# (one marker line that no reader knows, spec §12.3: a comment would be the header of a .tsvz file that has none)
+		filler = b'#_' + b'_' * (gap - 5) + b'_#\n' if gap > 5 else b'\n' * gap
+	_writeAt(fd, stop - len(held), filler + held)
 	return True
 
 
