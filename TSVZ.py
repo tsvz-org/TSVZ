@@ -1467,25 +1467,31 @@ def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
 	return end
 
 
-class _UpTo(io.RawIOBase):
-	"""The first ``size`` bytes of the open file ``f``, to be read through an io.BufferedReader. Closing it leaves ``f`` open."""
+class _UpTo(object):
+	"""The first ``size`` bytes of the open binary file ``f``, read as a file that ends there. (No raw reader under an io.BufferedReader: that drops a Ctrl-C which
+	lands in its tell().)"""
 
 	def __init__(self, f, size):
-		self.f, self.size = f.raw, size
+		self.f, self.size = f, size
+		self.seek, self.tell, self.fileno, self.flush = f.seek, f.tell, f.fileno, f.flush
 
-	def readable(self):
-		return True
+	def _left(self):
+		return max(self.size - self.f.tell(), 0)
 
-	seekable = readable
+	def read(self, size=-1):
+		return self.f.read(self._left() if size < 0 else min(size, self._left()))
 
-	def fileno(self):
-		return self.f.fileno()
+	def readline(self):
+		return self.f.readline(self._left())
 
-	def seek(self, offset, whence=io.SEEK_SET):
-		return self.f.seek(offset, whence) if whence != io.SEEK_END else self.f.seek(self.size + offset)
-
-	def readinto(self, b):
-		return self.f.readinto(memoryview(b)[:max(self.size - self.f.tell(), 0)])
+	def __iter__(self):
+		left = self._left()
+		while left:
+			line = self.f.readline(left)
+			if not line:
+				return
+			left -= len(line)
+			yield line
 
 
 def _settled(f):
@@ -6458,7 +6464,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					if expect is None and not codec:
 						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
-						content = build(io.BufferedReader(_UpTo(f, size), 1 << 16))  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
+						content = build(_UpTo(f, size))  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
 						if content is None:
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)

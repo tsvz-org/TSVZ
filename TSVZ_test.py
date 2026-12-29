@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import time
+import weakref
 from collections import OrderedDict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -38587,12 +38588,15 @@ def test_the_first_bytes_of_a_file_are_read_as_a_file_that_ends_there(tmp_path):
 	p, data = str(tmp_path / 'f'), b'line %d\n' * 3000
 	_touch(p, data)
 	with open(p, 'r+b') as whole:
-		f = io.BufferedReader(TSVZ._UpTo(whole, 10001), 100)
-		assert f.read() == data[:10001] and f.read() == b'' and f.seek(0, os.SEEK_END) == 10001 and f.seek(20000) == 20000 and f.read(5) == b''
-		assert f.seek(9990) == 9990 and f.read(100) == data[9990:10001] and f.tell() == 10001 and f.fileno() == whole.fileno()
+		f = TSVZ._UpTo(whole, 10001)
+		assert f.read() == data[:10001] and f.read() == b'' and f.readline() == b'' and f.seek(20000) == 20000 and f.read(5) == f.readline() == b'' and not list(f)
+		assert f.seek(9990) == 9990 and f.read(4) + f.read(100) == data[9990:10001] and f.tell() == 10001 and f.fileno() == whole.fileno()
+		f.seek(0)
+		assert f.readline() + b''.join(f) == data[:10001]
 		f.seek(0)
 		assert list(f) == io.BytesIO(data[:10001]).readlines()
-		f.close()
+		f.seek(0)
+		next(iter(f))  # (a caller that takes one line and stops)
 		assert whole.seek(0) == 0 and whole.read() == data
 
 
