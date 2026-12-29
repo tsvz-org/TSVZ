@@ -1254,7 +1254,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
   - **The wait.** Where rows came since the file was read, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, 2 to 4 ms at the most. Others wait for the
     lock as long: up to 1 s beside 4,000 to 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
-    that compute, as in 5.34), and some 2 s longer on a slow FUSE mount or beside another host's rows on NFS.
+    that compute, as in 5.34), and some 2 s longer beside another host's rows on NFS, or on a slow FUSE mount beside a program whose pauses are shorter than some five looks at the end of the
+    file (of 1 ms each: 200 rows a second; in 5.35 beside 50, with the same few lost rows).
   - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. A `scrub` asks the
     server where the file ends before it writes there and before it cuts (5.35; not before the cut where its own host appends too, or after 2 s).
   - **A block on a share.** Where `>>`, from any host, appends more than the rewrite has room for (some 12 KB, more for a large store) just as it begins to write, the rewrite fails, exit 1, and the old text stays (5.35):

@@ -1161,8 +1161,9 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	# (what a pause is divided by: behind half of it the next row is still as far away as the last, and the rows of one burst come closer on each other than a quarter. By the clock, as a wait
 	# of a fixed length ends with the pause of each program that pauses as long, right as its next row comes)
 	part = 2 + began * 1e6 % 1000 / 500
-	# When the server is asked next; when the last row was seen, and the last look that found none; the longest time between those two; how many looks have found none since that row
-	ask, last, quiet, pause, looks = 0 if served else _NEVER, began, began, 0, 0
+	# When the server is asked next; when the last row was seen, and the last look that found none; the longest time between those two; how many looks have found none since that row; the time that
+	# the quickest look took (from one that found none to the next; 0: not known yet)
+	ask, last, quiet, pause, looks, quick = 0 if served else _NEVER, began, began, 0, 0, 0
 	while True:
 		now = time.monotonic()  # (before the look: a stall of this process is no pause of theirs)
 		over, late = now > began + _CUT_WAIT, now > began + 2 * _CUT_WAIT
@@ -1171,8 +1172,9 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		asks = now >= ask
 		sees = asks or ask == _NEVER
 		# (30 looks take some 40 us: a program that does not pause appends every 1 to 10 us, and one look alone can come while neither of the two runs. With 10 of them 19 of 700 rewrites
-		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. 500 looks and 2 ms: then a row comes in the cut once in 500 times at the most.)
-		few, long = 3 if asks else 30, 0.001 * part
+		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. Where each takes long, three take longer than those 30 do: on a slow mount 30
+		# were longer than the pauses of a program that appends 50 rows a second, and the cut came after 2 s. 500 looks and 2 ms: then a row comes in the cut once in 500 times at the most.)
+		few, long = 3 if asks or quick > 0.00002 else 30, 0.001 * part
 		still, least = (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
 		ready = sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
 		if ready and not (asks or slow or late):
@@ -1198,6 +1200,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			if not asks:
 				ask = _NEVER  # (this host sees its own rows as they come; to ask has them synced first, and more come meanwhile)
 		elif sees:
+			if looks:
+				quick = min(quick or _NEVER, now - quiet)
 			quiet, looks = now, looks + 1
 
 

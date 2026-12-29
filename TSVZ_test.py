@@ -37172,12 +37172,14 @@ def test_a_row_that_the_cut_finds_after_the_process_was_held_is_waited_behind_as
 
 
 @pytest.mark.parametrize('drawn', [0, 499, 998])
-@pytest.mark.parametrize('rows, after', [
-	# each look takes a millisecond and a row comes after 400 ms: the cut waits 2 to 4 ms and 30 looks behind it, not a quarter of that pause
-	((400,), 30),
-	# each look takes a millisecond (a stall, a slow mount) and no pause is known: 500 looks, not the 2 to 4 ms
-	((), 500)], ids=['one long pause', 'slow looks'])
-def test_the_cut_waits_2_to_4_ms_at_the_most_and_500_looks_where_no_pause_is_known(tmp_path, monkeypatch, drawn, rows, after):
+@pytest.mark.parametrize('rows, n, after', [
+	# each look takes a millisecond (a stall, a slow mount) and a row comes after 400 ms: the cut waits 2 to 4 ms and 3 looks behind it, not a quarter of that pause
+	((400,), 1, None),
+	# one comes every 20 ms: the cut waited for 30 looks, longer than any pause, and came after 2 s (5.35)
+	(range(20, 5000, 20), 1, None),
+	# no pause is known: 500 looks, not the 2 to 4 ms
+	((), 0, 500)], ids=['one long pause', 'short pauses', 'no pause is known'])
+def test_the_cut_waits_2_to_4_ms_at_the_most_and_500_looks_where_no_pause_is_known(tmp_path, monkeypatch, drawn, rows, n, after):
 	p, now, cuts, ends = str(tmp_path / 's.tsv'), [100 + drawn / 1e6], [], os.ftruncate
 	text, due = b'a\t1\n', [(100 + drawn / 1e6 + ms / 1000.0, b'cut%d\t1\n' % i) for i, ms in enumerate(rows)]
 	_touch(p, text + b'\n' * 96)
@@ -37191,9 +37193,9 @@ def test_the_cut_waits_2_to_4_ms_at_the_most_and_500_looks_where_no_pause_is_kno
 		m.setattr(TSVZ.os, 'ftruncate', lambda fd, size: cuts.append(now[0]) or ends(fd, size))
 		m.setattr(TSVZ.time, 'monotonic', clock)
 		assert TSVZ._cutBehind(f.fileno(), len(text) + 96, len(text), beside=True)
-	assert _bytes(p) == text + b''.join(b'cut%d\t1\n' % i for i in range(len(rows)))
-	late = (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[-1] if rows else 0) - after  # (in ms; the clock is one a look)
-	assert 0 <= late < 3, late
+	assert _bytes(p) == text + b''.join(b'cut%d\t1\n' % i for i in range(n))
+	late = (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[0] if rows else 0) - (after or 2 + drawn / 500)  # (in ms; the clock is one a look)
+	assert 0 <= late < 3.5, late
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
