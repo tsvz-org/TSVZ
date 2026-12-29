@@ -37409,10 +37409,32 @@ def test_a_server_is_tried_for_one_text_and_a_file_system_that_writes_anew_for_t
 	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=1 << 30, f_bavail=1 << 30, f_frsize=4096, f_files=0), raising=False)
 	sizes, pieces = [], []
 	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: sizes.append(sum(map(len, args[-1]))))
-	monkeypatch.setattr(TSVZ, '_lookForRoom', functools.partial(lambda real, fd, path, place, again: pieces.append((sum(map(len, place)), len(again))) or real(fd, path, place, again), TSVZ._lookForRoom))
+	monkeypatch.setattr(TSVZ, '_lookForRoom', functools.partial(lambda real, fd, path, place, again, *one: pieces.append((sum(map(len, place)), len(again))) or real(fd, path, place, again, *one), TSVZ._lookForRoom))
 	TSVZ.scrubTabularFile(p, header='', verbose=False)
 	(copy, text), = pieces
 	assert sizes == [copy + text * (texts - 1)] and text > 0
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('name, head', [('jobs.tsv', b''), ('jobs.tsv', b'#jobs\tof today\n\n'), ('jobs.tsv.gz', b'')], ids=['plain', 'behind-a-comment', 'gz'])
+def test_a_list_of_one_column_is_tried_for_two_texts_on_a_server_too(tmp_path, monkeypatch, name, head):
+	# (on a server that writes anew, a write over it that stops half way lost the job of a pop, and could leave a line that nobody wrote: each line is a key)
+	p, data = str(tmp_path / name), head + b''.join(b'job%d\n' % i for i in range(400))
+	_touch(p, gzip.compress(data) if name.endswith('.gz') else data)
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	monkeypatch.setattr(TSVZ.sys, 'platform', 'linux')
+	_plenty(monkeypatch)
+	sizes, pieces = [], []
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: sizes.append(sum(map(len, args[-1]))))
+	real = TSVZ._lookForRoom
+
+	def look(fd, path, place, again, *one):
+		pieces.append((sum(map(len, place)), len(again)))
+		return real(fd, path, place, again, *one)
+	monkeypatch.setattr(TSVZ, '_lookForRoom', look)
+	assert _run('pop', p, 'job0')[:2] == (0, 'job0\n')
+	(copy, text), = pieces
+	assert sizes == [copy + text] and text > 0
 
 
 # --------------------------------------------------------------------------
