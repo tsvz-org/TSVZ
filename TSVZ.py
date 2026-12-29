@@ -11879,7 +11879,7 @@ class _ServeStore(object):
 			return ([], _SERVE_PARTIAL) if self.unreadable else act()
 
 		def asNow(f):
-			nonlocal rows, answer
+			nonlocal rows, answer, taken
 			rows = None
 			if self.parts is None or not self._current(log, f):
 				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
@@ -11888,8 +11888,9 @@ class _ServeStore(object):
 				if self.parts is not None and os.fstat(f.fileno()).st_ino not in [(_specFileStamp(p) or (0,))[0] for p in self.parts[-1:]]:
 					return None  # (another file was put in its place, or a newer part begun: that one is to be locked)
 			rows, answer = look()
+			taken = answer if rows else None
 			if cut:  # (asked last: to compare a big file is nearly all of a pop's time)
-				rows = None  # (nobody waits for the answer any more: the row stays)
+				rows = taken = None  # (nobody waits for the answer any more: the row stays)
 			return rows
 
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
@@ -11913,6 +11914,7 @@ class _ServeStore(object):
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
+			taken = None  # (the answer whose row the writer thread takes out just now, or has)
 			try:
 				while rows is None:
 					if fresh or self.parts is None or self._farBehind():
@@ -11936,8 +11938,10 @@ class _ServeStore(object):
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)
 					fresh = True
-			except BaseException:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
+			except BaseException as e:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
 				cut = True
+				if drops and taken and not isinstance(e, Exception):  # (its row is in nobody's hands then: said now, as a second Ctrl-C would end that thread too)
+					_warn('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)'.format(self.path, self.delimiter.join(taken)), log, 'error')
 				raise
 		return answer
 
@@ -13782,8 +13786,11 @@ def _cliEmitTaken(args, delimiter, logger, stdout, response, backend, header=Non
 	into the store, through the ``backend`` it came from."""
 	try:
 		return _cliEmitServed(args, delimiter, logger, stdout, response, header=header)
-	except Exception as e:
+	except BaseException as e:
 		if args.operation not in ('pop', 'popitem') or not response[0]:
+			raise
+		if not isinstance(e, Exception):  # (a Ctrl-C: the row can be printed already, so it does not go back)
+			logger.teelog('tsvz: {}: interrupted ({} was taken out, and may not have been printed)'.format(args.store, delimiter.join(response[0][0])), 'error')
 			raise
 		became = _serveGiveBack(backend, _serveRecordLine(response[0][0], False))
 		_cliDropOutput(stdout)

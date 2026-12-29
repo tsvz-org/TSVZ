@@ -566,6 +566,8 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **Upgrade if scripts take jobs from a list of one column with `tsvz popitem` or `pop` while others append to it with a shell's `>>`.** The file formats are unchanged. Restart a running `tsvz serve`.
 
 - **`popitem` gives a job once,** also one that `>>` appends just as it looks at the list. Up to 5.35 such a job could be given, exit status 0, and stay in the list for the next `popitem`.
+- **A Ctrl-C while a `pop` or `popitem` takes its job out names the job** (exit status 130, as before): `interrupted (job7 was not given, but can be out of the file)`. Where the list no longer has it and no other worker has taken it, put it
+  back with `tsvz append`. Up to 5.35 it was gone without a word.
 
 ## Upgrading to 5.35 from 5.34
 
@@ -583,7 +585,7 @@ kill can leave; rewrites that are refused with little room on btrfs, ZFS, a shar
   [in a pause between them](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up). In tests with scrubs of 8 KB beside shell loops, Python's logging, bursts and up to 2,000
   single rows a second 2 of 4,800 lost a row, in 5.34 81; beside a program that never pauses 7 of 60, in 5.34 25. **Beside some 4,000 to 10,000 single rows a second it is worse than 5.34:** about 27 of 1,000 lost a row, in 5.34 10, and
   others can wait up to 1 s for the lock. Beside a program that leaves no pause others wait 1 to 2 s, at times much longer, and on a slow FUSE mount too. A Ctrl-C in that wait of a `pop` (exit 130)
-  [can take the job out without naming it](docs/limitations.md#a-ctrl-c-while-a-pop-waits-before-its-cut-can-lose-the-job-unnamed) (5.34 too, more rarely). Rows that come while a rewrite fails stay, though after a failed cut, last sync or
+  can take the job out without naming it (5.34 too, more rarely; from 5.36 on it is named). Rows that come while a rewrite fails stay, though after a failed cut, last sync or
   putting back a `TSVZed`'s next write can leave them out.
 - **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` now asks the server where the file ends: beside 20 rows a second of another host 4 of 260 scrubs of 1 MB lost a row,
   in 5.34 50. Two hosts that use `>>` also write over each other. In jobs on many nodes write with `tsvz append`, whose lock all nodes see, or `scrub` when none runs.

@@ -38594,3 +38594,48 @@ def test_the_first_bytes_of_a_file_are_read_as_a_file_that_ends_there(tmp_path):
 		assert list(f) == io.BytesIO(data[:10001]).readlines()
 		f.close()
 		assert whole.seek(0) == 0 and whole.read() == data
+
+
+@pytest.mark.parametrize('name, where, named', [
+	('jobs.tsv', '_cutBehind', True), ('jobs.tsv.gz', '_cutBehind', True), ('jobs.tsvz', '_appendOpen', True), ('two.tsv', '_appendOpen', True),
+	('jobs.tsv', '_lockFile', False), ('jobs.tsvz', '_lockFile', False)])
+@pytest.mark.parametrize('operation', [('pop', 'j2'), ('popitem',)], ids=['pop', 'popitem'])
+def test_a_ctrl_c_while_a_pop_takes_its_job_out_names_the_job(tmp_path, monkeypatch, name, where, named, operation):
+	# (the writer thread goes on: before the cut it can wait for 2 s and more. The job was out of the list then, exit 130, and nothing said which one it was. While another program holds the lock
+	# the pop has taken nothing, and says nothing)
+	p, job = str(tmp_path / name), 'j2' if name in ('jobs.tsv', 'jobs.tsv.gz') else 'j2\tb'
+	_touch(p, _member(name, b'j1\nj2\n' if job == 'j2' else b'j1\ta\nj2\tb\n'))
+	main, there, cut, real, wait = threading.current_thread(), threading.Event(), threading.Event(), getattr(TSVZ, where), TSVZ._ServeWriter.wait
+
+	def works(*args, **kwargs):
+		if threading.current_thread() is not main:
+			there.set()
+			assert cut.wait(20)
+		return real(*args, **kwargs)
+
+	def interrupted(job):
+		if there.wait(20) and not cut.is_set():
+			threading.Timer(0.05, cut.set).start()  # (once the Ctrl-C has gone up)
+			raise KeyboardInterrupt
+		return wait(job)
+	monkeypatch.setattr(TSVZ, where, works)
+	monkeypatch.setattr(TSVZ._ServeWriter, 'wait', staticmethod(interrupted))
+	status, out, err = _run('-q', operation[0], p, *operation[1:])
+	monkeypatch.undo()
+	assert (status, out) == (130, '') and ('j2' in TSVZ.readTabularFile(p, header='', verbose=False)) == (not named)
+	assert err == ('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)\n'.format(p, job) if named else '')
+
+
+def test_a_ctrl_c_as_a_pop_prints_its_job_names_it(tmp_path, monkeypatch):
+	# (it is out of the list by then, and may be printed or not: it does not go back)
+	p, real, wrote = str(tmp_path / 'jobs.tsv'), TSVZ._cliWrite, []
+	_touch(p, b'j1\nj2\n')
+
+	def writes(stream, text):
+		if not wrote:
+			wrote.append(text)
+			raise KeyboardInterrupt
+		return real(stream, text)
+	monkeypatch.setattr(TSVZ, '_cliWrite', writes)
+	assert _run('-q', 'pop', p, 'j2') == (130, '', 'tsvz: {}: interrupted (j2 was taken out, and may not have been printed)\n'.format(p))
+	assert wrote == ['j2\n'] and _bytes(p) == b'j1\n'

@@ -1449,15 +1449,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: 5.36, which is to take such a line for what it is.
 - Noted: 2026-12-29.
 
-### A Ctrl-C while a `pop` waits before its cut can lose the job unnamed
-- Kind: deferred
-- What the operator sees: beside a program that appends with `>>` without a pause, a `pop` from a file of one column waits 1 to 2 s, at times longer, before it cuts the file. The job is out of the file by then. A Ctrl-C there ends it, exit 130, and
-  the job is neither printed nor named (3 of 32; 5.34 too, more rarely).
-- The way out: a list with a second column, where a `pop` appends a line.
-- Why: the job is printed once the file is cut.
-- Revisit when: 5.36, which is to name it.
-- Noted: 2026-12-29.
-
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation
 - What the operator sees: a `pop`, `delete`, `scrub` or other rewrite of a file of one column on an NFS mount with the option `sync` or `noac` (or an SMB mount with `sync` where `stat -f -c %S` says 8192 or more) is killed within a write.
