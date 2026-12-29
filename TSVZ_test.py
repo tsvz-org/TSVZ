@@ -36881,6 +36881,20 @@ def test_a_store_follows_an_append_that_ends_the_last_line_first(tmp_path):
 	t.close()
 
 
+@pytest.mark.parametrize('tail', [b'b\0', b'b\0\0\0', b'b\t\0', b'b\tnew\0\0', b'\0', b'b', b'b\tnew', b'\0b\tnew'])
+def test_an_append_behind_a_last_line_that_ends_in_zero_bytes_takes_no_row_from_a_store(tmp_path, tail):
+	# (a loss of power can leave a line so: without its end `b` and zero bytes was a deletion to the store, with it a fresh reader passes over the line; the store's
+	# next rewrite left the row out)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\nb\told\n' + tail)
+	t = _stopped(p, header='')
+	_append_external(p, b'\nc\t3\n')
+	want = TSVZ.readTabularFile(p, header='', verbose=False)
+	t.rewrite(force=True)
+	t.close()
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == want
+
+
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 @pytest.mark.parametrize('grows', [False, True], ids=['scrub', 'grows'])
 def test_the_next_row_of_a_shell_is_a_row_wherever_a_rewrite_of_rows_longer_than_a_page_is_killed(tmp_path, ext, grows):

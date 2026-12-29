@@ -780,7 +780,8 @@ def _fileKnown(fd, end=None):
 def _readAfter(f, known):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
 	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
-	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. None when
+	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. (Not where they end in a zero byte, as a loss of
+	power can leave a line: with its end it is a damaged one, which was read as a row or a deletion without.) None when
 	``known`` is None, or the file is not one that begins with them: another file (an
 	identity of None stands for any), shorter, or other bytes there."""
 	if known is None:
@@ -799,7 +800,7 @@ def _readAfter(f, known):
 	if reader.digest.digest() != digest.digest():
 		return None
 	rest = reader.read()
-	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or b'\n' in (last, rest[:1])
+	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n' or last != b'\0' and rest[:1] == b'\n'
 
 
 def _decodeMembers(codec, data):

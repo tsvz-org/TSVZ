@@ -1359,7 +1359,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, Weka, PanFS, sshfs, GlusterFS, 9p, virtiofs), and on a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote
   over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs) they still do, and put it back where that fails.
 - Where the file system's figure says that there is room, the room is tried (5.35), in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is written to. A program that is killed as
-  it tries can leave that file, with rows in it: the next rewrite of that file removes it (after another file is moved into its place, remove it by hand). Where another program takes the last of the room between the
+  it tries can leave that file, with rows in it: the next rewrite of that file that tries the room removes it, a `clear` does not (after another file is moved into its place, remove it by hand). Where another program takes the last of the room between the
   two, or no trial can be made (the folder takes no file, or the program cannot give a file the store's owner and group) and a quota is used up, which the figure does not show, such a rewrite fails only as it
   writes (exit status 1): it puts the file back as it was, or, where that needs room too, leaves it longer, and can then do what the entry "On a nearly full share whose server writes each block anew a rewrite can
   fail half way" says.
@@ -1460,9 +1460,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation
-- What the operator sees: a `pop`, `delete`, `scrub` or other rewrite of a file of one column on an NFS or SMB mount with the option `sync` (or an NFS mount with `noac`) is killed within a write.
+- What the operator sees: a `pop`, `delete`, `scrub` or other rewrite of a file of one column on an NFS mount with the option `sync` or `noac` is killed within a write.
   A line made of the pieces of two can then stand in the file, `job-0002####...`: a job that nobody wrote, which the next `pop` can give and a `scrub` keeps. No row is gone, and in a file of more columns the whole row counts. (By a model of every page at
-  which a kill can end a write; 354 kills of a `pop` or `scrub` on a real NFS share with `sync` or `noac` left none.) In this narrow case 5.35 does worse than 5.34.
+  which a kill can end a write; 354 kills of a `pop` or `scrub` on a real NFS share with `sync` or `noac` left none; nor did 200 on SMB, whose client writes 4 KiB at a time.) In this narrow case 5.35 does worse than 5.34.
 - The way out: delete that line by hand, before the next `pop`.
 - Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB on an NFS share held the lock for 4 s, in 5.34 too; in pieces of what the mount writes with one call 0.2 s.
 - Revisit when: somebody finds such a line.

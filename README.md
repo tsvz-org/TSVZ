@@ -521,7 +521,7 @@ Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs
 There it tries the room first (5.35), for the new text once more (on btrfs and ZFS twice), in a file beside the store (`.tsvz-room-<number>`) that is gone again before the
 store is written to: a quota shows in a write alone. On a nearly full share whose server writes each block anew a rewrite can still fail half way
 ([known](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way)). A program that is killed as it tries can leave that file, with rows in it: the next
-rewrite of that file removes it (after another file is moved into its place, remove it by hand)
+rewrite of that file that tries the room removes it, a `clear` does not (after another file is moved into its place, remove it by hand)
 ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).
 
 A store's rewrite that fails and leaves the file as it was is tried again, and until then the store follows the file as before (5.34).
@@ -583,8 +583,8 @@ kill can leave; rewrites that are refused with little room on btrfs, ZFS, a shar
   in 5.34 50. Two hosts that use `>>` also write over each other. In jobs on many nodes write with `tsvz append`, whose lock all nodes see, or `scrub` when none runs.
 - **A block that `>>` appends on a share just as a rewrite begins to write,** from any host and of some 12 KB or more (more for a large store), makes the rewrite fail now, exit 1: run it again. Of a block some 20 KB longer than the store a page
   can be lost all the same; where the scrubbing host itself appended it, 5.34 lost nothing of it.
-- **On a share a rewrite holds the lock longer:** for 1 MB about 0.1 s on NFS (5.34: 0.05 to 0.07) and 0.1 to 0.2 s on SMB (5.34: 0.03 to 0.06). On one mounted `sync` or `noac` it is 0.2 s, in 5.34 3 to 4 s, as it writes in larger pieces.
-- **A kill on a share can leave more:** where a rewrite had just begun, [a line of zero bytes](docs/limitations.md#on-a-share-a-killed-rewrite-can-leave-a-line-of-zero-bytes), which loses no row, but `awk` takes it for one (`scrub` before you write to a store that says `#_on_corruption_#` `stop`: it shows no row behind that line); and on a mount with `sync` or `noac` a line
+- **On a share a rewrite holds the lock longer:** for 1 MB about 0.1 s on NFS (5.34: 0.05 to 0.07) and 0.1 to 0.2 s on SMB (5.34: 0.03 to 0.06). On one mounted `sync` or `noac` it is shorter: 0.1 to 0.2 s, in 5.34 3 to 4 s.
+- **A kill on a share can leave more:** where a rewrite had just begun, [a line of zero bytes](docs/limitations.md#on-a-share-a-killed-rewrite-can-leave-a-line-of-zero-bytes), which loses no row, but `awk` takes it for one (`scrub` before you write to a store that says `#_on_corruption_#` `stop`: it shows no row behind that line); and on an NFS mount with `sync` or `noac` a line
   made of two, in a job list a job that nobody wrote. A `scrub` keeps that one: delete it by hand, before the next `pop` ([entry](docs/limitations.md#on-a-share-that-is-mounted-sync-a-killed-rewrite-can-leave-a-line-that-nobody-wrote)).
 - **On btrfs, ZFS, network mounts and a Mac a rewrite first tries the room,** in a file beside the store (`.tsvz-room-<number>`), so the new text is written once more (twice on btrfs and ZFS).
   Over an NFS quota a 5.34 `scrub` could leave the file twice as long. Now it stays as it was, except where no trial can be made, the room is taken after it
