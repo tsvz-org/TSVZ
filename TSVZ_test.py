@@ -37103,6 +37103,37 @@ def test_the_cut_comes_in_the_middle_of_a_pause_of_a_program_that_appends_beside
 	assert 0 <= (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[n - 1] if n else 0) - still < 0.05
 
 
+@pytest.mark.parametrize('drawn', [0, 499, 998])
+# (when the rows come, in s after the last, and how long the cut waits for stillness behind the last one at the least: 2 ms, or a quarter of a pause of 1 ms)
+@pytest.mark.parametrize('after, least', [((0,), 0.002), ((0.001, 0.0001), 0.00025)], ids=['no pause is known', 'a pause is known'])
+def test_a_row_that_the_cut_finds_after_the_process_was_held_is_waited_behind_as_any_other(tmp_path, monkeypatch, after, least, drawn):
+	# (the time of a row was taken before the look that found it: held between the two for as long as the cut waits, by a preemption or a slow disk, this process took the row for an old one and cut 30 or 500
+	# looks behind it)
+	p, now, cuts, ends, real, came = str(tmp_path / 's.tsv'), [100 + drawn / 1e6], [], os.ftruncate, TSVZ._sizeNow, []
+	text, due = b'a\t1\n', [now[0] + t for t in itertools.accumulate(after)]
+	_touch(p, text + b'\n' * 96)
+
+	def clock():
+		now[0] += 1e-6
+		return now[0]
+
+	def look(fd, served):
+		if due and now[0] >= due[0]:
+			due.pop(0)
+			if not due:
+				now[0] += 0.01  # (held for longer than the cut waits, between the time that it took and this look)
+			came.append(now[0])
+			_append_external(p, b'cut%d\t1\n' % len(came))
+		return real(fd, served)
+	with monkeypatch.context() as m, open(p, 'r+b') as f:
+		m.setattr(TSVZ.os, 'ftruncate', lambda fd, size: cuts.append(now[0]) or ends(fd, size))
+		m.setattr(TSVZ.time, 'monotonic', clock)
+		m.setattr(TSVZ, '_sizeNow', look)
+		assert TSVZ._cutBehind(f.fileno(), len(text) + 96, len(text), beside=True)
+	assert _bytes(p) == text + b''.join(b'cut%d\t1\n' % (i + 1) for i in range(len(after)))
+	assert cuts[0] - came[-1] >= least  # (in this clock 30 looks take 0.03 ms and 500 take 0.5 ms)
+
+
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 @pytest.mark.parametrize('rows, block, free, inPlace, made', [(3, 4096, 1, True, True), (3, 4096, 1, False, False), (12000, 524288, 2, False, False), (12000, 524288, 4, False, True)],
 						 ids=['one block', 'one block, written anew', 'rounded up', 'room'])

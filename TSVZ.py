@@ -1191,8 +1191,9 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			more = _readAt(fd, end, size - end)
 			_writeAt(fd, stop, more if codec else more + (b'#' if end - stop > 1 else b'\n'))  # (the rest of an old line may go on there)
 			beside, end, stop = True, end + len(more), stop + len(more)
-			# (a program on this host waits for our write, which a server can take milliseconds to sync: its next row is as far away from there)
-			pause, last, looks = max(pause, quiet - last), time.monotonic() if served and not asks else now, 0
+			# (the time of the row is taken here, after the look: held between the two for as long as the cut waits, this process took the row for an old one and cut right behind it. A program on this host also
+			# waits for our write, which a server can take milliseconds to sync: its next row is as far away from there)
+			pause, last, looks = max(pause, quiet - last), time.monotonic(), 0
 			if not asks:
 				ask = _NEVER  # (this host sees its own rows as they come; to ask has them synced first, and more come meanwhile)
 		elif sees:
