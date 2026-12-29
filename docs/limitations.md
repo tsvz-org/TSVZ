@@ -1269,7 +1269,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first
   copy stays; up to 5.30 a rewrite lost every row that came while it ran, and could take a half-written line for a whole one (5.31 takes one so only where its
   writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
-  "the scrub compares the old text once more before it writes". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB).
+  "the scrub compares the old text once more before it writes". Widened in 5.35 to 4,000 to 10,000 single rows a second: chief's decision C1814, 2026-12-29, not the user's words; to undo:
+  "both wait for a cut that knows an even stream and cuts right behind a row there". The long block of this host on a share: chief's decision C1815, 2026-12-29, not the user's words; to undo:
+  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB).
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
