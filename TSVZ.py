@@ -898,15 +898,13 @@ def _tryRoom(name, there, pieces):
 			os.unlink(name)
 
 
-def _lookForRoom(fd, path, pieces, again, one=False):
-	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, and, where this machine writes each block anew, or the file
-	is a list of one column (``one``: a write over it that stops half way can lose a job, or leave a line that nobody wrote) on a mount that may, for
-	``again`` as well, as a write over the old text takes new room there: by the file system's own figure, and then, where such a write may take new room, by a trial (_tryRoom), for
-	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
+def _lookForRoom(fd, path, pieces, again):
+	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, or, where a write over that may need new room too, not for
+	``again`` as well: by the file system's own figure, and then, in that case, by a trial (_tryRoom), for what no figure shows. A write finds out only once it has taken all that
+	there is, and what other programs write there just then fails."""
 	inPlace, trial = _writesInPlace(fd), None
 	if not inPlace:
-		if one or _mountType(fd) not in _SERVED:  # (a server mostly writes in place: there room for the copy is enough, and where it does not, the copy stays)
-			pieces = pieces + [again]
+		pieces = pieces + [again]  # (a server too: which of them write in place cannot be told)
 		if path:
 			with _unlessStopped():  # (the store cannot be looked at: no trial)
 				trial = _roomFile(fd, path)
@@ -923,9 +921,10 @@ def _lookForRoom(fd, path, pieces, again, one=False):
 #: The file systems where a write over what a file holds needs new room, by the type that Linux gives their mounts. On a full disk a rewrite over the old text
 #: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs):
 #: change both. Not in it: other FUSE mounts, which hand a write on to a file system that they do not name (mergerfs does), and overlays (_writesInPlace).
-#: _SERVED: their servers, or the host of a virtual machine, may: they can keep a file on a file system that does. OrangeFS is pvfs2.
-_SERVED = frozenset(('nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
-_WRITES_ANEW = _SERVED | frozenset(('btrfs', 'zfs', 'bcachefs'))  # (these three write each block anew)
+_WRITES_ANEW = frozenset((
+	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
+	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
+	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
 
 
 def _mountType(fd):
@@ -1265,14 +1264,12 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		ahead = max(at - size, 0) + len(lead) + 2
 		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy)
 		place = b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE]) if copy else b''
-		head = _HEAD.match(_decodeMembers(codec, first)[0] if codec else text, 0, _PAGE)  # (up to its first line with a key)
-		one = not head or delimiter not in head.group()[:-1].rpartition(b'\n')[2]  # (a list of one column: each of its lines is a key)
 		stays = past = began + len(behind)  # (where what others have appended ends, and where all ends that this process has written)
 		for twice in (True, False) if copy else (False,):
 			old, copied = None, False
 			try:
 				if twice:
-					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text, one)
+					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text)
 				behind += _readAt(fd, stays, os.fstat(fd).st_size - stays)  # (the last look: some 30 us before the write)
 				stays = past = began + len(behind)
 				if wholeLines and stays > size and (torn or not behind.endswith(b'\n')):
