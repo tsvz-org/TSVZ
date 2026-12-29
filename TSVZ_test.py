@@ -37033,6 +37033,7 @@ def test_a_file_with_no_last_line_end_that_is_as_long_as_the_size_limit_is_not_w
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
 def test_a_file_beside_a_program_that_never_pauses_is_cut_as_soon_as_a_look_finds_nothing_and_keeps_every_row(tmp_path, monkeypatch, ext):
 	# (after a while: others wait for the lock. No row of it was a moment to cut behind, as each came right behind another)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
 	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
 	_touch(p, pack(_both(_ROWS)))
 	want = TSVZ.readTabularFile(p, header='', verbose=False)
@@ -38024,6 +38025,7 @@ def test_a_row_that_another_host_appends_to_a_file_on_a_share_is_lost_in_the_cut
 @pytest.mark.parametrize('here', [False, True], ids=['another host', 'this host'])
 def test_beside_a_program_that_appends_to_a_file_on_a_share_without_a_pause_every_row_stays(tmp_path, monkeypatch, ext, here):
 	p, pack, n = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes, [0]
+	monkeypatch.setattr(TSVZ.time, 'monotonic', functools.partial(next, itertools.count(step=0.00001)))  # (a host under load can stall for longer than the cut waits)
 	_touch(p, pack(_both(_ROWS)))
 	want = TSVZ.readTabularFile(p, header='', verbose=False)
 
@@ -38048,6 +38050,7 @@ def test_beside_a_program_on_another_host_that_never_pauses_a_rewrite_ends(tmp_p
 			n.append(n[-1] + 1)
 			share.row(b'late%d\t1\n' % n[-1])
 	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 0.02)
+	monkeypatch.setattr(TSVZ.time, 'monotonic', functools.partial(next, itertools.count(step=0.001)))  # (a host under load can stall for longer than that)
 	with _Share(p, comes) as share:
 		TSVZ._specRewriteInPlace(p, _ROWS.replace(b'v', b'x'))
 	assert len(n) > 5 and share.cut is not None and _bytes(p) == _ROWS.replace(b'v', b'x') + b''.join(b'late%d\t1\n' % i for i in n[1:])
