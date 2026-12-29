@@ -1348,7 +1348,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Where the file system's figure says that there is room, the room is tried (5.35), in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is written to. A program that is killed as
   it tries can leave that file, with rows in it: the next rewrite of the store removes it. Where another program takes the last of the room between the two, or no trial can be made (the folder takes no file, or the
   store is another user's or group's) and a quota is used up, which the figure does not show, such a rewrite fails only as it writes (exit status 1): it puts the file back as it was, or, where that needs room too,
-  leaves it longer, and then the job of a `delete` or `pop` in a file of one column can be out of it and a line that nobody wrote, pieces of two, in it (seen on NFS over btrfs, without the trial).
+  leaves it longer, and then the job of a `delete` or `pop` in a file of one column can be out of it and a line that nobody wrote, pieces of two, in it (seen on NFS over btrfs, without the trial). The same can
+  follow a trial that found room (see "On a nearly full share whose server writes each block anew a rewrite can fail half way").
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
 - On btrfs and ZFS room for the new text once is too little: such a rewrite can then fail once the second text is there (exit status 1), as in 5.33. The file is longer and has every row, but
@@ -1388,6 +1389,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: nobody can tell there whether the line was cut or is whole.
 - Revisit when: somebody meets it.
 - Approved: chief's decision C1754, 2026-12-28, not the user's words. To undo, the user says: "the last piece of a compressed file is written anew at an append".
+
+### On a nearly full share whose server writes each block anew a rewrite can fail half way
+- Kind: deferred
+- What the operator sees: over NFS with the server on btrfs, with room for the new text about two to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one column can pass the
+  trial of the room and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file (the message names it), and a line that nobody wrote, pieces of two lines, can stand in
+  it. In a test (NFS, sync) 2 of 10 one-column `pop`s with room for about 2.5 times the text ended so; with room for 1.3 and 1.8 times the text all 80 rewrites were refused and left the file as it was.
+- The way out: make room, then `scrub`, and delete such a line by hand (in a job list before the next `pop`): a `scrub` keeps it.
+- Why: the write over the old text takes new room on such a server, and so does putting it back; most likely btrfs gives the room of the trial's file back only some time later (not verified).
+- Revisit when: 5.36: a synced filler between two texts in one place, so that no line can be pieced together.
+- Noted: 2026-12-28.
 
 ### A rewrite that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred
