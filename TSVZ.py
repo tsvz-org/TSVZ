@@ -9220,7 +9220,7 @@ memoryOnly:{self.memoryOnly}
 			seen, codec = getFileUpdateTimeNs(self._fileName), _fileCodec(self._fileName)
 			known = self._unseen[0] if self._unseen else self._known
 			found = _readAfter(f, known) if self.monitor_external_changes else None
-			if found and (found[2] or codec or not found[0]):  # (else it may go on the last line)
+			if found and (found[2] or codec or found[0][:1] in (b'', b'\n')):  # (else it may go on the last line)
 				f.seek(0)
 				read = f.read(known[1])
 				read = self._readLines((_decodeMembers(codec, read)[0] if codec else read).split(b'\n'), self.verifyHeader and
