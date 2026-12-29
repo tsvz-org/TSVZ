@@ -1007,15 +1007,17 @@ def _writeAtEnd(fd, end, data, codec=None):
 	return begun, begun + len(data)
 
 
-def _writePlace(fd, end, place, codec, most, served):
+def _writePlace(fd, end, place, codec, most, served, path=None):
 	"""_writeAtEnd where a server keeps the file. An NFS client appends where it last saw the end, over what another host has put there since. So the last page of ``place`` goes in
-	first, up to the end of one (such a client writes whole pages): what others append from then on comes behind it, and what had come before, ``most`` bytes, stands in front, where the zero
-	bytes begin."""
+	first, up to the end of one (such a client writes whole pages): what others append from then on comes behind it, and what had come before, ``most`` bytes at the most, stands in front, where
+	the zero bytes begin. More than that, which the place would go over, is an error, which names ``path``, and what had come stays."""
 	last, begun = (end + len(place) - 1) // _PAGE * _PAGE, None
 
 	def begins():
 		_sizeNow(fd, served)
-		there = _readAt(fd, end, most)
+		there = _readAt(fd, end, min(most + 10, last - end))  # (a compressed member ends with up to 9 zero bytes)
+		if len(there.rstrip(b'\0')) > most:  # (too much: all of it is looked for, so that the cut below keeps it)
+			there = _readAt(fd, end, last - end)
 		n = len(there.rstrip(b'\0'))
 		if codec and n:  # (a member can end with zero bytes of its own, 9 at the most)
 			n = next((i for i in range(n, n + 10) if not _decodeMembers(codec, there[:i])[1]), n)
@@ -1023,6 +1025,8 @@ def _writePlace(fd, end, place, codec, most, served):
 	try:
 		_writeAt(fd, last, bytes(place[-1:]) * _PAGE)
 		begun = begins()
+		if begun - end > most:  # (with its path in the message and not as the error's file name: a pop then says which job it did not give)
+			raise OSError(errno.EAGAIN, '{}: a program that takes no lock appended more than the rewrite has room for, so it is not made: run it again (some of what was appended can be lost)'.format(path or 'the file'))
 		_writeAt(fd, begun, place[:last - begun])
 	except BaseException:
 		if _sizeNow(fd, served) > last:  # (else nothing of it is there, and what came is not to be taken for it. A write that is refused can lengthen a file on NFS all the same)
@@ -1355,7 +1359,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 					# a page does: a kill cuts it there, and a shell's next `>>` begins a line.)
 					# (O_APPEND also where a server keeps the file and a program on this host appends to it, whose rows it is sure of, a block of any length)
 					if served and not here and os.lseek(fd, 0, os.SEEK_END) == end:
-						stays, past = _writePlace(fd, end, place, codec, room - len(copy), served)
+						stays, past = _writePlace(fd, end, place, codec, room - len(copy), served, path)
 					else:
 						stays, past = _writeAtEnd(fd, end, place, codec)
 					place = None

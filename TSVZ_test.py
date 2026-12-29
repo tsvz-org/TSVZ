@@ -38159,13 +38159,20 @@ def test_a_long_block_that_this_host_appends_to_a_file_on_a_share_at_any_time_is
 	want = dict(TSVZ.readTabularFile(p, header='', verbose=False), **{row.split(b'\t')[0].decode(): row.decode().split('\t') for row in rows.splitlines()})
 	for at in itertools.count():
 		_touch(p, begin)
+		told = False
 		with _Share(p, lambda share: len(share.calls) == at > 0 and share.row(block, True)) as share:
-			TSVZ.scrubTabularFile(p, header='', verbose=False)
+			try:
+				TSVZ.scrubTabularFile(p, header='', verbose=False)
+			except OSError as e:
+				told = 'appended more than the rewrite has room for' in str(e)
+				assert told, e
 		if len(share.calls) <= at:
 			break
+		# (between the last look and the first write it is an error from 5.35 on, and a page of the block is under the last page of the place)
+		assert not told or share.calls[at] == 'write' and 'write' not in share.calls[:at], (at, share.calls)
 		if at and TSVZ.readTabularFile(p, header='', verbose=False) != want:
 			lost.append(share.calls[at])
-			assert share.calls[at] in ('read', 'cut') or 'write' not in share.calls[:at], (at, share.calls)  # (the cut, or between the last look and the first write)
+			assert share.calls[at] in ('read', 'cut') or told, (at, share.calls)  # (the cut, or between the last look and the first write)
 	assert at > 20 and len(block) > 60000 and len(lost) <= 3, lost
 
 
@@ -38212,6 +38219,38 @@ def test_a_row_that_comes_as_the_place_of_a_copy_on_a_share_is_refused_stays(tmp
 			break
 		assert _bytes(p) == begin + late or came[at] in ('read', 'cut') and share.cut is not None and _bytes(p) == begin, (at, came)  # (in the cut itself)
 	assert at > 3
+
+
+@_needs_ofd
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
+@pytest.mark.parametrize('here', [False, True], ids=['another host', 'this host'])
+@pytest.mark.parametrize('size', ['within the room', 'past the room', 'past the place'])
+def test_more_appended_to_a_share_as_a_rewrite_writes_than_it_has_room_for_is_an_error(tmp_path, monkeypatch, ext, here, size):
+	# (a block that came between the last look and the write of the place was looked at only as far as there is room: the rest was written over, exit 0, 381 of 1,200 rows)
+	p, pack, random_ = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes, random.Random(3)
+	begin, late, came = pack(_both(_ROWS)), [b'late%d\t%x\n' % (i, random_.getrandbits(200)) for i in range(2000)], []
+	_touch(p, begin)
+	want, real = TSVZ.readTabularFile(p, header='', verbose=False), TSVZ._writePlace
+
+	def lands(fd, end, place, codec, most, *args):
+		last = (end + len(place) - 1) // TSVZ._PAGE * TSVZ._PAGE
+		wanted = {'within the room': most // 2, 'past the room': most + 1, 'past the place': last - end + 3 * TSVZ._PAGE}[size]
+		n = next(n for n in range(1, len(late), 3) if len(pack(b''.join(late[:n]))) >= wanted)
+		came.append(late[:n])
+		share.row(pack(b''.join(late[:n])), here)
+		assert size != 'past the room' or most < len(pack(b''.join(late[:n]))) < last - end
+		return real(fd, end, place, codec, most, *args)
+	monkeypatch.setattr(TSVZ, '_writePlace', lands)
+	with _Share(p) as share:
+		with contextlib.suppress() if size == 'within the room' else pytest.raises(OSError, match=re.escape(p) + ': a program that takes no lock .*run it again'):
+			TSVZ.scrubTabularFile(p, header='', verbose=False)
+	got, rows = TSVZ.readTabularFile(p, header='', verbose=False), dict((line[:-1].split(b'\t')[0].decode(), line[:-1].decode().split('\t')) for line in came[0])
+	assert len(came) == 1 and all(got[key] == want[key] for key in want), size
+	missing = [key for key in rows if got.get(key) != rows[key]]
+	if size != 'past the place':
+		assert not missing and (size == 'within the room' or _bytes(p) == begin + pack(b''.join(came[0])))
+	else:  # (a page of the block is under the last page of the place; of a compressed one the member that held it is gone whole)
+		assert ext.endswith('.gz') or len(missing) <= TSVZ._PAGE // 50 + 2, len(missing)
 
 
 @_needs_ofd
