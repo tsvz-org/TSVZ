@@ -37292,6 +37292,40 @@ def _cut_fails(fd, size):
 	raise OSError(errno.EIO, 'Input/output error')
 
 
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+@pytest.mark.parametrize('added', [3, 900], ids=['within-a-page', 'over-pages'])
+def test_a_row_appended_as_a_rewrite_that_only_grows_the_file_fails_stays(tmp_path, monkeypatch, ext, added):
+	# (`>>` puts it behind what this process has written, and the cut of those bytes took it along)
+	p, begin, real = str(tmp_path / ('s' + ext)), _both(_ROWS), os.write
+	grown = begin + b''.join(b'n%d\t%d\n' % (i, i) for i in range(added))
+
+	def writes(at, part, made):
+		def write(fd, data):
+			if TSVZ._fileIdentity(os.fstat(fd)) != TSVZ._fileIdentity(os.stat(p)):
+				return real(fd, data)
+			made.append(1)
+			if len(made) - 1 != at:
+				return real(fd, data)
+			if part:
+				real(fd, bytes(data[:int(len(data) * part)]))
+			_append_external(p, b'late\t1\n')
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		return write
+	_touch(p, begin)
+	calls = []
+	with monkeypatch.context() as m:
+		m.setattr(os, 'write', writes(None, 0, calls))
+		TSVZ._specRewriteInPlace(p, grown)
+	assert _bytes(p) == grown
+	for at in range(len(calls)):
+		for part in (0, 0.5, 1):
+			_touch(p, begin)
+			with monkeypatch.context() as m, pytest.raises(OSError, match='No space left'):
+				m.setattr(os, 'write', writes(at, part, []))
+				TSVZ._specRewriteInPlace(p, grown)
+			assert _bytes(p) == begin + b'late\t1\n', (at, part)
+
+
 @pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, TSVZ.clearTabularFile], ids=['scrub', 'clear'])
 @pytest.mark.parametrize('name, begin', [('s.tsv', _both(_ROWS)[:-1]), ('s.tsvz', _both(_ROWS)), ('s.tsv.gz', gzip.compress(_both(_ROWS)))], ids=['no-last-line-end', 'tsvz', 'gz'])
 def test_a_time_limit_that_a_signal_handler_raises_in_a_rewrite_reaches_the_program_wherever_it_comes(tmp_path, monkeypatch, name, begin, change):

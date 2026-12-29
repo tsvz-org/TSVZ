@@ -1187,16 +1187,21 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		return False, size, os.fstat(fd).st_size > size
 	came = False
 	if at == size == os.fstat(fd).st_size and (codec or not at or _readAt(fd, at - 1, 1) == b'\n'):
+		past = size  # (where the line ends of a piece end, which are there before it is)
 		try:
 			for piece in itertools.chain((piece,), pieces):
 				if not codec and at // _PAGE != (at + len(piece) - 1) // _PAGE:
 					_writeAt(fd, at, b'\n' * len(piece))  # (wherever a kill cuts this, a shell's next `>>` begins a line)
+					past = at + len(piece)
 					_fillIn(fd, at, piece, True)
 				else:
 					_writeAt(fd, at, piece)
 				at += len(piece)
 		except BaseException as e:
-			os.ftruncate(fd, size)
+			# What this process has written is cut off, and what others have appended behind it stays.
+			past = max(past, at, os.lseek(fd, 0, os.SEEK_CUR))
+			if past > size:  # (else nothing of it is there, and _cutBehind is for something)
+				_cutBehind(fd, past, size, codec)
 			e.unchanged = True
 			raise
 	elif piece or os.fstat(fd).st_size > size:
