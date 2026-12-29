@@ -850,66 +850,81 @@ _SAYS = re.compile(br'^[\xef\xbb\xbf\0]*#_(?:defaults|strip_trailing_whites|fill
 _HEAD = re.compile(br'(?:(?:#(?!_defaults_#)[^\n]*|[\0\t\r ]*)\n)*[^\n]*\n')
 
 
-def _tryRoom(fd, path, pieces):
-	"""Write ``pieces`` into a file of their own beside the file ``path``, open as ``fd``, sync it and let it go: an error of that is raised, before a byte of ``path`` has
-	changed. Returns False where that says nothing: no file can be made there, or it is on another file system, or a size limit stops it. A user's quota on a server, what a
-	disk keeps back for root and what a client rounds up show in no figure, only in a write. The file has no name while it is written, so a kill leaves nothing."""
+def _roomFile(fd, path):
+	"""``(name, st)``: the file in which _tryRoom writes for the file ``path``, open as ``fd``, and the os.stat of the latter. One name for each file, by its number, beside it (where a
+	link leads, the file grows; no part has such a name, spec §17). What an older kill left there is removed first: it takes room."""
+	path = os.path.realpath(path)
+	with contextlib.suppress(AttributeError), _unlessStopped():  # (mergerfs joins several file systems, and would make it on any of them)
+		path = os.fsdecode(os.getxattr(fd, 'user.mergerfs.fullpath'))
+	there = os.stat(path)
+	name = os.path.join(os.path.dirname(path), '.tsvz-room-{}'.format(there.st_ino))
+	with _unlessStopped():
+		os.unlink(name)
+	return name, there
+
+
+def _tryRoom(name, there, pieces):
+	"""Write ``pieces`` into the new file ``name`` (_roomFile), sync it, empty it and remove it: a user's quota on a server, what a disk keeps back for root and what a client
+	rounds up show in no figure, only in a write. An ENOSPC or an EDQUOT of that is raised, before a byte of the store has changed. All else says nothing of the room: no file can
+	be made there, it would not be the store's (``there``: on another file system, or of another owner or group, who would pay for it), a size limit or another error stops the
+	write. Nothing is removed while it is open (NFS renames such a file, and a kill can leave that name for good; 9p and SMB can answer no fstat for it), so a kill can leave
+	the file, until the next rewrite of the store."""
 	try:
-		path = os.path.realpath(path)
-		with contextlib.suppress(OSError, AttributeError):  # (mergerfs joins several file systems, and would make it on any of them)
-			path = os.fsdecode(os.getxattr(fd, 'user.mergerfs.fullpath'))
-		device, name = os.stat(path).st_dev, os.path.join(os.path.dirname(path), '.tsvz-room-' + os.urandom(8).hex())  # (no name of a part, spec §17)
 		trial = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-	except OSError:
-		return False
-	left = True
-	try:
-		with os.fdopen(trial, 'wb') as f:  # (closed at its end: NFS keeps the room of a removed file until then, and can say only then that there was none)
-			with contextlib.suppress(OSError):  # (some SMB servers remove no open file)
-				os.unlink(name)
-				left = False
-			st = os.fstat(fd)
-			with contextlib.suppress(OSError):  # (whose quota it is; only root may give a file away)
-				os.fchown(trial, st.st_uid, st.st_gid)
-			if os.fstat(trial).st_dev != device:
-				return False
-			f.writelines(pieces)
-			f.flush()
-			_fsync(trial)
 	except OSError as e:
-		if e.errno == errno.EFBIG:
-			return False
-		raise
+		if e.errno is None:  # (a signal handler's: _unlessStopped)
+			raise
+		return
+	try:
+		try:
+			with _unlessStopped():  # (whose quota it is; only root may give a file away)
+				os.fchown(trial, there.st_uid, there.st_gid)
+			made = os.fstat(trial)
+			if (made.st_dev, made.st_uid, made.st_gid) == (there.st_dev, there.st_uid, there.st_gid):
+				for piece in pieces:
+					_writeAll(trial, piece)
+				_fsync(trial)
+		finally:
+			try:
+				with _unlessStopped():
+					os.ftruncate(trial, 0)  # (a child that was forked meanwhile holds it open)
+			finally:
+				os.close(trial)  # (NFS can say only here that there is no room)
+	except OSError as e:
+		if e.errno is None or e.errno != errno.EFBIG and e.errno in _NO_ROOM:
+			raise
 	finally:
-		if left:
-			with contextlib.suppress(OSError):
-				os.unlink(name)
-	return True
+		with _unlessStopped():
+			os.unlink(name)
 
 
 def _lookForRoom(fd, path, pieces, again):
-	"""Raise ENOSPC where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, or, where a write over that needs new room too, not for ``again``
-	as well: there the room is tried (_tryRoom), else the file system's own figure decides. A write finds out only once it has taken all that there is, and what other programs
-	write there just then fails."""
-	if not _writesInPlace(fd):
-		pieces = pieces + [again]
-		if path and _tryRoom(fd, path, pieces):
-			return
+	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, and, where this machine writes each block anew, for
+	``again`` as well, as a write over the old text takes new room there: by the file system's own figure, and then, where such a write may take new room, by a trial (_tryRoom), for
+	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
+	inPlace, trial = _writesInPlace(fd), None
+	if not inPlace:
+		if _mountType(fd) not in _SERVED:  # (a server mostly writes in place: there room for the copy is enough, and where it does not, the copy stays)
+			pieces = pieces + [again]
+		if path:
+			with _unlessStopped():  # (the store cannot be looked at: no trial)
+				trial = _roomFile(fd, path)
 	look = getattr(os, 'fstatvfs', None)  # (Windows has none)
 	room = look and look(fd)
 	if room and room.f_blocks:  # (some network and FUSE file systems count nothing)
 		free = (room.f_bavail - 1) * room.f_frsize  # (an NFS client counts in blocks of its write size, and rounds up: one less is what there is for sure)
 		if free < sum(map(len, pieces)):
 			raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+	if trial:  # (behind the figure: a trial that has to fail takes the last room there is from others)
+		_tryRoom(*trial, pieces)
 
 
 #: The file systems where a write over what a file holds needs new room, by the type that Linux gives their mounts. On a full disk a rewrite over the old text
 #: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs):
 #: change both. Not in it: other FUSE mounts, which hand a write on to a file system that they do not name (mergerfs does), and overlays (_writesInPlace).
-_WRITES_ANEW = frozenset((
-	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
-	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
-	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+#: _SERVED: their servers, or the host of a virtual machine, may: they can keep a file on a file system that does. OrangeFS is pvfs2.
+_SERVED = frozenset(('nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+_WRITES_ANEW = _SERVED | frozenset(('btrfs', 'zfs', 'bcachefs'))  # (these three write each block anew)
 
 
 def _mountType(fd):
