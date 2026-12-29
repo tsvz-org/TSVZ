@@ -38690,3 +38690,19 @@ def test_a_python_that_cannot_drop_a_path_lock_keeps_it(tmp_path, monkeypatch):
 	for i in range(300):
 		TSVZ.appendTabularFile(str(tmp_path / 'f{}.tsv'.format(i % 150)), ['k', 'v'], createIfNotExist=True, verbose=False)
 	assert len(TSVZ._PATH_LOCKS) == 150
+
+
+@pytest.mark.parametrize('tail', [b'b\0', b'b\0\0\0', b'b\t\0', b'b\tnew\0\0', b'\0', b'b', b'b\tnew', b'\0b\tnew'])
+@pytest.mark.parametrize('name', ['s.tsv', 'one.tsv', 's.csv'])
+def test_a_stores_own_append_behind_a_last_line_that_ends_in_zero_bytes_takes_no_row_from_it(tmp_path, name, tail):
+	# (the append gives that line its end, and what was a deletion or a row without it is passed over with it: the store went on with what it had read, and its next rewrite left the row out)
+	p = str(tmp_path / name)
+	_touch(p, (b'a\nb\n' + tail.split(b'\t')[0] if name == 'one.tsv' else b'a\t1\nb\told\n' + tail).replace(b'\t', b',' if name == 's.csv' else b'\t'))
+	t = _stopped(p, header='')
+	t['c'] = ['c'] if name == 'one.tsv' else ['c', '3']
+	t.commitAppendToFile()
+	want = TSVZ.readTabularFile(p, header='', verbose=False)
+	assert 'c' in want
+	t.rewrite(force=True)
+	t.close()
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == want

@@ -9895,6 +9895,10 @@ memoryOnly:{self.memoryOnly}
 				if self._unattended():  # the exit let go of the store (abandoned) while this waited for the lock
 					return self
 				known = None if self._changedSince(f) else self._known
+				if known and known[1] and not codec:
+					f.seek(known[1] - 1)
+					if f.read(1) == b'\0':  # (a last line that ends in zero bytes, as a loss of power can leave it, reads otherwise with the end that this append gives it: the file is read anew, _readAfter)
+						known = None
 				if known is None and codec and not self._damaged and self.monitor_external_changes:
 					# Damage in the first member of a compressed file stops the reads of 5.30 and older (L5): rows appended after it would
 					# be read by none of them. What another process appended after the
