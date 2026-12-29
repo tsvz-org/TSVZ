@@ -1240,9 +1240,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a shell's `>>` writes while a `scrub`, a rewrite (`rewrite()`, an automatic one, a key deleted from a file of one column) or a
   `clear` of a `.tsvz` runs, or a copy or a `>` over the store while a `scrub` or `clear` does. What comes while the file is read is kept. A row written in the very instant in which the file is
-  written or cut can be lost, with no message (in tests of 10 MB beside 100 rows a second 2 rows in 36 scrubs; with one rewrite after the other
-  2 of 5,068 such rows, 5.30: 1,555 of 5,260). From 5.35 on the cut comes right behind a row where some came since the file was read: in 9,000 scrubs of a
-  small file beside 1,000 to 4,000 rows a second 3 rows were lost, in 5.34 71 (a rewrite that no row came into before its cut loses about as many as in 5.34); beside a program that never pauses one rewrite in 20 lost one, in 5.34 one in 3. Programs that lock the file lose none. In a compressed `.tsv`-family
+  written or cut can be lost, with no message, and on a busy machine all that came in some milliseconds (in tests of 10 MB beside 100 rows a second 2 rows in 36 scrubs; with one rewrite after the other
+  2 of 5,068 such rows, 5.30: 1,555 of 5,260). From 5.35 on the cut comes right behind a row where some came since the file was read, if the one before it was far enough away, or once none has come for
+  10 ms; beside a program that leaves no such moment, after 1 to 2 s all the same. Beside 1,000 to 10,000 rows a second 16 of 9,300 rewrites of a store of 8 KB or 1 MB lost a row so, in 5.34 173; beside a
+  program that never pauses 31 of 1,400, in 5.34 556. (A rewrite that no row came into before its cut loses about as many as in 5.34.) Programs that lock the file lose none.
+  **Over NFS what another host appends with `>>` can be lost at any time:** its client writes an append where it last saw the end of the file, so that two hosts write over each other, whatever runs. A
+  `scrub` asks the server where the file ends before it puts anything there and before it cuts it (5.35): beside 20 rows a second of another host 3 of 300 scrubs of 1 MB lost a row, in 5.34 36; beside 100
+  a second, on a server that takes some 8 ms for a sync, 128 of 300 lost one or two, in 5.34 all of 60 some five. Others can wait some 2 s longer for the lock there (on a mount that is `sync` up to 6 s were seen, in 5.34 11 s). What this host appends is nearly as safe as on a
+  local disk: beside 100 rows a second none of 300 scrubs lost one, in 5.34 15. In a compressed `.tsv`-family
   file a scrub can do worse, where that program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of
   rows): that whole block is lost then, and up to 5.30 what stands behind it too (on a Mac beside `gzip -c >>` 100 times a second
   twice in 200 scrubs, then never in 56). Where that program is within a line
@@ -1255,13 +1260,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   runs can be lost, or mixed with old rows: `mv` a new file into its place. A
   `TSVZedLite` that writes to a `.tsv`-family file takes no lock either. The way out: `tsvz append` in the script; a new file is put in a
   store's place with `mv`.
-- Why: nothing holds such a program back, and the system has no way to cut a file only if it has not grown.
+- Why: nothing holds such a program back, the system has no way to cut a file only if it has not grown, and NFS has no append that the server puts at the end.
 - Revisit when: somebody loses a row so, or needs it otherwise.
 - Approved: a rewrite: 2026-11-06, the user chose "Known limitation (Recommended)"; a scrub: 2026-12-25, the user chose "Known limitation, in the README
   (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first
   copy stays; up to 5.30 a rewrite lost every row that came while it ran, and could take a half-written line for a whole one (5.31 takes one so only where its
   writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
-  "the scrub compares the old text once more before it writes".
+  "the scrub compares the old text once more before it writes". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29; no count loses more than 5.34's.
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation

@@ -1153,6 +1153,7 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
 		return beside
 	served, began = _served(fd), time.monotonic()
+	slow = served and os.fstatvfs(fd).f_flag & os.ST_SYNCHRONOUS  # (each write waits for the server)
 	# When the server is asked next; when the last row was seen, and the last look that found none; how long there had been none before that row; how many looks have found none since
 	ask, last, quiet, gap, looks = 0 if served else _NEVER, began, began, 0, 0
 	while True:
@@ -1165,11 +1166,13 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		# (30 looks take some 40 us: a program that does not pause appends every 1 to 10 us, and one look alone can come while neither of the two runs. With 10 of them 19 of 700 rewrites
 		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. 500 looks and 10 ms: then a row comes in the cut once in 500 times at the most.)
 		ready = sees and (not beside or looks >= (3 if asks else 30) and 2 * (now - last) <= gap or looks >= 500 and now - last >= 0.01 or over and (asks or looks >= 30) or late)
-		if ready and not asks:
+		if ready and not (asks or slow or late):
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
+		# (A read waits for an append at work too, in an NFS client from Linux 4.8 on, but not as well: 8 of 900 scrubs lost a row with it, none with the write. Where the write takes
+		# milliseconds, though, the next row of a program that does not pause came within it each time, and no look was empty for minutes.)
 		size = _sizeNow(fd, served if asks else None)
-		if ready and size <= end and not (asks and _readAt(fd, end, 1)):  # (a read waits for an append at work too, in an NFS client from Linux 4.8 on; that write would take it milliseconds)
+		if ready and size <= end and not ((asks or slow) and _readAt(fd, end, 1)):
 			os.ftruncate(fd, stop)
 			return beside
 		if asks:

@@ -34151,7 +34151,7 @@ def test_a_rewrite_does_not_fill_the_disk_up_to_find_that_there_is_no_room(tmp_p
 	p = str(tmp_path / ('s' + ext))
 	_touch(p, gzip.compress(_both(_ROWS)) if ext.endswith('.gz') else _both(_ROWS))
 	size = os.path.getsize(p)
-	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=blocks, f_bavail=free, f_frsize=4096), raising=False)
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=blocks, f_bavail=free, f_frsize=4096, f_flag=0), raising=False)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
 	with _writes_of(p) as made:
 		TSVZ.scrubTabularFile(p)
@@ -36997,7 +36997,7 @@ def test_a_rewrite_looks_for_room_for_two_texts_on_btrfs_and_zfs_alone(tmp_path,
 		_touch(p, begin)
 		del tried[:]
 		with monkeypatch.context() as m, _writes_of(p) as made:
-			m.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=inodes), raising=False)
+			m.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=inodes, f_flag=0), raising=False)
 			if done:
 				TSVZ.scrubTabularFile(p, header='', verbose=False)
 				assert _bytes(p) == made_
@@ -37020,7 +37020,7 @@ def test_a_file_with_no_last_line_end_that_is_as_long_as_the_size_limit_is_not_w
 		'sys.path.insert(0, sys.argv[1])',
 		'import TSVZ',
 		'TSVZ._writesInPlace = lambda fd: False',
-		'TSVZ.os.fstatvfs = lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=0, f_frsize=1, f_files=9)',
+		'TSVZ.os.fstatvfs = lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=0, f_frsize=1, f_files=9, f_flag=0)',
 		'resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[3]), resource.getrlimit(resource.RLIMIT_FSIZE)[1]))',
 		'try:',
 		'    TSVZ.scrubTabularFile(sys.argv[2], verbose=False)',
@@ -37118,7 +37118,7 @@ def test_the_last_free_block_is_not_counted_as_room(tmp_path, monkeypatch, ext, 
 	assert rows == 3 or block < len(begin) + 8 * TSVZ._PAGE < 2 * block  # (the text twice: what btrfs needs)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
 	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'btrfs')  # (not the one of the folder that the test runs in)
-	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99, f_bavail=free, f_frsize=block, f_files=9), raising=False)
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99, f_bavail=free, f_frsize=block, f_files=9, f_flag=0), raising=False)
 	with _writes_of(p) as writes:
 		if made:
 			TSVZ.scrubTabularFile(p, header='', verbose=False)
@@ -37247,7 +37247,7 @@ def _sync_of_the_trial(monkeypatch, act):
 
 
 def _plenty(monkeypatch, blocks=1 << 30):
-	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=1 << 30, f_bavail=blocks, f_frsize=4096, f_files=9), raising=False)
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=1 << 30, f_bavail=blocks, f_frsize=4096, f_files=9, f_flag=0), raising=False)
 
 
 _ROOM_STORES = {'s.tsv': b'', 's.csv': b'', 's.tsvz': b'', 's.tsv.gz': b'', 's.tsvz.gz': b'', 'jobs.tsv': b'one column'}
@@ -38057,6 +38057,42 @@ def test_beside_a_program_on_another_host_that_never_pauses_a_rewrite_ends(tmp_p
 
 
 @_needs_ofd
+@pytest.mark.parametrize('served, sync', [(None, False), ('nfs4', False), ('nfs4', True)], ids=['a local disk', 'a share', 'a sync share'])
+def test_a_rewrite_ends_beside_a_program_whose_next_row_comes_within_each_byte_written_before_a_look(tmp_path, monkeypatch, served, sync):
+	# (on a mount that is `sync` each write waits for the disk some milliseconds, and so does theirs: with one in front of each look none was empty, and a store of 1 MB was locked for 200 s)
+	p, late = str(tmp_path / 's.tsvz'), []
+	_touch(p, _both(_ROWS))
+	write, look, looks, clock = TSVZ._writeAt, TSVZ._sizeNow, [], itertools.count(step=0.001)
+
+	def row():
+		late.append(b'late%d\t1\n' % len(late))
+		_append_external(p, late[-1])
+
+	def written(fd, at, data):
+		write(fd, at, data)
+		if at == 0 and len(data) == 1 and len(late) < 1000:
+			row()
+
+	def size(fd, asked):
+		looks.append(asked)
+		if asked:
+			next(itertools.islice(clock, 5, None))  # (a question takes longer than a look)
+		if len(looks) in (2, 5):  # (one as the rewrite runs, and one that this host sees by itself, between two questions to the server, which is then asked no more)
+			row()
+		return look(fd, asked)
+	monkeypatch.setattr(TSVZ, '_served', lambda fd: served)
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99999, f_bavail=99999, f_frsize=4096, f_files=9, f_flag=os.ST_SYNCHRONOUS * sync))
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 0.2)
+	monkeypatch.setattr(TSVZ.time, 'monotonic', functools.partial(next, clock))  # (a host under load can stall for longer than that)
+	monkeypatch.setattr(TSVZ, '_writeAt', written)
+	monkeypatch.setattr(TSVZ, '_sizeNow', size)
+	TSVZ._specRewriteInPlace(p, _ROWS.replace(b'v', b'x'))
+	assert looks[3:5] == [served, None] and (len(late) == 2 if sync else 2 < len(late) < 50), (looks[:6], len(late))
+	assert _bytes(p) == _ROWS.replace(b'v', b'x') + b''.join(late)
+
+
+@_needs_ofd
 @pytest.mark.parametrize('ext', ['.tsvz', '.tsvz.gz'])
 def test_a_long_block_that_this_host_appends_to_a_file_on_a_share_at_any_time_is_lost_in_an_instant_alone(tmp_path, ext):
 	# (`cat batch >> store`: only some KB in front of the place of the copy were looked for. O_APPEND is sure of what this host appends)
@@ -38132,7 +38168,7 @@ def test_a_rewrite_on_a_share_writes_in_pieces_of_what_the_mount_writes_with_one
 	rows = b''.join(b'key%d\t%x\n' % (i, random_.getrandbits(200 if i % 40 else 40000)) for i in range(300))
 	begin, late = pack(rows + b'key7\t1\n'), pack(b''.join(b'key%d\tlate\n' % (i * 7) for i in range(40)))
 	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: None)
-	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99999, f_bavail=99999, f_frsize=32768, f_files=9))
+	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99999, f_bavail=99999, f_frsize=32768, f_files=9, f_flag=0))
 	read, counts = functools.partial(TSVZ.readTabularFile, header='', verbose=False), []
 	real = TSVZ._lookForRoom
 
