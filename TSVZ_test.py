@@ -37357,6 +37357,44 @@ def test_a_time_limit_that_a_signal_handler_raises_at_the_trial_reaches_the_prog
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('call, of', [('open', '_tryRoom'), ('fchown', '_tryRoom'), ('ftruncate', '_tryRoom'), ('unlink', '_tryRoom'), ('unlink', '_roomFile'), ('stat', '_roomFile')])
+def test_a_time_limit_that_a_signal_handler_raises_at_any_call_for_the_trial_reaches_the_program(tmp_path, monkeypatch, call, of):
+	# (an OSError without a number, which says nothing of the file system)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, _both(_ROWS))
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	_plenty(monkeypatch)
+	real, raised = getattr(os, call), []
+
+	def fails(*args, **kwargs):
+		if not raised and sys._getframe(1).f_code.co_name == of:
+			raised.append(args)
+			raise TimeoutError('out of time')
+		return real(*args, **kwargs)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ.os, call, fails)
+		with pytest.raises(TimeoutError, match='out of time'):
+			TSVZ.scrubTabularFile(p, verbose=False)
+	assert raised and _bytes(p) == _both(_ROWS)
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() != 0, reason='only root may give a file away')
+@pytest.mark.parametrize('uid, gid', [(1234, 0), (0, 1234), (1234, 1234)])
+def test_the_room_for_another_users_store_is_tried_in_a_file_of_that_user(tmp_path, monkeypatch, uid, gid):
+	# (a quota is the owner's: a trial in a file that stayed its maker's was left out in silence, and the figure alone decided)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, _both(_ROWS))
+	os.chown(p, uid, gid)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	_plenty(monkeypatch)
+	seen = []
+	with monkeypatch.context() as m:
+		_sync_of_the_trial(m, lambda fd: seen.append((os.fstat(fd).st_uid, os.fstat(fd).st_gid)))
+		TSVZ.scrubTabularFile(p, verbose=False)
+	assert seen == [(uid, gid)] and (os.stat(p).st_uid, os.stat(p).st_gid) == (uid, gid) and _bytes(p) != _both(_ROWS)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
 @pytest.mark.parametrize('whose', ['st_uid', 'st_gid', 'st_dev'])
 def test_the_trial_says_nothing_where_its_file_would_not_be_the_stores(tmp_path, monkeypatch, whose):
 	# (another user's store, or a group's: a quota is the owner's, and the one who runs the rewrite can be out of room where the owner is not)
