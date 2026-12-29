@@ -11910,7 +11910,7 @@ class _ServeStore(object):
 
 		def asNow(f):
 			nonlocal rows, answer, taken
-			rows = None
+			rows = taken = None
 			if self.parts is None or not self._current(log, f):
 				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
 					return None
