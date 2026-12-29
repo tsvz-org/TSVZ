@@ -36636,7 +36636,7 @@ def test_a_row_appended_just_before_a_copy_that_finds_no_room_stays(tmp_path, mo
 		if len(calls) == (2 if where == 'a write in two' else 1):
 			raise OSError(errno.ENOSPC, 'No space left on device')
 		return real(fd, data)
-	no = grows and ext == '.tsv'  # (it needs pages that the file has not: no try without a copy. The compressed text grows within the last one, and is written)
+	no = grows and ext == '.tsv' and where == 'look'  # (it needs pages that the file has not, and there are none. The compressed text grows within the last one, and is written)
 	refused = pytest.raises(OSError, match='No space left') if no else contextlib.suppress()
 	with monkeypatch.context() as m, refused:
 		m.setattr(TSVZ, '_lookForRoom', full)
@@ -37580,19 +37580,18 @@ def test_a_scrub_with_no_room_for_a_copy_that_grows_within_its_last_page_writes_
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
-@pytest.mark.parametrize('error', ['ENOSPC', 'EDQUOT'])
-def test_a_rewrite_with_no_room_for_a_copy_that_needs_a_page_more_than_the_file_has_is_refused(tmp_path, monkeypatch, error):
-	# (there is no room for one, and a write that stops in front of it leaves the text cut off)
+@pytest.mark.parametrize('free', [0, 1])
+def test_a_rewrite_with_no_room_for_a_copy_that_needs_a_page_more_than_the_file_has_is_refused_only_where_there_is_none(tmp_path, monkeypatch, free):
+	# (a write that stops in front of that page leaves the text cut off until it is put back. With a page free it goes through, as up to 5.34)
 	p, begin = str(tmp_path / 's.tsvz'), b'k\t' + b'v' * (TSVZ._PAGE - 8) + b'\n'
 	_touch(p, begin)
-
-	def full(*args):
-		raise OSError(getattr(errno, error), error)
-	monkeypatch.setattr(TSVZ, '_lookForRoom', full)
+	want = TSVZ.readTabularFile(p, verbose=False)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
-	with _writes_of(p) as made, pytest.raises(OSError, match=error):
+	_plenty(monkeypatch, free + 1)  # (the last block counts as none)
+	with _writes_of(p) as made, contextlib.suppress() if free else pytest.raises(OSError, match='No space left'):
 		TSVZ.scrubTabularFile(p, verbose=False)
-	assert _bytes(p) == begin and not made
+	assert _bytes(p) == b'#_version_#\t1\n' * bool(free) + begin and TSVZ.readTabularFile(p, verbose=False) == want
+	assert [call[:2] for call in made if call[0] == 'w'] == [('w', 0)] * bool(free)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')

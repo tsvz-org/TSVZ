@@ -1180,7 +1180,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
 	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
-	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than the file has; where even that may need room
+	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than there is; where even that may need room
 	(_writesInPlace) nothing is, and the room is tried first beside ``path`` (_tryRoom). What fails, puts back what was there
 	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) The last sync alone, behind the cut, undoes nothing: the text is
 	on the disk by then.
@@ -1311,6 +1311,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				old = _readAt(fd, 0, min(size, stop + 1))  # (all that is written over: of an unfinished line, what stands in its place by now)
 				if not twice:
 					if stop > stays:
+						pages = -(-stays // _PAGE) * _PAGE
+						if stop > pages:  # (it needs pages that the file has not: a write that stops in front of one leaves the text cut off until the old one is put back)
+							_lookForRoom(fd, None, [memoryview(text)[pages:]], b'')
 						# A longer text goes over the old one in one write too, from its start: with its end written behind the old one first, from the middle of a row
 						# on, a kill there left a row that nobody wrote. That end goes over what has been appended since the last look: one more, right in front of it.
 						more = _readAt(fd, stays, os.fstat(fd).st_size - stays)
@@ -1333,11 +1336,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				copy = place = None
 				back = _putBack(fd, e, old, began + torn, behind[torn:], stays, past, codec, copied)  # (no piece of a line: a row that has come behind it would go on it)
 				code = getattr(e, 'errno', None)
-				# (where there is no room for the copy, and nothing is left of it, once more without one. A size limit says nothing of the room, which was looked for. Not where
-				# that needs a page more than the file has: there is no room for one, and a write that stops in front of it leaves the text cut off)
-				if (not back or old is not None or not twice
-						or code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd)
-						or at + len(behind) - torn > -(-stays // _PAGE) * _PAGE):
+				# (where there is no room for the copy, and nothing is left of it, once more without one. A size limit says nothing of the room, which was looked for)
+				if not back or old is not None or not twice or code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd):
 					raise
 		came, i = bool(late), max(stop + 1 - stays, 0)
 		mark = (lead.rjust(begin - stays, blank) + copy[:_PAGE])[i:] if copied else b''
