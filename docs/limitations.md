@@ -1402,10 +1402,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: over a share whose server writes each block anew (btrfs, ZFS), with room for the new text once to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one
   column can pass the trial of the room, or have none, and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file though it was not given (the message names it), a line that
-  nobody wrote, pieces of two lines, can stand in it, and the file can be left longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and `async`, of a form that
-  asked for the room once: of 60 `pop`s 12 took the job out though they exited 1 and 6 left a line that nobody wrote; 5.34: 11 and 13 of 70.
+  nobody wrote, pieces of two lines, can stand in it and look like any other, and the file can be left longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and
+  `async`: of 120 `pop`s 11 went through, 31 took the job out though they exited 1 and 23 left a line that nobody wrote; 5.34: 9, 36 and 33. A `scrub` lost no row; 20 of 120 left such a line, in 5.34 19.
 - The way out: make room, put back the job that the message names (`tsvz append`), delete such a line by hand before the next `pop`, then `scrub`.
-- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (on ext4 and XFS servers 20 of 20 did).
+- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (on ext4 and XFS servers all 240 did).
 - Revisit when: somebody loses a job so, or 5.36's synced filler ends the made-up lines.
 - Approved: the user, 2026-12-28: "Once on a share". The option as they saw it: "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out though the command
   failed, made-up lines) is written down as a known limitation." It was not the option that was recommended.
