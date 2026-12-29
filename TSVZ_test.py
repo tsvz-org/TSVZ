@@ -36109,6 +36109,14 @@ def _no_room_for_a_copy(monkeypatch, inPlace=True):
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
 
 
+def _as_on_linux_where_a_share_is_stood_in(monkeypatch):
+	"""A Mac has neither os.ST_SYNCHRONOUS, the flag of a `sync` mount, nor the lock by which an NFS client is made to ask its server, and a test that stands a share in comes to both.
+	(No real Mac does: the type of a mount is read from Linux's /proc.) On Linux nothing changes."""
+	monkeypatch.setattr(os, 'ST_SYNCHRONOUS', getattr(os, 'ST_SYNCHRONOUS', 16), raising=False)  # (16: what it is on Linux)
+	if TSVZ._OFD_COMMANDS is None:
+		monkeypatch.setattr(TSVZ, '_ofdLock', lambda *args, **given: True)
+
+
 def _fail_a_call(monkeypatch, p, at, how='before', error=None, stays=None):
 	"""Return a list that gets each write, cut and sync of the file ``p``. The one numbered ``at`` (None: none) raises ``error``: in place of the call,
 	with half of a write made, or after it. ``stays``: what every later write raises."""
@@ -36598,6 +36606,7 @@ def test_a_scrub_with_no_room_for_a_copy_writes_over_the_old_text_but_where_that
 		m.setattr(TSVZ, '_lookForRoom', full)
 		m.setattr(TSVZ, '_mountType', lambda fd: kind)
 		m.setattr(sys, 'platform', system)
+		_as_on_linux_where_a_share_is_stood_in(m)
 		if inPlace:
 			TSVZ.scrubTabularFile(p, verbose=False)
 		else:
@@ -36998,6 +37007,7 @@ def test_a_rewrite_looks_for_room_for_two_texts_on_btrfs_and_zfs_alone(tmp_path,
 	made_, both = _bytes(p), one + len(_bytes(p))
 	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: kind)
 	monkeypatch.setattr(TSVZ.sys, 'platform', system)
+	_as_on_linux_where_a_share_is_stood_in(monkeypatch)
 	for free, done in [(one - 8192, texts == 0), (one + 8192, texts < 2), (both + 8192, True)]:
 		_touch(p, begin)
 		del tried[:]
@@ -37618,6 +37628,7 @@ def test_room_for_the_text_once_and_not_twice_is_refused_on_btrfs_and_zfs_and_no
 	text = len(data) if name == 'jobs.tsv' else len(data) // 2
 	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: kind)
 	monkeypatch.setattr(TSVZ.sys, 'platform', 'linux')
+	_as_on_linux_where_a_share_is_stood_in(monkeypatch)
 	_plenty(monkeypatch)
 	seen = []
 
