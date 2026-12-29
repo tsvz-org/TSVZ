@@ -830,6 +830,16 @@ def _fsync(fd):
 #: for a SIGKILL between two, and a disk takes no less at once (4 KiB is the smallest page there is).
 _PAGE = 4096
 
+@contextlib.contextmanager
+def _unlessStopped():
+	"""Pass over an error of the file system, and no other: what a signal handler raises can be an OSError too (a time limit's TimeoutError), one without a number."""
+	try:
+		yield
+	except OSError as e:
+		if e.errno is None:
+			raise
+
+
 #: What a write fails with where there is no room for it.
 _NO_ROOM = frozenset(getattr(errno, name) for name in ('ENOSPC', 'EDQUOT', 'EFBIG') if hasattr(errno, name))
 
@@ -1071,7 +1081,7 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		now = time.monotonic()
 		try:
 			if now >= due:
-				with contextlib.suppress(OSError):  # (as it is there: an append that is at work ends before this write, and is seen. A full btrfs has no room for it)
+				with _unlessStopped():  # (as it is there: an append that is at work ends before this write, and is seen. A full btrfs has no room for it)
 					_writeAt(fd, 0, _readAt(fd, 0, 1))
 				if os.lseek(fd, 0, os.SEEK_END) <= end:  # (no os.fstat, which takes some 2 us more until the cut)
 					os.ftruncate(fd, stop)
@@ -1082,7 +1092,9 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 				came, end, stop = True, end + len(more), stop + len(more)
 				due = time.monotonic() + (_CUT_GAP if run else 0)
 			run = bool(more)
-		except OSError:
+		except OSError as e:
+			if e.errno is None:  # (a signal handler's: _unlessStopped)
+				raise
 			break
 		if now > began + _CUT_WAIT:
 			break
@@ -1195,7 +1207,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			if not torn and size and size == os.fstat(fd).st_size and _readAt(fd, size - 1, 1) != b'\n':
 				# The last line gets its end first, as an append gives it one, and a store follows it as one. (Synced: a power cut that takes this page and not one
 				# of the copy would else leave a run of zero bytes on that line.)
-				with contextlib.suppress(OSError):  # (no room for it: then there is none for the copy)
+				with _unlessStopped():  # (no room for it: then there is none for the copy)
 					if _writeAtEnd(fd, size, b'\n') == size:
 						size += 1
 						_fsync(fd)

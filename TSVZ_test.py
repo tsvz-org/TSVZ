@@ -37292,6 +37292,23 @@ def _cut_fails(fd, size):
 	raise OSError(errno.EIO, 'Input/output error')
 
 
+@pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, TSVZ.clearTabularFile], ids=['scrub', 'clear'])
+@pytest.mark.parametrize('name, begin', [('s.tsv', _both(_ROWS)[:-1]), ('s.tsvz', _both(_ROWS)), ('s.tsv.gz', gzip.compress(_both(_ROWS)))], ids=['no-last-line-end', 'tsvz', 'gz'])
+def test_a_time_limit_that_a_signal_handler_raises_in_a_rewrite_reaches_the_program_wherever_it_comes(tmp_path, monkeypatch, name, begin, change):
+	# (a TimeoutError is an OSError: at the cut, and at the end that a last line gets first, it was taken for an error of the disk and passed over)
+	p = str(tmp_path / name)
+	_touch(p, begin)
+	with monkeypatch.context() as m:
+		plan = _fail_a_call(m, p, None)
+		change(p, verbose=False)
+	for at in range(len(plan)):
+		_touch(p, begin)
+		with monkeypatch.context() as m:
+			_fail_a_call(m, p, at, error=TimeoutError('out of time'))
+			with pytest.raises(TimeoutError, match='out of time'):
+				change(p, verbose=False)
+
+
 @pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
 @pytest.mark.parametrize('gives_up', ['the cut fails', 'no gap'])
 def test_where_the_cut_is_given_up_a_line_that_another_program_has_written_part_of_stays_whole(tmp_path, monkeypatch, name, gives_up):
