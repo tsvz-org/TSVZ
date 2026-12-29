@@ -1393,10 +1393,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### On a nearly full share whose server writes each block anew a rewrite can fail half way
 - Kind: deferred
 - What the operator sees: over NFS with the server on btrfs, with room for the new text about two to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one column can pass the
-  trial of the room and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file (the message names it), and a line that nobody wrote, pieces of two lines, can stand in
-  it. In a test (NFS, sync) 2 of 10 one-column `pop`s with room for about 2.5 times the text ended so; with room for 1.3 and 1.8 times the text all 80 rewrites were refused and left the file as it was.
+  trial of the room and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file (the message names it), a line that nobody wrote, pieces of two lines, can stand in it,
+  and the file can be left longer. In a test with room for about 2.5 times the text, of 40 rewrites one `pop` took its job out though it exited 1, one left a line that nobody wrote, and one `scrub` left
+  the file longer with every row right; with room for 1.3 and 1.8 times all 80 were refused and left the file as it was. 5.34 in the same cells: jobs out in 11 and made-up lines in 13 of some 70 `pop`s.
 - The way out: make room, then `scrub`, and delete such a line by hand (in a job list before the next `pop`): a `scrub` keeps it.
-- Why: the write over the old text takes new room on such a server, and so does putting it back; most likely btrfs gives the room of the trial's file back only some time later (not verified).
+- Why: such a server needs new room for each block that is written over, and can refuse one half way though the room was there a moment before.
 - Revisit when: 5.36: a synced filler between two texts in one place, so that no line can be pieced together.
 - Noted: 2026-12-28.
 
