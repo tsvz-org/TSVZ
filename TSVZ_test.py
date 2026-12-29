@@ -1900,6 +1900,7 @@ def test_a_rewrite_interrupted_after_a_call_leaves_the_old_bytes_or_once_cut_the
 	# A Ctrl-C can land after a write or the cut has happened and before the code notes it. Before the cut the old
 	# bytes are put back; once the cut is made (only the cut makes the file shorter, and it follows the whole write)
 	# the rewrite is done: the new bytes are complete, and are left.
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (not the calls of the trial of the room, which come first where a file system writes anew)
 	p = str(tmp_path / 's.tsvz')
 	original = ''.join('k%d\tv\n' % i for i in range(100)).encode()
 	_touch(p, original)
@@ -1923,6 +1924,7 @@ def test_a_rewrite_interrupted_after_a_call_leaves_the_old_bytes_or_once_cut_the
 @pytest.mark.parametrize('suffix', ['.tsv', '.tsv.gz'])
 def test_a_rewrite_interrupted_after_the_cut_of_a_large_shrink_leaves_the_complete_new_content(tmp_path, monkeypatch, suffix):
 	# Whatever the size cut off: no cut-off tail is kept, so an undo after the cut would have grown the file with NULs.
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room cuts its own file first)
 	p = str(tmp_path / ('big' + suffix))
 	with TSVZ.openFileAsCompressed(p, 'wb') as f:
 		f.write(b''.join(b'k%d\t%s\n' % (i, os.urandom(30).hex().encode()) for i in range(200000)))  # ~14 MB
@@ -9584,7 +9586,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 	calls = []
 
 	def fsync(fd):
-		calls.append(os.fstat(fd).st_nlink)  # (0: the file in which the room is tried, where a write over the old text needs some)
+		calls.append(os.fstat(fd).st_ino == os.stat(p).st_ino)  # (False: the file in which the room is tried, where a write over the old text needs some)
 		raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
 
 	monkeypatch.setattr(TSVZ.os, 'fsync', fsync)
@@ -28915,6 +28917,7 @@ def test_a_pop_opens_no_file_while_it_holds_the_lock(tmp_path, monkeypatch, suff
 
 @pytest.mark.parametrize('name', sorted(_ONE_STEP))
 def test_a_pop_whose_write_fails_half_way_leaves_the_row(tmp_path, monkeypatch, name):
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the first write is the store's, not one of the trial of the room)
 	p = str(tmp_path / name)
 	_touch(p, _member(name, _ONE_STEP[name]))
 	c = TSVZ.TSVZClient(p)
@@ -36940,7 +36943,8 @@ def test_a_file_with_no_last_line_end_that_is_as_long_as_the_size_limit_is_not_w
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
 def test_a_file_that_cannot_be_cut_beside_a_program_that_never_pauses_is_passed_over_there(tmp_path, monkeypatch, ext):
-	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs and cuts a file of its own)
+	p, pack =str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
 	_touch(p, pack(_both(_ROWS)))
 	want = TSVZ.readTabularFile(p, header='', verbose=False)
 	real, synced, late = os.lseek, [], []
@@ -36969,6 +36973,7 @@ def test_a_file_that_cannot_be_cut_beside_a_program_that_never_pauses_is_passed_
 def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, rows, cut):
 	# (at a time of its own it took one of every hundred rows of a program that writes 2,000 a second. Where no row came during the rewrite it waits for none.
 	# Behind a run of rows, one at each look, it waits for a gap)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
 	p, now, due, at = str(tmp_path / 's.tsv'), [100.0], [], []
 	_touch(p, _both(_ROWS))
 	real, ends = TSVZ._writeAtEnd, os.ftruncate
@@ -37014,8 +37019,9 @@ def test_the_last_free_block_is_not_counted_as_room(tmp_path, monkeypatch, ext, 
 	begin = b''.join(b'k%05d\tvalue %d of this row\n' % (i, j) for j in range(2) for i in range(rows))
 	_touch(p, begin)
 	want = TSVZ.readTabularFile(p, header='', verbose=False)
-	assert rows == 3 or block < len(begin) + 8 * TSVZ._PAGE < 2 * block  # (the text twice: what a file system that writes anew needs)
+	assert rows == 3 or block < len(begin) + 8 * TSVZ._PAGE < 2 * block  # (the text twice: what btrfs needs)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'btrfs')  # (not the one of the folder that the test runs in)
 	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99, f_bavail=free, f_frsize=block, f_files=9), raising=False)
 	with _writes_of(p) as writes:
 		if made:
@@ -37308,11 +37314,11 @@ def test_the_figure_is_asked_before_the_room_is_tried(tmp_path, monkeypatch):
 	_touch(p, _both(_ROWS))
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
 	_plenty(monkeypatch, 1)
-	with monkeypatch.context() as m:
-		trials = _trials(m)
-		status, out, err = _run('scrub', p)
+	tried = []  # (not the open trial files, which are closed again by the end)
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: tried.append(args))
+	status, out, err = _run('scrub', p)
 	assert status == 1 and 'ENOSPC' in err or 'No space left' in err
-	assert trials == set() and _bytes(p) == _both(_ROWS) and os.listdir(str(tmp_path)) == ['s.tsvz']
+	assert not tried and _bytes(p) == _both(_ROWS) and os.listdir(str(tmp_path)) == ['s.tsvz']
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
