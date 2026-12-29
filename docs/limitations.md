@@ -1346,20 +1346,19 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   Lustre, GPFS, BeeGFS, Ceph, AFS, OrangeFS, Weka, PanFS, sshfs, GlusterFS, 9p, virtiofs), and on a Mac; on mergerfs where the disk that has the file is one of these. Up to 5.33 they wrote
   over the old text there. Everywhere else (ext4, XFS, F2FS, tmpfs) they still do, and put it back where that fails.
 - Where the file system's figure says that there is room, the room is tried (5.35), in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is written to. A program that is killed as
-  it tries can leave that file, with rows in it: the next rewrite of the store removes it. Where another program takes the last of the room between the two, or no trial can be made (the folder takes no file, or the
-  store is another user's or group's) and a quota is used up, which the figure does not show, such a rewrite fails only as it writes (exit status 1): it puts the file back as it was, or, where that needs room too,
-  leaves it longer, and then the job of a `delete` or `pop` in a file of one column can be out of it and a line that nobody wrote, pieces of two, in it (seen on NFS over btrfs, without the trial). The same can
-  follow a trial that found room (see "On a nearly full share whose server writes each block anew a rewrite can fail half way").
+  it tries can leave that file, with rows in it: the next rewrite of that file removes it (after another file is moved into its place, remove it by hand). Where another program takes the last of the room between the
+  two, or no trial can be made (the folder takes no file, or the program cannot give a file the store's owner and group) and a quota is used up, which the figure does not show, such a rewrite fails only as it
+  writes (exit status 1): it puts the file back as it was, or, where that needs room too, leaves it longer, and can then do what the entry "On a nearly full share whose server writes each block anew a rewrite can
+  fail half way" says.
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
-- On btrfs and ZFS room for the new text once is too little: such a rewrite can then fail once the second text is there (exit status 1), as in 5.33. The file is longer and has every row, but
-  one whose `delete` or `pop` failed so can be out of it; a `pop`'s error names it.
+- On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was.
 - Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay), or on a
   FUSE mount that is not named here, that lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
   chroot that is no mount of its own or has no `/proc`; and on systems other than Linux and a Mac (ZFS on FreeBSD, a share on Windows). And under a `ulimit -f` that stops the second text,
   together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system.
 - On a btrfs without one free block what a cut alone does fails too, as up to 5.33.
-- The way out: make room first, room for the new text twice, on a network mount too: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
+- The way out: make room first, room for the new text once more, on btrfs and ZFS twice: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
 - Why: btrfs and ZFS write each block anew, and so may the server of a mount: writing over the old text needs room too, and so does putting it back. On a btrfs with less room than the text
   needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows, and 5.33 up to as many on an overlay and on a mergerfs over one; a full ext4, XFS, F2FS or tmpfs lost none. The others were not
   run. The list of names is `_WRITES_ANEW` in TSVZ.py.
@@ -1391,15 +1390,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C1754, 2026-12-28, not the user's words. To undo, the user says: "the last piece of a compressed file is written anew at an append".
 
 ### On a nearly full share whose server writes each block anew a rewrite can fail half way
-- Kind: deferred
-- What the operator sees: over NFS with the server on btrfs, with room for the new text about two to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one column can pass the
-  trial of the room and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file (the message names it), a line that nobody wrote, pieces of two lines, can stand in it,
-  and the file can be left longer. In a test with room for about 2.5 times the text, of 40 rewrites one `pop` took its job out though it exited 1, one left a line that nobody wrote, and one `scrub` left
-  the file longer with every row right; with room for 1.3 and 1.8 times all 80 were refused and left the file as it was. 5.34 in the same cells: jobs out in 11 and made-up lines in 13 of some 70 `pop`s.
-- The way out: make room, then `scrub`, and delete such a line by hand (in a job list before the next `pop`): a `scrub` keeps it.
-- Why: such a server needs new room for each block that is written over, and can refuse one half way though the room was there a moment before.
-- Revisit when: 5.36: a synced filler between two texts in one place, so that no line can be pieced together.
-- Noted: 2026-12-28.
+- Kind: known limitation
+- What the operator sees: over a share whose server writes each block anew (btrfs, ZFS), with room for the new text once to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one
+  column can pass the trial of the room, or have none, and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file though it was not given (the message names it), a line that
+  nobody wrote, pieces of two lines, can stand in it, and the file can be left longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and `async`, of a form that
+  asked for the room once: of 60 `pop`s 12 took the job out though they exited 1 and 6 left a line that nobody wrote; 5.34: 11 and 13 of 70.
+- The way out: make room, put back the job that the message names (`tsvz append`), delete such a line by hand before the next `pop`, then `scrub`.
+- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (on ext4 and XFS servers 20 of 20 did).
+- Revisit when: somebody loses a job so, or 5.36's synced filler ends the made-up lines.
+- Approved: the user, 2026-12-28: "Once on a share". The option as they saw it: "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out though the command
+  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended.
 
 ### A rewrite that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred

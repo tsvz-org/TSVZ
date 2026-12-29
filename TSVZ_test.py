@@ -1900,6 +1900,7 @@ def test_a_rewrite_interrupted_after_a_call_leaves_the_old_bytes_or_once_cut_the
 	# A Ctrl-C can land after a write or the cut has happened and before the code notes it. Before the cut the old
 	# bytes are put back; once the cut is made (only the cut makes the file shorter, and it follows the whole write)
 	# the rewrite is done: the new bytes are complete, and are left.
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (not the calls of the trial of the room, which come first where a file system writes anew)
 	p = str(tmp_path / 's.tsvz')
 	original = ''.join('k%d\tv\n' % i for i in range(100)).encode()
 	_touch(p, original)
@@ -1923,6 +1924,7 @@ def test_a_rewrite_interrupted_after_a_call_leaves_the_old_bytes_or_once_cut_the
 @pytest.mark.parametrize('suffix', ['.tsv', '.tsv.gz'])
 def test_a_rewrite_interrupted_after_the_cut_of_a_large_shrink_leaves_the_complete_new_content(tmp_path, monkeypatch, suffix):
 	# Whatever the size cut off: no cut-off tail is kept, so an undo after the cut would have grown the file with NULs.
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room cuts its own file first)
 	p = str(tmp_path / ('big' + suffix))
 	with TSVZ.openFileAsCompressed(p, 'wb') as f:
 		f.write(b''.join(b'k%d\t%s\n' % (i, os.urandom(30).hex().encode()) for i in range(200000)))  # ~14 MB
@@ -9584,7 +9586,7 @@ def test_tsvzed_legacy_write_on_a_file_system_that_cannot_fsync(tmp_path, monkey
 	calls = []
 
 	def fsync(fd):
-		calls.append(os.fstat(fd).st_nlink)  # (0: the file in which the room is tried, where a write over the old text needs some)
+		calls.append(os.fstat(fd).st_ino == os.stat(p).st_ino)  # (False: the file in which the room is tried, where a write over the old text needs some)
 		raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
 
 	monkeypatch.setattr(TSVZ.os, 'fsync', fsync)
@@ -11728,6 +11730,45 @@ def test_a_link_loop_at_the_store_path_is_said(tmp_path):
 	os.symlink(a, b)
 	with pytest.raises(OSError, match='symbolic links'):
 		TSVZ.readTabularFile(a, header='key\tval', createIfNotExist=True, strict=False, verbose=False)
+
+
+@pytest.mark.parametrize('suffix', ['.tsv', '.tsvz', '.tsvz.gz'])
+def test_a_new_file_that_finds_no_room_says_so_in_the_errors_cause(tmp_path, monkeypatch, suffix):
+	# (the message alone did: a program could not tell a full disk from a directory of that name)
+	p, real = str(tmp_path / ('new' + suffix)), open
+
+	class Full(object):
+		def __init__(self, file):
+			self.file = file
+
+		def __getattr__(self, name):
+			return getattr(self.file, name)
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *args):
+			self.file.close()
+
+		def write(self, data):
+			raise OSError(errno.ENOSPC, 'No space left on device')
+
+	def full(*args, **kwargs):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	with monkeypatch.context() as m:
+		if suffix == '.tsv':
+			m.setattr(TSVZ, 'open', lambda path, mode='r', *args, **kwargs: (Full if 'x' in mode else lambda file: file)(real(path, mode, *args, **kwargs)), raising=False)
+		else:  # (a spec store writes its header as an append)
+			m.setattr(TSVZ, '_specAppendTo', full)
+		with pytest.raises(FileNotFoundError, match='Failed to create') as raised:
+			TSVZ.readTabularFile(p, header='id\tv', createIfNotExist=True, verbose=False)
+	assert raised.value.__cause__.errno == errno.ENOSPC
+	if suffix != '.tsv':
+		return
+	os.mkdir(str(tmp_path / 'dir.tsv'))
+	with pytest.raises(FileNotFoundError) as raised:
+		TSVZ._verifyFileExistence(str(tmp_path / 'dir.tsv'), header='id\tv')
+	assert raised.value.__cause__ is None
 
 
 def test_two_threads_making_one_file_under_lockf_write_one_header(tmp_path, monkeypatch):
@@ -19398,7 +19439,10 @@ def test_the_exit_waits_for_the_writer_thread_through_waited(tmp_path, monkeypat
 #: handler and then the operation), memory's keys, '#' keys too, are in the order one of them leaves, and the file holds no
 #: more lines than one of them writes. A case that has not ended in 25 s is a hang (its stacks printed), and the parent goes
 #: on after it: every hang the sweeps met was a wait for ever, while a case takes 1 to 20 ms. The parent prints the failures
-#: and the counts, and exits 1 on any failure or hang.
+#: and the counts, and exits 1 on any failure or hang. A case also fails where a file of it is larger than it can rightly be (_SWEPT_MOST), and no file can grow past 16 MiB.
+#: The most that a file of a case can rightly hold. Its rows are a few, under a page. A rewrite writes behind them up to the next page, then its copy's place (three pages of
+#: room and the copy) and a page of blank lines: some six pages where an interrupted one left that behind. 16 pages leave room for a second.
+_SWEPT_MOST = 16 * 4096
 _STEP_SWEEP = r"""
 import dis, faulthandler, linecache, os, shutil, subprocess, sys, threading, time
 HERE, BASE, KIND, OP, AT = sys.argv[1:6]
@@ -19406,6 +19450,16 @@ KIND, _, STORE = KIND.partition('+')
 START, STOP = int(sys.argv[6]), int(sys.argv[7])
 sys.path.insert(0, HERE)
 import TSVZ as T
+if os.environ.get('SWEEP_ANEW'):  # (every file system taken for one that writes each block anew: a rewrite tries the room first, and has no form without a copy)
+	T._writesInPlace = lambda fd: False
+MOST = int(os.environ['SWEEP_MOST'])
+try:
+	import resource
+except ImportError:  # (Windows)
+	pass
+else:  # (a fault at one step must not fill the disk; Python ignores SIGXFSZ, so that a write past the limit fails)
+	hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+	resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 24 if hard == resource.RLIM_INFINITY else min(hard, 1 << 24), hard))
 
 # The steps: each step of TSVZ's code in the main thread, the same on every run. 3.12+: every instruction
 # (sys.monitoring; settrace's opcode events start late there). 3.7 to 3.11: settrace's opcode events, and only those (on
@@ -19951,6 +20005,8 @@ def child():
 		print('CASE %d' % n, flush=True)
 		notes = case(d, n)
 		faulthandler.cancel_dump_traceback_later()
+		if notes is not None:
+			notes += ['fail:size:%s=%d' % (name, os.path.getsize(os.path.join(d, name))) for name in sorted(os.listdir(d)) if os.path.getsize(os.path.join(d, name)) > MOST]
 		shutil.rmtree(d, ignore_errors=True)
 		if notes is None:
 			print('END %d' % n, flush=True)
@@ -20003,7 +20059,11 @@ else:
 """
 
 
-def _sweep(tmp_path, kind, op, at, start=1, stop=0):
+def _sweep(tmp_path, kind, op, at, start=1, stop=0, anew=False):
+	env = dict(os.environ, SWEEP_MOST=str(_SWEPT_MOST))
+	env.pop('SWEEP_ANEW', None)
+	if anew:
+		env['SWEEP_ANEW'] = '1'
 	script = tmp_path / 'sweep.py'
 	script.write_text(_STEP_SWEEP)
 	cases = tmp_path / 'cases'
@@ -20014,7 +20074,7 @@ def _sweep(tmp_path, kind, op, at, start=1, stop=0):
 		# run (2026-11-13); doubled. A case that hangs is ended by its 25 s watchdog; a sweep with many stuck cases (5 s each)
 		# can also take this long, and fails either way.
 		done = subprocess.run([sys.executable, str(script), HERE, str(cases), kind, op, at, str(start), str(stop)],
-							  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=480)
+							  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=480, env=env)
 	except subprocess.TimeoutExpired as e:
 		raise AssertionError('the sweep did not end: {}'.format(e.stdout))
 	assert done.returncode == 0, done.stdout + done.stderr
@@ -20048,6 +20108,17 @@ def test_a_ctrl_c_caught_at_any_step_of_an_operation_leaves_no_lock_held_and_mem
 	# 5.13 swept a set and a commit; the 5.13 final review's own sweep of the rest was not in the repo, so a change that left
 	# a hold there passed the suite. Each step of each operation, stepped as a real signal can land (_STEP_SWEEP).
 	_sweep(tmp_path, kind, op, 'raise', start, stop)
+
+
+#: The operations of _INTERRUPT_SWEPT that write over a file's text, run again where every block is written anew: the trial of the room and its file come in then, and
+#: another path through a rewrite. The others never ask for room (_lookForRoom).
+_INTERRUPT_SWEPT_ANEW = [('tsv+one', 'del'), ('tsv+one', 'move'), ('tsv+one', 'move-first'), ('tsvz', 'oneshot-scrub')]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('kind, op', _INTERRUPT_SWEPT_ANEW, ids=['-'.join(case) for case in _INTERRUPT_SWEPT_ANEW])
+def test_a_ctrl_c_caught_at_any_step_of_a_rewrite_where_every_block_is_written_anew_leaves_no_lock_held_and_no_file_too_large(tmp_path, kind, op):
+	_sweep(tmp_path, kind, op, 'raise', anew=True)
 
 
 #: The (kind, op, handler) a signal handler is swept through: every operation that changes memory, with every kind of handler
@@ -20085,6 +20156,17 @@ def test_a_signal_handler_that_uses_the_store_at_any_step_of_an_operation_leaves
 	# clear(), a rewrite, another process's line followed (sync), a set, a delete or a move of the operation's own key or of
 	# another.
 	_sweep(tmp_path, kind, op, handler)
+
+
+#: Of those, a few in which a one-column store's rewrite (the operation) meets a handler that writes over the file too, run again where every block is written anew: a
+#: handler then lands within the trial of the room. All of _HANDLER_SWEPT that ask for room passed so (61 sweeps, about 6 minutes of CPU, 2026-12-28).
+_HANDLER_SWEPT_ANEW = [('tsv+one', op, handler) for op in ('del', 'move', 'move-first') for handler in ('rewrite', 'clear', 'sync')]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('kind, op, handler', _HANDLER_SWEPT_ANEW, ids=['-'.join(case) for case in _HANDLER_SWEPT_ANEW])
+def test_a_signal_handler_at_any_step_of_a_rewrite_where_every_block_is_written_anew_leaves_memory_and_the_file_agreeing(tmp_path, kind, op, handler):
+	_sweep(tmp_path, kind, op, handler, anew=True)
 
 
 def test_a_change_at_any_step_of_a_rewrites_listing_keeps_memorys_order_in_the_file(tmp_path):
@@ -26195,12 +26277,19 @@ class _Stepped(object):
 		return self.line
 
 
-@pytest.mark.parametrize('kind, part', [(kind, part) for kind in ('tsv', 'tsvz', 'one') for part in range(4)])  # (every line, in four parts)
-def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part):
+#: (kind, part, anew): every line, in four parts; a one-column store's once more where every block is written anew, as its queued delete is a rewrite, which tries the
+#: room then.
+_EXIT_SWEPT = [(kind, part, False) for kind in ('tsv', 'tsvz', 'one') for part in range(4)] + [('one', part, True) for part in range(4) if os.name == 'posix']
+
+
+@pytest.mark.parametrize('kind, part, anew', _EXIT_SWEPT, ids=['{}-{}{}'.format(kind, part, '-anew' if anew else '') for kind, part, anew in _EXIT_SWEPT])
+def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_whole_and_every_row_in_it(tmp_path, monkeypatch, kind, part, anew):
 	# The exit begins at each line of a tick that follows another process's change and then writes a queued row (one: a
 	# one-column store's queued delete, whose commit is a rewrite). The interpreter may end as soon as _atExit() returns: where it
 	# let go of the store, the file is then as it stays.
 	monkeypatch.setattr(os, 'fsync', lambda fd: None)  # (a busy disk made the sweep take 12 times as long)
+	if anew:
+		monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
 	header, value = ('id', []) if kind == 'one' else ('id\tv', ['1'])
 	stepped, n, reading, inReads, inWrites = _Stepped(), part + 1, [], [], []
 	raised, hook = [], getattr(threading, 'excepthook', None)
@@ -26269,6 +26358,7 @@ def test_the_exit_at_any_step_of_a_tick_that_reads_and_writes_leaves_the_file_wh
 			lines = _bytes(p).split(b'\n')
 			assert lines[-1] == b'' and [line.split(b'\t')[0] for line in lines].count(b'q') == (kind != 'one'), (n, lines)
 			assert not t.writeLock.locked() and not t._damaged and not raised, (n, raised)
+			assert os.path.getsize(p) <= _SWEPT_MOST, (n, os.path.getsize(p))
 			os.remove(p)
 			n += 4
 	finally:
@@ -28915,6 +29005,7 @@ def test_a_pop_opens_no_file_while_it_holds_the_lock(tmp_path, monkeypatch, suff
 
 @pytest.mark.parametrize('name', sorted(_ONE_STEP))
 def test_a_pop_whose_write_fails_half_way_leaves_the_row(tmp_path, monkeypatch, name):
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the first write is the store's, not one of the trial of the room)
 	p = str(tmp_path / name)
 	_touch(p, _member(name, _ONE_STEP[name]))
 	c = TSVZ.TSVZClient(p)
@@ -36636,7 +36727,7 @@ def test_a_row_appended_just_before_a_copy_that_finds_no_room_stays(tmp_path, mo
 		if len(calls) == (2 if where == 'a write in two' else 1):
 			raise OSError(errno.ENOSPC, 'No space left on device')
 		return real(fd, data)
-	no = grows and ext == '.tsv'  # (it needs pages that the file has not: no try without a copy. The compressed text grows within the last one, and is written)
+	no = grows and ext == '.tsv' and where == 'look'  # (it needs pages that the file has not, and there are none. The compressed text grows within the last one, and is written)
 	refused = pytest.raises(OSError, match='No space left') if no else contextlib.suppress()
 	with monkeypatch.context() as m, refused:
 		m.setattr(TSVZ, '_lookForRoom', full)
@@ -36876,10 +36967,21 @@ def test_an_overlay_on_a_file_system_that_counts_no_inodes_is_taken_for_a_btrfs(
 		assert TSVZ._writesInPlace(f.fileno()) is inPlace
 
 
+#: (the system, the type of the mount, its count of inodes, how many texts a rewrite looks for room for: 2, the copy and the new text beside it; 1, the copy; 0, none,
+#: as it writes over the old text where there is no room for that either)
+_ROOM_ASKED = ([('linux', kind, 9, 2) for kind in ('btrfs', 'zfs')] + [('linux', kind, 0, 2) for kind in ('overlay', 'fuse.fuse-overlayfs')]
+	+ [('linux', kind, 9, 1) for kind in ('bcachefs', 'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'ceph', '9p', 'fuse.sshfs')] + [('darwin', None, 9, 1)]
+	+ [('linux', kind, inodes, 0) for kind, inodes in (('ext4', 9), ('xfs', 9), ('tmpfs', 9), ('overlay', 9))])
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('system, kind, inodes, texts', _ROOM_ASKED, ids=['{}-{}-{}'.format(*case[:3]) for case in _ROOM_ASKED])
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
-def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room_for_two_texts(tmp_path, monkeypatch, ext):
-	# (with room for one the copy was made, and the write over the old text then failed)
-	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: False)  # (no file can be made beside it: the figure decides)
+def test_a_rewrite_looks_for_room_for_two_texts_on_btrfs_and_zfs_alone(tmp_path, monkeypatch, ext, system, kind, inodes, texts):
+	# (on btrfs and ZFS, with room for one the copy was made and the write over the old text failed. Asked for two on a share or a Mac too, a rewrite that went
+	# through up to 5.34 was refused)
+	tried = []
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda name, there, pieces: tried.append(sum(map(len, pieces))))  # (no file is made: the figure decides)
 	p = str(tmp_path / ('s' + ext))
 	begin = b''.join(b'k%d\t%s\n' % (i % 900, hashlib.sha256(b'%d' % i).hexdigest().encode()) for i in range(1800))
 	begin = gzip.compress(begin) if ext.endswith('.gz') else begin
@@ -36888,11 +36990,13 @@ def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room
 		TSVZ.scrubTabularFile(p, header='', verbose=False)
 	one = max(done[1] + len(done[2]) for done in made if done[0] == 'w') - len(begin)  # (what the place of the copy takes)
 	made_, both = _bytes(p), one + len(_bytes(p))
-	for free, inPlace, done in [(both + 8192, False, True), (both - 8192, False, False), (one + 8192, True, True)]:
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: kind)
+	monkeypatch.setattr(TSVZ.sys, 'platform', system)
+	for free, done in [(one - 8192, texts == 0), (one + 8192, texts < 2), (both + 8192, True)]:
 		_touch(p, begin)
+		del tried[:]
 		with monkeypatch.context() as m, _writes_of(p) as made:
-			m.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
-			m.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=9), raising=False)
+			m.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=inodes), raising=False)
 			if done:
 				TSVZ.scrubTabularFile(p, header='', verbose=False)
 				assert _bytes(p) == made_
@@ -36900,6 +37004,8 @@ def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room
 				with pytest.raises(OSError, match='No space left'):
 					TSVZ.scrubTabularFile(p, header='', verbose=False)
 				assert _bytes(p) == begin and not made
+	# (the trial writes as much as the figure was asked for)
+	assert len(tried) == (texts > 0) and all(abs(size - (both if texts == 2 else one)) < 8192 for size in tried), tried
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_FSIZE')
@@ -36925,7 +37031,8 @@ def test_a_file_with_no_last_line_end_that_is_as_long_as_the_size_limit_is_not_w
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
 def test_a_file_that_cannot_be_cut_beside_a_program_that_never_pauses_is_passed_over_there(tmp_path, monkeypatch, ext):
-	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs and cuts a file of its own)
+	p, pack =str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
 	_touch(p, pack(_both(_ROWS)))
 	want = TSVZ.readTabularFile(p, header='', verbose=False)
 	real, synced, late = os.lseek, [], []
@@ -36955,6 +37062,7 @@ def test_a_file_that_cannot_be_cut_beside_a_program_that_never_pauses_is_passed_
 def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, rows, cut):
 	# (at a time of its own it took one of every hundred rows of a program that writes 2,000 a second. Where no row came during the rewrite it waits for none.
 	# Behind a row that came right after another the next one can come at once: there it waits for one that comes after a pause, or for a longer pause)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
 	p, now, due, at = str(tmp_path / 's.tsv'), [100.0], [], []
 	_touch(p, _both(_ROWS))
 	real, ends = TSVZ._writeAtEnd, os.ftruncate
@@ -37000,8 +37108,9 @@ def test_the_last_free_block_is_not_counted_as_room(tmp_path, monkeypatch, ext, 
 	begin = b''.join(b'k%05d\tvalue %d of this row\n' % (i, j) for j in range(2) for i in range(rows))
 	_touch(p, begin)
 	want = TSVZ.readTabularFile(p, header='', verbose=False)
-	assert rows == 3 or block < len(begin) + 8 * TSVZ._PAGE < 2 * block  # (the text twice: what a file system that writes anew needs)
+	assert rows == 3 or block < len(begin) + 8 * TSVZ._PAGE < 2 * block  # (the text twice: what btrfs needs)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'btrfs')  # (not the one of the folder that the test runs in)
 	monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=99, f_bavail=free, f_frsize=block, f_files=9), raising=False)
 	with _writes_of(p) as writes:
 		if made:
@@ -37294,11 +37403,11 @@ def test_the_figure_is_asked_before_the_room_is_tried(tmp_path, monkeypatch):
 	_touch(p, _both(_ROWS))
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
 	_plenty(monkeypatch, 1)
-	with monkeypatch.context() as m:
-		trials = _trials(m)
-		status, out, err = _run('scrub', p)
+	tried = []  # (not the open trial files, which are closed again by the end)
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: tried.append(args))
+	status, out, err = _run('scrub', p)
 	assert status == 1 and 'ENOSPC' in err or 'No space left' in err
-	assert trials == set() and _bytes(p) == _both(_ROWS) and os.listdir(str(tmp_path)) == ['s.tsvz']
+	assert not tried and _bytes(p) == _both(_ROWS) and os.listdir(str(tmp_path)) == ['s.tsvz']
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
@@ -37334,6 +37443,44 @@ def test_a_time_limit_that_a_signal_handler_raises_at_the_trial_reaches_the_prog
 		with pytest.raises(TimeoutError, match='out of time'):
 			TSVZ.scrubTabularFile(p, verbose=False)
 	assert _bytes(p) == _both(_ROWS) and os.listdir(str(tmp_path)) == ['s.tsvz']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('call, of', [('open', '_tryRoom'), ('fchown', '_tryRoom'), ('ftruncate', '_tryRoom'), ('unlink', '_tryRoom'), ('unlink', '_roomFile'), ('stat', '_roomFile')])
+def test_a_time_limit_that_a_signal_handler_raises_at_any_call_for_the_trial_reaches_the_program(tmp_path, monkeypatch, call, of):
+	# (an OSError without a number, which says nothing of the file system)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, _both(_ROWS))
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	_plenty(monkeypatch)
+	real, raised = getattr(os, call), []
+
+	def fails(*args, **kwargs):
+		if not raised and sys._getframe(1).f_code.co_name == of:
+			raised.append(args)
+			raise TimeoutError('out of time')
+		return real(*args, **kwargs)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ.os, call, fails)
+		with pytest.raises(TimeoutError, match='out of time'):
+			TSVZ.scrubTabularFile(p, verbose=False)
+	assert raised and _bytes(p) == _both(_ROWS)
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() != 0, reason='only root may give a file away')
+@pytest.mark.parametrize('uid, gid', [(1234, 0), (0, 1234), (1234, 1234)])
+def test_the_room_for_another_users_store_is_tried_in_a_file_of_that_user(tmp_path, monkeypatch, uid, gid):
+	# (a quota is the owner's: a trial in a file that stayed its maker's was left out in silence, and the figure alone decided)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, _both(_ROWS))
+	os.chown(p, uid, gid)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+	_plenty(monkeypatch)
+	seen = []
+	with monkeypatch.context() as m:
+		_sync_of_the_trial(m, lambda fd: seen.append((os.fstat(fd).st_uid, os.fstat(fd).st_gid)))
+		TSVZ.scrubTabularFile(p, verbose=False)
+	assert seen == [(uid, gid)] and (os.stat(p).st_uid, os.stat(p).st_gid) == (uid, gid) and _bytes(p) != _both(_ROWS)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
@@ -37400,10 +37547,10 @@ def test_the_trial_file_is_cut_to_nothing_before_it_goes(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
-@pytest.mark.parametrize('kind', ['nfs4', 'cifs', 'btrfs'])
+@pytest.mark.parametrize('kind, twice', [('nfs4', False), ('cifs', False), ('btrfs', True), ('zfs', True)])
 @pytest.mark.parametrize('name', ['s.tsv', 'jobs.tsv'])
-def test_room_for_the_text_once_and_not_twice_is_refused_where_a_write_over_the_old_text_may_need_room(tmp_path, monkeypatch, name, kind):
-	# (a server may write each block anew, and a client cannot tell which does: with room tried for the copy alone, a `pop` on such a share lost its job)
+def test_room_for_the_text_once_and_not_twice_is_refused_on_btrfs_and_zfs_and_no_share(tmp_path, monkeypatch, name, kind, twice):
+	# (a user's quota, which shows in the trial's write alone. On a share one text's room is enough, as up to 5.34: the servers that write in place go through)
 	p = str(tmp_path / name)
 	data = b''.join(b'job%d\n' % i for i in range(12000)) if name == 'jobs.tsv' else _both(b''.join(b'key%d\tv%d\n' % (i, i) for i in range(6000)))
 	_touch(p, data)
@@ -37420,8 +37567,12 @@ def test_room_for_the_text_once_and_not_twice_is_refused_where_a_write_over_the_
 	with _writes_of(p) as made, monkeypatch.context() as m:
 		_sync_of_the_trial(m, quota)
 		status, out, err = _run('pop', p, 'job0') if name == 'jobs.tsv' else _run('scrub', p)
-	assert (status, out) == (1, '') and 'Disk quota exceeded' in err
-	assert _bytes(p) == data and not made and len(seen) == 1
+	assert len(seen) == 1
+	if twice:
+		assert (status, out) == (1, '') and 'Disk quota exceeded' in err and _bytes(p) == data and not made
+	else:
+		assert (status, err) == (0, '') and _bytes(p) != data and made
+		assert out.split() == (['job0'] if name == 'jobs.tsv' else [])
 
 
 # --------------------------------------------------------------------------
@@ -38062,19 +38213,18 @@ def test_a_scrub_with_no_room_for_a_copy_that_grows_within_its_last_page_writes_
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
-@pytest.mark.parametrize('error', ['ENOSPC', 'EDQUOT'])
-def test_a_rewrite_with_no_room_for_a_copy_that_needs_a_page_more_than_the_file_has_is_refused(tmp_path, monkeypatch, error):
-	# (there is no room for one, and a write that stops in front of it leaves the text cut off)
+@pytest.mark.parametrize('free', [0, 1])
+def test_a_rewrite_with_no_room_for_a_copy_that_needs_a_page_more_than_the_file_has_is_refused_only_where_there_is_none(tmp_path, monkeypatch, free):
+	# (a write that stops in front of that page leaves the text cut off until it is put back. With a page free it goes through, as up to 5.34)
 	p, begin = str(tmp_path / 's.tsvz'), b'k\t' + b'v' * (TSVZ._PAGE - 8) + b'\n'
 	_touch(p, begin)
-
-	def full(*args):
-		raise OSError(getattr(errno, error), error)
-	monkeypatch.setattr(TSVZ, '_lookForRoom', full)
+	want = TSVZ.readTabularFile(p, verbose=False)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
-	with _writes_of(p) as made, pytest.raises(OSError, match=error):
+	_plenty(monkeypatch, free + 1)  # (the last block counts as none)
+	with _writes_of(p) as made, contextlib.suppress() if free else pytest.raises(OSError, match='No space left'):
 		TSVZ.scrubTabularFile(p, verbose=False)
-	assert _bytes(p) == begin and not made
+	assert _bytes(p) == b'#_version_#\t1\n' * bool(free) + begin and TSVZ.readTabularFile(p, verbose=False) == want
+	assert [call[:2] for call in made if call[0] == 'w'] == [('w', 0)] * bool(free)
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')

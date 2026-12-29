@@ -1866,9 +1866,9 @@ def test_a_row_that_a_program_with_no_lock_appends_while_the_file_is_written_is_
 	p = _busy(tmp_path, suffix)
 	real, rows, pack = TSVZ._fsync, [], gzip.compress if suffix.endswith('.gz') else bytes
 
-	def sync(fd):  # (after each write of the rewrite, and after the cut)
+	def sync(fd):  # (after each write of the rewrite, and after the cut; not after that of the file in which the room is tried, which not every file system has)
 		real(fd)
-		if len(rows) < times:
+		if os.fstat(fd).st_ino == os.stat(p).st_ino and len(rows) < times:
 			rows.append(b'o%d\tx\n' % len(rows))
 			with open(p, 'ab') as f:
 				f.write(pack(rows[-1]))
@@ -1919,6 +1919,8 @@ def test_a_copy_over_the_file_that_goes_on_while_a_scrub_writes_loses_no_line(tm
 
 	def sync(fd):
 		real(fd)
+		if os.fstat(fd).st_ino != os.stat(p).st_ino:  # (the file in which the room is tried, where a write over the old text needs some)
+			return
 		syncs.append(1)
 		if len(syncs) == when:
 			write(at, at + 5000)

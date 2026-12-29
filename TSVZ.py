@@ -899,12 +899,13 @@ def _tryRoom(name, there, pieces):
 
 
 def _lookForRoom(fd, path, pieces, again):
-	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, or, where a write over that may need new room too, not for
-	``again`` as well: by the file system's own figure, and then, in that case, by a trial (_tryRoom), for what no figure shows. A write finds out only once it has taken all that
-	there is, and what other programs write there just then fails."""
-	inPlace, trial = _writesInPlace(fd), None
-	if not inPlace:
-		pieces = pieces + [again]  # (a server too: which of them write in place cannot be told)
+	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), for
+	``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need new room too (not _writesInPlace), by a trial (_tryRoom), for
+	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
+	trial = None
+	if not _writesInPlace(fd):
+		if _mountType(fd) in _ROOM_TWICE:
+			pieces = pieces + [again]
 		if path:
 			with _unlessStopped():  # (the store cannot be looked at: no trial)
 				trial = _roomFile(fd, path)
@@ -925,6 +926,11 @@ _WRITES_ANEW = frozenset((
 	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
 	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
 	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+
+#: Where a rewrite looks for room for its new text a second time, beside the copy (_lookForRoom): btrfs and ZFS, and an overlay, which gets there only where it counts no
+#: inodes and lies on one of them. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a rewrite half way, and to ask for
+#: twice would refuse what goes through on the others. tsvz-rs has the same rule (src/parts.rs): change both.
+_ROOM_TWICE = frozenset(('btrfs', 'zfs', 'overlay', 'fuse.fuse-overlayfs'))
 
 
 def _mountType(fd):
@@ -1250,7 +1256,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	next rewrite. (A power cut in the second write, whose pages reach the disk in any order, can leave a row made of the pieces of two lines.)
 	Line 1 is not in the first copy where it is the old one or the header (``headed``), which would be a row there; compressed, it then goes over
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
-	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than the file has; where even that may need room
+	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than there is; where even that may need room
 	(_writesInPlace) nothing is, and the room is tried first beside ``path`` (_tryRoom). What fails, puts back what was there
 	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) The last sync alone, behind the cut, undoes nothing: the text is
 	on the disk by then.
@@ -1384,6 +1390,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				old = _readAt(fd, 0, min(size, stop + 1))  # (all that is written over: of an unfinished line, what stands in its place by now)
 				if not twice:
 					if stop > stays:
+						pages = -(-stays // _PAGE) * _PAGE
+						if stop > pages:  # (it needs pages that the file has not: a write that stops in front of one leaves the text cut off until the old one is put back)
+							_lookForRoom(fd, None, [memoryview(text)[pages:]], b'')
 						# A longer text goes over the old one in one write too, from its start: with its end written behind the old one first, from the middle of a row
 						# on, a kill there left a row that nobody wrote. That end goes over what has been appended since the last look: one more, right in front of it.
 						more = _readAt(fd, stays, _sizeNow(fd, served) - stays)
@@ -1408,11 +1417,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				copy = place = None
 				back = _putBack(fd, e, old, began + torn, behind[torn:], stays, past, codec, copied)  # (no piece of a line: a row that has come behind it would go on it)
 				code = getattr(e, 'errno', None)
-				# (where there is no room for the copy, and nothing is left of it, once more without one. A size limit says nothing of the room, which was looked for. Not where
-				# that needs a page more than the file has: there is no room for one, and a write that stops in front of it leaves the text cut off)
-				if (not back or old is not None or not twice
-						or code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd)
-						or at + len(behind) - torn > -(-stays // _PAGE) * _PAGE):
+				# (where there is no room for the copy, and nothing is left of it, once more without one. A size limit says nothing of the room, which was looked for)
+				if not back or old is not None or not twice or code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd):
 					raise
 		came, i = bool(late), max(stop + 1 - stays, 0)
 		mark = (lead.rjust(begin - stays, blank) + copy[:_PAGE])[i:] if copied else b''
@@ -3211,7 +3217,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 											 teeLogger=teeLogger,
 											 delimiter=delimiter,
 											 ),delimiter=delimiter),delimiter,encoding,errors,what='header')
-			lock, reason = _pathLock(fileName), 'a directory, or a link that leads nowhere, has that name'
+			lock, reason, cause = _pathLock(fileName), 'a directory, or a link that leads nowhere, has that name', None
 			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 				codec = _fileCodec(fileName)
 				data = _compressBytes(codec, headerBytes + b'\n') if codec else headerBytes + b'\n'  # before: no gap
@@ -3233,13 +3239,13 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 					_refuseNoFile(fileName)  # (raises for a FIFO or a socket: no writer's file)
 					return True  # another writer made it meanwhile (not a directory, nor a link that leads nowhere)
 			except Exception as e:
-				reason = str(e) or type(e).__name__
+				reason, cause = str(e) or type(e).__name__, e
 			except BaseException:
 				lock.letGo()
 				raise
 			__teePrintOrNot('Failed to create {}: {}'.format(fileName, reason),'error',teeLogger=teeLogger)
 			if strict:
-				raise FileNotFoundError('Failed to create {}: {}'.format(fileName, reason))
+				raise FileNotFoundError('Failed to create {}: {}'.format(fileName, reason)) from cause  # (a program can tell a full disk by it from a directory of that name)
 			return False
 		elif strict:
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
@@ -6201,7 +6207,7 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 	except Exception as e:
 		__teePrintOrNot('Failed to create {}: {}'.format(fileName, e),'error',teeLogger=teeLogger)
 		if strict:
-			raise FileNotFoundError('Failed to create {}: {}'.format(fileName, e))
+			raise FileNotFoundError('Failed to create {}: {}'.format(fileName, e)) from e
 		return False
 	return True
 
