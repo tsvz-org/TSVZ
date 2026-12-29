@@ -1533,7 +1533,7 @@ entries go last, in the same commit as the change:
 - Lesson: a loop that goes on until there is nothing more ends when others let it. What is to be done is fixed as it begins; what comes meanwhile is for the next round.
 
 ## 2026-12-28 TSVZ 5.35: a rewrite that fails puts back what was there
-- Changed: a rewrite in place that fails puts the old text back and cuts off what it wrote itself, wherever it fails, with a copy behind the old text and without one; the error then has the attribute
+- Changed: a rewrite in place that fails puts the old text back and cuts off what it wrote itself, wherever it fails (but what an NFS server counts of a write that it refused stays), with a copy behind the old text and without one; the error then has the attribute
   `unchanged`, and a `pop` that failed says that the row is in the file. It did so only where there was no room for the copy, or as the copy was written. The place of the copy is one write of lines that every
   reader passes over, longer than the copy: rows that come before the copy is there go into it. What cannot be cut off is passed over by every reader and is no error; an error of the last sync still is one. The
   cut comes right behind a row of a program that appends beside the rewrite, not at any time.
