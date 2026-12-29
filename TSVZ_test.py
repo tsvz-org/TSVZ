@@ -36148,19 +36148,19 @@ def test_a_rewrite_with_no_room_for_a_copy_that_fails_at_any_call_leaves_the_fil
 		made = _fail_a_call(m, p, None)
 		TSVZ._specRewriteInPlace(p, new)
 	calls = list(made)
-	assert _bytes(p) == new and calls == (['write', 'fsync', 'fsync'] if grows else ['write', 'fsync', 'write', 'ftruncate', 'fsync'])
+	assert _bytes(p) == new and calls == (['write', 'fsync', 'fsync'] if grows else ['write', 'write', 'fsync', 'write', 'ftruncate', 'fsync'])
 	after = TSVZ.readTabularFile(p, verbose=False)
 	for at in range(len(calls)):
 		_touch(p, old)
 		with monkeypatch.context() as m:
 			_fail_a_call(m, p, at, how, error)
-			if at == 2 and not grows and isinstance(error, OSError):
-				TSVZ._specRewriteInPlace(p, new)  # (that write waits for an append at work, and changes nothing)
+			if at in (1, 3) and not grows and isinstance(error, OSError):
+				TSVZ._specRewriteInPlace(p, new)  # (the first of these passes over the rest of the old text, the second waits for an append at work)
 			else:
 				with pytest.raises(type(error)):
 					TSVZ._specRewriteInPlace(p, new)
 		# (from the sync of the whole text on the new one stays)
-		if at > calls.index('fsync'):
+		if at > calls.index('fsync') or at == 1 and not grows and isinstance(error, OSError):
 			got = TSVZ.readTabularFile(p, verbose=False)
 			assert _bytes(p).startswith(new) and set(got) == set(after), (at, calls)
 			assert got == after, (at, calls)
@@ -36436,7 +36436,7 @@ def test_a_store_whose_rewrite_left_the_file_as_it_was_follows_what_another_prog
 	assert 'Overwriting external changes' not in ''.join(capsys.readouterr())
 
 
-@pytest.mark.parametrize('room, inPlace, fails', [(False, False, None), (False, False, 0), (False, True, 1), (True, True, 0)], ids=[
+@pytest.mark.parametrize('room, inPlace, fails', [(False, False, None), (False, False, 0), (False, True, 2), (True, True, 0)], ids=[
 	'nothing written', 'nor what came behind again', 'put back', 'an error in the copy'])
 def test_a_row_appended_as_a_stores_rewrite_fails_is_taken_in(tmp_path, monkeypatch, room, inPlace, fails):
 	# (a shell's `>>` once the store has looked at the file: it was noted as read, and the next rewrite wrote over it)
@@ -37057,16 +37057,16 @@ def test_a_file_beside_a_program_that_never_pauses_is_cut_as_soon_as_a_look_find
 		m.setattr(TSVZ.os, 'ftruncate', lambda fd, size: cuts.append(len(looks)) or cut(fd, size))
 		TSVZ.scrubTabularFile(p, header='', verbose=False)
 	got = TSVZ.readTabularFile(p, header='', verbose=False)
-	assert len(late) > 20 and cuts and 50 <= cuts[0] <= 100 and got == dict(want, **{key: [key, '1'] for key in late})
+	assert len(late) > 20 and cuts and 100 <= cuts[0] <= 200 and got == dict(want, **{key: [key, '1'] for key in late})
 	assert b'#' * 100 not in _bytes(p) and b'\0' * 100 not in _bytes(p)
 
 
-@pytest.mark.parametrize('comes, rows, cut', [(None, (), 0), ('during', (), 0.01), ('during', (4, 8), 0.004), ('during', [4 + i / 1000.0 for i in range(40)] + [8], 0.008),
-						 ('during', [i / 200.0 for i in range(1, 601)], 0.013)],
-						 ids=['no row', 'none is seen', 'one is seen', 'many at once', 'many without a pause'])
-def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, rows, cut):
+@pytest.mark.parametrize('comes, rows, cut, wait', [(None, (), 0, 1), ('during', (), 0.01, 1), ('during', (4, 8), 0.004, 1), ('during', [4 + i / 1000.0 for i in range(40)] + [8], 0.008, 1),
+						 ('during', [i / 200.0 for i in range(1, 601)], 0.013, 1), ('during', [i * 0.015 for i in range(1, 800) if i not in (300, 301, 302, 700, 701, 702)], 0.010485, 0.01)],
+						 ids=['no row', 'none is seen', 'one is seen', 'many at once', 'many without a pause', 'many with short pauses'])
+def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, rows, cut, wait):
 	# (at a time of its own it took one of every hundred rows of a program that writes 2,000 a second. Where no row came during the rewrite it waits for none.
-	# Behind a row that came right after another the next one can come at once: there it waits for one that comes after a pause, or for a longer pause)
+	# Behind a row that came right after another the next one can come at once: there it waits for one that comes after a pause, or for a longer pause, and after a second for any)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
 	p, now, due, at = str(tmp_path / 's.tsv'), [100.0], [], []
 	_touch(p, _both(_ROWS))
@@ -37098,6 +37098,7 @@ def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tm
 		m.setattr(TSVZ, '_fsync', sync)
 		m.setattr(TSVZ.os, 'ftruncate', cuts)
 		m.setattr(TSVZ.time, 'monotonic', clock)
+		m.setattr(TSVZ, '_CUT_WAIT', wait)
 		TSVZ._specRewriteInPlace(p, _ROWS.replace(b'v', b'x'))
 	assert cut <= at[2] - at[1] < cut + 0.0001
 	assert _bytes(p) == _ROWS.replace(b'v', b'x') + b'during\t1\n' * bool(comes) + b''.join(b'cut%d\t1\n' % (ms * 1000) for ms in rows if ms / 1000.0 <= cut)

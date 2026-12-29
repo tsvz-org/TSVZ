@@ -1353,8 +1353,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
 - On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was.
-- Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay), or on a
-  FUSE mount that is not named here, that lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
+- Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay) that lies on
+  ZFS (one on btrfs is known by its count of inodes, and refused: 5.35), or on a
+  FUSE mount that is not named here and lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
   chroot that is no mount of its own or has no `/proc`; and on systems other than Linux and a Mac (ZFS on FreeBSD, a share on Windows). And under a `ulimit -f` that stops the second text,
   together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system.
 - On a btrfs without one free block what a cut alone does fails too, as up to 5.33.
@@ -1415,11 +1416,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-28.
 
-### Where only the last sync of a store's rewrite fails, a row that `>>` added meanwhile is lost
+### Where only the cut or the last sync of a store's rewrite fails, a row that `>>` added meanwhile is lost
 - Kind: deferred
-- What the operator sees: a `TSVZed` rewrites its file, all of it is written and the file is cut, and the last sync fails (an I/O error). A row that a shell's `>>` appended while that rewrite ran is in
+- What the operator sees: a `TSVZed` rewrites its file, all of the new text is written, and then the cut behind it or the last sync fails (an I/O error). A row that a shell's `>>` appended while that rewrite ran is in
   the file then, but the store takes the whole file for what it wrote or knew, and its next write of the file leaves the row out: `rewrite()` and `mapToFile()` write it at once, as they try again with
-  `hardMapToFile()`. No message names the row. In a test 5.35 lost such a row at 1 of 13 failing calls of a rewrite, this one, and 5.34 at 7 of 13.
+  `hardMapToFile()`. No message names the row. In a test 5.35 lost such a row at 3 of the 10 calls of a rewrite that can fail (the write that moves the row up, the cut, the last sync), and 5.34 at 8 of 9.
 - The way out: `tsvz append`, which takes the lock.
 - Why: the error does not say how long the text is that the store wrote.
 - Revisit when: 5.36.

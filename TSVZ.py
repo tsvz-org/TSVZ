@@ -959,7 +959,7 @@ def _writesInPlace(fd):
 
 def _served(fd):
 	"""The type of the mount that the open file is on (_mountType), where a client goes by what it knows of a file's length for a while, though another host has appended to it since: NFS and SMB. Else
-	None. (Lustre, GPFS and Ceph keep their hosts agreed; of the others nothing is known.)"""
+	None. (Lustre, GPFS and Ceph say that they keep their hosts agreed; none of the others was looked at.)"""
 	kind = _mountType(fd)
 	return kind if kind in ('nfs', 'nfs4', 'cifs', 'smb3') else None
 
@@ -1139,7 +1139,7 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
-#: How long the cut of a file looks for its moment, in seconds: others wait for it as long. And when a server is asked that is not to be asked (again).
+#: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. And when a server is asked that is not to be asked (again).
 _CUT_WAIT, _NEVER = 1, float('inf')
 
 
@@ -1148,7 +1148,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	(``beside``: during the rewrite).
 
 	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes right behind one of its rows, if the one before was twice as far away, as the
-	next one will be; or once none has come for a while; and where there is no such moment within _CUT_WAIT, as soon as a look finds nothing."""
+	next one will be; or once none has come for a while. Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and after as long again
+	one."""
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
 		return beside
 	served, began = _served(fd), time.monotonic()
@@ -1156,13 +1157,14 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	ask, last, quiet, gap, looks = 0 if served else _NEVER, began, began, 0, 0
 	while True:
 		now = time.monotonic()  # (before the look: a stall of this process is no pause of theirs)
-		if now > began + 2 * _CUT_WAIT:
+		over, late = now > began + _CUT_WAIT, now > began + 2 * _CUT_WAIT
+		if late:
 			ask = _NEVER  # (rows of another host have come at each question)
 		asks = now >= ask
 		sees = asks or ask == _NEVER
 		# (30 looks take some 40 us: a program that does not pause appends every 1 to 10 us, and one look alone can come while neither of the two runs. With 10 of them 19 of 700 rewrites
 		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. 500 looks and 10 ms: then a row comes in the cut once in 500 times at the most.)
-		ready = sees and (not beside or looks >= (3 if asks else 30) and 2 * (now - last) <= gap or looks >= 500 and now - last >= 0.01 or now > began + _CUT_WAIT)
+		ready = sees and (not beside or looks >= (3 if asks else 30) and 2 * (now - last) <= gap or looks >= 500 and now - last >= 0.01 or over and (asks or looks >= 30) or late)
 		if ready and not asks:
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
@@ -1235,7 +1237,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	alone and is synced before the rest, unless it is there already (over a page it goes into the copy too, unless it is a header alone). Where there is no room for
 	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than there is; where even that may need room
 	(_writesInPlace) nothing is, and the room is tried first beside ``path`` (_tryRoom). What fails, puts back what was there
-	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) The last sync alone, behind the cut, undoes nothing: the text is
+	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) An error of the cut or of the last sync undoes nothing: the text is
 	on the disk by then.
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
@@ -1382,7 +1384,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 							return None
 						behind, late, text, stays = behind + more, late + more, text + more, stays + len(more)
 						stop = past = len(text)
-					_writeAt(fd, 0, text + b''.join(_passedOver(max(stays - stop, 0), codec)))  # (over all of the old text: were the cut to fail, the end of that would come back)
+					_writeAt(fd, 0, text + b'#' * (not codec and stays > stop))
+					if stays > stop:
+						with _unlessStopped():  # (over the rest of the old text, whose rows would come back were the cut to fail. A size limit can stop it)
+							_writeAt(fd, stop, b''.join(_passedOver(stays - stop, codec)))
 				elif codec:
 					if lone:  # (a row can be in it: it is on the disk before the member that held it goes)
 						_writeAt(fd, 0, first)

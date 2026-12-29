@@ -571,9 +571,13 @@ are unchanged. Restart a running `tsvz serve`.
   ([entry](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way)); and an error of the last sync alone, where the new text is there. Exit status 1, and the
   error names the job, as before ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)). So it is where the cut behind the new text fails: what was not cut
   off then stays until the next rewrite.
-- **Rows that a shell's `>>` appends beside a rewrite are safer.** Those that come while a rewrite fails stay, but where a `TSVZed`'s last sync or putting back failed, its next write can leave them out. Where some came
-  while a scrub read or wrote, the file is cut right behind one of them, which it waits for up to 10 ms, and beside a program that never pauses for a gap, about 1 s, longer where much came: beside 1,000 to 4,000 rows
-  a second 9,000 scrubs of a small store lost 3 rows, where 5.34 lost 71. The way to lose none is `tsvz append`, as before.
+- **Rows that a shell's `>>` appends beside a rewrite are safer.** Those that come while a rewrite fails stay, but where a `TSVZed`'s cut, last sync or putting back failed, its next write can leave them out. Where some came
+  while a scrub read or wrote, the file is cut right behind one of them, if the one before it was far enough away, or once none has come for 10 ms; and where there is no such moment within 1 s, as soon as a look finds
+  none, as in 5.34. Beside 1,000 to 10,000 rows a second 3,000 scrubs of a small store and 900 of one of 1 MB lost 2 rows, where 5.34 lost 60. The way to lose none is `tsvz append`, as before.
+- **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` asks the server now where the file ends, and keeps nearly every such row: @REMOTE@
+  But NFS has no append of its own, and two hosts that use `>>` write over each other, whatever runs. In jobs on many nodes write with `tsvz append`, whose lock all of them see, or `scrub` when none of them runs.
+- On an NFS share that is mounted `sync` a rewrite of 1 MB @SYNC@: it writes in pieces of what the mount writes with one call, no longer page by page. There a kill within such a write can leave a
+  line made of the pieces of two, until the next rewrite.
 - **Without room for a copy, a rewrite writes over the old text in one write.** Up to 5.34 a longer text had its end written behind the old one first, from the middle of a row: a kill there left a row that
   nobody wrote.
 - **On btrfs, ZFS, network mounts and a Mac a rewrite tries first whether there is room,** in a file beside the store (`.tsvz-room-<number>`) that is gone again before the store is written to: for the new text
