@@ -584,6 +584,7 @@ are unchanged. Restart a running `tsvz serve`.
   `get` or a `scrub` went on for as long as that program did. A row that is appended while a read runs is in the next one.
 - A `clear` or a `scrub` behind a rewrite that was killed just before leaves what it says: nothing, or each row once.
 - A `TSVZed` follows an append to a file whose last line had no end as it follows any other: it read the whole file again, and a row changed in place and not set was the old one.
+- A new file that cannot be made raises its `FileNotFoundError` from the error that stopped it, in every format: on a full disk `e.__cause__.errno` is `ENOSPC`. For a file that is not a `.tsvz` store only the message said so.
 
 ## Upgrading to 5.34 from 5.33
 

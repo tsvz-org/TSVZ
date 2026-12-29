@@ -11732,6 +11732,45 @@ def test_a_link_loop_at_the_store_path_is_said(tmp_path):
 		TSVZ.readTabularFile(a, header='key\tval', createIfNotExist=True, strict=False, verbose=False)
 
 
+@pytest.mark.parametrize('suffix', ['.tsv', '.tsvz', '.tsvz.gz'])
+def test_a_new_file_that_finds_no_room_says_so_in_the_errors_cause(tmp_path, monkeypatch, suffix):
+	# (the message alone did: a program could not tell a full disk from a directory of that name)
+	p, real = str(tmp_path / ('new' + suffix)), open
+
+	class Full(object):
+		def __init__(self, file):
+			self.file = file
+
+		def __getattr__(self, name):
+			return getattr(self.file, name)
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *args):
+			self.file.close()
+
+		def write(self, data):
+			raise OSError(errno.ENOSPC, 'No space left on device')
+
+	def full(*args, **kwargs):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	with monkeypatch.context() as m:
+		if suffix == '.tsv':
+			m.setattr(TSVZ, 'open', lambda path, mode='r', *args, **kwargs: (Full if 'x' in mode else lambda file: file)(real(path, mode, *args, **kwargs)), raising=False)
+		else:  # (a spec store writes its header as an append)
+			m.setattr(TSVZ, '_specAppendTo', full)
+		with pytest.raises(FileNotFoundError, match='Failed to create') as raised:
+			TSVZ.readTabularFile(p, header='id\tv', createIfNotExist=True, verbose=False)
+	assert raised.value.__cause__.errno == errno.ENOSPC
+	if suffix != '.tsv':
+		return
+	os.mkdir(str(tmp_path / 'dir.tsv'))
+	with pytest.raises(FileNotFoundError) as raised:
+		TSVZ._verifyFileExistence(str(tmp_path / 'dir.tsv'), header='id\tv')
+	assert raised.value.__cause__ is None
+
+
 def test_two_threads_making_one_file_under_lockf_write_one_header(tmp_path, monkeypatch):
 	# Where the file lock is lockf (macOS), it excludes no thread of the process: a thread that made a new .tsv.gz and
 	# found it empty under its lock wrote the header after another thread's append had written header and row, and the

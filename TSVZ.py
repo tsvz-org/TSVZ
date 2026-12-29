@@ -3136,7 +3136,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 											 teeLogger=teeLogger,
 											 delimiter=delimiter,
 											 ),delimiter=delimiter),delimiter,encoding,errors,what='header')
-			lock, reason = _pathLock(fileName), 'a directory, or a link that leads nowhere, has that name'
+			lock, reason, cause = _pathLock(fileName), 'a directory, or a link that leads nowhere, has that name', None
 			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 				codec = _fileCodec(fileName)
 				data = _compressBytes(codec, headerBytes + b'\n') if codec else headerBytes + b'\n'  # before: no gap
@@ -3158,13 +3158,13 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 					_refuseNoFile(fileName)  # (raises for a FIFO or a socket: no writer's file)
 					return True  # another writer made it meanwhile (not a directory, nor a link that leads nowhere)
 			except Exception as e:
-				reason = str(e) or type(e).__name__
+				reason, cause = str(e) or type(e).__name__, e
 			except BaseException:
 				lock.letGo()
 				raise
 			__teePrintOrNot('Failed to create {}: {}'.format(fileName, reason),'error',teeLogger=teeLogger)
 			if strict:
-				raise FileNotFoundError('Failed to create {}: {}'.format(fileName, reason))
+				raise FileNotFoundError('Failed to create {}: {}'.format(fileName, reason)) from cause  # (a program can tell a full disk by it from a directory of that name)
 			return False
 		elif strict:
 			__teePrintOrNot('File not found','error',teeLogger=teeLogger)
@@ -6126,7 +6126,7 @@ def _specEnsureStore(fileName, createIfNotExist, header, defaults, strict, teeLo
 	except Exception as e:
 		__teePrintOrNot('Failed to create {}: {}'.format(fileName, e),'error',teeLogger=teeLogger)
 		if strict:
-			raise FileNotFoundError('Failed to create {}: {}'.format(fileName, e))
+			raise FileNotFoundError('Failed to create {}: {}'.format(fileName, e)) from e
 		return False
 	return True
 
