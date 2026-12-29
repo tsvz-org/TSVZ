@@ -899,9 +899,10 @@ def _tryRoom(name, there, pieces):
 
 
 def _lookForRoom(fd, path, pieces, again, jobList=False):
-	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), for
-	``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need new room too (not _writesInPlace), by a trial (_tryRoom), for
-	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
+	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), and for a
+	``jobList`` on a mount that a server keeps (_KEPT_BY_SERVERS), for ``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need
+	new room too (not _writesInPlace), by a trial (_tryRoom), for what no figure shows. A write finds out only once it has taken all that there is, and what other programs write
+	there just then fails."""
 	trial = None
 	if not _writesInPlace(fd):
 		if _mountType(fd) in (_ROOM_TWICE | _KEPT_BY_SERVERS if jobList else _ROOM_TWICE):  # (jobList: a `pop` or `delete` in a file of one column)
@@ -929,8 +930,9 @@ _KEPT_BY_SERVERS = frozenset((
 _WRITES_ANEW = frozenset(('btrfs', 'zfs', 'bcachefs')) | _KEPT_BY_SERVERS  # (the first three write each block anew)
 
 #: Where a rewrite looks for room for its new text a second time, beside the copy (_lookForRoom): btrfs and ZFS, and an overlay, which gets there only where it counts no
-#: inodes and lies on one of them. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a rewrite half way, and to ask for
-#: twice would refuse what goes through on the others. tsvz-rs has the same rule (src/parts.rs): change both.
+#: inodes and lies on one of them; and a `delete` or a `pop` in a file of one column, a job list, on a mount that a server keeps (_KEPT_BY_SERVERS): a line that such a
+#: rewrite leaves half made is a job that a later `pop` hands out. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a
+#: rewrite half way, and to ask for twice would refuse what goes through on the others. tsvz-rs has the same rule (src/parts.rs): change both.
 _ROOM_TWICE = frozenset(('btrfs', 'zfs', 'overlay', 'fuse.fuse-overlayfs'))
 
 

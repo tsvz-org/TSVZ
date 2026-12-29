@@ -518,8 +518,9 @@ an error all the same. So it is where the cut fails: what was not cut off then s
 A rewrite needs room for the new text a second time. Without that room it writes over the old text at once, in one write; a kill or a power cut can then still lose rows,
 or leave a line made of the pieces of two. Where the new text is longer and the disk has not even the blocks that it adds, it fails instead, and the file stays as it was (5.35).
 Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it.
-There it tries the room first (5.35), for the new text once more (on btrfs and ZFS twice), in a file beside the store (`.tsvz-room-<number>`) that is gone again before the
-store is written to: a quota shows in a write alone. On a nearly full share whose server writes each block anew a rewrite can still fail half way
+There it tries the room first (5.35), for the new text once more (on btrfs and ZFS twice, as for a `delete` or a `pop` in a file of one column on a network mount, which fails without it), in a file beside
+the store (`.tsvz-room-<number>`) that is gone again before the store is written to: a quota shows in a write alone. On a nearly full share whose server writes each block anew a `scrub` or another rewrite can
+still fail half way
 ([known](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way)). A program that is killed as it tries can leave that file, with rows in it: the next
 rewrite of that file removes it (after another file is moved into its place, remove it by hand)
 ([known](docs/limitations.md#on-btrfs-zfs-network-mounts-and-a-mac-nothing-is-rewritten-without-room-for-the-text-twice)).

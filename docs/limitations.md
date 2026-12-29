@@ -1365,14 +1365,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   fail half way" says.
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
-- On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was.
+- On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was. So is a
+  `delete` or a `pop` in a file of one column on a network mount (QT79, to be answered).
 - Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay) that lies on
   ZFS (one on btrfs is known by its count of inodes, and refused: 5.35), or on a
   FUSE mount that is not named here and lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
   chroot that is no mount of its own or has no `/proc`; and on systems other than Linux and a Mac (ZFS on FreeBSD, a share on Windows). And under a `ulimit -f` that stops the second text,
   together with a quota that is nearly used up: the size limit alone says nothing of the room, so the old text is written over there on every file system.
 - On a btrfs without one free block what a cut alone does fails too, as up to 5.33.
-- The way out: make room first, room for the new text once more, on btrfs, ZFS and a Mac three times to be safe: `rm`, and `truncate -s 0` of a file that you no longer need, work on a full disk.
+- The way out: make room first, room for the new text once more, on btrfs, ZFS and a Mac, and for a job list on a share, three times to be safe: `rm`, and `truncate -s 0` of a file that you no longer need,
+  work on a full disk.
 - Why: btrfs and ZFS write each block anew, and so may the server of a mount: writing over the old text needs room too, and so does putting it back. On a btrfs with less room than the text
   needs, 5.30 and 5.33 lost 3,493 to 10,000 of 20,000 rows, and 5.33 up to as many on an overlay and on a mergerfs over one; a full ext4, XFS, F2FS or tmpfs lost none. The others were not
   run. The list of names is `_WRITES_ANEW` in TSVZ.py.
@@ -1405,15 +1407,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a nearly full share whose server writes each block anew a rewrite can fail half way
 - Kind: known limitation
-- What the operator sees: over a share whose server writes each block anew (btrfs, ZFS), with room for the new text once to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one
-  column can pass the trial of the room, or have none, and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file though it was not given (the message names it), a line that
-  nobody wrote, pieces of two lines, can stand in it and look like any other, and the file can be left longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and
-  `async`: of 120 `pop`s 11 went through, 31 took the job out though they exited 1 and 23 left a line that nobody wrote; 5.34: 9, 36 and 33. A `scrub` lost no row; 20 of 120 left such a line, in 5.34 19.
-- The way out: make room, put back the job that the message names (`tsvz append`), delete such a line by hand before the next `pop`, then `scrub`.
-- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (on ext4 and XFS servers all 240 did).
+- What the operator sees: over a share whose server writes each block anew (btrfs, ZFS), with room for the new text once to three times, a `scrub` or another rewrite can pass the trial of the room, or
+  have none, and still exit 1 as it writes over the old text. A line that nobody wrote, pieces of two lines, can stand in it and look like any other, in a file of one column a job that a later `pop` hands
+  out, and the file can be left longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and `async`: a `scrub` lost no row; 20 of 120 left such a line, in
+  5.34 19. A `delete` or a `pop` in a file of one column asks there for room for the text twice, as on btrfs and ZFS: without it the command exits 1 (`No space left on device` or `Disk quota exceeded`)
+  and the file stays as it was. Up to 5.35 it asked for room once: of 120 `pop`s 11 went through, 31 took the job out though they exited 1 and 23 left a line that nobody wrote; 5.34: 9, 36 and 33.
+- The way out: make room, delete such a line by hand before the next `pop`, then `scrub`.
+- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (up to 5.35 all 240 rewrites on ext4 and XFS servers did). A job list asks twice
+  all the same: a made-up line there is a job that a program then runs.
 - Revisit when: somebody loses a job so, or 5.36's synced filler ends the made-up lines.
 - Approved: the user, 2026-12-28: "Once on a share". The option as they saw it: "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out though the command
-  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended.
+  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended. That a `delete` or a `pop` of a job list asks for room twice: (QT79, to be answered).
 
 ### A rewrite that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred
