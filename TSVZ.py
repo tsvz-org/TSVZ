@@ -899,12 +899,13 @@ def _tryRoom(name, there, pieces):
 
 
 def _lookForRoom(fd, path, pieces, again):
-	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, or, where a write over that may need new room too, not for
-	``again`` as well: by the file system's own figure, and then, in that case, by a trial (_tryRoom), for what no figure shows. A write finds out only once it has taken all that
-	there is, and what other programs write there just then fails."""
-	inPlace, trial = _writesInPlace(fd), None
-	if not inPlace:
-		pieces = pieces + [again]  # (a server too: which of them write in place cannot be told)
+	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), for
+	``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need new room too (not _writesInPlace), by a trial (_tryRoom), for
+	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
+	trial = None
+	if not _writesInPlace(fd):
+		if _mountType(fd) in _ROOM_TWICE:
+			pieces = pieces + [again]
 		if path:
 			with _unlessStopped():  # (the store cannot be looked at: no trial)
 				trial = _roomFile(fd, path)
@@ -925,6 +926,11 @@ _WRITES_ANEW = frozenset((
 	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
 	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
 	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+
+#: Where a rewrite looks for room for its new text a second time, beside the copy (_lookForRoom): btrfs and ZFS, and an overlay, which gets there only where it counts no
+#: inodes and lies on one of them. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a rewrite half way, and to ask for
+#: twice would refuse what goes through on the others. tsvz-rs has the same rule (src/parts.rs): change both.
+_ROOM_TWICE = frozenset(('btrfs', 'zfs', 'overlay', 'fuse.fuse-overlayfs'))
 
 
 def _mountType(fd):

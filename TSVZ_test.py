@@ -36876,10 +36876,21 @@ def test_an_overlay_on_a_file_system_that_counts_no_inodes_is_taken_for_a_btrfs(
 		assert TSVZ._writesInPlace(f.fileno()) is inPlace
 
 
+#: (the system, the type of the mount, its count of inodes, how many texts a rewrite looks for room for: 2, the copy and the new text beside it; 1, the copy; 0, none,
+#: as it writes over the old text where there is no room for that either)
+_ROOM_ASKED = ([('linux', kind, 9, 2) for kind in ('btrfs', 'zfs')] + [('linux', kind, 0, 2) for kind in ('overlay', 'fuse.fuse-overlayfs')]
+	+ [('linux', kind, 9, 1) for kind in ('bcachefs', 'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'ceph', '9p', 'fuse.sshfs')] + [('darwin', None, 9, 1)]
+	+ [('linux', kind, inodes, 0) for kind, inodes in (('ext4', 9), ('xfs', 9), ('tmpfs', 9), ('overlay', 9))])
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('system, kind, inodes, texts', _ROOM_ASKED, ids=['{}-{}-{}'.format(*case[:3]) for case in _ROOM_ASKED])
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
-def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room_for_two_texts(tmp_path, monkeypatch, ext):
-	# (with room for one the copy was made, and the write over the old text then failed)
-	monkeypatch.setattr(TSVZ, '_tryRoom', lambda *args: False)  # (no file can be made beside it: the figure decides)
+def test_a_rewrite_looks_for_room_for_two_texts_on_btrfs_and_zfs_alone(tmp_path, monkeypatch, ext, system, kind, inodes, texts):
+	# (on btrfs and ZFS, with room for one the copy was made and the write over the old text failed. Asked for two on a share or a Mac too, a rewrite that went
+	# through up to 5.34 was refused)
+	tried = []
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda name, there, pieces: tried.append(sum(map(len, pieces))))  # (no file is made: the figure decides)
 	p = str(tmp_path / ('s' + ext))
 	begin = b''.join(b'k%d\t%s\n' % (i % 900, hashlib.sha256(b'%d' % i).hexdigest().encode()) for i in range(1800))
 	begin = gzip.compress(begin) if ext.endswith('.gz') else begin
@@ -36888,11 +36899,13 @@ def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room
 		TSVZ.scrubTabularFile(p, header='', verbose=False)
 	one = max(done[1] + len(done[2]) for done in made if done[0] == 'w') - len(begin)  # (what the place of the copy takes)
 	made_, both = _bytes(p), one + len(_bytes(p))
-	for free, inPlace, done in [(both + 8192, False, True), (both - 8192, False, False), (one + 8192, True, True)]:
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: kind)
+	monkeypatch.setattr(TSVZ.sys, 'platform', system)
+	for free, done in [(one - 8192, texts == 0), (one + 8192, texts < 2), (both + 8192, True)]:
 		_touch(p, begin)
+		del tried[:]
 		with monkeypatch.context() as m, _writes_of(p) as made:
-			m.setattr(TSVZ, '_writesInPlace', lambda fd: inPlace)
-			m.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=9), raising=False)
+			m.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=inodes), raising=False)
 			if done:
 				TSVZ.scrubTabularFile(p, header='', verbose=False)
 				assert _bytes(p) == made_
@@ -36900,6 +36913,8 @@ def test_where_a_write_over_the_old_text_needs_room_too_a_rewrite_looks_for_room
 				with pytest.raises(OSError, match='No space left'):
 					TSVZ.scrubTabularFile(p, header='', verbose=False)
 				assert _bytes(p) == begin and not made
+	# (the trial writes as much as the figure was asked for)
+	assert len(tried) == (texts > 0) and all(abs(size - (both if texts == 2 else one)) < 8192 for size in tried), tried
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_FSIZE')
@@ -37399,10 +37414,10 @@ def test_the_trial_file_is_cut_to_nothing_before_it_goes(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
-@pytest.mark.parametrize('kind', ['nfs4', 'cifs', 'btrfs'])
+@pytest.mark.parametrize('kind, twice', [('nfs4', False), ('cifs', False), ('btrfs', True), ('zfs', True)])
 @pytest.mark.parametrize('name', ['s.tsv', 'jobs.tsv'])
-def test_room_for_the_text_once_and_not_twice_is_refused_where_a_write_over_the_old_text_may_need_room(tmp_path, monkeypatch, name, kind):
-	# (a server may write each block anew, and a client cannot tell which does: with room tried for the copy alone, a `pop` on such a share lost its job)
+def test_room_for_the_text_once_and_not_twice_is_refused_on_btrfs_and_zfs_and_no_share(tmp_path, monkeypatch, name, kind, twice):
+	# (a user's quota, which shows in the trial's write alone. On a share one text's room is enough, as up to 5.34: the servers that write in place go through)
 	p = str(tmp_path / name)
 	data = b''.join(b'job%d\n' % i for i in range(12000)) if name == 'jobs.tsv' else _both(b''.join(b'key%d\tv%d\n' % (i, i) for i in range(6000)))
 	_touch(p, data)
@@ -37419,8 +37434,12 @@ def test_room_for_the_text_once_and_not_twice_is_refused_where_a_write_over_the_
 	with _writes_of(p) as made, monkeypatch.context() as m:
 		_sync_of_the_trial(m, quota)
 		status, out, err = _run('pop', p, 'job0') if name == 'jobs.tsv' else _run('scrub', p)
-	assert (status, out) == (1, '') and 'Disk quota exceeded' in err
-	assert _bytes(p) == data and not made and len(seen) == 1
+	assert len(seen) == 1
+	if twice:
+		assert (status, out) == (1, '') and 'Disk quota exceeded' in err and _bytes(p) == data and not made
+	else:
+		assert (status, err) == (0, '') and _bytes(p) != data and made
+		assert out.split() == (['job0'] if name == 'jobs.tsv' else [])
 
 
 # --------------------------------------------------------------------------
