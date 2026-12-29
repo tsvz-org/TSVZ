@@ -37134,6 +37134,31 @@ def test_a_row_that_the_cut_finds_after_the_process_was_held_is_waited_behind_as
 	assert cuts[0] - came[-1] >= least  # (in this clock 30 looks take 0.03 ms and 500 take 0.5 ms)
 
 
+@pytest.mark.parametrize('drawn', [0, 499, 998])
+@pytest.mark.parametrize('rows, after', [
+	# each look takes a millisecond and a row comes after 400 ms: the cut waits 2 to 4 ms and 30 looks behind it, not a quarter of that pause
+	((400,), 30),
+	# each look takes a millisecond (a stall, a slow mount) and no pause is known: 500 looks, not the 2 to 4 ms
+	((), 500)], ids=['one long pause', 'slow looks'])
+def test_the_cut_waits_2_to_4_ms_at_the_most_and_500_looks_where_no_pause_is_known(tmp_path, monkeypatch, drawn, rows, after):
+	p, now, cuts, ends = str(tmp_path / 's.tsv'), [100 + drawn / 1e6], [], os.ftruncate
+	text, due = b'a\t1\n', [(100 + drawn / 1e6 + ms / 1000.0, b'cut%d\t1\n' % i) for i, ms in enumerate(rows)]
+	_touch(p, text + b'\n' * 96)
+
+	def clock():
+		now[0] += 1e-3
+		if due and due[0][0] <= now[0]:
+			_append_external(p, due.pop(0)[1])
+		return now[0]
+	with monkeypatch.context() as m, open(p, 'r+b') as f:
+		m.setattr(TSVZ.os, 'ftruncate', lambda fd, size: cuts.append(now[0]) or ends(fd, size))
+		m.setattr(TSVZ.time, 'monotonic', clock)
+		assert TSVZ._cutBehind(f.fileno(), len(text) + 96, len(text), beside=True)
+	assert _bytes(p) == text + b''.join(b'cut%d\t1\n' % i for i in range(len(rows)))
+	late = (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[-1] if rows else 0) - after  # (in ms; the clock is one a look)
+	assert 0 <= late < 3, late
+
+
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 @pytest.mark.parametrize('rows, block, free, inPlace, made', [(3, 4096, 1, True, True), (3, 4096, 1, False, False), (12000, 524288, 2, False, False), (12000, 524288, 4, False, True)],
 						 ids=['one block', 'one block, written anew', 'rounded up', 'room'])
@@ -37874,7 +37899,7 @@ def test_a_ctrl_c_as_the_file_is_set_to_append_or_back_leaves_every_row_and_no_l
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
 def test_a_file_that_another_program_begins_anew_while_the_cut_waits_is_left_as_that_program_made_it(tmp_path, monkeypatch, ext):
-	# (`awk ... > store`: the cut then made the file as long as the text was to be, with zero bytes behind what that program had written. It waits for 10 ms to 2 s beside `>>`)
+	# (`awk ... > store`: the cut then made the file as long as the text was to be, with zero bytes behind what that program had written. Beside `>>` it waits, up to 2 s)
 	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
 	_touch(p, pack(_both(_ROWS)))
 	real, looks = TSVZ._sizeNow, []
@@ -38275,6 +38300,24 @@ def test_more_appended_to_a_share_as_a_rewrite_writes_than_it_has_room_for_is_an
 		assert not missing and (size == 'within the room' or _bytes(p) == begin + pack(b''.join(came[0])))
 	else:  # (a page of the block is under the last page of the place; of a compressed one the member that held it is gone whole)
 		assert ext.endswith('.gz') or len(missing) <= TSVZ._PAGE // 50 + 2, len(missing)
+
+
+@_needs_ofd
+def test_a_pop_on_a_share_that_more_is_appended_to_than_it_has_room_for_names_its_job(tmp_path, monkeypatch):
+	# (the error has the path in its message and not as its file name, so that `tsvz pop` still says which job it did not give)
+	p, random_ = str(tmp_path / 'q.tsv'), random.Random(1)
+	begin, block = b''.join(b'job-%06d.sh\n' % i for i in range(2000)), b''.join(b'late-%x.sh\n' % random_.getrandbits(100) for i in range(1500))
+	_touch(p, begin)
+	real = TSVZ._writePlace
+
+	def lands(fd, end, place, codec, most, *args):
+		share.row(block, False)
+		return real(fd, end, place, codec, most, *args)
+	monkeypatch.setattr(TSVZ, '_writePlace', lands)
+	with _Share(p) as share:
+		status, out, err = _run('-q', 'pop', p, 'job-000003.sh')
+	assert status == 1 and not out and 'job-000003.sh was not given' in err and p + ': a program that takes no lock' in err, (status, out, err)
+	assert b'\njob-000003.sh\n' in _bytes(p)  # (the job is still in the list; of a block that is longer than the place a page is lost)
 
 
 @_needs_ofd
