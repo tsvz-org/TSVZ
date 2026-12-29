@@ -1149,15 +1149,19 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	"""Cut the open file at ``stop``, once what programs that take no lock have appended behind ``end`` is moved up to there. Returns whether they have appended any, or had before
 	(``beside``: during the rewrite).
 
-	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes right behind one of its rows, if the one before was twice as far away, as the
-	next one will be; or once none has come for a while. Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and after as long again one:
-	the first that comes, which beside a program that never pauses, or while other threads compute, can be much later."""
+	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes once it has been still for a quarter to a half of the longest pause seen of it, or
+	for 2 to 4 ms where none is known of which that is 0.1 ms. (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of
+	them was the worst moment: 104 of 200 scrubs beside a logger of two lines every 2 ms lost a row.) Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and
+	after as long again one: the first that comes, which beside a program that never pauses, or while other threads compute, can be much later."""
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
 		return beside
 	served, began = _served(fd), time.monotonic()
 	slow = served and os.fstatvfs(fd).f_flag & os.ST_SYNCHRONOUS  # (each write waits for the server)
-	# When the server is asked next; when the last row was seen, and the last look that found none; how long there had been none before that row; how many looks have found none since
-	ask, last, quiet, gap, looks = 0 if served else _NEVER, began, began, 0, 0
+	# (what a pause is divided by: behind half of it the next row is still as far away as the last, and the rows of one burst come closer on each other than a quarter. By the clock, as a wait
+	# of a fixed length ends with the pause of each program that pauses as long, right as its next row comes)
+	part = 2 + began * 1e6 % 1000 / 500
+	# When the server is asked next; when the last row was seen, and the last look that found none; the longest time between those two; how many looks have found none since that row
+	ask, last, quiet, pause, looks = 0 if served else _NEVER, began, began, 0, 0
 	while True:
 		now = time.monotonic()  # (before the look: a stall of this process is no pause of theirs)
 		over, late = now > began + _CUT_WAIT, now > began + 2 * _CUT_WAIT
@@ -1166,8 +1170,10 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		asks = now >= ask
 		sees = asks or ask == _NEVER
 		# (30 looks take some 40 us: a program that does not pause appends every 1 to 10 us, and one look alone can come while neither of the two runs. With 10 of them 19 of 700 rewrites
-		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. 500 looks and 10 ms: then a row comes in the cut once in 500 times at the most.)
-		ready = sees and (not beside or looks >= (3 if asks else 30) and 2 * (now - last) <= gap or looks >= 500 and now - last >= 0.01 or over and (asks or looks >= 30) or late)
+		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. 500 looks and 2 ms: then a row comes in the cut once in 500 times at the most.)
+		few, long = 3 if asks else 30, 0.001 * part
+		still, least = (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
+		ready = sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
 		if ready and not (asks or slow or late):
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
@@ -1186,7 +1192,7 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			_writeAt(fd, stop, more if codec else more + (b'#' if end - stop > 1 else b'\n'))  # (the rest of an old line may go on there)
 			beside, end, stop = True, end + len(more), stop + len(more)
 			# (a program on this host waits for our write, which a server can take milliseconds to sync: its next row is as far away from there)
-			gap, last, looks = quiet - last if looks > 2 else 0, time.monotonic() if served and not asks else now, 0
+			pause, last, looks = max(pause, quiet - last), time.monotonic() if served and not asks else now, 0
 			if not asks:
 				ask = _NEVER  # (this host sees its own rows as they come; to ask has them synced first, and more come meanwhile)
 		elif sees:

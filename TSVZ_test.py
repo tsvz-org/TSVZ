@@ -37067,47 +37067,40 @@ def test_a_file_beside_a_program_that_never_pauses_is_cut_as_soon_as_a_look_find
 	assert b'#' * 100 not in _bytes(p) and b'\0' * 100 not in _bytes(p)
 
 
-@pytest.mark.parametrize('comes, rows, cut, wait', [(None, (), 0, 1), ('during', (), 0.01, 1), ('during', (4, 8), 0.004, 1), ('during', [4 + i / 1000.0 for i in range(40)] + [8], 0.008, 1),
-						 ('during', [i / 200.0 for i in range(1, 601)], 0.013, 1), ('during', [i * 0.015 for i in range(1, 800) if i not in (300, 301, 302, 700, 701, 702)], 0.010485, 0.01)],
-						 ids=['no row', 'none is seen', 'one is seen', 'many at once', 'many without a pause', 'many with short pauses'])
-def test_the_cut_comes_right_behind_a_row_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, rows, cut, wait):
-	# (at a time of its own it took one of every hundred rows of a program that writes 2,000 a second. Where no row came during the rewrite it waits for none.
-	# Behind a row that came right after another the next one can come at once: there it waits for one that comes after a pause, or for a longer pause, and after a second for any)
-	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
-	p, now, due, at = str(tmp_path / 's.tsv'), [100.0], [], []
-	_touch(p, _both(_ROWS))
-	real, ends = TSVZ._writeAtEnd, os.ftruncate
+#: Beside a program that appends: for the number (2 to 4) that is drawn, when its rows come, in ms, how many of them come before the cut, and how long after the last of those it is.
+_CUT_BESIDE = {
+	'none is seen': lambda part: ((), 0, part),
+	'one is seen': lambda part: ((1, 8), 1, 1 / part),
+	'two at once': lambda part: ((1, 1.04, 8), 2, 1 / part),
+	'many at once': lambda part: ([1 + i / 1000.0 for i in range(40)] + [8], 40, 1 / part),
+	'two at once as often as the long wait': lambda part: ((0.1, 0.101, 0.101 + part, 0.102 + part, 12), 4, 1),
+	'many without a pause': lambda part: ([i / 200.0 for i in range(1, 601)], 600, part)}
+
+
+@pytest.mark.parametrize('drawn', [0, 499, 998])
+@pytest.mark.parametrize('comes', sorted(_CUT_BESIDE) + ['nobody', 'many with short pauses'])
+def test_the_cut_comes_in_the_middle_of_a_pause_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, drawn):
+	# (right behind each row that followed a pause it took one in every second rewrite beside a logger that writes two lines at once; and after a wait of a fixed length one beside a
+	# program that pauses for as long. Where no row came during the rewrite it waits for none, and after _CUT_WAIT a short pause is enough)
+	p, now, cuts, ends = str(tmp_path / 's.tsv'), [100 + drawn / 1e6], [], os.ftruncate
+	rows, n, still = _CUT_BESIDE[comes](2 + (drawn + 1) / 500.0) if comes in _CUT_BESIDE else ((), 0, 0) if comes == 'nobody' else (
+		[i * 0.015 for i in range(1, 800) if i not in (300, 301, 302, 700, 701, 702)], 696, 0.03)
+	text = b'a\t1\n'
+	_touch(p, text + b'\n' * 96)
+	due = [(now[0] + ms / 1000.0, b'cut%d\t1\n' % i) for i, ms in enumerate(rows)]
 
 	def clock():
 		now[0] += 1e-6
 		if due and due[0][0] <= now[0]:
 			_append_external(p, due.pop(0)[1])
 		return now[0]
-
-	def lands(*args):
-		if comes:
-			_append_external(p, b'during\t1\n')
-		return real(*args)
-
-	def sync(fd):
-		if not at:  # (the first of the copy, the second of the text: the cut comes next)
-			at.append(0)
-		elif len(at) == 1:
-			at.append(now[0])
-			due.extend((now[0] + ms / 1000.0, b'cut%d\t1\n' % (ms * 1000)) for ms in rows)
-
-	def cuts(fd, size):
-		at.append(now[0])
-		ends(fd, size)
-	with monkeypatch.context() as m:
-		m.setattr(TSVZ, '_writeAtEnd', lands)
-		m.setattr(TSVZ, '_fsync', sync)
-		m.setattr(TSVZ.os, 'ftruncate', cuts)
+	with monkeypatch.context() as m, open(p, 'r+b') as f:
+		m.setattr(TSVZ.os, 'ftruncate', lambda fd, size: cuts.append(now[0]) or ends(fd, size))
 		m.setattr(TSVZ.time, 'monotonic', clock)
-		m.setattr(TSVZ, '_CUT_WAIT', wait)
-		TSVZ._specRewriteInPlace(p, _ROWS.replace(b'v', b'x'))
-	assert cut <= at[2] - at[1] < cut + 0.0001
-	assert _bytes(p) == _ROWS.replace(b'v', b'x') + b'during\t1\n' * bool(comes) + b''.join(b'cut%d\t1\n' % (ms * 1000) for ms in rows if ms / 1000.0 <= cut)
+		m.setattr(TSVZ, '_CUT_WAIT', 0.01 if comes == 'many with short pauses' else 1)
+		assert TSVZ._cutBehind(f.fileno(), len(text) + 96, len(text), beside=comes != 'nobody') == (comes != 'nobody')
+	assert _bytes(p) == text + b''.join(b'cut%d\t1\n' % i for i in range(n))
+	assert 0 <= (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[n - 1] if n else 0) - still < 0.05
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])

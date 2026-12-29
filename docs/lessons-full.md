@@ -1536,13 +1536,16 @@ entries go last, in the same commit as the change:
 - Changed: a rewrite in place that fails puts the old text back and cuts off what it wrote itself, wherever it fails (but what an NFS server counts of a write that it refused stays), with a copy behind the old text and without one; the error then has the attribute
   `unchanged`, and a `pop` that failed says that the row is in the file. It did so only where there was no room for the copy, or as the copy was written. The place of the copy is one write of lines that every
   reader passes over, longer than the copy: rows that come before the copy is there go into it. An error of the cut or of the last sync undoes nothing, and is still one. The
-  cut comes right behind a row of a program that appends beside the rewrite, not at any time. (To leave the file long, filled with lines that readers pass over, where no such moment comes was built too, and taken
+  cut comes in the middle of a pause of a program that appends beside the rewrite, not at any time. (To leave the file long, filled with lines that readers pass over, where no such moment comes was built too, and taken
   out: each review found another fault in that state, and beside a fast program the file grew with each rewrite. The cut comes late instead.)
 - Why we had to change: the rewrite had two forms, with a copy and without one, and five rounds of review of 5.34 each found a fault in how one of them ended. An error in the middle left a job neither
-  in the list nor given: at 8 to 21 of some 20 to 40 calls that could fail. 9,000 scrubs beside programs that append 1,000 to 4,000 rows a second lost 71 rows at the cut, which came at any time; right behind a row it took 3.
+  in the list nor given: at 8 to 21 of some 20 to 40 calls that could fail. 9,000 scrubs beside programs that append 1,000 to 4,000 rows a second lost 71 rows at the cut, which came at any time; right behind a row it took 3. But
+  that was measured beside rows at an even pace alone. Beside a logger that writes two lines at once every 2 ms, 104 of 200 scrubs lost a row right behind the first of the two (5.34: 1), and
+  a wait of a fixed length, 2 ms in tsvz-rs, took one from 70 of 500 scrubs beside a program that paused for 2 ms.
 - Original design was wrong because: 5.31's copy made a kill harmless, and an error was treated as a kill: it was left as it was, though the program still ran and could undo it.
 - Lesson: a kill and an error are two things: after a kill the file has to be right as it stands, after an error the program is there to put it back. Give every way out of a change the same end, and
-  the second form goes. Where a moment cannot be closed to others, put it where they are least likely to come: right behind something that they did. And measure such a moment call by call: one `fstat` in
+  the second form goes. Where a moment cannot be closed to others, put it into the middle of a pause that was measured on them, not right behind what they did, where a burst goes on, nor after a wait of a
+  fixed length, which some rhythm meets; and try it beside bursts and real programs, not beside an even pace alone. And measure such a moment call by call: one `fstat` in
   it was a third of its length.
 
 ## 2026-12-28 TSVZ 5.35: room is tried, not asked for

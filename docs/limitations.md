@@ -1241,8 +1241,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a shell's `>>` writes while a `scrub`, a rewrite (`rewrite()`, an automatic one, a key deleted from a file of one column) or a
   `clear` of a `.tsvz` runs, or a copy or a `>` over the store while a `scrub` or `clear` does. What comes while the file is read is kept. A row written in the very instant in which the file is
   written or cut can be lost, with no message, and on a busy machine all that came in some milliseconds (in tests of 10 MB beside 100 rows a second 2 rows in 36 scrubs; with one rewrite after the other
-  2 of 5,068 such rows, 5.30: 1,555 of 5,260). From 5.35 on the cut comes right behind a row where some came since the file was read, if the one before it was far enough away, or once none has come for
-  10 ms; beside a program that leaves no such moment, from 1 to 2 s on, at the first look that finds nothing new, which can be much later (7 s were seen beside 16 programs that never pause, in 5.34 1 s, and more
+  2 of 5,068 such rows, 5.30: 1,555 of 5,260). From 5.35 on, where some came since the file was read, the cut comes in a pause between them: once none has come for a quarter to a half of the longest pause so far, or for
+  2 to 4 ms; beside a program that leaves no such moment, from 1 to 2 s on, at the first look that finds nothing new, which can be much later (7 s were seen beside 16 programs that never pause, in 5.34 1 s, and more
   than 10 s in a program whose other threads compute, as in 5.34). Beside 1,000 to 10,000 rows a second 16 of 9,300 rewrites of a store of 8 KB or 1 MB lost a row so, in 5.34 173; beside a
   program that never pauses 31 of 1,400, in 5.34 556. (A rewrite that no row came into before its cut loses about as many as in 5.34.) Programs that lock the file lose none.
   **Over NFS what another host appends with `>>` can be lost at any time:** its client writes an append where it last saw the end of the file, so that two hosts write over each other, whatever runs. A
