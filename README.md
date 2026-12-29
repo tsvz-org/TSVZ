@@ -110,7 +110,7 @@ tsvz -V
   is written and, where rows keep coming, compared with what was read. If one
   rewrites the store meanwhile, or is within a line of a write with no lock (a copy over
   the store), it is read again (what a program with no lock, a shell's `>>`, writes in the very instant
-  of the rewrite can be lost: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
+  of the rewrite can be lost, and over NFS what another host's `>>` writes at any time: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
   (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
@@ -514,7 +514,7 @@ a shorter row or as a delete ([known](docs/limitations.md#a-line-torn-as-it-is-a
 A script that reads the file itself (`awk`, `cut`) meets rows twice while a rewrite runs, and after one that was cut, empty lines, and lines
 that begin with `#` (`#_rewriting_#`, or the rest of an old line): pass over both; `tsvz read` gives each row once. A rewrite that fails (an I/O error, no room) puts back what the file held, and
 leaves what other programs have appended meanwhile (5.35); a file that is not compressed and had no last line end keeps the one that it got. Where only the last sync fails, the new text stays, and it is
-an error all the same. What cannot be cut off behind the text is passed over by every reader, until the next rewrite.
+an error all the same. So it is where the cut fails: what was not cut off then stands behind the new text until the next rewrite. It changes no row, but one that was taken out of a file of one column can be there still.
 A rewrite needs room for the new text a second time. Without that room it writes over the old text at once, in one write; a kill or a power cut can then still lose rows,
 or leave a line made of the pieces of two. Where the new text is longer and the disk has not even the blocks that it adds, it fails instead, and the file stays as it was (5.35).
 Where writing over the old text needs room too (on Linux on btrfs, ZFS, bcachefs and a network mount, and on a Mac), it fails instead, and writes nothing over it.
@@ -569,8 +569,8 @@ are unchanged. Restart a running `tsvz serve`.
 - **A rewrite that fails puts back what the file held.** Up to 5.34 an I/O error as the new text went over the old one left both in the file, and a `tsvz pop` from a job list that failed so
   could lose the job. Now the job is still in the list, and the error says so. Left are: a disk that takes no write after the one that failed; a share whose server writes each block anew and fills up meanwhile
   ([entry](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way)); and an error of the last sync alone, where the new text is there. Exit status 1, and the
-  error names the job, as before ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)). Where only the cut behind the new text fails, the rewrite is made (exit status 0;
-  5.34: 1), and what was not cut stays, passed over by every reader, until the next rewrite.
+  error names the job, as before ([entry](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row)). So it is where the cut behind the new text fails: what was not cut
+  off then stays until the next rewrite.
 - **Rows that a shell's `>>` appends beside a rewrite are safer.** Those that come while a rewrite fails stay, but where a `TSVZed`'s last sync or putting back failed, its next write can leave them out. Where some came
   while a scrub read or wrote, the file is cut right behind one of them, which it waits for up to 10 ms, and beside a program that never pauses for a gap, about 1 s, longer where much came: beside 1,000 to 4,000 rows
   a second 9,000 scrubs of a small store lost 3 rows, where 5.34 lost 71. The way to lose none is `tsvz append`, as before.

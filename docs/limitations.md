@@ -1304,7 +1304,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: a `pop` or `popitem` (`tsvz`, or a `TSVZClient`) takes a row out of a `.tsv`-family file of one column by rewriting the file. Where a write or a
   sync of that rewrite fails (an I/O error), it exits 1 (`OSError`) without the row, and the file is as it was, with the row. But where every later write fails too, so that nothing
-  can be put back, and where the last sync alone fails, which follows the whole text, the row can be out of the file: the job is in neither place. The error says whether the row is in the file or can be out of it, and names the
+  can be put back, and where the cut behind the new text or the last sync alone fails, which follow the whole text, the row can be out of the file: the job is in neither place. The error says whether the row is in the file or can be out of it, and names the
   row. A `TSVZedLite` can lose it the same way, and its error does not name it.
   Each new try on a disk that takes nothing more can double the file and take out one more row.
 - The way out: put the row that the error names back (`tsvz append`) where the file no longer has it and no other program has taken it since; or a list with a second column (`job1<TAB>-`): a `pop`
