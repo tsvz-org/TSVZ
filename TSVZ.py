@@ -1149,8 +1149,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	"""Cut the open file at ``stop``, once what programs that take no lock have appended behind ``end`` is moved up to there. Returns whether they have appended any, or had before
 	(``beside``: during the rewrite).
 
-	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes once it has been still for a quarter to a half of the longest pause seen of it, or
-	for 2 to 4 ms where none is known of which that is 0.1 ms. (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of
+	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes once it has been still for a quarter to a half of the longest pause seen of it (2 to 4 ms at the most), or
+	for 2 to 4 ms and 500 looks where none is known of which that is 0.1 ms. (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of
 	them was the worst moment: 104 of 200 scrubs beside a logger of two lines every 2 ms lost a row.) Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and
 	after as long again one: the first that comes, which beside a program that never pauses, or while other threads compute, can be much later."""
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
