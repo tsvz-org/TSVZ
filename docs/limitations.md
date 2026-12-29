@@ -1460,9 +1460,9 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation
-- What the operator sees: a `pop`, `delete`, `scrub` or other rewrite of a file of one column on an NFS mount with the option `sync` or `noac` is killed within a write.
+- What the operator sees: a `pop`, `delete`, `scrub` or other rewrite of a file of one column on an NFS mount with the option `sync` or `noac` (or an SMB mount with `sync` where `stat -f -c %S` says 8192 or more) is killed within a write.
   A line made of the pieces of two can then stand in the file, `job-0002####...`: a job that nobody wrote, which the next `pop` can give and a `scrub` keeps. No row is gone, and in a file of more columns the whole row counts. (By a model of every page at
-  which a kill can end a write; 354 kills of a `pop` or `scrub` on a real NFS share with `sync` or `noac` left none; nor did 200 on SMB, whose client writes 4 KiB at a time.) In this narrow case 5.35 does worse than 5.34.
+  which a kill can end a write; 354 kills of a `pop` or `scrub` on a real NFS share with `sync` or `noac` left none; nor did 176 on SMB, whose client writes 4 KiB at a time there.) In this narrow case 5.35 does worse than 5.34.
 - The way out: delete that line by hand, before the next `pop`.
 - Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB on an NFS share held the lock for 4 s, in 5.34 too; in pieces of what the mount writes with one call 0.2 s.
 - Revisit when: somebody finds such a line.
