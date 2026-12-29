@@ -38234,7 +38234,7 @@ def test_a_rewrite_ends_beside_a_program_whose_next_row_comes_within_each_byte_w
 	monkeypatch.setattr(TSVZ, '_writeAt', written)
 	monkeypatch.setattr(TSVZ, '_sizeNow', size)
 	TSVZ._specRewriteInPlace(p, _ROWS.replace(b'v', b'x'))
-	assert looks[3:5] == [served, None] and (len(late) == 2 if sync else 2 < len(late) < 50), (looks[:6], len(late))
+	assert looks[3:5] == [served, None] and (len(late) == 2 if sync else 2 < len(late) < 120), (looks[:6], len(late))  # (one in every three looks or so, of a millisecond each here, for 0.4 s)
 	assert _bytes(p) == _ROWS.replace(b'v', b'x') + b''.join(late)
 
 
@@ -38706,3 +38706,107 @@ def test_a_stores_own_append_behind_a_last_line_that_ends_in_zero_bytes_takes_no
 	t.rewrite(force=True)
 	t.close()
 	assert TSVZ.readTabularFile(p, header='', verbose=False) == want
+
+
+@pytest.mark.parametrize('error', [OSError(getattr(errno, name), name) for name in ('ENOSPC', 'EFBIG', 'EIO')], ids=['ENOSPC', 'EFBIG', 'EIO'])
+@pytest.mark.parametrize('call', ['scrubTabularFile', 'clearTabularFile'])
+def test_a_tsvz_store_of_one_unfinished_line_has_no_row_after_a_scrub_that_fails(tmp_path, monkeypatch, call, error):
+	# (nothing of it was ever committed. A scrub gave it its end, as a .tsv file's last line gets one, and where that scrub failed then it was a row)
+	p, plan = str(tmp_path / 's.tsvz'), [None]
+	for at in itertools.count(-1):
+		if at == len(plan):
+			break
+		_touch(p, b'job\tpar')
+		with monkeypatch.context() as m:
+			made = _fail_a_call(m, p, None if at < 0 else at, error=error, stays=error)
+			with contextlib.suppress(OSError):
+				getattr(TSVZ, call)(p, verbose=False)
+		plan = plan if at >= 0 else made
+		assert not TSVZ.readTabularFile(p, verbose=False) and b'par\n' not in _bytes(p), (at, _bytes(p))
+	assert at > 0
+
+
+def test_verify_beside_a_program_that_appends_a_lot_reads_no_more_than_it_checks(tmp_path, monkeypatch):
+	# (to see that only rows were appended meanwhile it read all of them too, and held them: 32 MB in a process that may use 16)
+	p, real, read, reads = str(tmp_path / 's.tsvz'), TSVZ._asItIs, TSVZ._HashingReader.read, []
+	_touch(p, b'a\t1\nb\t2\n')
+
+	def then(f):
+		yield from real(f)
+		if not reads:
+			_append_external(p, b'c\t3\n' * 100000)
+
+	def counted(reader, *args):
+		data = read(reader, *args)
+		reads.append(len(data))
+		return data
+	monkeypatch.setattr(TSVZ, '_asItIs', then)
+	monkeypatch.setattr(TSVZ._HashingReader, 'read', counted)
+	assert _run('verify', p) == (0, '', '')
+	assert reads and set(reads) == {8}
+
+
+@pytest.mark.parametrize('name', ['q.tsv', 'q.tsv.gz'])
+def test_a_pop_whose_read_fails_behind_its_second_sync_names_its_job(tmp_path, monkeypatch, name):
+	# (the job is out of the list by then: the look whether the copy is still there, and those before the cut)
+	p, real, sync = str(tmp_path / name), TSVZ._readAt, TSVZ._fsync
+	for at in itertools.count():
+		_touch(p, _member(name, b''.join(b'j%d\n' % i for i in range(5))))
+		syncs, reads = [], []
+
+		def synced(fd):
+			sync(fd)
+			syncs.append(fd)
+
+		def fails(*args):
+			if len(syncs) == (3 if name.endswith('gz') else 2):  # (a compressed line 1 goes over alone, and is synced)
+				reads.append(args)
+				if len(reads) == at + 1:
+					raise OSError(errno.EIO, 'Input/output error')
+			return real(*args)
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ, '_writesInPlace', lambda fd: True)
+			m.setattr(TSVZ, '_fsync', synced)
+			m.setattr(TSVZ, '_readAt', fails)
+			status, out, err = _run('-q', 'pop', p, 'j2')
+		if len(reads) <= at:
+			break
+		assert (status, out) == (0, 'j2\n') or (status, out) == (1, '') and 'j2 was not given, but can be out of the file' in err, (at, status, out, err)
+	assert at and (status, out) == (0, 'j2\n')
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsv.gz'])
+@pytest.mark.parametrize('call', ['rewrite', 'mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('comes', ['_lookForRoom', '_cutBehind'])
+@pytest.mark.parametrize('n', [1, 2, 3, 4])
+def test_a_row_that_came_during_a_rewrite_whose_last_sync_fails_stays_in_the_file(tmp_path, monkeypatch, ext, call, comes, n):
+	# (the store took the whole file for what it had written, and its next rewrite left the row out)
+	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	_touch(p, pack(_both(_ROWS)))
+	t = _stopped(p, header='')
+	t['new'] = ['new', '1']
+	real, sync, came, syncs, failed = getattr(TSVZ, comes), TSVZ._fsync, [], [], []
+
+	def lands(*args):
+		if not came:
+			came.append(_append_external(p, pack(b'late\t1\n')))
+		return real(*args)
+
+	def last(fd):
+		sync(fd)
+		syncs.append(fd)
+		if len(syncs) == n:
+			failed.append(1)
+			raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
+	monkeypatch.setattr(TSVZ, comes, lands)
+	monkeypatch.setattr(TSVZ, '_fsync', last)
+	with contextlib.suppress(OSError):
+		t.rewrite(force=True) if call == 'rewrite' else getattr(t, call)()
+	assert came and (failed or n == 4)
+	t.rewrite(force=True)
+	t.close()
+	got = TSVZ.readTabularFile(p, header='', verbose=False)
+	assert got.pop('late') == ['late', '1'] and got.pop('new') == ['new', '1']
+	_touch(p, pack(_both(_ROWS)))
+	assert got == TSVZ.readTabularFile(p, header='', verbose=False)

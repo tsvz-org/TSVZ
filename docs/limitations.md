@@ -1430,15 +1430,15 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-28.
 
-### Where only the cut or the last sync of a store's rewrite fails, a row that `>>` added meanwhile is lost
+### Where only the cut of a store's rewrite fails, a row that `>>` added meanwhile is lost
 - Kind: deferred
-- What the operator sees: a `TSVZed` rewrites its file, all of the new text is written, and then the cut behind it or the last sync fails (an I/O error). A row that a shell's `>>` appended while that rewrite ran is in
-  the file then, but the store takes the whole file for what it wrote or knew, and its next write of the file leaves the row out: `rewrite()` and `mapToFile()` write it at once, as they try again with
-  `hardMapToFile()`. No message names the row. In a test 5.35 lost such a row at 3 of the 10 calls of a rewrite that can fail (the write that moves the row up, the cut, the last sync), and 5.34 at 8 of 9.
+- What the operator sees: a `TSVZed` rewrites its file, all of the new text is written, and then the cut behind it, or the write that moves up what others have appended, fails (an I/O error). A row that a shell's `>>` appended while that
+  rewrite ran is in the file then, but the store takes the whole file for what it wrote or knew, and its next write of the file leaves the row out: `rewrite()` and `mapToFile()` write it at once, as they try again with
+  `hardMapToFile()`. No message names the row. (From 5.36 on such a row stays where the last sync fails, or an earlier call and the old text is put back; `mapToFile()` and `hardMapToFile()` lost it there too.)
 - The way out: `tsvz append`, which takes the lock.
-- Why: the error does not say how long the text is that the store wrote.
-- Revisit when: 5.36.
-- Noted: 2026-12-28, found by the review of 5.35.
+- Why: behind the new text the file still holds the rest of the old one, whose rows would come back.
+- Revisit when: the next version: a fix, or a known limitation to be asked.
+- Noted: 2026-12-28, found by the review of 5.35; narrowed in 5.36.
 
 ### On a share a killed rewrite can leave a line of zero bytes
 - Kind: deferred

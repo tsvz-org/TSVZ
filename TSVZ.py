@@ -777,13 +777,13 @@ def _fileKnown(fd, end=None):
 	return _fileIdentity(st), size, digest
 
 
-def _readAfter(f, known):
+def _readAfter(f, known, rest=True):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
 	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
 	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. (Not where they end in a zero byte, as a loss of
 	power can leave a line: with its end it is a damaged one, which was read as a row or a deletion without.) None when
 	``known`` is None, or the file is not one that begins with them: another file (an
-	identity of None stands for any), shorter, or other bytes there."""
+	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'')."""
 	if known is None:
 		return None
 	identity, size, digest = known
@@ -799,7 +799,7 @@ def _readAfter(f, known):
 		last = chunk[-1:]
 	if reader.digest.digest() != digest.digest():
 		return None
-	rest = reader.read()
+	rest = reader.read() if rest else b''
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n' or last != b'\0' and rest[:1] == b'\n'
 
 
@@ -1257,7 +1257,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than there is; where even that may need room
 	(_writesInPlace) nothing is, and the room is tried first beside ``path`` (_tryRoom). What fails, puts back what was there
 	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) An error of the cut or of the last sync undoes nothing: the text is
-	on the disk by then.
+	on the disk by then. (Of the latter, ``wrote`` says how long the text is, as the file is what it was to be.)
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
@@ -1444,7 +1444,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			came = _cutBehind(fd, past, stop, codec, bool(late))
 	else:
 		came = _cutBehind(fd, size, at, codec)
-	_fsync(fd)
+	try:
+		_fsync(fd)
+	except OSError as e:
+		e.wrote = at
+		raise
 	return True, at, came
 
 
@@ -5904,7 +5908,7 @@ def _specUnsteady(parts, infos):
 		if appended and info.seen:
 			try:
 				with open(info.path, 'rb') as f:
-					appended = _readAfter(f, info.seen) is not None
+					appended = _readAfter(f, info.seen, False) is not None
 			except OSError:
 				appended = False
 		if not appended:
@@ -6436,7 +6440,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	_requireCodec(codec)
 	begun, rest = expect, b''
 	pieces = None if build else list(_pieces((content,), codec, memberSize))  # (before the lock)
-	if known and not known[1]:
+	read = known and known[1]
+	if not read:
 		known = None  # (nothing was read: every file begins with that, one that another program has begun since too)
 	if expect is not None and _specFileStamp(path) != expect:
 		# (looked at before the lock too: where nobody comes in between, it is held for the write alone, not while what was read is compared)
@@ -6470,10 +6475,10 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						return None  # (the first copy of a rewrite that was killed since the read, no rows of another program: _writeText)
 					if rest:
 						size, stamp = known[1], None
-					elif known and not codec and known[1] < size:  # (a .tsvz part ends within a line, which was never committed)
+					elif read is not None and not codec and read < size:  # (a .tsvz part ends within a line, which was never committed)
 						if _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
-						torn = size - known[1]
+						torn = size - read
 					if expect is None and not codec:
 						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
@@ -9159,8 +9164,10 @@ memoryOnly:{self.memoryOnly}
 			except BaseException as e:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
-					if whole and getattr(e, 'unchanged', False):
-						self._damaged, followed = False, True  # (_known stays, so what others did to the file meanwhile is taken in as ever)
+					end = getattr(e, 'wrote', end)  # (what stands behind that is another program's: the next rewrite takes it in, _syncFrom)
+					followed = getattr(e, 'unchanged', False)  # (_known stays, so what others did to the file meanwhile is taken in as ever)
+					if whole and followed:
+						self._damaged = False
 				raise
 			finally:
 				try:
@@ -9168,7 +9175,7 @@ memoryOnly:{self.memoryOnly}
 						# What it wrote, or what stopping it left (the damage): read through the descriptor, before the
 						# file is let go of. Its time is noted as this object's own.
 						if not followed:
-							self._known, self._unseen = _fileKnown(f.fileno(), None if self._damaged else end), False
+							self._known, self._unseen = _fileKnown(f.fileno(), end), False
 						self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)
 				except Exception:
 					self._known = None
