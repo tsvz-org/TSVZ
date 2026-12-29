@@ -1524,3 +1524,33 @@ entries go last, in the same commit as the change:
 - Why we had to change: 5.31 to 5.33 stopped half way. A `scrub` of a store that others had made longer than its own `ulimit -f` allows left 652 of 900 rows gone at a limit of 10,000 bytes; 5.30 left the file as it was. On a btrfs with less room than the text needs, 5.30 and 5.33 lost up to half the rows, and a put-back alone does not help there: it needs new blocks too.
 - Original design was wrong because: 5.31 took out 5.30's reserve and put-back, since a copy behind the old text covers every failure where there is room for one. The branch without a copy kept 5.30's write and lost its guard. Its test made that rewrite fail only at the write behind the old text, never at the write over it.
 - Lesson: when a change takes a guard out, list each failure that the guard stood for, and run the program against each, in every branch that still writes the old way. And a put-back is a write: it needs what the first one lacked, so run it on a file system that writes each block anew. It takes nothing away before it has gone through: the old text goes back first, and what is behind it is cut last. Ask the system for the thing itself, not for what mostly goes with it: the refusal's first form went by a device number of the file system's own, and so refused tmpfs, which is safe, and took bcachefs for safe. The type of the mount says it, in one list of names, which tsvz-rs has too.
+
+## 2026-12-28 TSVZ 5.35: a read ends where the file ended as it was opened
+- Changed: a read of a file that is not compressed takes what the file held as it was opened, and the rest of the line that this ends within. It went on to wherever the file ended by then.
+- Why we had to change: beside a compiled program that appended without a pause, a `scrub` of an 8 KB store read on for 58 s after that program had run for 3 s: rows came faster than they were read.
+- Original design was wrong because: a file was read until nothing more came, which is its end only where nobody else writes. A row that comes during a read could be in it or not before, too:
+  no caller could rely on it.
+- Lesson: a loop that goes on until there is nothing more ends when others let it. What is to be done is fixed as it begins; what comes meanwhile is for the next round.
+
+## 2026-12-28 TSVZ 5.35: a rewrite that fails puts back what was there
+- Changed: a rewrite in place that fails puts the old text back and cuts off what it wrote itself, wherever it fails (but what an NFS server counts of a write that it refused stays), with a copy behind the old text and without one; the error then has the attribute
+  `unchanged`, and a `pop` that failed says that the row is in the file. It did so only where there was no room for the copy, or as the copy was written. The place of the copy is one write of lines that every
+  reader passes over, longer than the copy: rows that come before the copy is there go into it. An error of the cut or of the last sync undoes nothing, and is still one. The
+  cut comes in the middle of a pause of a program that appends beside the rewrite, not at any time. (To leave the file long, filled with lines that readers pass over, where no such moment comes was built too, and taken
+  out: each review found another fault in that state, and beside a fast program the file grew with each rewrite. The cut comes late instead.)
+- Why we had to change: the rewrite had two forms, with a copy and without one, and five rounds of review of 5.34 each found a fault in how one of them ended. An error in the middle left a job neither
+  in the list nor given: at 8 to 21 of some 20 to 40 calls that could fail. 9,000 scrubs beside programs that append 1,000 to 4,000 rows a second lost 71 rows at the cut, which came at any time; right behind a row it took 3. But
+  that was measured beside rows at an even pace alone. Beside a logger that writes two lines at once every 2 ms, 104 of 200 scrubs lost a row right behind the first of the two (5.34: 1), and
+  a wait of a fixed length, 2 ms in a form of tsvz-rs that was not released, took one from 70 of 500 scrubs beside a program that paused for 2 ms.
+- Original design was wrong because: 5.31's copy made a kill harmless, and an error was treated as a kill: it was left as it was, though the program still ran and could undo it.
+- Lesson: a kill and an error are two things: after a kill the file has to be right as it stands, after an error the program is there to put it back. Give every way out of a change the same end, and
+  the second form goes. Where a moment cannot be closed to others, put it into the middle of a pause that was measured on them, not right behind what they did, where a burst goes on, nor after a wait of a
+  fixed length, which some rhythm meets; and try it beside bursts and real programs, not beside an even pace alone. And measure such a moment call by call: one `fstat` in
+  it was a third of its length.
+
+## 2026-12-28 TSVZ 5.35: room is tried, not asked for
+- Changed: where a write over the old text needs new room (btrfs, ZFS, network mounts, a Mac), a rewrite asks the file system's figure and then writes as many bytes as it needs, of its own text, into a file beside the
+  store, syncs it and lets it go. An ENOSPC or EDQUOT of that is the refusal; all else says nothing of the room. It asked `fstatvfs` alone.
+- Why we had to change: over a user's quota on an NFS share the figure said that there was room. The `scrub` was refused only as it wrote, and in 39 of 40 runs the file was longer then, which took the rest of the quota.
+- Original design was wrong because: a file system's free room is an answer to another question than whether this user may write so much here now: it leaves out quotas, counts what is kept back for root, and an NFS client rounds it up.
+- Lesson: ask the system for the thing itself: whether a write goes through, only a write says. Make it where a failure costs nothing, before the first change of what matters.
