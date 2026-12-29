@@ -898,13 +898,13 @@ def _tryRoom(name, there, pieces):
 			os.unlink(name)
 
 
-def _lookForRoom(fd, path, pieces, again):
+def _lookForRoom(fd, path, pieces, again, jobList=False):
 	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), for
 	``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need new room too (not _writesInPlace), by a trial (_tryRoom), for
 	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
 	trial = None
 	if not _writesInPlace(fd):
-		if _mountType(fd) in _ROOM_TWICE:
+		if _mountType(fd) in (_ROOM_TWICE | _KEPT_BY_SERVERS if jobList else _ROOM_TWICE):  # (jobList: a `pop` or `delete` in a file of one column)
 			pieces = pieces + [again]
 		if path:
 			with _unlessStopped():  # (the store cannot be looked at: no trial)
@@ -919,13 +919,14 @@ def _lookForRoom(fd, path, pieces, again):
 		_tryRoom(*trial, pieces)
 
 
+#: The mounts that a server keeps: it (or the host of a virtual machine) may keep a file on one that writes each block anew. OrangeFS is pvfs2.
+_KEPT_BY_SERVERS = frozenset((
+	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+
 #: The file systems where a write over what a file holds needs new room, by the type that Linux gives their mounts. On a full disk a rewrite over the old text
 #: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs):
 #: change both. Not in it: other FUSE mounts, which hand a write on to a file system that they do not name (mergerfs does), and overlays (_writesInPlace).
-_WRITES_ANEW = frozenset((
-	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
-	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
-	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+_WRITES_ANEW = frozenset(('btrfs', 'zfs', 'bcachefs')) | _KEPT_BY_SERVERS  # (the first three write each block anew)
 
 #: Where a rewrite looks for room for its new text a second time, beside the copy (_lookForRoom): btrfs and ZFS, and an overlay, which gets there only where it counts no
 #: inodes and lies on one of them. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a rewrite half way, and to ask for
@@ -1238,7 +1239,7 @@ def _putBack(fd, e, old, began, behind, stays, past, codec, copied):
 		_warn('TSVZ warning: ' + damaged)  # (an interrupt stays an interrupt)
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None, jobList=False):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -1350,7 +1351,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			old, copied = None, False
 			try:
 				if twice:
-					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text)
+					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text, jobList)
 				here = os.lseek(fd, 0, os.SEEK_END) > end  # (what shows before the server is asked again, this host has appended)
 				behind += _readAt(fd, stays, _sizeNow(fd, served) - stays)  # (the last look: some 30 us before the write)
 				stays = past = began + len(behind)
@@ -4597,7 +4598,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed, jobList=True)
 	return done[0]
 
 
@@ -6372,7 +6373,7 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None, jobList=False):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -6440,7 +6441,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 							return False, stamp
 						pieces = _pieces((content,), codec, memberSize)
 					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
-									  expect is not None and not codec, path)
+									  expect is not None and not codec, path, jobList)
 					if done is None:
 						return None
 					written, _, more = done

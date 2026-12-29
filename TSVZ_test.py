@@ -37024,6 +37024,42 @@ def test_a_rewrite_looks_for_room_for_two_texts_on_btrfs_and_zfs_alone(tmp_path,
 	assert len(tried) == (texts > 0) and all(abs(size - (both if texts == 2 else one)) < 8192 for size in tried), tried
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
+@pytest.mark.parametrize('kind', 'nfs nfs4 cifs smb3 lustre gpfs beegfs ceph fuse.ceph-fuse afs pvfs2 wekafs panfs fuse.sshfs fuse.glusterfs 9p virtiofs'.split())
+def test_a_pop_and_a_delete_from_a_job_list_on_a_share_look_for_room_for_two_texts(tmp_path, monkeypatch, kind):
+	# (a server that writes each block anew stops such a rewrite half way, and what is left of a line is a job that a later `pop` hands out. A `scrub` of the same
+	# list asks for one, as before, and a `delete` or a `pop` in a store appends a line)
+	tried = []
+	monkeypatch.setattr(TSVZ, '_tryRoom', lambda name, there, pieces: tried.append(sum(map(len, pieces))))  # (no file is made: the figure decides)
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: kind)
+	monkeypatch.setattr(TSVZ.sys, 'platform', 'linux')
+	_as_on_linux_where_a_share_is_stood_in(monkeypatch)
+	p, begin = str(tmp_path / 'q.tsv'), b''.join(b'job-%06d.sh\n' % i for i in range(9000))
+	once, twice = len(begin) * 3 // 2 + 32768, len(begin) * 2 + 65536
+
+	def room(free):
+		monkeypatch.setattr(TSVZ.os, 'fstatvfs', lambda fd: types.SimpleNamespace(f_blocks=9, f_bavail=free, f_frsize=1, f_files=9, f_flag=0), raising=False)
+	first, rest = begin.split(b'\n', 1)
+	for args, out in (('pop', p, 'job-000000.sh'), 'job-000000.sh\n'), (('popitem', p, 'first'), 'job-000000.sh\n'), (('delete', p, 'job-000000.sh'), ''):
+		_touch(p, begin)
+		del tried[:]
+		room(once)
+		status, said, err = _run('-q', *args)
+		assert (status, said, _bytes(p), tried) == (1, '', begin, []) and 'No space left on device' in err, (args, status, said, err)
+		room(twice)
+		assert _run('-q', *args)[:2] == (0, out) and _bytes(p) == rest, args
+		assert len(tried) == 1 and tried[0] > 2 * len(begin), tried  # (the trial takes both texts too: a quota shows to it alone)
+	_touch(p, b'list\njob-000000.sh\n' + begin)  # (a job that is there twice, behind line 1: a `scrub` drops one)
+	del tried[:]
+	room(once)
+	assert _run('-q', 'scrub', p)[0] == 0 and len(_bytes(p).split()) == 9001 and tried[0] < 2 * len(begin), tried
+	s = str(tmp_path / 's.tsvz')
+	for op in 'delete', 'pop':
+		_touch(s, b'a\t1\n' + begin.replace(b'\n', b'\tx\n'))
+		room(0)  # (an append asks for none)
+		assert _run('-q', op, s, 'a')[0] == 0 and _bytes(s).startswith(b'a\t1\n'), op
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='needs RLIMIT_FSIZE')
 def test_a_file_with_no_last_line_end_that_is_as_long_as_the_size_limit_is_not_written_over_where_that_needs_room(tmp_path):
 	# (the line end that it gets first fails for the limit, which says nothing of the room: that is looked at all the same)
@@ -37620,8 +37656,10 @@ def test_the_trial_file_is_cut_to_nothing_before_it_goes(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name != 'posix', reason='Windows writes over the old text')
 @pytest.mark.parametrize('kind, twice', [('nfs4', False), ('cifs', False), ('btrfs', True), ('zfs', True)])
 @pytest.mark.parametrize('name', ['s.tsv', 'jobs.tsv'])
-def test_room_for_the_text_once_and_not_twice_is_refused_on_btrfs_and_zfs_and_no_share(tmp_path, monkeypatch, name, kind, twice):
-	# (a user's quota, which shows in the trial's write alone. On a share one text's room is enough, as up to 5.34: the servers that write in place go through)
+def test_room_for_the_text_once_and_not_twice_is_refused_on_btrfs_and_zfs_and_for_a_job_list_on_a_share(tmp_path, monkeypatch, name, kind, twice):
+	# (a user's quota, which shows in the trial's write alone. On a share one text's room is enough, as up to 5.34: the servers that write in place go through. A `pop` from
+	# a job list asks for both there too: a line that a server leaves half made is a job)
+	twice = twice or name == 'jobs.tsv'
 	p = str(tmp_path / name)
 	data = b''.join(b'job%d\n' % i for i in range(12000)) if name == 'jobs.tsv' else _both(b''.join(b'key%d\tv%d\n' % (i, i) for i in range(6000)))
 	_touch(p, data)
