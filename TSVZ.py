@@ -1559,12 +1559,19 @@ class _UpTo(object):
 
 
 def _settled(f, codec=None):
-	"""The size of the open file ``f`` once its last member is whole (_endsLine) where it is compressed in ``codec``. Else once its last line has its end, or has stood
+	"""How far the open file ``f`` goes. Where it is compressed in ``codec``: to its end, or, where it ends within a member that a program goes on with, to where that
+	begins (_UpTo.wholeMembers). (One that has stood still for _HOLD_STILL is a killed writer's.) Else its size once its last line has its end, or has stood
 	still for _HOLD_STILL (then a program or an editor left it so): a program that takes no lock may be writing it just now, and half a line is another row. Where more
 	has come by then, the end of the last whole line, which that one can be: a program that writes the line end in front of each row never leaves one behind the last."""
 	size = f.seek(0, os.SEEK_END)
 	if codec:
-		return _endsLine(f, codec, size)[0] if size and _codecSupported(codec) else size
+		if size and _codecSupported(codec) and _lastByte(f, codec, size) is None:
+			time.sleep(_HOLD_STILL)
+			seen = _UpTo(f, f.seek(0, os.SEEK_END))
+			if seen.size != size:
+				seen.wholeMembers(codec)
+				size = seen.size
+		return size
 	while size:
 		f.seek(size - 1)
 		if f.read(1) == b'\n':
@@ -9214,8 +9221,8 @@ memoryOnly:{self.memoryOnly}
 			raise
 
 	def _asFar(self, f):
-		"""The open, locked file ``f`` as far as it goes now, once what a program that takes no lock is writing at its end is whole (_settled): half a member reads as
-		damage, and a rewrite would leave its rows out. What comes from then on is no part of it: it stays behind what is written, and the next look reads it."""
+		"""The open, locked file ``f`` as far as it goes now, without what a program that takes no lock is just writing at its end (_settled): half a member reads as
+		damage, and a rewrite would leave its rows out. That is no part of it, nor what comes from then on: it stays behind what is written, and the next look reads it."""
 		return _UpTo(f, _settled(f, _fileCodec(self._fileName)))
 
 	def _changedSince(self, f):

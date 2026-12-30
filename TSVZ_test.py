@@ -39628,3 +39628,39 @@ def test_a_forked_child_that_waits_long_for_a_lock_says_so_too(tmp_path):
 	r = subprocess.run([sys.executable, '-c', _FORKS_WHILE_IT_TELLS, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 	assert r.returncode == 0 and r.stderr.decode().count('has waited for its lock') == 1, r.stderr
 	assert _bytes(p) == b'a\t1\nb\t2\n'
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsv.bz2', 'tsv.xz'])
+@pytest.mark.parametrize('columns', [1, 2])
+@pytest.mark.parametrize('how', ['delete', 'rewrite', 'mapToFile'])
+def test_a_stores_rewrite_ends_beside_a_program_that_is_always_part_way_through_a_write(tmp_path, monkeypatch, suffix, columns, how):
+	# (how far the file goes is fixed at one look. A wait until the program is done need not end: its last line has no end yet, or its last member is not all there, at every look)
+	p, end = str(tmp_path / ('q.' + suffix)), b'\n' if columns == 1 else b'\tv\n'
+	_touch(p, _member(suffix, b''.join(b'j%d' % i + end for i in range(1, 4))))
+	t, made, rest, real, waits = _stopped(p, header='', verbose=False), [], [b''], time.sleep, []
+
+	def goes_on():
+		made.append('late%d' % len(made))
+		member = _member(suffix, made[-1].encode() + end)
+		at = len(member) // 2
+		_append_external(p, rest[0] + member[:at])
+		rest[0] = member[at:]
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL:
+			waits.append(1)
+			assert len(waits) < 20, 'it goes on waiting'
+			goes_on()
+		real(seconds)
+	goes_on()
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	if how == 'delete':
+		del t['j2']
+		assert t._hardMapToFile(sync=True, commit=True)
+	else:
+		t['j2'] = ['j2'] if columns == 1 else ['j2', 'new']
+		t.rewrite(force=True) if how == 'rewrite' else t.mapToFile()
+	monkeypatch.undo()
+	_append_external(p, rest[0])
+	t.close()
+	assert waits and sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted((['j1', 'j3'] if how == 'delete' else ['j1', 'j2', 'j3']) + made) and _kept_copies(p) == []
