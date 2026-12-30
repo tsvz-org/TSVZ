@@ -38964,3 +38964,83 @@ def test_the_unfinished_member_that_a_killed_writer_left_stays_until_a_member_st
 	_append_external(p, gzip.compress(b'j3\n'))
 	assert _run('popitem', p, 'first')[:2] == (0, 'j2\n') and len(_kept_copies(p)) == 1 and dead not in _bytes(p)
 	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j3']
+
+
+@pytest.mark.parametrize('call', ['mapToFile', 'hardMapToFile', 'clear'])
+def test_a_row_appended_behind_a_rewrite_that_was_put_back_stays_where_another_program_had_changed_the_file_before(tmp_path, monkeypatch, call):
+	# (memory goes over that change, as these calls say; the store still knew the file as it was before it, took the later row for a part of it, and left it out)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b''.join(b'k%d\tv\n' % i for i in range(400)))
+	t = TSVZ.TSVZed(p, verbose=False, header='', append_check_delay=1000)
+	t.stopAppendThread()
+	t['k5'] = ['k5', 'new']
+	with open(p, 'r+b') as f:  # (in place)
+		f.write(b'K')
+
+	def full(*args):
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_writesInPlace', lambda fd: False)
+		m.setattr(TSVZ, '_lookForRoom', full)
+		if call == 'clear':
+			m.setattr(TSVZ, '_writeAt', full)
+		with contextlib.suppress(OSError):
+			getattr(t, call)()
+	assert t._damaged
+	_append_external(p, b'late\t1\n')
+	t.rewrite(force=True)
+	t.close()
+	assert 'late' in TSVZ.readTabularFile(p, header='', verbose=False)
+
+
+def test_a_row_appended_behind_a_hardMapToFile_that_was_put_back_stays_after_another_programs_scrub(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t0\nb\t1\na\t2\nb\t3\n')
+	t = TSVZ.TSVZed(p, verbose=False, header='', append_check_delay=1000)
+	TSVZ.scrubTabularFile(p, verbose=False)  # (the store's row is queued, not yet written)
+	t['b'] = ['b', 'new']
+	sync, syncs = TSVZ._fsync, []
+
+	def first(fd):
+		syncs.append(fd)
+		if len(syncs) == 1:
+			raise OSError(errno.EIO, 'Input/output error')
+		sync(fd)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_fsync', first)
+		t.hardMapToFile()
+	_append_external(p, b'late\t1\n')
+	t.rewrite(force=True)
+	t.close()
+	assert syncs and TSVZ.readTabularFile(p, header='', verbose=False) == {'a': ['a', '2'], 'b': ['b', 'new'], 'late': ['late', '1']}
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsv.gz'])
+@pytest.mark.parametrize('n', [1, 2, 3])
+@pytest.mark.parametrize('call', ['mapToFile', 'rewrite', 'clear'])
+def test_what_a_rewrite_was_to_go_over_does_not_come_back_where_it_fails_first(tmp_path, monkeypatch, ext, call, n):
+	# (its old text was put back, and all that others had appended since the store's last look counted as come meanwhile: rows were back behind a clear(), and a key had the other's row)
+	p, pack, how = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes, {'monitor_external_changes': False} if call == 'mapToFile' else {}
+	_touch(p, pack(_both(_ROWS)))
+	t = _stopped(p, header='', **how)
+	key = next(iter(t))
+	t[key] = [key, 'mine']
+	want = {} if call == 'clear' else dict(t)
+	_append_external(p, pack('{}\ttheirs\nother\t1\n'.format(key).encode()))
+	sync, syncs, came = TSVZ._fsync, [], []
+
+	def fails(fd):
+		syncs.append(fd)
+		if len(syncs) == n:
+			came.append(_append_external(p, pack(b'late\t1\n')))  # (this one did come meanwhile: it stays)
+			raise OSError(errno.EIO, 'Input/output error')
+		sync(fd)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
+	monkeypatch.setattr(TSVZ, '_fsync', fails)
+	with contextlib.suppress(OSError):
+		t.rewrite(force=True, reloadInternalFromFile=False) if call == 'rewrite' else getattr(t, call)()
+	assert came or n == 3
+	t.rewrite(force=True, reloadInternalFromFile=False)
+	t.close()
+	got = TSVZ.readTabularFile(p, header='', verbose=False)
+	assert (got.pop('late', None) == ['late', '1']) == bool(came) and got == want, (got, want)

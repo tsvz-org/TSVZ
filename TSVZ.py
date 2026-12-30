@@ -9223,9 +9223,11 @@ memoryOnly:{self.memoryOnly}
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
 					end = getattr(e, 'wrote', end)  # (what stands behind that is another program's: the next rewrite takes it in, _syncFrom)
-					followed = getattr(e, 'unchanged', False)  # (_known stays, so what others did to the file meanwhile is taken in as ever)
-					if whole and followed:
-						self._damaged = False
+					if getattr(e, 'unchanged', False):  # (it is as it was)
+						if whole:  # (_known stays, so what others did to the file meanwhile is taken in as ever)
+							self._damaged, followed = False, True
+						else:  # (memory is to go over what was there; what others have appended behind that is taken in, and nothing that was there before comes back)
+							end = size
 				raise
 			finally:
 				try:
