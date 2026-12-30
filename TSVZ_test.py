@@ -38401,7 +38401,8 @@ def test_a_row_that_comes_as_the_place_of_a_copy_on_a_share_is_refused_stays(tmp
 @pytest.mark.parametrize('size', ['within the room', 'past the room', 'past the place'])
 def test_more_appended_to_a_share_as_a_rewrite_writes_than_it_has_room_for_is_an_error(tmp_path, monkeypatch, ext, here, size):
 	# (a block that came between the last look and the write of the place was looked at only as far as there is room: the rest was written over, exit 0, 381 of 1,200 rows)
-	p, pack, random_ = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes, random.Random(3)
+	p, random_ = str(tmp_path / ('s' + ext)), random.Random(3)
+	pack = functools.partial(TSVZ._compressBytes, 'gz') if ext.endswith('.gz') else bytes  # (the same bytes for the same text: gzip.compress dates its members, and two of a text differed)
 	begin, late, came = pack(_both(_ROWS)), [b'late%d\t%x\n' % (i, random_.getrandbits(200)) for i in range(2000)], []
 	_touch(p, begin)
 	want, real = TSVZ.readTabularFile(p, header='', verbose=False), TSVZ._writePlace
@@ -39162,3 +39163,27 @@ def test_a_program_that_handles_SIGURG_is_not_told_that_a_shell_waits_for_the_cu
 	finally:
 		signal.signal(signal.SIGURG, before)
 	assert told == []
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
+def test_a_cut_that_fails_while_the_file_is_held_lets_the_shell_go_on(tmp_path, monkeypatch, ext):
+	# (the lease goes as the file is closed: else the shell, and whoever waits for the lock, waited until the kernel broke it, 45 s)
+	p, row, cut, shells = str(tmp_path / ('s' + ext)), str(tmp_path / 'row'), os.ftruncate, []
+	pack = gzip.compress if ext.endswith('.gz') else bytes
+	_touch(p, pack(_both(_ROWS)))
+	_touch(row, pack(b'late\t1\n'))
+	if not _hasLeases(p):
+		pytest.skip('no leases here')
+
+	def fails(fd, size):
+		if not shells and TSVZ._fileIdentity(os.fstat(fd)) == TSVZ._fileIdentity(os.stat(p)):
+			shells.append(subprocess.Popen(['sh', '-c', 'cat "$1" >> "$0"', p, row]))
+			time.sleep(0.3)
+			raise OSError(errno.EIO, 'Input/output error')
+		cut(fd, size)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ.os, 'ftruncate', fails)
+		with pytest.raises(OSError):
+			TSVZ.scrubTabularFile(p, header='', verbose=False)
+		assert shells and shells[0].wait(timeout=20) == 0
+	assert TSVZ.readTabularFile(p, header='', verbose=False)['late'] == ['late', '1']
