@@ -1305,7 +1305,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	A compressed file has no line to pass over: zero bytes take its place, behind the member of line 1, and both texts are written last page first
 	too. A reader leaves out a member that it meets part way, and reads on (_checkedMembers; up to 5.30 it stopped there).
 	``lastIsRow``: a list of one column (``jobList``'s too): a last line without its end is most often a whole job, of a program that writes the line end in front of
-	each, and a kill would lose it where it was put aside. It goes into the copy with an end.
+	each, and a kill would lose it where it was put aside. It goes into the copy with an end, behind the copy's place, joined with what has come of it since.
 	"""
 	lastIsRow = lastIsRow or jobList
 	pieces = iter(pieces)
@@ -1368,10 +1368,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			says += b''.join(line.group() for line in _SAYS.finditer(_decodeMembers(codec, first)[0] if codec else first))
 		at, began = len(text), size - torn
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
-		# (how much of it is in the copy: no piece of a line, but for a last one that is a row: lastIsRow)
-		whole = len(behind) if codec or lastIsRow else max(behind.rfind(b'\n') + 1, torn)
-		lacks = b'\n' if not codec and behind[torn:whole][-1:] not in (b'', b'\n') else b''
-		copy = text[known:] + behind[torn:whole] + lacks
+		# (how much of it is in the first copy: no piece of a line)
+		whole = len(behind) if codec else max(behind.rfind(b'\n') + 1, torn)
+		copy = text[known:] + behind[torn:whole]
 		if codec and copy and says and not any(b'#_' in part and _SAYS.search(part) for part in _checkedMembers(io.BytesIO(text + behind), codec, [])):
 			says = b''  # (as _inPages has it: the writer's own defaults would else be every reader's where a kill leaves the copy. What others have appended counts too)
 		if copy and not codec:
@@ -1383,7 +1382,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				dead = re.compile(br'^%s(?:%s)*\n' % (re.escape(key), re.escape(delimiter)), re.M)
 				if dead.search(copy, 0, last):  # (looked for first: the copy is not made anew for nothing)
 					copy = dead.sub(b'', copy[:last]) + copy[last:]
-		own = len(copy) - (whole - torn) - len(lacks)  # (behind that comes what others have appended)
+		own = len(copy) - (whole - torn)  # (behind that comes what others have appended)
+		# (of a list the last line without its end goes into the copy too, but behind its place, with what has come of it by then: its writer may be between two writes of it, and a kill that found its
+		# front in the copy left two jobs that nobody wrote)
+		bare = not (copy or lastIsRow and len(behind) > whole)  # (nothing is to be copied, as in a clear: then no filler goes over the rest of the old text either, whose rows are still there where the cut fails, with an error)
 		if not codec:
 			copy = _inPages(copy, says)
 		# The copy begins ``ahead`` bytes behind what others have appended, or at the next page: behind where the text will end (and one byte more, _layOver), and a line end, or
@@ -1393,11 +1395,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		# looks for it too).
 		blank, align, lead = (b'\0', 1, _compressBytes(codec, b'\n' + says)) if codec else (b'\n', _PAGE, b'')
 		ahead = max(at - size, 0) + len(lead) + 2
-		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy)
-		place = b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE]) if copy else b''
+		gap, room = ahead + align, (len(copy) // _PAGE // 64 + 3) * _PAGE + len(copy) + len(behind) - whole
+		place = b'' if bare else b''.join([blank * (gap - len(lead)), lead] + _passedOver(room, codec) + [blank * _PAGE])
 		stays = past = began + len(behind)  # (where what others have appended ends, and where all ends that this process has written)
-		bare = not copy  # (nothing is to be copied, as in a clear: then no filler goes over the rest of the old text either, whose rows are still there where the cut fails, with an error)
-		for twice in (True, False) if copy else (False,):
+		for twice in (False,) if bare else (True, False):
 			old, copied = None, False
 			try:
 				if twice:
@@ -1426,9 +1427,9 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 						begin = -(-(stays + ahead) // align) * align
 						if not codec:
 							_writeAt(fd, stays, b'\n' * (begin - stays))  # (the lines of its place end elsewhere now)
-					end = len(behind) if codec else behind.rfind(b'\n') + 1
+					end = len(behind) if codec or lastIsRow else behind.rfind(b'\n') + 1
 					if end > whole:
-						more = behind[whole:] if codec else _inPages(behind[whole:end], b'')
+						more = behind[whole:] if codec else _inPages(behind[whole:end] + b'\n' * (behind[end - 1:end] != b'\n'), b'')
 						if begin + len(copy) + len(more) + _PAGE <= past:
 							copy += more
 					_fillIn(fd, begin, copy, not codec, own)

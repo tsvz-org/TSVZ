@@ -40105,6 +40105,37 @@ def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_w
 	assert stops > 5
 
 
+@pytest.mark.parametrize('rest', [b'te\n', b''], ids=['two-writes', 'one-write'])
+@pytest.mark.parametrize('then', ['_lookForRoom', '_writeAtEnd'])  # (before the last look at what stands behind the text, and between that look and the place of the copy)
+@pytest.mark.parametrize('jobs', [1, 3, 2000])  # (the only job, under a page and over one)
+def test_a_job_that_a_pop_meets_without_its_end_is_one_job_wherever_the_pop_is_killed(tmp_path, monkeypatch, jobs, then, rest):
+	# (its front went into the first copy, with an end of its own, and its rest behind it: a kill lost the job and left two that nobody wrote)
+	p, begin = str(tmp_path / 'jobs.tsv'), b''.join(b'j%d\n' % i for i in range(jobs))
+	_touch(p, begin)
+	write, real, came = TSVZ._writeText, getattr(TSVZ, then), []
+
+	def writes(*args, **kwargs):
+		if not came:
+			came.append(_append_external(p, b'la'))
+		return write(*args, **kwargs)
+
+	def goes_on(*args, **kwargs):
+		if len(came) == 1:
+			came.append(rest and _append_external(p, rest))
+		return real(*args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_writeText', writes)
+	monkeypatch.setattr(TSVZ, then, goes_on)
+	with _writes_of(p) as made:
+		assert _run('popitem', p, 'first')[:2] == (0, 'j0\n')
+	monkeypatch.undo()
+	job = 'late' if rest else 'la'
+	want = {'j%d' % i for i in range(1, jobs)} | {job}
+	assert len(came) == 2 and set(TSVZ.readTabularFile(p, header='', verbose=False)) == want
+	for n, state in enumerate(_states(begin + job.encode() + b'\n' * bool(rest), made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert set(TSVZ.readTabularFile(p, header='', verbose=False)) - {'j0'} == want, n
+
+
 def test_a_store_that_is_cleared_beside_a_block_that_is_just_being_written_says_no_damage(tmp_path, monkeypatch, capsys):
 	# (it read its file again to the end, into the half that stands behind its own text)
 	p = str(tmp_path / 'q.tsv.gz')
