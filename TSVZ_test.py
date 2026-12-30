@@ -39069,3 +39069,27 @@ def test_a_row_appended_as_the_sync_of_a_file_that_holds_its_rows_fails_stays(tm
 	t.rewrite(force=True)
 	t.close()
 	assert TSVZ.readTabularFile(p, header='', verbose=False)['late'] == ['late', '1']
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+def test_a_program_that_handles_SIGURG_is_not_told_that_a_shell_waits_for_the_cut(tmp_path, monkeypatch, ext):
+	# (the kernel tells the holder of a lease by that signal: a program's own handler for it, such as one for "the time limit is near", ran at its every rewrite beside a shell)
+	p, row, cut, shells, told = str(tmp_path / ('s' + ext)), str(tmp_path / 'row'), os.ftruncate, [], []
+	_touch(p, _both(_ROWS))
+	_touch(row, b'late\t1\n')
+	if not _hasLeases(p):
+		pytest.skip('no leases here')
+
+	def slow(fd, size):
+		if not shells and TSVZ._fileIdentity(os.fstat(fd)) == TSVZ._fileIdentity(os.stat(p)):
+			shells.append(subprocess.Popen(['sh', '-c', 'cat "$1" >> "$0"', p, row]))
+			time.sleep(0.3)
+		cut(fd, size)
+	monkeypatch.setattr(TSVZ.os, 'ftruncate', slow)
+	before = signal.signal(signal.SIGURG, lambda *args: told.append(args))
+	try:
+		TSVZ.scrubTabularFile(p, header='', verbose=False)
+		assert shells and shells[0].wait() == 0
+	finally:
+		signal.signal(signal.SIGURG, before)
+	assert told == []
