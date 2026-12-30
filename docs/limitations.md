@@ -1241,7 +1241,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program that takes no lock (a shell's `>>`, a copy or a `>` over the store, a `TSVZedLite` that writes to a `.tsv`-family file) writes while a `scrub`, a rewrite
   (`rewrite()`, an automatic one, a key deleted from a file of one column) or a `clear` of a `.tsvz` runs. What comes while the file is read is kept. **On Linux, on a
   disk of the machine's own, a program that opens the file for each row, as a shell does for each `>>`, loses next to nothing to the cut (5.36):** the file is cut while nobody else has it open, and who opens it waits
-  until it is. (Only a shell that a busy machine holds up with the file open can still meet the cut in a pause, below: 1 of 400 scrubs beside two endless loops on two processors.) A row of a program that keeps it open (a logger, `done >> store`, `prog >> store &`), or of any where another program has the file open (a reader such as `tail -f`, or a `tsvz` that waits for the lock, as where several workers take jobs from one list: beside a shell loop without a pause four of them lost 7 jobs in some 2,000 `popitem`s on CentOS 7, 26 in 30 on a Mac; a `popitem` on an NFS server beside a client's loop 54 in 700. 5.35's mostly did not end before such a loop did, and lost 1 in 503, none in 7 and 5 in 684), where the file is another user's or on a share, where the program that rewrites handles SIGURG itself, and on a Mac, can be lost
+  until it is. (Only a shell that a busy machine holds up with the file open can still meet the cut in a pause, below: 1 of 400 scrubs beside two endless loops on two processors.) A row of a program that keeps it open (a logger, `done >> store`, `prog >> store &`), or of any where another program has the file open (a reader such as `tail -f`, or a `tsvz` that waits for the lock, as where several workers take jobs from one list: beside a shell loop without a pause four of them lost 3 jobs in 40 `popitem`s on CentOS 7, from a `.gz` list 4 in 1,143, on a Mac 26 in 30; a `popitem` on an NFS server itself beside a client's loop 54 in 700; on a very busy machine beside bursts of jobs four workers 557 in some 8,000. In 5.35 none in 4, 1 in 496, none in 7, 5 in 684 and 219: its `popitem`s from a plain list mostly did not end before such a loop did. This is more than in 5.35, and deferred: planned for 5.37), where the file is another user's or on a share, where the program that rewrites handles SIGURG itself, and on a Mac, can be lost
   in the very instant in which the file is written or cut, with no message, and on a busy machine all that came in some milliseconds. Programs that lock the file lose none. Runs that lost a row (scrubs of 8 KB on XFS, of 1 MB on NFS; with blocks, scrubs and `pop`s):
 
   | beside | 5.36 | 5.35 | 5.34 |
@@ -1260,7 +1260,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
   - **In the moment of the cut** (on CentOS 7 0.1 ms for 8 KB, 1 ms for 10 MB, 3.8 ms at the longest; 5.36) a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (Of 10,000 `tar`s one after another
-    beside a loop of `popitem`s 63 failed so or as the file changed, with 5.35 42.) A signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it: open no store in a signal handler.
+    beside a loop of `popitem`s 63 failed, 30 of them so, with 5.35 42.) A signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it: open no store in a signal handler.
   - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or
     of the shorter of the last two where rows come singly (5.36), 2 to 4 ms at the most. Others wait for the lock as long: up to 1 s beside 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
     that compute, as in 5.34), and some 2 s longer beside another host's rows on NFS, or on a slow FUSE mount beside a program whose pauses are shorter than some five looks at the end of the
@@ -1402,7 +1402,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   for that one byte (on ext4 and XFS a file that also fills its last block), or a `.tsv.gz` while a row of the store's own waits.
 - The way out: `tsvz append`, or any append of TSVZ's own, ends the line first.
 - Why: from 5.34 on a store goes on following a file that a failed rewrite left as it was, so that rows which others removed do not come back.
-- Revisit when: 5.36: whether what is left of it is worth a fix, or is a known limitation.
+- Revisit when: the next version: whether what is left of it is worth a fix, or is a known limitation.
 - Noted: 2026-12-28, found by the last reading of 5.34; narrowed in 5.35.
 
 ### The next append to a compressed .tsvz store makes a row of a last line that has no end
