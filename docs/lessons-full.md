@@ -1580,11 +1580,3 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the write runs on a thread of its own, which nothing can call back from the kernel's wait for a lock, and the end of the program waited for that thread, whatever it was at.
 - Lesson: a wait that nobody can end from outside is left behind, not waited for. The work asks once more, with the lock in its hand and before its first change, whether anybody still wants it. Whoever leaves says so first and looks
   then whether the work has begun; the work says first that it begins and looks then whether anybody is left: so one of the two always sees the other, and only what has begun is waited for.
-
-## 2026-12-30 TSVZ 5.37: a cut whose lease is refused waits
-- Changed: where the lease of a file on a disk of the host's own is refused as a rewrite is to cut it, the cut waits as beside a program of which no pause is known, for 2 to 4 ms in which no row comes, and asks for the lease again
-  at each look. It cut at once where no row had come during the rewrite.
-- Why we had to change: a lease is refused while somebody has the file open. That is most often a shell that has just opened it for its `>>` and is about to write: the cut came in the worst moment, and beside one worker a build
-  of the Rust port with 5.36's rule lost as many jobs as without a lease (5 of 5,329; with the wait none of 2,491).
-- Original design was wrong because: the refusal was taken for "no lease here", as on a share, where nothing can be known of who has the file open.
-- Lesson: a refusal is news too. Where the system says that somebody is there, do not go on as if nothing were known of anybody.
