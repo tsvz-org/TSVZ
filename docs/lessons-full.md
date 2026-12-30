@@ -1572,3 +1572,11 @@ entries go last, in the same commit as the change:
   a condition on the kind of the lock (under a `lockf` lock the file cannot be opened again, so there a pop waited until the list held still).
 - Original design was wrong because: the store and the rewrite were two parts that each knew how to read the file; the lock made sure that nobody wrote between them, but only for programs that take it.
 - Lesson: what a step decides by and what it changes are read through one handle, up to one end. With two views each way in which they can differ needs a rule of its own.
+
+## 2026-12-30 TSVZ 5.37: a write that waits for the lock is taken back by the Ctrl-C that ends it
+- Changed: a `tsvz` command, or a `TSVZClient` that works on the files itself, whose `append`, `set`, `delete`, `pop`, `popitem` or `setdefault` is cut by a Ctrl-C (or by what a signal handler raises) while it waits for another
+  program's lock writes nothing, and the command ends at once with 130. An `append` and a `set` wrote their row once they had the lock, also minutes later; a `pop` kept its row, and the command ended only then.
+- Why we had to change: a command that somebody has ended, exit status 130, wrote its row all the same. On a network share whose lock service did not answer it did so ten minutes later, and only a second Ctrl-C ended it.
+- Original design was wrong because: the write runs on a thread of its own, which nothing can call back from the kernel's wait for a lock, and the end of the program waited for that thread, whatever it was at.
+- Lesson: a wait that nobody can end from outside is left behind, not waited for. The work asks once more, with the lock in its hand and before its first change, whether anybody still wants it. Whoever leaves says so first and looks
+  then whether the work has begun; the work says first that it begins and looks then whether anybody is left: so one of the two always sees the other, and only what has begun is waited for.

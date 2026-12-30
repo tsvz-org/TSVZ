@@ -5084,7 +5084,7 @@ def test_cli_bulk_set_is_one_batch(tmp_path, monkeypatch):
 
 	def spy(path, payload, reporter, **kwargs):
 		if payload:  # (an append of no rows makes the store)
-			payloads.append(payload)
+			payloads.append(payload(None))
 		return real(path, payload, reporter, **kwargs)
 	monkeypatch.setattr(TSVZ, '_specAppendPayload', spy)
 	data = ''.join('k{}\tv{}\n'.format(i, i) for i in range(10000))
@@ -6609,7 +6609,7 @@ def test_a_request_that_comes_as_the_handler_stops_is_not_answered_and_the_clien
 		thread.join(10)
 	other.close()
 	client.close()
-	assert raised == [] and came == [b'a\t1\n']  # (b is written by the client itself)
+	assert raised == [] and [payload(None) for payload in came] == [b'a\t1\n']  # (b is written by the client itself)
 	assert open(p, 'rb').read() == b'a\t1\nb\t2\n'
 
 
@@ -39396,3 +39396,98 @@ def test_the_first_byte_is_written_again_before_a_cut_only_where_others_can_have
 	with open(p, 'r+b') as f:
 		TSVZ._cutBehind(f.fileno(), 200, 100)
 	assert wrote == ([] if alone else [(0, 1)]) and _bytes(p) == b'a\t1\n' * 25
+
+
+#: ARGV: TSVZ's directory, then a command line of tsvz: run, it says on standard output that it is about to lock a file.
+_SAYS_THAT_IT_LOCKS = r"""
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+real = TSVZ._lockFile
+
+def locks(f, mode=TSVZ._REWRITE):
+	os.write(1, b'locks\n')
+	return real(f, mode)
+signal.signal(signal.SIGINT, signal.default_int_handler)
+TSVZ._lockFile = locks
+sys.argv[1:] = sys.argv[2:]
+TSVZ.__main__()
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='SIGINT')
+@pytest.mark.parametrize('name, command', [
+	('s.tsv', ['append', 'k', 'v']), ('s.tsv', ['set', 'k', 'v']), ('s.tsv.gz', ['append', 'k', 'v']), ('s.tsvz', ['append', 'k', 'v']), ('s.tsv', ['delete', 'a']), ('s.tsv', ['popitem']),
+	('s.tsvz', ['pop', 'a']), ('jobs.tsv', ['append', 'j3']), ('jobs.tsv', ['popitem']), ('jobs.tsv.gz', ['pop', 'j1']), ('jobs.tsv', ['delete', 'j1']), ('s.tsv', ['scrub']), ('s.tsvz', ['clear'])])
+def test_one_ctrl_c_ends_a_command_that_waits_for_another_programs_lock_and_nothing_is_written(tmp_path, name, command):
+	# (an append and a set went on waiting, and wrote their row once they had the lock, though they ended with 130; a pop ended only once the lock was free)
+	p = str(tmp_path / name)
+	_touch(p, _member(name, b'j1\nj2\n' if name.startswith('jobs') else b'a\t1\nb\t2\na\t3\n'))
+	before = _bytes(p)
+	with open(p, 'r+b') as f:
+		TSVZ._lockFile(f, TSVZ._APPEND)  # (reads go on)
+		child = subprocess.Popen([sys.executable, '-c', _SAYS_THAT_IT_LOCKS, HERE, command[0], p] + command[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+		try:
+			assert child.stdout.readline() == b'locks\n'
+			time.sleep(0.3)  # (it waits by then; sooner, it ends as well)
+			child.send_signal(signal.SIGINT)
+			assert child.wait(timeout=20) == 130, child.stderr.read()
+		finally:
+			child.kill()
+			child.communicate()
+			TSVZ._unlockFile(f)
+	time.sleep(0.1)
+	assert _bytes(p) == before
+
+
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsv.gz', 's.tsvz', 's.tsvz.gz'])
+def test_a_set_whose_waiter_left_while_another_program_held_the_file_is_not_written_and_the_next_one_is(tmp_path, monkeypatch, name):
+	p = str(tmp_path / name)
+	_touch(p, _member(name, b'a\t1\n'))
+	c, there, lock, wait = TSVZ.TSVZClient(p), threading.Event(), TSVZ._lockFile, TSVZ._ServeWriter.wait
+
+	def locks(f, mode=TSVZ._REWRITE):
+		if mode != TSVZ._READ:
+			there.set()
+		return lock(f, mode)
+
+	def interrupted(job):
+		assert there.wait(20)
+		raise KeyboardInterrupt
+	with open(p, 'r+b') as f:
+		lock(f)
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ, '_lockFile', locks)
+			m.setattr(TSVZ._ServeWriter, 'wait', staticmethod(interrupted))
+			with pytest.raises(KeyboardInterrupt):
+				c['gone'] = ['gone', '1']
+		assert TSVZ._ServeWriter.wait is wait
+		TSVZ._unlockFile(f)
+	c['b'] = ['b', '2']
+	c.close()
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}
+
+
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsv.gz', 's.tsvz'])
+def test_a_set_that_is_under_way_as_its_waiter_leaves_is_written_whole(tmp_path, monkeypatch, name):
+	# (the command's end would cut it)
+	p = str(tmp_path / name)
+	_touch(p, _member(name, b'a\t1\n'))
+	c, there, left, write = TSVZ.TSVZClient(p), threading.Event(), threading.Event(), TSVZ._writeAll
+
+	def writes(fd, data):
+		there.set()
+		assert left.wait(20)
+		time.sleep(0.2)
+		return write(fd, data)
+
+	def interrupted(job):
+		assert there.wait(20)
+		left.set()
+		raise KeyboardInterrupt
+	monkeypatch.setattr(TSVZ, '_writeAll', writes)
+	monkeypatch.setattr(TSVZ._ServeWriter, 'wait', staticmethod(interrupted))
+	with pytest.raises(KeyboardInterrupt):
+		c['b'] = ['b', '2']
+	c.close()  # (waits for it)
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}

@@ -11327,7 +11327,9 @@ class _ServeWriter(object):
 
 	def __init__(self, store):
 		self.store = store
-		self.queue = deque()  # the jobs: [payload, durable, done (a _Flag), error]; a barrier's has no payload, run's a function
+		# (left: whoever waited for it has gone; begun: it writes, or is about to: goes)
+		self.queue = deque()  # the jobs: [payload, durable, done (a _Flag), error, left, begun]; a barrier's has no payload, run's a function
+		self.batch = []  # those that the thread has taken and not done yet
 		self.wake = _Flag()  # set when a job is queued and when the store closes
 		self.busy = False  # True from before the thread takes a batch until its jobs are done (barrier)
 		self.stopped = False  # True once the thread takes its last batch (_queue)
@@ -11353,10 +11355,13 @@ class _ServeWriter(object):
 		return True
 
 	def submit(self, payload, durable):
-		job = [payload, durable, _Flag(), None]
+		job = [payload, durable, _Flag(), None, False, False]
+		self._enter(job)
+		return job
+
+	def _enter(self, job):
 		if self.closing or not self._queue(job):
 			raise RuntimeError('the store is closing')
-		return job
 
 	@staticmethod
 	def wait(job):
@@ -11365,12 +11370,24 @@ class _ServeWriter(object):
 		if job[3] is not None:
 			raise job[3]
 
+	def goes(self, job):
+		"""Whether ``job`` is to be written still, asked by the thread right before, the file locked: not where whoever waited for it has left (a Ctrl-C), as that
+		one was told that it was not done. (Each says its own first and looks then: of the two one sees the other, so close() never leaves one that writes.)"""
+		job[5] = True
+		return not job[4]
+
 	def run(self, act):
 		"""What ``act()`` gives, called by the thread: a write that decides under the file's lock (a pop's). Not in the caller's thread:
 		a signal handler of the program that writes to the store would wait there, for ever, for the lock that the call it
-		interrupted holds."""
-		gave = []
-		self.wait(self.submit(lambda: gave.append(act()), False))
+		interrupted holds. ``act`` gets a function that it calls right before it writes (goes)."""
+		gave, job = [], [None, False, _Flag(), None, False, False]
+		job[0] = lambda: gave.append(act(functools.partial(self.goes, job)))
+		try:
+			self._enter(job)
+			self.wait(job)
+		except BaseException:
+			job[4] = True
+			raise
 		return gave[0]
 
 	def barrier(self):
@@ -11378,18 +11395,22 @@ class _ServeWriter(object):
 		# The queue looked at before busy: a job queued before this that is not in it any more was taken while busy was
 		# True, which stays True until the job is done.
 		if self.queue or self.busy:
-			job = [b'', False, _Flag(), None]  # done once every job before it is
+			job = [b'', False, _Flag(), None, False, False]  # done once every job before it is
 			if self._queue(job):
 				job[2].wait()
 			else:
 				self.thread.join()  # (its last batch: written once it ends)
 
 	def close(self):
-		"""Write everything queued, fsync it, and stop the thread."""
+		"""Write everything queued, fsync it, and stop the thread. Not waited for where it waits for another program's lock for a job that nobody waits for any more:
+		it writes nothing then, and ends with the program or once it has the lock."""
 		self.closing = True
 		self.wake.set()
-		self.thread.join()
 		_SERVE_OPEN_WRITERS.discard(self)
+		jobs = self.batch + list(self.queue)
+		if jobs and all(left and not begun for _, _, _, _, left, begun in jobs):
+			return
+		self.thread.join()
 		self.store = None  # no cycle: a closed store's rows are freed now, not by the collector at exit
 
 	def _run(self):
@@ -11400,7 +11421,7 @@ class _ServeWriter(object):
 			# one queued before is in it.
 			self.stopped = self.closing
 			self.busy = True
-			batch = []
+			batch = self.batch = []
 			while True:
 				try:
 					batch.append(self.queue.popleft())
@@ -11418,7 +11439,7 @@ class _ServeWriter(object):
 			if writes:
 				durable = any(job[1] for job in writes)
 				try:
-					self.store._append(b''.join(job[0] for job in writes), durable)
+					self.store._append(lambda f, writes=writes: b''.join(job[0] for job in writes if self.goes(job)), durable)
 				except Exception as e:
 					error = e
 					_warn('TSVZ error: {}: a batch of {} writes failed: {}'.format(self.store.path, len(writes), e),
@@ -11433,6 +11454,7 @@ class _ServeWriter(object):
 				if job[0]:
 					job[3] = error
 				job[2].set()
+			self.batch = []
 			self.busy = False
 		if self.unsynced:
 			try:
@@ -11928,9 +11950,10 @@ class _ServeStore(object):
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
 
-		def drop():
+		def drop(goes=None):
 			try:
-				return _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8', self.delimiter, True, take)
+				return _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8', self.delimiter, True,
+									   goes and functools.partial(take, goes))
 			finally:
 				self.parts = None  # read again at the next request (``asNow`` read no further than the rewrite does)
 		dropped = self.writer.run(drop) if asNow else drop()  # (a delete's here, where a Ctrl-C ends the wait for another program's lock)
@@ -11958,7 +11981,11 @@ class _ServeStore(object):
 		if queued is None:
 			return
 		if queued[1] or written:
-			self.writer.wait(queued[0])  # (a durable job is done once it is fsync'd)
+			try:
+				self.writer.wait(queued[0])  # (a durable job is done once it is fsync'd)
+			except BaseException:
+				queued[0][4] = True  # (a Ctrl-C: it is not written, unless it is under way)
+				raise
 
 	def write(self, rows, sync, log, written=False):
 		"""Append ``rows`` (``[(cells, marker), ...]``) as one batch: ``set`` and its bulk input."""
@@ -12025,22 +12052,22 @@ class _ServeStore(object):
 			rows, answer = look()
 			return rows
 
-		def take():  # (asked last, right before the write: a Ctrl-C from here on is told which job that is)
+		def take(goes):  # (asked last, right before the write: a Ctrl-C from here on is told which job that is)
 			nonlocal rows, taken
 			taken = rows and answer
-			if cut:
+			if not goes():
 				rows = taken = None  # (nobody waits for the answer any more: the row stays)
 			return rows
 
-		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
-			return asNow(f) and take() and (text if rows == made else self._payload(rows, log, None if self.spec else first))
+		def payload(goes, f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
+			return asNow(f) and take(goes) and (text if rows == made else self._payload(rows, log, None if self.spec else first))
 
 		def notSynced(e):  # (a pop's row is out of the file: its answer is its only copy. A stop says it too: flush)
 			self.writer.unsynced, self.writer.syncError = True, e
 			_warn('TSVZ error: {}: fsync failed: {}'.format(self.path, e), log, 'error')
 
-		def append():
-			self._append(payload, durable and not drops)
+		def append(goes):
+			self._append(functools.partial(payload, goes), durable and not drops)
 			if rows:  # (as after a batch of the writer's own)
 				self.writer.failing, self.writer.unsynced = None, self.writer.unsynced or not durable
 				if self._durable(sync) and (drops or not durable):  # (or what was just followed asks for it)
@@ -12052,7 +12079,7 @@ class _ServeStore(object):
 						notSynced(e)
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
-			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
+			fresh, rows = False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
 			taken = None  # (the answer whose row the writer thread takes out just now, or has)
 			try:
 				while rows is None:
@@ -12078,7 +12105,6 @@ class _ServeStore(object):
 						self.writer.run(append)
 					fresh = True
 			except BaseException as e:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
-				cut = True
 				# (its row is in nobody's hands then, whatever a signal handler raised: said now, as a second Ctrl-C would end that thread too, and to the store's
 				# logger, as no reply is going to carry it)
 				if drops and taken and not getattr(e, 'ofJob', False):

@@ -1195,12 +1195,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### A Ctrl-C on a pop in a one-column file that waits for another program ends it only once that is done
 - Kind: known limitation
-- What the operator sees: `tsvz pop` or a `TSVZClient` waits for the lock of a one-column `.tsv` file (another program's long rewrite, or one
-  that holds the file), and a Ctrl-C ends the program only once that lock is free; the row stays. So does a `tsvz serve` stopped by a Ctrl-C
-  while such a `pop` waits. 5.21 ended at once (the server 2 s after the Ctrl-C), as a delete in such a file still does. On files of two
-  columns and `.tsvz` stores a `pop` waited like this in 5.21 too.
-- Why: the step runs on the thread that writes. In the caller's thread, a signal handler that sets a row would hold up every program that
-  appends.
+- What the operator sees: a `tsvz serve` that is stopped by a Ctrl-C while a `pop` that it was sent waits for the lock of a one-column `.tsv`
+  file (another program's long rewrite, or one that holds the file) ends only once that lock is free. (A `tsvz` command and a `TSVZClient`
+  without a server end at the first Ctrl-C from 5.37 on, and nothing is written. Up to 5.36 a `pop` waited so too, and an `append` or a `set`
+  wrote its row once it had the lock.)
+- Why: the server waits for the thread that writes, which can still have rows to write that it has answered for.
 - Revisit when: someone meets it.
 - Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
   Asked for: no.

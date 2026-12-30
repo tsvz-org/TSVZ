@@ -571,6 +571,8 @@ The file formats are unchanged. Restart a running `tsvz serve`.
 - **A `tsvz append` (and any append of TSVZ's own) to a compressed file no longer breaks a block that another program is just writing** (`gzip -c >>` of many rows, which writes it in pieces): it waits until the block is
   whole, or has stood still for 10 ms. Up to 5.36 it wrote between two pieces, and the block's rows were lost: in a test 1,193 of 1,195 blocks, now 22 of 2,163, on a busy machine. An append to a file with no such block takes as long as before.
   A `TSVZed` waits so too, before it appends, rewrites its file or takes in what others have written there: its own rewrite left out a block that was not all there yet, with a `.damaged-` copy.
+- **One Ctrl-C ends a `tsvz append`, `set`, `pop` or `popitem` that waits for another program's lock,** exit status 130, and nothing is written. Up to 5.36 it went on waiting, and an `append` or a `set` wrote its row once it had
+  the lock, though it exited 130. The same holds for a `TSVZClient` without a server. A write that has begun is finished.
 
 ## Upgrading to 5.36 from 5.35
 
