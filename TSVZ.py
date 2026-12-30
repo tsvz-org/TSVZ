@@ -11758,13 +11758,15 @@ class _ServeStore(object):
 		self.mine = self.stamps.get(self.path)
 		self.known = None  # the file's bytes as parsed (for _readAfter), when they end with a whole line, and a whole member
 		self.header = self.given  # (no line 1: a write puts the header first)
-		# (a compressed file of no byte is no list to read: on a Python without its codec a read of it said that it tries it as it is)
-		if self.parts and not (_isCompressedFile(self.path) and self.stamps[self.path] and not self.stamps[self.path][1]):
+		if self.parts:
 			try:
 				codec = _fileCodec(self.path)
+				# A compressed file of no byte is no list to read (on a Python without its codec a read of it said that it tries it as it is). It is opened all the same: one that
+				# may not be read fails, as a plain one does.
+				empty = codec and self.stamps[self.path] and not self.stamps[self.path][1]
 				# The bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
 				with contextlib.suppress() if held else _readLock(self.path), contextlib.suppress() if held else open(self.path, 'rb') as src, contextlib.closing(
-						_HashingReader(held or src) if not codec else _openStreams(codec, _HashingReader(held or src)) if _codecSupported(codec) else
+						io.BytesIO() if empty else _HashingReader(held or src) if not codec else _openStreams(codec, _HashingReader(held or src)) if _codecSupported(codec) else
 						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:

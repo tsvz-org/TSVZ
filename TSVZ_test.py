@@ -40208,3 +40208,16 @@ def test_an_empty_zst_list_is_read_without_a_word_where_this_python_has_no_zstd(
 	assert ''.join(capsys.readouterr()) == ''
 
 
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0, reason='root reads a file of mode 000')
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.bz2', 'tsv.xz', 'tsv.zst'])
+def test_an_empty_compressed_list_that_may_not_be_read_fails_as_a_plain_one_does(tmp_path, suffix):
+	# (it was skipped by its size alone: `len`, `keys` and `verify` said 0 and `popitem` 3)
+	p = str(tmp_path / ('q.' + suffix))
+	_touch(p)
+	os.chmod(p, 0)
+	try:
+		for command in ('len', 'keys', 'verify', 'popitem'):
+			status, out, err = _run(command, p)
+			assert status == 1 and 'Permission denied' in err, (command, status, out, err)
+	finally:
+		os.chmod(p, 0o600)
