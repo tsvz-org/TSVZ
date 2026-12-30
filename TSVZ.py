@@ -9360,7 +9360,7 @@ memoryOnly:{self.memoryOnly}
 				deque(itertools.islice(iter(self.appendQueue.popleft, None), len(queued)), maxlen=0)
 				if getattr(lines, 'widened', False) or not self:
 					# (no row left: the column count is what the file now says, as a reopen takes it)
-					self._readFrom(f, True, notes=True)
+					self._readFrom(_UpTo(f, end), True, notes=True)  # (as far as the text: a member that is just being written behind it is no damage)
 				elif not snapshot and any(self.defaults[1:]):
 					with self._memLock:
 						self.defaults = list(self.defaults)  # (a line of the file sets them now, see __init__)

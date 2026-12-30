@@ -39934,3 +39934,25 @@ def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_w
 		_touch(p, left[0])
 		assert set(TSVZ.readTabularFile(p, header='', verbose=False)) | {'j0'} == {'j%d' % i for i in range(2000)} | set(made), stops
 	assert stops > 5
+
+
+def test_a_store_that_is_cleared_beside_a_block_that_is_just_being_written_says_no_damage(tmp_path, monkeypatch, capsys):
+	# (it read its file again to the end, into the half that stands behind its own text)
+	p = str(tmp_path / 'q.tsv.gz')
+	_touch(p, _member('tsv.gz', b'k\tv\nj1\tv\n'))
+	late = _member('tsv.gz', b''.join(b'late%d\tv\n' % i for i in range(50)))
+	t = _stopped(p, header='k\tv', verbose=False)
+	_append_external(p, late[:20])
+	left = _goes_on_in_pieces(monkeypatch, p, [late[20:60]])
+	t.clear()
+	monkeypatch.undo()
+	assert left == []
+	said = ''.join(capsys.readouterr())
+	_append_external(p, late[60:])
+	t.checkExternalChanges()
+	t.rewrite()
+	t['mine'] = ['mine', '1']
+	t.commitAppendToFile()
+	t.close()
+	assert 'damaged' not in said and _kept_copies(p) == []
+	assert sorted(TSVZ.readTabularFile(p, header='k\tv', verbose=False)) == sorted(['late%d' % i for i in range(50)] + ['mine'])
