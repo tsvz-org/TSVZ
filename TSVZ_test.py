@@ -39069,8 +39069,9 @@ def test_a_row_appended_behind_a_hardMapToFile_that_was_put_back_stays_after_ano
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'a\t0\nb\t1\na\t2\nb\t3\n')
 	t = TSVZ.TSVZed(p, verbose=False, header='', append_check_delay=1000)
-	TSVZ.scrubTabularFile(p, verbose=False)  # (the store's row is queued, not yet written)
+	t.stopAppendThread()  # (it wrote at a time of its own)
 	t['b'] = ['b', 'new']
+	TSVZ.scrubTabularFile(p, verbose=False)  # (another program compacts it: the file is no longer as the store knows it)
 	sync, syncs = TSVZ._fsync, []
 
 	def first(fd):
