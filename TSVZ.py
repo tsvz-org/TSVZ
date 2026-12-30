@@ -26,6 +26,7 @@ import itertools
 import operator
 import os
 import re
+import signal
 import stat
 import struct
 import threading
@@ -47,10 +48,10 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.35'
+version = '5.36'
 __version__ = version
 author = 'pan@zopyr.us'
-COMMIT_DATE = '2026-12-27'
+COMMIT_DATE = '2026-12-30'
 
 DEFAULT_DELIMITER = '\t'
 DEFAULTS_INDICATOR_KEY = '#_defaults_#'
@@ -130,17 +131,22 @@ def _checkedMembers(f, codec, damage):
 
 	A zstd frame written without a content checksum (TSVZ always writes one, spec §16.8) is complete once it
 	decodes to its end.
+
+	Returns where the first member that is not all there begins, with no complete one behind it: a writer's, at work or killed (None where the file
+	ends otherwise).
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
 	given = lost = False
+	cut = None
 	while True:
 		if name == 'xz':
 			_skipZeros(src)
 		status, output, start, end, error = _readMember(src, codec)
 		if status == 'none':
-			return
+			return cut
 		if status == 'complete':
+			cut = None
 			if output:
 				if lost and not given:
 					yield b'\n'
@@ -148,11 +154,13 @@ def _checkedMembers(f, codec, damage):
 				yield output
 			continue
 		lost = True
+		if status == 'short' and cut is None:
+			cut = start
 		following = _nextMemberStart(f, codec, start + 1)
 		damage.append('the member at byte {} is cut short or its bytes do not decode ({}): left out{}'.format(
 			start, error or 'it ends before the member does', '' if following is None else ', the rest is read'))
 		if following is None:
-			return
+			return cut
 		src.seek(following)
 
 
@@ -777,13 +785,13 @@ def _fileKnown(fd, end=None):
 	return _fileIdentity(st), size, digest
 
 
-def _readAfter(f, known):
+def _readAfter(f, known, rest=True):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
 	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
 	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. (Not where they end in a zero byte, as a loss of
 	power can leave a line: with its end it is a damaged one, which was read as a row or a deletion without.) None when
 	``known`` is None, or the file is not one that begins with them: another file (an
-	identity of None stands for any), shorter, or other bytes there."""
+	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'')."""
 	if known is None:
 		return None
 	identity, size, digest = known
@@ -799,7 +807,7 @@ def _readAfter(f, known):
 		last = chunk[-1:]
 	if reader.digest.digest() != digest.digest():
 		return None
-	rest = reader.read()
+	rest = reader.read() if rest else b''
 	return rest, (_fileIdentity(os.fstat(f.fileno())), reader.size, reader.digest), not size or last == b'\n' or last != b'\0' and rest[:1] == b'\n'
 
 
@@ -899,13 +907,14 @@ def _tryRoom(name, there, pieces):
 			os.unlink(name)
 
 
-def _lookForRoom(fd, path, pieces, again):
-	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), for
-	``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need new room too (not _writesInPlace), by a trial (_tryRoom), for
-	what no figure shows. A write finds out only once it has taken all that there is, and what other programs write there just then fails."""
+def _lookForRoom(fd, path, pieces, again, jobList=False):
+	"""Raise ENOSPC (or EDQUOT) where there is no room for ``pieces`` behind what the file ``path``, open as ``fd``, holds, nor, on btrfs and ZFS (_ROOM_TWICE), and for a
+	``jobList`` on a mount that a server keeps (_KEPT_BY_SERVERS), for ``again`` as well: by the file system's own figure, and then, where a write over what a file holds may need
+	new room too (not _writesInPlace), by a trial (_tryRoom), for what no figure shows. A write finds out only once it has taken all that there is, and what other programs write
+	there just then fails."""
 	trial = None
 	if not _writesInPlace(fd):
-		if _mountType(fd) in _ROOM_TWICE:
+		if _mountType(fd) in (_ROOM_TWICE | _KEPT_BY_SERVERS if jobList else _ROOM_TWICE):  # (jobList: a `pop` or `delete` in a file of one column)
 			pieces = pieces + [again]
 		if path:
 			with _unlessStopped():  # (the store cannot be looked at: no trial)
@@ -920,17 +929,19 @@ def _lookForRoom(fd, path, pieces, again):
 		_tryRoom(*trial, pieces)
 
 
+#: The mounts that a server keeps: it (or the host of a virtual machine) may keep a file on one that writes each block anew. OrangeFS is pvfs2.
+_KEPT_BY_SERVERS = frozenset((
+	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+
 #: The file systems where a write over what a file holds needs new room, by the type that Linux gives their mounts. On a full disk a rewrite over the old text
 #: can stop half way there, and putting that back finds no room either (btrfs, up to 5.33: half the rows gone). tsvz-rs has the same list (src/parts.rs):
 #: change both. Not in it: other FUSE mounts, which hand a write on to a file system that they do not name (mergerfs does), and overlays (_writesInPlace).
-_WRITES_ANEW = frozenset((
-	'btrfs', 'zfs', 'bcachefs',  # (they write each block anew)
-	# (their servers, or the host of a virtual machine, may: they can keep a file on one of those. OrangeFS is pvfs2)
-	'nfs', 'nfs4', 'cifs', 'smb3', 'lustre', 'gpfs', 'beegfs', 'ceph', 'fuse.ceph-fuse', 'afs', 'pvfs2', 'wekafs', 'panfs', 'fuse.sshfs', 'fuse.glusterfs', '9p', 'virtiofs'))
+_WRITES_ANEW = frozenset(('btrfs', 'zfs', 'bcachefs')) | _KEPT_BY_SERVERS  # (the first three write each block anew)
 
 #: Where a rewrite looks for room for its new text a second time, beside the copy (_lookForRoom): btrfs and ZFS, and an overlay, which gets there only where it counts no
-#: inodes and lies on one of them. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a rewrite half way, and to ask for
-#: twice would refuse what goes through on the others. tsvz-rs has the same rule (src/parts.rs): change both.
+#: inodes and lies on one of them; and a `delete` or a `pop` in a file of one column, a job list, on a mount that a server keeps (_KEPT_BY_SERVERS): a line that such a
+#: rewrite leaves half made is a job that a later `pop` hands out. Everywhere else the copy's room is enough: a server that writes each block anew can still stop such a
+#: rewrite half way, and to ask for twice would refuse what goes through on the others. tsvz-rs has the same rule (src/parts.rs): change both.
 _ROOM_TWICE = frozenset(('btrfs', 'zfs', 'overlay', 'fuse.fuse-overlayfs'))
 
 
@@ -1142,6 +1153,24 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
+#: The file systems of a host's own, to which nobody writes but by way of it: a lease (_alone) holds back whoever opens a file there.
+_LOCAL = frozenset(('xfs', 'ext4', 'ext3', 'ext2', 'btrfs', 'zfs', 'bcachefs', 'f2fs', 'tmpfs', 'overlay', 'fuse.fuse-overlayfs'))
+
+
+def _alone(fd, stays=True):
+	"""Take a lease of the open file (Linux: fcntl(2), F_SETLEASE). Returns whether that went: then no other program has it open, and who opens it, as a shell does for each `>>`, waits until the
+	lease is given back (``stays`` False), or the file closed."""
+	try:
+		# (Whoever waits has the kernel send this process a signal: SIGIO, which ends a program, unless another is named. This one is passed over. Named each time: a lease that is given back sets it back.)
+		fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+		fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK if stays else fcntl.F_UNLCK)
+		return stays
+	except OSError as e:  # (another has it open; it is another user's; the file system has none)
+		if e.errno is None:  # (_unlessStopped)
+			raise
+		return False
+
+
 #: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. And when a server is asked that is not to be asked (again).
 _CUT_WAIT, _NEVER = 1, float('inf')
 
@@ -1150,9 +1179,12 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	"""Cut the open file at ``stop``, once what programs that take no lock have appended behind ``end`` is moved up to there. Returns whether they have appended any, or had before
 	(``beside``: during the rewrite).
 
-	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes once it has been still for a quarter to a half of the longest pause seen of it (2 to 4 ms at the most), or
-	for 2 to 4 ms and 500 looks where none is known of which that is 0.1 ms. (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of
-	them was the worst moment: 104 of 200 scrubs beside a logger of two lines every 2 ms lost a row.) Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and
+	What comes between the last look at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody else has it open, and who opens
+	it then waits (_alone; not on a share). Beside one that keeps it open (a logger, `done >> f`; or a shell that is held up right then) the cut comes in a pause of that program: once it has been still for a quarter to a half of the shorter of its last
+	two pauses where that is 0.1 ms or more, else of the longest seen (2 to 4 ms at the most), or for 2 to 4 ms and 500 looks where none is known of which that part is 0.1 ms.
+	(The shorter of two: of any two pauses in a row one is between the rows of a burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause
+	had been twice as long as the others: 14 of 600 scrubs beside `gzip -c >>` for each row lost one. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of them was
+	the worst moment: 104 of 200 scrubs beside a logger of two lines every 2 ms lost a row.) Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and
 	after as long again one: the first that comes, which beside a program that never pauses, or while other threads compute, can be much later."""
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
 		return beside
@@ -1161,8 +1193,12 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	# (what a pause is divided by: behind half of it the next row is still as far away as the last, and the rows of one burst come closer on each other than a quarter. By the clock, as a wait
 	# of a fixed length ends with the pause of each program that pauses as long, right as its next row comes)
 	part = 2 + began * 1e6 % 1000 / 500
-	# When the server is asked next; when the last row was seen, and the last look that found none; the longest time between those two; how many looks have found none since that row
-	ask, last, quiet, pause, looks = 0 if served else _NEVER, began, began, 0, 0
+	# When the server is asked next; when the last row was seen, and the last look that found none; the longest time between those two; how many looks have found none since that row; the time that
+	# the quickest look took (from one that found none to the next; 0: not known yet)
+	ask, last, quiet, pause, looks, quick = 0 if served else _NEVER, began, began, 0, 0, 0
+	gap = near = 0  # (the last pause, and the shorter of the last two: on NFS and SMB it was not measured)
+	# (no lease where the program handles SIGURG, _alone's signal, itself: it would be called each time somebody waits; and none on a system that has none)
+	alone, local = False, not served and _mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN)
 	while True:
 		now = time.monotonic()  # (before the look: a stall of this process is no pause of theirs)
 		over, late = now > began + _CUT_WAIT, now > began + 2 * _CUT_WAIT
@@ -1171,10 +1207,12 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		asks = now >= ask
 		sees = asks or ask == _NEVER
 		# (30 looks take some 40 us: a program that does not pause appends every 1 to 10 us, and one look alone can come while neither of the two runs. With 10 of them 19 of 700 rewrites
-		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. 500 looks and 2 ms: then a row comes in the cut once in 500 times at the most.)
-		few, long = 3 if asks else 30, 0.001 * part
-		still, least = (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
-		ready = sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
+		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. Where each takes long, three take longer than those 30 do: on a slow mount 30
+		# were longer than the pauses of a program that appends 50 rows a second, and the cut came after 2 s. 500 looks and 2 ms: then a row comes in the cut once in 500 times at the most.)
+		few, long = 3 if asks or quick > 0.00002 else 30, 0.001 * part
+		still, least = (min(near / part, long), min(few, 10)) if near >= 0.0001 and not served else (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
+		alone = alone or local and _alone(fd)
+		ready = alone or sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
 		if ready and not (asks or slow or late):
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
@@ -1185,6 +1223,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			return True
 		if ready and size <= end and not ((asks or slow) and _readAt(fd, end, 1)):
 			os.ftruncate(fd, stop)
+			if alone:  # (else it goes as the file is closed)
+				_alone(fd, False)
 			return beside
 		if asks:
 			ask = 2 * time.monotonic() - now  # (and then for as long not: a row that is seen meanwhile is this host's)
@@ -1194,10 +1234,13 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			beside, end, stop = True, end + len(more), stop + len(more)
 			# (the time of the row is taken here, after the look: held between the two for as long as the cut waits, this process took the row for an old one and cut right behind it. A program on this host also
 			# waits for our write, which a server can take milliseconds to sync: its next row is as far away from there)
-			pause, last, looks = max(pause, quiet - last), time.monotonic(), 0
+			near, gap = min(gap, quiet - last), quiet - last
+			pause, last, looks = max(pause, gap), time.monotonic(), 0
 			if not asks:
 				ask = _NEVER  # (this host sees its own rows as they come; to ask has them synced first, and more come meanwhile)
 		elif sees:
+			if looks:
+				quick = min(quick or _NEVER, now - quiet)
 			quiet, looks = now, looks + 1
 
 
@@ -1239,7 +1282,7 @@ def _putBack(fd, e, old, began, behind, stays, past, codec, copied):
 		_warn('TSVZ warning: ' + damaged)  # (an interrupt stays an interrupt)
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None, jobList=False):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -1253,7 +1296,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	the text twice, it is written over the old one at once, in one write from its start, but not where that needs a page more than there is; where even that may need room
 	(_writesInPlace) nothing is, and the room is tried first beside ``path`` (_tryRoom). What fails, puts back what was there
 	(_putBack) and raises. (A file that is not compressed and had no last line end keeps the one that it got.) An error of the cut or of the last sync undoes nothing: the text is
-	on the disk by then.
+	on the disk by then. (Of the latter, ``wrote`` says how long the text is, as the file is what it was to be.)
 	``says``: _inPages'. ``keep``: called with ``fd`` before the first change; where it gives False nothing is written. ``torn``: how many of the ``size``
 	bytes, at their end, are of no line (a .tsvz part's, never committed).
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
@@ -1351,7 +1394,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			old, copied = None, False
 			try:
 				if twice:
-					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text)
+					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text, jobList)
 				here = os.lseek(fd, 0, os.SEEK_END) > end  # (what shows before the server is asked again, this host has appended)
 				behind += _readAt(fd, stays, _sizeNow(fd, served) - stays)  # (the last look: some 30 us before the write)
 				stays = past = began + len(behind)
@@ -1440,7 +1483,11 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			came = _cutBehind(fd, past, stop, codec, bool(late))
 	else:
 		came = _cutBehind(fd, size, at, codec)
-	_fsync(fd)
+	try:
+		_fsync(fd)
+	except OSError as e:
+		e.wrote = at
+		raise
 	return True, at, came
 
 
@@ -1463,8 +1510,52 @@ def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
 			yield b''.join(parts)
 	written, end, _ = _writeText(f.fileno(), size, _pieces(chunks(), codec), codec, **how)
 	if not written:
-		_fsync(f.fileno())  # (what an append before it wrote)
+		try:
+			_fsync(f.fileno())  # (what an append before it wrote)
+		except OSError as e:
+			e.wrote = end  # (the file holds the text: what stands behind it came meanwhile)
+			raise
 	return end
+
+
+class _UpTo(object):
+	"""The first ``size`` bytes of the open binary file ``f``, read as a file that ends there. (No raw reader under an io.BufferedReader: that drops a Ctrl-C which
+	lands in its tell().)"""
+
+	def __init__(self, f, size):
+		self.f, self.size = f, size
+		self.seek, self.tell, self.fileno, self.flush = f.seek, f.tell, f.fileno, f.flush
+
+	def _left(self):
+		return max(self.size - self.f.tell(), 0)
+
+	def read(self, size=-1):
+		return self.f.read(self._left() if size < 0 else min(size, self._left()))
+
+	def readline(self, size=-1):
+		return self.f.readline(self._left() if size < 0 else min(size, self._left()))
+
+	def wholeMembers(self, codec):
+		"""Where the file (compressed in ``codec``) ends within a member, end where that member begins: a program that takes no lock is writing it just
+		now, and what it holds is no part of the file yet. A rewrite leaves its bytes behind the text, byte for byte, and the program goes on. (One
+		that a killed writer left looks the same, and stays too, until a member stands behind it.)"""
+		self.seek(0)
+		members = _checkedMembers(self, codec, [])
+		while True:
+			try:
+				next(members)
+			except StopIteration as e:
+				self.size = self.size if e.value is None else e.value
+				return
+
+	def __iter__(self):
+		left = self._left()
+		while left:
+			line = self.f.readline(left)
+			if not line:
+				return
+			left -= len(line)
+			yield line
 
 
 def _settled(f):
@@ -2196,7 +2287,9 @@ def _rewriteOption(name, when):
 	return property(lambda store: store.__dict__[name], put)
 
 
+#: path: a weak reference to its lock, which is there for as long as somebody holds it or waits for it. One that is gone leaves with the others, 100 at a time.
 _PATH_LOCKS = {}
+_dropDead = getattr(weakref, '_remove_dead_weakref', None)  # (one step: drops an entry only where its lock is gone. In every Python so far, for its WeakValueDictionary; without it the locks stay)
 
 
 def _pathLock(path):
@@ -2214,9 +2307,16 @@ def _pathLock(path):
 	at a section's start holds it from a Ctrl-C, and each site lets go of it on the way out of one
 	(``except BaseException: lock.letGo(); raise``).
 	"""
-	key = os.path.realpath(path)
-	# (setdefault: one step, where a guard lock could be left held by a Ctrl-C and stop every thread's writes, see _Flag)
-	return _PATH_LOCKS.get(key) or _PATH_LOCKS.setdefault(key, _SectionLock())
+	key, new, lock = os.path.realpath(path), _SectionLock(), None
+	if len(_PATH_LOCKS) > 100 and _dropDead:
+		for other in list(_PATH_LOCKS):
+			_dropDead(_PATH_LOCKS, other)
+	while lock is None:
+		# (each in one step, so that no two threads get two locks for one path: where a guard lock could be left held by a Ctrl-C and stop every thread's writes, see _Flag)
+		lock = _PATH_LOCKS.setdefault(key, weakref.ref(new) if _dropDead else lambda: new)()
+		if lock is None:
+			_dropDead(_PATH_LOCKS, key)
+	return lock
 
 
 #: The lock modes of ``_lockFile`` (spec §18.6): READ, taken by readers that make state out of the file, shared, for the
@@ -4563,14 +4663,19 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
 	def build(f):
+		codec = _fileCodec(fileName)
+		if codec and callable(keys):
+			f.wholeMembers(codec)  # (the keys are named from the list as far as it is read here)
 		named = keys(f) if callable(keys) else keys
 		if not named:
 			done.append(None if named is None else True)
 			return None
 		try:
 			# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
-			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, consumed, encoding, delimiter), []
+			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, codec)), header, consumed, encoding, delimiter), []
 			if width <= 1:
+				if codec and not callable(keys):  # (here: a delete in a file of two columns or more reads its first lines alone)
+					f.wholeMembers(codec)
 				raw = _legacyLinesIn(f, fileName, delimiter, encoding, damage)
 				if damage and not raw:
 					raise damage[0]
@@ -4598,7 +4703,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		return None
 	if _noFile(fileName):
 		return False
-	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed)
+	_specRewriteInPlace(fileName, None, build=build, keep=lambda fd: not damage or _specBackupPart(fileName, fd), headed=headed, jobList=True)
 	return done[0]
 
 
@@ -5864,7 +5969,7 @@ def _specUnsteady(parts, infos):
 		if appended and info.seen:
 			try:
 				with open(info.path, 'rb') as f:
-					appended = _readAfter(f, info.seen) is not None
+					appended = _readAfter(f, info.seen, False) is not None
 			except OSError:
 				appended = False
 		if not appended:
@@ -6373,7 +6478,7 @@ def _specSnapshot(fileName):
 	return parts, (_specFileStamp(parts[0]) if len(parts) == 1 else None)
 
 
-def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None):
+def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None, known=None, keep=None, says=b'', headed=False, delimiter=None, jobList=False):
 	"""Replace a part's bytes in place (same inode, spec §18.7 / §19.8): the write of a spec store's scrub and
 	clear, and of a legacy file's (_legacyReplace, _legacyDropKeys).
 
@@ -6389,13 +6494,16 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	otherwise, is no longer than it was, or ends within a line or a member, the file stays as it was and None is returned.
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
-	and the write. ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
+	and the write. It reads as far as the file went at the last look before (_UpTo): what a program that takes no lock appends from then on stays, and is
+	not given by a pop, which gave it twice (5.36). ``build`` can move that end back, to leave out a member that is not all there (_UpTo.wholeMembers).
+	``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
 	begun, rest = expect, b''
 	pieces = None if build else list(_pieces((content,), codec, memberSize))  # (before the lock)
-	if known and not known[1]:
+	read = known and known[1]
+	if not read:
 		known = None  # (nothing was read: every file begins with that, one that another program has begun since too)
 	if expect is not None and _specFileStamp(path) != expect:
 		# (looked at before the lock too: where nobody comes in between, it is held for the write alone, not while what was read is compared)
@@ -6410,7 +6518,11 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 		with lock:
 			with open(path, 'r+b') as f:
-				_lockFile(f, mode=_REWRITE)
+				try:
+					_lockFile(f, mode=_REWRITE)
+				except OSError as e:
+					e.unchanged = True  # (nothing is written yet: a pop says that its job is in the file)
+					raise
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
@@ -6429,19 +6541,20 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						return None  # (the first copy of a rewrite that was killed since the read, no rows of another program: _writeText)
 					if rest:
 						size, stamp = known[1], None
-					elif known and not codec and known[1] < size:  # (a .tsvz part ends within a line, which was never committed)
+					elif read is not None and not codec and read < size:  # (a .tsvz part ends within a line, which was never committed)
 						if _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
-						torn = size - known[1]
+						torn = size - read
 					if expect is None and not codec:
 						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
-						content = build(f)
+						upTo = _UpTo(f, size)  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
+						content = build(upTo)
 						if content is None:
 							return False, stamp
-						pieces = _pieces((content,), codec, memberSize)
+						size, pieces = upTo.size, _pieces((content,), codec, memberSize)  # (build can have moved the end back)
 					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
-									  expect is not None and not codec, path)
+									  expect is not None and not codec, path, jobList)
 					if done is None:
 						return None
 					written, _, more = done
@@ -9118,8 +9231,12 @@ memoryOnly:{self.memoryOnly}
 			except BaseException as e:
 				if started:
 					self.dirty = self.deSynced = True  # made again from memory by the next rewrite
-					if whole and getattr(e, 'unchanged', False):
-						self._damaged, followed = False, True  # (_known stays, so what others did to the file meanwhile is taken in as ever)
+					end = getattr(e, 'wrote', end)  # (what stands behind that is another program's: the next rewrite takes it in, _syncFrom)
+					if getattr(e, 'unchanged', False):  # (it is as it was)
+						if whole:  # (_known stays, so what others did to the file meanwhile is taken in as ever)
+							self._damaged, followed = False, True
+						else:  # (memory is to go over what was there; what others have appended behind that is taken in, and nothing that was there before comes back)
+							end = size
 				raise
 			finally:
 				try:
@@ -9127,7 +9244,7 @@ memoryOnly:{self.memoryOnly}
 						# What it wrote, or what stopping it left (the damage): read through the descriptor, before the
 						# file is let go of. Its time is noted as this object's own.
 						if not followed:
-							self._known, self._unseen = _fileKnown(f.fileno(), None if self._damaged else end), False
+							self._known, self._unseen = _fileKnown(f.fileno(), end), False
 						self.externalFileUpdateTime = getFileUpdateTimeNs(self._fileName)
 				except Exception:
 					self._known = None
@@ -9854,6 +9971,10 @@ memoryOnly:{self.memoryOnly}
 				if self._unattended():  # the exit let go of the store (abandoned) while this waited for the lock
 					return self
 				known = None if self._changedSince(f) else self._known
+				if known and known[1] and not codec:
+					f.seek(known[1] - 1)
+					if f.read(1) == b'\0':  # (a last line that ends in zero bytes, as a loss of power can leave it, reads otherwise with the end that this append gives it: the file is read anew, _readAfter)
+						known = None
 				if known is None and codec and not self._damaged and self.monitor_external_changes:
 					# Damage in the first member of a compressed file stops the reads of 5.30 and older (L5): rows appended after it would
 					# be read by none of them. What another process appended after the
@@ -9921,7 +10042,9 @@ memoryOnly:{self.memoryOnly}
 						reporter.flush()
 					mark = known if known is not None else looked if self._unseen else None  # (not once damaged: _known
 					# is then what the merge rule takes in after, _syncFrom)
-					if mark is not None and stat.S_ISREG(os.fstat(f.fileno()).st_mode):  # /dev/null holds none of it
+					# (while damaged not past a row of another program that came since the look: the next rewrite finds other bytes there, and writes over all others appended)
+					if mark is not None and stat.S_ISREG(os.fstat(f.fileno()).st_mode) and (  # /dev/null holds none of it
+							not self._damaged or os.fstat(f.fileno()).st_size == mark[1] + len(written[0])):
 						# What it wrote, not what the file now holds: another writer's append that lands meanwhile
 						# (one that takes no lock) is still to be read, and one that landed first fails the next look.
 						digest = mark[2].copy()
@@ -11258,7 +11381,7 @@ class _ServeWriter(object):
 					try:
 						job[0]()
 					except Exception as e:
-						job[3] = e
+						e.ofJob, job[3] = True, e  # (its own error: _atomic tells it from one that a signal handler raised in the thread that waits)
 					job[0] = None
 			writes = [job for job in batch if job[0]]
 			error = None
@@ -11349,8 +11472,9 @@ class _ServeStore(object):
 								 strict=False, delimiter=self.delimiter)
 
 	# -- reading the files ---------------------------------------------------
-	def reload(self, log):
-		"""Replay the whole store. (The caller has the lock; in _atomic the writer thread calls it while the thread that has it waits.)"""
+	def reload(self, log, upTo=None):
+		"""Replay the whole store; ``upTo``: of a loose file only its first ``upTo`` bytes. (The caller has the lock; in _atomic the writer thread calls it while the thread
+		that has it waits.)"""
 		reporter = _Reporter(self.path, log)
 		reporter.follows = True
 		try:
@@ -11358,7 +11482,7 @@ class _ServeStore(object):
 			if self.spec:
 				self._loadSpec(reporter, log)
 			else:
-				self._loadLegacy(reporter, log)
+				self._loadLegacy(reporter, log, upTo)
 			self.unreadable = reporter.incomplete()
 			self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
 		except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
@@ -11440,9 +11564,11 @@ class _ServeStore(object):
 		self.known = info.known if info is not None else None  # as read: the part may be rewritten since
 		self.mine = self.stamps.get(self.parts[-1]) if self.parts else None
 
-	def _loadLegacy(self, reporter, log):
+	def _loadLegacy(self, reporter, log, upTo=None):
 		self.parts = [self.path] if _fileThere(self.path, reporter) else []
 		self.stamps = self._stamps(self.parts)
+		if upTo is not None:  # (no further than that is read: the next look goes on there)
+			self.stamps = {path: stamp and stamp[:1] + (min(stamp[1], upTo),) + stamp[2:] for path, stamp in self.stamps.items()}
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
 		self.width, self.offset, self.lineNo, self.tailSeen = -1, 0, 0, b''
@@ -11453,9 +11579,11 @@ class _ServeStore(object):
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
 			try:
 				codec = _fileCodec(self.path)
+				def seen(src):
+					return _HashingReader(src if upTo is None else _UpTo(src, upTo))
 				# The bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
 				with _readLock(self.path), open(self.path, 'rb') as src, contextlib.closing(
-						_HashingReader(src) if not codec else _openStreams(codec, _HashingReader(src)) if _codecSupported(codec) else
+						seen(src) if not codec else _openStreams(codec, seen(src)) if _codecSupported(codec) else
 						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:
@@ -11536,6 +11664,7 @@ class _ServeStore(object):
 		if (codec or not self.spec) and end < len(data):
 			return False  # 3.39 reads an unterminated last line as a record; a reload does too (a member's may go on in the next)
 		took = raw if codec else raw[:end]  # (a plain .tsvz part's unfinished last line is read again)
+		size = self.known[1] + len(raw)
 		known = (None, None), self.known[1] + len(took), self.known[2].copy()
 		known[2].update(took)
 		parts, self.parts = self.parts, None  # (until all of it is done: after an error, or a Ctrl-C that the program catches, it is read whole)
@@ -11554,7 +11683,8 @@ class _ServeStore(object):
 			reporter.flush()
 		self.offset += end
 		self.known = known
-		self.stamps[path] = self.mine = stamp
+		self.mine = stamp
+		self.stamps[path] = stamp[:1] + (min(stamp[1], size),) + stamp[2:]  # (``f`` can end before the file does, _UpTo: the next look goes on there)
 		self.parts = parts
 		return True
 
@@ -11774,8 +11904,11 @@ class _ServeStore(object):
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
 
+		asked = []  # (_legacyDropKeys asks twice, and takes out what the second ask gives: ``asNow`` is told which it is)
+
 		def drop():
-			return _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8', self.delimiter, True)
+			return _legacyDropKeys(self.path, (lambda f: named(asNow(f, asked.append(1) or len(asked) > 1))) if asNow else keys,
+								   self.given, True, 'utf8', self.delimiter, True)
 		dropped = self.writer.run(drop) if asNow else drop()  # (a delete's here, where a Ctrl-C ends the wait for another program's lock)
 		if dropped is False:
 			return rows, self._lineOneNow()
@@ -11854,18 +11987,21 @@ class _ServeStore(object):
 		def look():
 			return ([], _SERVE_PARTIAL) if self.unreadable else act()
 
-		def asNow(f):
-			nonlocal rows, answer
-			rows = None
+		def asNow(f, last=True):  # (``last``: what it gives is taken out, so a Ctrl-C from here on is told which job that is)
+			nonlocal rows, answer, taken
+			rows = taken = None
 			if self.parts is None or not self._current(log, f):
 				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
 					return None
-				self.reload(log)  # (it opens and closes the file by name, which only those two locks allow)
+				# (it opens and closes the file by name, which only those two locks allow. Where ``f`` is an _UpTo, it reads as far as that goes: a row behind it
+				# is no part of this look. A popitem took one for its newest, found it not in the list and began again, for as long as rows came)
+				self.reload(log, f.size if isinstance(f, _UpTo) else None)
 				if self.parts is not None and os.fstat(f.fileno()).st_ino not in [(_specFileStamp(p) or (0,))[0] for p in self.parts[-1:]]:
 					return None  # (another file was put in its place, or a newer part begun: that one is to be locked)
 			rows, answer = look()
+			taken = answer if rows and last else None
 			if cut:  # (asked last: to compare a big file is nearly all of a pop's time)
-				rows = None  # (nobody waits for the answer any more: the row stays)
+				rows = taken = None  # (nobody waits for the answer any more: the row stays)
 			return rows
 
 		def payload(f):  # (asked at each look of the append: _specAppendTo. ``made``: the rows that ``text`` says)
@@ -11889,8 +12025,10 @@ class _ServeStore(object):
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, cut, rows = False, False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
+			taken = None  # (the answer whose row the writer thread takes out just now, or has)
 			try:
 				while rows is None:
+					taken = None  # (a look that was given up has taken nothing)
 					if fresh or self.parts is None or self._farBehind():
 						self.sync(log)
 					rows, answer = look()
@@ -11912,8 +12050,12 @@ class _ServeStore(object):
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)
 					fresh = True
-			except BaseException:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
+			except BaseException as e:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
 				cut = True
+				# (its row is in nobody's hands then, whatever a signal handler raised: said now, as a second Ctrl-C would end that thread too, and to the store's
+				# logger, as no reply is going to carry it)
+				if drops and taken and not getattr(e, 'ofJob', False):
+					_warn('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)'.format(self.path, self.delimiter.join(taken)), self.teeLogger, 'error')
 				raise
 		return answer
 
@@ -12904,7 +13046,6 @@ def _serveSignals(handle):
 	but for a Ctrl-C while close() waits for the requests under way, and has said so. A signal that is ignored (``nohup``)
 	stays ignored.
 	"""
-	import signal
 	if threading.current_thread() is not threading.main_thread():
 		return lambda: None
 
@@ -13758,8 +13899,11 @@ def _cliEmitTaken(args, delimiter, logger, stdout, response, backend, header=Non
 	into the store, through the ``backend`` it came from."""
 	try:
 		return _cliEmitServed(args, delimiter, logger, stdout, response, header=header)
-	except Exception as e:
+	except BaseException as e:
 		if args.operation not in ('pop', 'popitem') or not response[0]:
+			raise
+		if not isinstance(e, Exception):  # (a Ctrl-C: the row can be printed already, so it does not go back)
+			logger.teelog('tsvz: {}: interrupted ({} was taken out, and may not have been printed)'.format(args.store, delimiter.join(response[0][0])), 'error')
 			raise
 		became = _serveGiveBack(backend, _serveRecordLine(response[0][0], False))
 		_cliDropOutput(stdout)

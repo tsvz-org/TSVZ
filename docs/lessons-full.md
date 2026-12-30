@@ -1554,3 +1554,12 @@ entries go last, in the same commit as the change:
 - Why we had to change: over a user's quota on an NFS share the figure said that there was room. The `scrub` was refused only as it wrote, and in 39 of 40 runs the file was longer then, which took the rest of the quota.
 - Original design was wrong because: a file system's free room is an answer to another question than whether this user may write so much here now: it leaves out quotas, counts what is kept back for root, and an NFS client rounds it up.
 - Lesson: ask the system for the thing itself: whether a write goes through, only a write says. Make it where a failure costs nothing, before the first change of what matters.
+
+## 2026-12-29 TSVZ 5.36: who opens a file waits until it is cut
+- Changed: on Linux, on a disk of the host's own, a rewrite takes a lease of the file (fcntl(2), F_SETLEASE) for its cut: it is given only while nobody else has the file open, and who opens it then waits until it is given back.
+  Where it is refused, the cut goes by the shorter of the last two pauses of the program that appends where rows come singly, and by the longest else.
+- Why we had to change: 5.35 cut in the middle of the longest pause seen. Beside `gzip -c >>` for each row, one every 0.5 ms, one pause of 1 to 2 ms (the machine's own) had the cut wait until 0.45 to 0.65 ms after a row, just as the next was due: 14 of
+  600 scrubs lost a row, 5.34 none. Beside a shell loop without a pause no moment was right, 232 of 600 lost one, and others waited 1 s.
+- Original design was wrong because: three forms looked for a moment in which the program happens not to write, and none asked whether it can be kept from writing. It opens the file for each row, and that the kernel can hold up.
+- Lesson: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them. A holder of a lease is told by a signal that somebody waits, SIGIO, which ends it: name another
+  one (F_SETSIG), each time, as to give the lease back sets it back. And one odd reading must not set a wait for good: go by what two readings in a row agree on.
