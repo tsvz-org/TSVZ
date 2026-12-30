@@ -38966,23 +38966,25 @@ def test_a_row_that_came_during_a_rewrite_whose_last_sync_fails_stays_in_the_fil
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-@pytest.mark.parametrize('how', ['delete', 'pop', 'popitem', 'popitem-first', 'lite'])
+@pytest.mark.parametrize('how', ['delete', 'pop', 'popitem', 'popitem-first', 'popitem-only', 'lite'])
 @pytest.mark.parametrize('part', ['a-byte', 'half', 'all-but-one'])
 def test_a_job_list_whose_last_member_is_not_all_there_loses_none_of_its_jobs(tmp_path, suffix, how, part):
 	# (a program that takes no lock was part way through a member as the list was measured: the rewrite read to the middle of it, took that for damage and left the member out, its jobs gone with exit 0)
 	p = str(tmp_path / ('q.' + suffix))
 	late = _member(suffix, b''.join(b'late%d\n' % i for i in range(5)))
 	at = {'a-byte': 1, 'half': len(late) // 2, 'all-but-one': len(late) - 1}[part]
-	_touch(p, _member(suffix, b'j1\nj2\nj3\n') + late[:at])
-	gone = {'popitem': 'j3', 'popitem-first': 'j1'}.get(how, 'j2')
+	jobs = ['j1'] if how == 'popitem-only' else ['j1', 'j2', 'j3']
+	_touch(p, _member(suffix, ''.join(job + '\n' for job in jobs).encode()) + late[:at])
+	gone = {'popitem': 'j3', 'popitem-first': 'j1', 'popitem-only': 'j1'}.get(how, 'j2')
 	if how == 'lite':
 		with TSVZ.TSVZedLite(p, verbose=False) as lite:
 			del lite['j2']
 	else:
-		status, out, err = _run(*{'delete': ['delete', p, 'j2'], 'pop': ['pop', p, 'j2'], 'popitem': ['popitem', p], 'popitem-first': ['popitem', p, 'first']}[how])
+		status, out, err = _run(*{'delete': ['delete', p, 'j2'], 'pop': ['pop', p, 'j2'], 'popitem': ['popitem', p], 'popitem-first': ['popitem', p, 'first'],
+								   'popitem-only': ['popitem', p]}[how])
 		assert (status, out) == (0, '' if how == 'delete' else gone + '\n'), err
 	_append_external(p, late[at:])  # (the program goes on)
-	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == [j for j in ('j1', 'j2', 'j3') if j != gone] + ['late%d' % i for i in range(5)]
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == [j for j in jobs if j != gone] + ['late%d' % i for i in range(5)]
 	assert _kept_copies(p) == []
 
 
