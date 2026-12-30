@@ -110,7 +110,7 @@ tsvz -V
   is written and, where rows keep coming, compared with what was read. If one
   rewrites the store meanwhile, or is within a line of a write with no lock (a copy over
   the store), it is read again (what a program with no lock writes in the very instant
-  of the rewrite can be lost, a shell's `>>` on Linux only where another program has the file open, a `tsvz` that waits for the lock too, the program that rewrites handles SIGURG itself, or the file is another user's or on a share, and over NFS what another host's `>>` writes at any time: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
+  of the rewrite can be lost, a shell's `>>` on Linux only where another program has the file open (a `tsvz` that waits for the lock counts), where the program that rewrites handles SIGURG itself, or where the file is another user's or on a share, and over NFS what another host's `>>` writes at any time: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
   (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
@@ -564,18 +564,18 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 ## Upgrading to 5.36 from 5.35
 
-**Upgrade if scripts take jobs from a list of one column with `tsvz popitem` or `pop` while others append to it with a shell's `>>`.** The file formats are unchanged. Restart a running `tsvz serve`.
+**Upgrade if scripts take jobs from a list of one column with `tsvz popitem` or `pop` while others append to it with a shell's `>>`, or scrub or rewrite a store that a shell appends to.** The file formats are unchanged. Restart a running `tsvz serve`.
 
 **Worse than in 5.35, each told below:** a `pop` or `delete` in a list of one column on a nearly full share, which is refused now; the cut beside a program that keeps the store open and writes some 10,000 single rows a second (one run on CentOS 7; other machines showed no difference); and what a killed writer left at the end of a compressed list of one column, which stays there.
 
 - **`popitem` gives a job once,** also one that `>>` appends just as it looks at the list. Up to 5.35 such a job could be given, exit status 0, and stay in the list for the next `popitem`; and beside a program that goes on
   appending a `popitem` from a long list did not end before that program did: with 100,000 jobs, and some 20 more a second, 0 of 3 were done after 20 s, now each takes some 1.5 s.
-  Four workers on a list of 300 jobs beside some 200 rows a second: 5.35 gave 25 of 337 jobs twice, 5.34 36 of 359, and some `popitem`s of both had not ended after 60 s; 5.36 gave each of 900 once, in 1.1 s at the most.
+  Four workers on a list of 300 jobs beside some 200 rows a second: 5.35 gave 25 of 337 jobs twice, 5.34 36 of 359, and some `popitem`s of both had not ended after 60 s; 5.36 gave each of 900 once, in 1.1 s at the most. (As in every read, a line whose writer stands still within it for 10 ms or more is taken for a whole job.)
 - **A `pop`, `popitem` or `delete` in a compressed list of one column keeps a block that another program is just writing** (`gzip -c >>` of many jobs): it goes by the list in front of that block. Up to 5.35 the block's jobs
   were gone from the list, exit status 0, with a warning and a `.damaged-` copy: beside blocks written in three pieces one worker lost 175 of some 5,700 jobs, now none (in the instant of the cut one can still go, below). What a killed writer left there looks the same: it stays, and
-  `tsvz read` warns of it, until the first `pop` after another program has appended, or a `scrub`.
+  `tsvz read` warns of it, until the first `pop` after another program has appended, or a `scrub`. (A `TSVZed`'s own rewrite of such a list still takes the block out.)
 - **A Ctrl-C while a `pop` or `popitem` takes its job out names the job** (exit status 130, as before): `interrupted (job7 was not given, but can be out of the file)`. Where the list no longer has it and no other worker has taken it, put it
-  back with `tsvz append`. Up to 5.35 it was gone without a word. A `TSVZClient` that works on the files itself (no `tsvz serve`) names it too, on standard error or to its `teeLogger`, also where a signal handler of your program raises an error, such as a time limit.
+  back with `tsvz append`. Up to 5.35 it was gone without a word. A `TSVZClient` that works on the files itself (no `tsvz serve`) names it too, on standard error or to its `teeLogger`, also where a signal handler of your program raises an error, such as a time limit. Through `tsvz serve` the client names nothing: where the answer cannot be sent, the server puts the job back.
 - **On a nearly full share a `pop`, `popitem first` or `delete` in a list of one column (in a compressed list a `popitem` too) now fails, exit status 1, and leaves the list as it was,** where the room is less than about twice the list, on every network mount of Linux (not a `TSVZed`'s own, which asks once, as before): a client cannot tell what its server runs on, and on
   btrfs or ZFS such a `pop` could stop half way, with the job out of the list or a line there that nobody wrote. With room for 1.3 and 1.8 times the list 80 of 80 that 5.35 let through on an ext4 server fail, with 2.5 times none. On a mount with `sync` whose
   server is on btrfs or ZFS it [can still stop half way](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way). Make room, or run `tsvz` on the server itself. A `scrub` and every other file are asked for the room once, as before.

@@ -1197,8 +1197,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	# the quickest look took (from one that found none to the next; 0: not known yet)
 	ask, last, quiet, pause, looks, quick = 0 if served else _NEVER, began, began, 0, 0, 0
 	gap = near = 0  # (the last pause, and the shorter of the last two: on NFS and SMB it was not measured)
-	# (no lease where the program handles SIGURG, _alone's signal, itself: it would be called each time somebody waits)
-	alone, local = False, not served and _mountType(fd) in _LOCAL and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN)
+	# (no lease where the program handles SIGURG, _alone's signal, itself: it would be called each time somebody waits; and none on a system that has none)
+	alone, local = False, not served and _mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN)
 	while True:
 		now = time.monotonic()  # (before the look: a stall of this process is no pause of theirs)
 		over, late = now > began + _CUT_WAIT, now > began + 2 * _CUT_WAIT

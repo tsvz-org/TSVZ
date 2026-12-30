@@ -1259,8 +1259,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | as 5.35 | 20 of 20 | 0 of 20 |
   | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
-  - **In the instant of the cut (proposed, not approved yet).** A program that opens the store without waiting (GNU `tar`, `gzip -c STORE`) in the microseconds of the cut is told `Resource temporarily unavailable`: run it again. A
-    signal handler of the program that scrubs, which opens the same store in that moment, waits up to 45 s, and others with it.
+  - **In the instant of the cut (proposed, not approved yet).** A program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) in the microseconds of the cut is told `Resource temporarily unavailable`: run it again. A
+    signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it.
   - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or
     of the shorter of the last two where rows come singly (5.36), 2 to 4 ms at the most. Others wait for the lock as long: up to 1 s beside 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
     that compute, as in 5.34), and some 2 s longer beside another host's rows on NFS, or on a slow FUSE mount beside a program whose pauses are shorter than some five looks at the end of the
