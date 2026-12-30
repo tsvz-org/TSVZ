@@ -1180,7 +1180,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	(``beside``: during the rewrite).
 
 	What comes between the last look at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody else has it open, and who opens
-	it then waits (_alone; not on a share). Beside one that keeps it open (a logger, `done >> f`; or a shell that is held up right then) the cut comes in a pause of that program: once it has been still for a quarter to a half of the shorter of its last
+	it then waits (_alone; not on a share). Where that is refused, somebody has it open, most often a shell that is about to write: the cut then waits as beside a program whose
+	pauses are not known. Beside one that keeps it open (a logger, `done >> f`; or a shell that is held up right then) the cut comes in a pause of that program: once it has been still for a quarter to a half of the shorter of its last
 	two pauses where that is 0.1 ms or more, else of the longest seen (2 to 4 ms at the most), or for 2 to 4 ms and 500 looks where none is known of which that part is 0.1 ms.
 	(The shorter of two: of any two pauses in a row one is between the rows of a burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause
 	had been twice as long as the others: 14 of 600 scrubs beside `gzip -c >>` for each row lost one. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of them was
@@ -1212,7 +1213,7 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		few, long = 3 if asks or quick > 0.00002 else 30, 0.001 * part
 		still, least = (min(near / part, long), min(few, 10)) if near >= 0.0001 and not served else (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
 		alone = alone or local and _alone(fd)
-		ready = alone or sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
+		ready = alone or sees and (not (beside or local) or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
 		if ready and not (alone or asks or slow or late):
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))

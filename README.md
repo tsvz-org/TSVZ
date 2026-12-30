@@ -578,6 +578,8 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
   lock service does not answer. `timeout` or a Ctrl-C ends such a wait.
 - **A write that is refused with `No locks available`** (exit status 1, as before, and the file as it was; an NFSv3 mount without its lock service) **says what ends that:** `systemctl start rpc-statd` on the host that lacks it, or, where one host alone writes, the
   mount option `nolock`.
+- **A rewrite or a `pop` that finds somebody with the file open as it is to be cut waits for 2 to 4 ms in which nothing comes** (Linux, on a disk of the machine's own). 5.36 cut at once then, though most often a shell was about to write its row.
+  One worker, or a `scrub` at night, cuts as before. **Several workers in programs that take jobs from one list without a pause take fewer a second:** four with a `TSVZClient` each some 22% fewer, a `tsvz popitem` for each job as many as before.
 
 ## Upgrading to 5.36 from 5.35
 

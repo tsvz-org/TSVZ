@@ -37171,13 +37171,14 @@ _CUT_BESIDE = {
 
 
 @pytest.mark.parametrize('drawn', [0, 499, 998])
-@pytest.mark.parametrize('comes', sorted(_CUT_BESIDE) + ['nobody', 'many with short pauses'])
+@pytest.mark.parametrize('comes', sorted(_CUT_BESIDE) + ['nobody', 'nobody, by what is known', 'many with short pauses'])
 @pytest.mark.usefixtures('kept_open')
 def test_the_cut_comes_in_the_middle_of_a_pause_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, drawn):
 	# (right behind each row that followed a pause it took one in every second rewrite beside a logger that writes two lines at once; and after a wait of a fixed length one beside a
-	# program that pauses for as long. Where no row came during the rewrite it waits for none, and after _CUT_WAIT a short pause is enough)
+	# program that pauses for as long. Where no row came during the rewrite, and it cannot be known who has the file open (a share, a Mac), it waits for none; where the lease
+	# is refused somebody has, and it waits as where no pause is known. After _CUT_WAIT a short pause is enough)
 	p, now, cuts, ends = str(tmp_path / 's.tsv'), [100 + drawn / 1e6], [], os.ftruncate
-	rows, n, still = _CUT_BESIDE[comes](2 + (drawn + 1) / 500.0) if comes in _CUT_BESIDE else ((), 0, 0) if comes == 'nobody' else (
+	rows, n, still = _CUT_BESIDE['none is seen' if comes == 'nobody' else comes](2 + (drawn + 1) / 500.0) if comes in _CUT_BESIDE or comes == 'nobody' else ((), 0, 0) if comes.startswith('nobody') else (
 		[i * 0.015 for i in range(1, 800) if i not in (300, 301, 302, 700, 701, 702)], 696, 0.03)
 	text = b'a\t1\n'
 	_touch(p, text + b'\n' * 96)
@@ -37192,9 +37193,10 @@ def test_the_cut_comes_in_the_middle_of_a_pause_of_a_program_that_appends_beside
 		m.setattr(TSVZ.os, 'ftruncate', lambda fd, size: cuts.append(now[0]) or ends(fd, size))
 		m.setattr(TSVZ.time, 'monotonic', clock)
 		m.setattr(TSVZ, '_CUT_WAIT', 0.01 if comes == 'many with short pauses' else 1)
-		assert TSVZ._cutBehind(f.fileno(), len(text) + 96, len(text), beside=comes != 'nobody') == (comes != 'nobody')
+		m.setattr(TSVZ, '_mountType', lambda fd: 'xfs' if comes == 'nobody' and sys.platform.startswith('linux') else None)
+		assert TSVZ._cutBehind(f.fileno(), len(text) + 96, len(text), beside=not comes.startswith('nobody')) == (not comes.startswith('nobody'))
 	assert _bytes(p) == text + b''.join(b'cut%d\t1\n' % i for i in range(n))
-	assert 0 <= (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[n - 1] if n else 0) - still < 0.05
+	assert 0 <= (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[n - 1] if n else 0) - (still if comes != 'nobody' or sys.platform.startswith('linux') else 0) < 0.05
 
 
 def _hasLeases(path):
@@ -39664,3 +39666,22 @@ def test_a_stores_rewrite_ends_beside_a_program_that_is_always_part_way_through_
 	_append_external(p, rest[0])
 	t.close()
 	assert waits and sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted((['j1', 'j3'] if how == 'delete' else ['j1', 'j2', 'j3']) + made) and _kept_copies(p) == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='a lease')
+def test_a_cut_whose_lease_is_refused_waits_for_the_row_that_a_shell_is_about_to_write(tmp_path, monkeypatch):
+	# (it cut at once then: most often just as a shell had opened the file, and its row was gone)
+	p, looks = str(tmp_path / 's.tsv'), []
+	_touch(p, b'a\t1\n' * 50)
+
+	def refused(fd, stays=True):
+		if stays:
+			looks.append(1)
+			if len(looks) == 5:
+				_append_external(p, b'late\t1\n')
+		return stays and len(looks) > 7
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'xfs')
+	monkeypatch.setattr(TSVZ, '_alone', refused)
+	with open(p, 'r+b') as f:
+		assert TSVZ._cutBehind(f.fileno(), 200, 100)
+	assert len(looks) == 8 and TSVZ.readTabularFile(p, header='', verbose=False)['late'] == ['late', '1']
