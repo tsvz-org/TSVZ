@@ -38893,3 +38893,74 @@ def test_a_row_that_came_during_a_rewrite_whose_last_sync_fails_stays_in_the_fil
 	assert got.pop('late') == ['late', '1'] and got.pop('new') == ['new', '1']
 	_touch(p, pack(_both(_ROWS)))
 	assert got == TSVZ.readTabularFile(p, header='', verbose=False)
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('how', ['delete', 'pop', 'popitem', 'popitem-first', 'lite'])
+@pytest.mark.parametrize('part', ['a-byte', 'half', 'all-but-one'])
+def test_a_job_list_whose_last_member_is_not_all_there_loses_none_of_its_jobs(tmp_path, suffix, how, part):
+	# (a program that takes no lock was part way through a member as the list was measured: the rewrite read to the middle of it, took that for damage and left the member out, its jobs gone with exit 0)
+	p = str(tmp_path / ('q.' + suffix))
+	late = _member(suffix, b''.join(b'late%d\n' % i for i in range(5)))
+	at = {'a-byte': 1, 'half': len(late) // 2, 'all-but-one': len(late) - 1}[part]
+	_touch(p, _member(suffix, b'j1\nj2\nj3\n') + late[:at])
+	gone = {'popitem': 'j3', 'popitem-first': 'j1'}.get(how, 'j2')
+	if how == 'lite':
+		with TSVZ.TSVZedLite(p, verbose=False) as lite:
+			del lite['j2']
+	else:
+		status, out, err = _run(*{'delete': ['delete', p, 'j2'], 'pop': ['pop', p, 'j2'], 'popitem': ['popitem', p], 'popitem-first': ['popitem', p, 'first']}[how])
+		assert (status, out) == (0, '' if how == 'delete' else gone + '\n'), err
+	_append_external(p, late[at:])  # (the program goes on)
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == [j for j in ('j1', 'j2', 'j3') if j != gone] + ['late%d' % i for i in range(5)]
+	assert _kept_copies(p) == []
+
+
+@pytest.mark.parametrize('name', ['q.tsv', 'q.tsv.gz'])
+@pytest.mark.parametrize('operation', [['popitem'], ['popitem', 'first'], ['pop', 'j2']], ids=['popitem', 'popitem-first', 'pop'])
+def test_a_pop_ends_beside_a_program_that_is_always_part_way_through_a_write(tmp_path, monkeypatch, name, operation):
+	# (its last line has no end yet, or its last member is not all there: the store then read the list anew by its name, past where the pop reads it, took a job from there for the newest
+	# and did not find it in the list: again and again, for as long as jobs came)
+	p = str(tmp_path / name)
+	real, reads, rest, made = TSVZ._ServeStore.reload, [], [b''], ['j1', 'j2']
+
+	def writes():
+		made.append('late%d' % len(made))
+		if name.endswith('gz'):  # (the rest of the member that it was in, and half of the next)
+			member = gzip.compress(made[-1].encode() + b'\n')
+			_append_external(p, rest[0] + member[:len(member) // 2])
+			rest[0] = member[len(member) // 2:]
+		else:  # (the line end in front of each job: the list never ends in one)
+			_append_external(p, b'\n' + made[-1].encode())
+
+	def goes_on(store, *args):
+		reads.append(1)
+		assert len(reads) < 9, 'it begins again and again'
+		writes()  # (behind what the pop reads)
+		return real(store, *args)
+
+	def locks(f, *args, **kwargs):
+		lock(f, *args, **kwargs)
+		if kwargs.get('mode') == TSVZ._REWRITE:
+			writes()  # (since the last look)
+	lock = TSVZ._lockFile
+	_touch(p, _member(name, b'j1\nj2\n') if name.endswith('gz') else b'j1\nj2')
+	writes()
+	monkeypatch.setattr(TSVZ._ServeStore, 'reload', goes_on)
+	monkeypatch.setattr(TSVZ, '_lockFile', locks)
+	status, out, err = _run(operation[0], p, *operation[1:])
+	monkeypatch.undo()
+	assert status == 0, err
+	_append_external(p, rest[0])
+	left = list(TSVZ.readTabularFile(p, header='', verbose=False))
+	assert sorted(left + [out.strip()]) == sorted(made)
+
+
+def test_the_unfinished_member_that_a_killed_writer_left_stays_until_a_member_stands_behind_it(tmp_path):
+	# (it looks like one that is being written, and no job in it was ever in the list: it is left as it is)
+	p, dead = str(tmp_path / 'q.tsv.gz'), gzip.compress(b'dead\n')[:-5]
+	_touch(p, gzip.compress(b'j1\nj2\n') + dead)
+	assert _run('popitem', p, 'first')[:2] == (0, 'j1\n') and _bytes(p).endswith(dead) and _kept_copies(p) == []
+	_append_external(p, gzip.compress(b'j3\n'))
+	assert _run('popitem', p, 'first')[:2] == (0, 'j2\n') and len(_kept_copies(p)) == 1 and dead not in _bytes(p)
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j3']

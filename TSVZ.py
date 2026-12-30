@@ -131,17 +131,22 @@ def _checkedMembers(f, codec, damage):
 
 	A zstd frame written without a content checksum (TSVZ always writes one, spec §16.8) is complete once it
 	decodes to its end.
+
+	Returns where the first member that is not all there begins, with no complete one behind it: a writer's, at work or killed (None where the file
+	ends otherwise).
 	"""
 	src = _PartBytes(f)
 	name = _CODEC_NAMES[codec]
 	given = lost = False
+	cut = None
 	while True:
 		if name == 'xz':
 			_skipZeros(src)
 		status, output, start, end, error = _readMember(src, codec)
 		if status == 'none':
-			return
+			return cut
 		if status == 'complete':
+			cut = None
 			if output:
 				if lost and not given:
 					yield b'\n'
@@ -149,11 +154,13 @@ def _checkedMembers(f, codec, damage):
 				yield output
 			continue
 		lost = True
+		if status == 'short' and cut is None:
+			cut = start
 		following = _nextMemberStart(f, codec, start + 1)
 		damage.append('the member at byte {} is cut short or its bytes do not decode ({}): left out{}'.format(
 			start, error or 'it ends before the member does', '' if following is None else ', the rest is read'))
 		if following is None:
-			return
+			return cut
 		src.seek(following)
 
 
@@ -1520,8 +1527,21 @@ class _UpTo(object):
 	def read(self, size=-1):
 		return self.f.read(self._left() if size < 0 else min(size, self._left()))
 
-	def readline(self):
-		return self.f.readline(self._left())
+	def readline(self, size=-1):
+		return self.f.readline(self._left() if size < 0 else min(size, self._left()))
+
+	def wholeMembers(self, codec):
+		"""Where the file (compressed in ``codec``) ends within a member, end where that member begins: a program that takes no lock is writing it just
+		now, and what it holds is no part of the file yet. A rewrite leaves its bytes behind the text, byte for byte, and the program goes on. (One
+		that a killed writer left looks the same, and stays too, until a member stands behind it.)"""
+		self.seek(0)
+		members = _checkedMembers(self, codec, [])
+		while True:
+			try:
+				next(members)
+			except StopIteration as e:
+				self.size = self.size if e.value is None else e.value
+				return
 
 	def __iter__(self):
 		left = self._left()
@@ -4638,14 +4658,19 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
 	def build(f):
+		codec = _fileCodec(fileName)
+		if codec and callable(keys):
+			f.wholeMembers(codec)  # (the keys are named from the list as far as it is read here)
 		named = keys(f) if callable(keys) else keys
 		if not named:
 			done.append(None if named is None else True)
 			return None
 		try:
 			# (the first lines say the width, and at two columns or more the delete is a line: the rest is not read)
-			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, consumed, encoding, delimiter), []
+			width, raw = _legacyFileWidth(map(_legacyRawLine, _firstLines(f, codec)), header, consumed, encoding, delimiter), []
 			if width <= 1:
+				if codec and not callable(keys):  # (here: a delete in a file of two columns or more reads its first lines alone)
+					f.wholeMembers(codec)
 				raw = _legacyLinesIn(f, fileName, delimiter, encoding, damage)
 				if damage and not raw:
 					raise damage[0]
@@ -6465,7 +6490,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. It reads as far as the file went at the last look before (_UpTo): what a program that takes no lock appends from then on stays, and is
-	not given by a pop, which gave it twice (5.36). ``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
+	not given by a pop, which gave it twice (5.36). ``build`` can move that end back, to leave out a member that is not all there (_UpTo.wholeMembers).
+	``keep``, ``says``, ``headed`` and ``delimiter`` (None: the one that the name says): _writeText's.
 	"""
 	codec = _parsePartName(path).codec
 	_requireCodec(codec)
@@ -6513,10 +6539,11 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					if expect is None and not codec:
 						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
-						content = build(_UpTo(f, size))  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
+						upTo = _UpTo(f, size)  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
+						content = build(upTo)
 						if content is None:
 							return False, stamp
-						pieces = _pieces((content,), codec, memberSize)
+						size, pieces = upTo.size, _pieces((content,), codec, memberSize)  # (build can have moved the end back)
 					done = _writeText(f.fileno(), size, pieces, codec, delimiter or get_delimiter(file_name=path).encode(), says, headed, keep, torn,
 									  expect is not None and not codec, path, jobList)
 					if done is None:
@@ -11432,8 +11459,9 @@ class _ServeStore(object):
 								 strict=False, delimiter=self.delimiter)
 
 	# -- reading the files ---------------------------------------------------
-	def reload(self, log):
-		"""Replay the whole store. (The caller has the lock; in _atomic the writer thread calls it while the thread that has it waits.)"""
+	def reload(self, log, upTo=None):
+		"""Replay the whole store; ``upTo``: of a loose file only its first ``upTo`` bytes. (The caller has the lock; in _atomic the writer thread calls it while the thread
+		that has it waits.)"""
 		reporter = _Reporter(self.path, log)
 		reporter.follows = True
 		try:
@@ -11441,7 +11469,7 @@ class _ServeStore(object):
 			if self.spec:
 				self._loadSpec(reporter, log)
 			else:
-				self._loadLegacy(reporter, log)
+				self._loadLegacy(reporter, log, upTo)
 			self.unreadable = reporter.incomplete()
 			self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
 		except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
@@ -11523,9 +11551,11 @@ class _ServeStore(object):
 		self.known = info.known if info is not None else None  # as read: the part may be rewritten since
 		self.mine = self.stamps.get(self.parts[-1]) if self.parts else None
 
-	def _loadLegacy(self, reporter, log):
+	def _loadLegacy(self, reporter, log, upTo=None):
 		self.parts = [self.path] if _fileThere(self.path, reporter) else []
 		self.stamps = self._stamps(self.parts)
+		if upTo is not None:  # (no further than that is read: the next look goes on there)
+			self.stamps = {path: stamp and stamp[:1] + (min(stamp[1], upTo),) + stamp[2:] for path, stamp in self.stamps.items()}
 		self.data = self.mapping()
 		self.legacyDefaults = list(self.defaults)
 		self.width, self.offset, self.lineNo, self.tailSeen = -1, 0, 0, b''
@@ -11536,9 +11566,11 @@ class _ServeStore(object):
 		if self.parts and not (_isCompressedFile(self.path) and _fileHoldsNothing(self.path)):
 			try:
 				codec = _fileCodec(self.path)
+				def seen(src):
+					return _HashingReader(src if upTo is None else _UpTo(src, upTo))
 				# The bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
 				with _readLock(self.path), open(self.path, 'rb') as src, contextlib.closing(
-						_HashingReader(src) if not codec else _openStreams(codec, _HashingReader(src)) if _codecSupported(codec) else
+						seen(src) if not codec else _openStreams(codec, seen(src)) if _codecSupported(codec) else
 						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
 						try:
@@ -11945,7 +11977,9 @@ class _ServeStore(object):
 			if self.parts is None or not self._current(log, f):
 				if not fresh or _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
 					return None
-				self.reload(log)  # (it opens and closes the file by name, which only those two locks allow)
+				# (it opens and closes the file by name, which only those two locks allow. Where ``f`` is an _UpTo, it reads as far as that goes: a row behind it
+				# is no part of this look. A popitem took one for its newest, found it not in the list and began again, for as long as rows came)
+				self.reload(log, f.size if isinstance(f, _UpTo) else None)
 				if self.parts is not None and os.fstat(f.fileno()).st_ino not in [(_specFileStamp(p) or (0,))[0] for p in self.parts[-1:]]:
 					return None  # (another file was put in its place, or a newer part begun: that one is to be locked)
 			rows, answer = look()
