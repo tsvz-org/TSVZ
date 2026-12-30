@@ -39028,9 +39028,10 @@ def test_a_pop_ends_beside_a_program_that_is_always_part_way_through_a_write(tmp
 	assert sorted(left + [out.strip()]) == sorted(made)
 
 
-def test_the_unfinished_member_that_a_killed_writer_left_stays_until_a_member_stands_behind_it(tmp_path):
-	# (it looks like one that is being written, and no job in it was ever in the list: it is left as it is)
-	p, dead = str(tmp_path / 'q.tsv.gz'), gzip.compress(b'dead\n')[:-5]
+@pytest.mark.parametrize('dead', [gzip.compress(b'dead\n')[:-5], gzip.compress(bytes(random.Random(1).choices(range(256), k=5000)))[:100]], ids=['its-end', 'goes-on'])
+def test_the_unfinished_member_that_a_killed_writer_left_stays_until_a_member_stands_behind_it(tmp_path, dead):
+	# (it looks like one that is being written, and no job in it was ever in the list: it is left as it is. The second is still not at its end, and no damage, with the later member read as a part of it)
+	p = str(tmp_path / 'q.tsv.gz')
 	_touch(p, gzip.compress(b'j1\nj2\n') + dead)
 	assert _run('popitem', p, 'first')[:2] == (0, 'j1\n') and _bytes(p).endswith(dead) and _kept_copies(p) == []
 	_append_external(p, gzip.compress(b'j3\n'))

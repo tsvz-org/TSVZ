@@ -566,11 +566,16 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 **Upgrade if scripts take jobs from a list of one column with `tsvz popitem` or `pop` while others append to it with a shell's `>>`.** The file formats are unchanged. Restart a running `tsvz serve`.
 
+**Worse than in 5.35, each told below:** a `pop` or `delete` in a list of one column on a nearly full share, which is refused now; the cut beside a program that keeps the store open and writes some 10,000 single rows a second (one run on CentOS 7; other machines showed no difference); and what a killed writer left at the end of a compressed list of one column, which stays there.
+
 - **`popitem` gives a job once,** also one that `>>` appends just as it looks at the list. Up to 5.35 such a job could be given, exit status 0, and stay in the list for the next `popitem`; and beside a program that goes on
   appending a `popitem` from a long list did not end before that program did: with 100,000 jobs, and some 20 more a second, 0 of 3 were done after 20 s, now each takes some 1.5 s.
   Four workers on a list of 300 jobs beside some 200 rows a second: 5.35 gave 25 of 337 jobs twice, 5.34 36 of 359, and some `popitem`s of both had not ended after 60 s; 5.36 gave each of 900 once, in 1.1 s at the most.
+- **A `pop`, `popitem` or `delete` in a compressed list of one column keeps a block that another program is just writing** (`gzip -c >>` of many jobs): it goes by the list in front of that block. Up to 5.35 the block's jobs
+  were gone from the list, exit status 0, with a warning and a `.damaged-` copy: beside blocks written in three pieces one worker lost 175 of some 5,700 jobs, now none (in the instant of the cut one can still go, below). What a killed writer left there looks the same: it stays, and
+  `tsvz read` warns of it, until the first `pop` after another program has appended, or a `scrub`.
 - **A Ctrl-C while a `pop` or `popitem` takes its job out names the job** (exit status 130, as before): `interrupted (job7 was not given, but can be out of the file)`. Where the list no longer has it and no other worker has taken it, put it
-  back with `tsvz append`. Up to 5.35 it was gone without a word. So does a `TSVZClient` that works on the files itself (no `tsvz serve`), also where a signal handler of your program raises an error, such as a time limit.
+  back with `tsvz append`. Up to 5.35 it was gone without a word. A `TSVZClient` that works on the files itself (no `tsvz serve`) names it too, on standard error or to its `teeLogger`, also where a signal handler of your program raises an error, such as a time limit.
 - **On a nearly full share a `pop`, `popitem first` or `delete` in a list of one column (in a compressed list a `popitem` too) now fails, exit status 1, and leaves the list as it was,** where the room is less than about twice the list, on every network mount of Linux (not a `TSVZed`'s own, which asks once, as before): a client cannot tell what its server runs on, and on
   btrfs or ZFS such a `pop` could stop half way, with the job out of the list or a line there that nobody wrote. With room for 1.3 and 1.8 times the list 80 of 80 that 5.35 let through on an ext4 server fail, with 2.5 times none. On a mount with `sync` whose
   server is on btrfs or ZFS it [can still stop half way](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way). Make room, or run `tsvz` on the server itself. A `scrub` and every other file are asked for the room once, as before.
@@ -584,8 +589,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
   fails it can still be lost.
 - Also: a store's own append behind a last line that ends in zero bytes, as a loss of power can leave one, no longer takes that row's older value out at the next rewrite. A `.tsvz` file that holds one unfinished line alone has no
   row after a `scrub` that fails; up to 5.35 that line got its end. `tsvz verify` no longer holds in memory what others append while it reads, nor a process some 400 bytes for each new file name that it writes.
-  A `pop` that cannot lock its file (a share whose lock service is gone) says that the job is in the file, not that it can be out of it. A compressed list of one column keeps what a killed writer left unfinished at its end until a
-  member stands behind it (`tsvz read` warns of it); up to 5.35 a `pop` took it out, with a `.damaged-` copy.
+  A `pop` that cannot lock its file (a share whose lock service is gone) says that the job is in the file, not that it can be out of it.
 
 ## Upgrading to 5.35 from 5.34
 
