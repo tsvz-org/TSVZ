@@ -1563,3 +1563,12 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: three forms looked for a moment in which the program happens not to write, and none asked whether it can be kept from writing. It opens the file for each row, and that the kernel can hold up.
 - Lesson: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them. A holder of a lease is told by a signal that somebody waits, SIGIO, which ends it: name another
   one (F_SETSIG), each time, as to give the lease back sets it back. And one odd reading must not set a wait for good: go by what two readings in a row agree on.
+
+## 2026-12-30 TSVZ 5.37: a pop reads its list through the file that it holds
+- Changed: a `pop` or `popitem` from a `.tsv`-family file that has changed since the store's last look reads it through the open file that its rewrite holds and changes, up to the end that the rewrite measured. It opened
+  the file again by its name, read up to a length that was handed over, and asked a second time, once the lines were read, whether the answer was still the same. The wait for a last line that has no end is over once another
+  line has begun behind it.
+- Why we had to change: a job that the one view showed and the other lacked was given and stayed, or was not found, and the pop began again for as long as jobs came. 5.36 made the two agree with a length, a second question and
+  a condition on the kind of the lock (under a `lockf` lock the file cannot be opened again, so there a pop waited until the list held still).
+- Original design was wrong because: the store and the rewrite were two parts that each knew how to read the file; the lock made sure that nobody wrote between them, but only for programs that take it.
+- Lesson: what a step decides by and what it changes are read through one handle, up to one end. With two views each way in which they can differ needs a rule of its own.

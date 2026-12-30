@@ -1184,11 +1184,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On Windows, or with lockf locks alone, a pop can wait for as long as the file keeps changing
 - Kind: known limitation
-- What the operator sees: on Windows, or on a file system that takes `lockf` locks only, a `pop`, `popitem` or `setdefault` looks again for as
-  long as another program rewrites the file faster than it can be read, or keeps appending rows with the newline in front of them. It has
-  no bound, and a `tsvz serve` on such a file system answers nobody else meanwhile. 5.21 answered at once, and could give the row twice.
-- Why: under such a lock the file cannot be opened again, so what changed is read without it. An error after some time would need a number
-  that nothing gives.
+- What the operator sees: on Windows, or on a file system that takes `lockf` locks only, a `pop`, `popitem` or `setdefault` in a `.tsvz` store looks
+  again for as long as another program rewrites the store faster than it can be read. It has no bound, and a `tsvz serve` on such a file system
+  answers nobody else meanwhile. 5.21 answered at once, and could give the row twice. (In a `.tsv`-family file it ends from 5.37 on.)
+- Why: such a store is read by the names of its parts, and under such a lock its file cannot be opened again, so what changed is read without the
+  lock. An error after some time would need a number that nothing gives.
 - Revisit when: someone meets it.
 - Approved: chief's decision C1172, 2026-12-23, not the user's words. To undo, the user says: "give pop an error after some time".
   Asked for: no.

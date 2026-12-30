@@ -562,6 +562,13 @@ Where a copy has taken rows so, do not remove it: it holds every row since. Stop
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
 
+## Upgrading to 5.37 from 5.36
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+- **A `pop` or `popitem` from a job list ends beside a program that appends each job with the line end in front of it** (`printf '\njob'`), one right after another. Up to 5.36 it waited until that program paused for 10 ms.
+  Where only `lockf` locks work (and on Windows, by the code; not run there) it also ends beside a program that rewrites the list all the time.
+
 ## Upgrading to 5.36 from 5.35
 
 **Upgrade if scripts take jobs from a list of one column with `tsvz popitem` or `pop` while others append to it with a shell's `>>`, or scrub or rewrite a store that a shell appends to.** The file formats are unchanged. Restart a running `tsvz serve`.

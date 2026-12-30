@@ -28791,9 +28791,11 @@ def test_a_pop_never_opens_a_file_that_it_holds_by_a_lockf_lock_however_often_th
 	monkeypatch.setattr(TSVZ, '_lockFile', locks)
 	monkeypatch.setattr(TSVZ, '_unlockFile', unlocks)
 	monkeypatch.setattr(TSVZ, 'open', lambda *args, **kwargs: held and args[0] == p and opened.append(args) or real(*args, **kwargs), raising=False)
-	assert c.pop('c')[0] == 'c' and len(did) == 4 and not opened
+	# (a .tsvz store is read without the lock until it holds still; a loose file through the one that is locked, 5.37)
+	times = 4 if '.tsvz' in name else 2
+	assert c.pop('c')[0] == 'c' and len(did) == times and not opened
 	monkeypatch.undo()
-	assert c.keys() == ['y4', 'z', 'b']
+	assert c.keys() == ['y%d' % times, 'z', 'b']
 	_as_read_afresh(c._backend.store)
 	c.close()
 
@@ -38748,27 +38750,23 @@ def test_a_client_that_is_stopped_in_a_pop_is_told_which_job_can_be_out_of_the_f
 
 
 def test_a_ctrl_c_after_a_look_that_took_nothing_names_no_job(tmp_path, monkeypatch):
-	# (the second ask in the file gave another job than the first, so nothing was written: the pop began again, and a Ctrl-C then named the job of the look that it had given up)
-	p, real, reload, asks = str(tmp_path / 'jobs.tsv'), TSVZ._ServeStore._current, TSVZ._ServeStore.reload, []
+	# (no line held the job that was named, so nothing was written: the pop began again, and a Ctrl-C then named the job of the look that it had given up)
+	p, reload, asks = str(tmp_path / 'jobs.tsv'), TSVZ._ServeStore.reload, []
 	_touch(p, b'j1\nj2\n')
 
-	def current(store, log, f=None):
-		ok = real(store, log, f)
-		if f is not None:
-			asks.append(1)
-			if len(asks) == 2:
-				store.data['j3'] = ['j3']  # (what a view that had grown would say)
-		return ok
+	def drops(raw, *args):
+		asks.append(1)
+		return raw
 
 	def stops(store, *args):
-		if len(asks) >= 2:
+		if asks:
 			raise KeyboardInterrupt
 		return reload(store, *args)
-	monkeypatch.setattr(TSVZ._ServeStore, '_current', current)
+	monkeypatch.setattr(TSVZ, '_legacyDropLines', drops)
 	monkeypatch.setattr(TSVZ._ServeStore, 'reload', stops)
 	status, out, err = _run('-q', 'popitem', p)
 	monkeypatch.undo()
-	assert len(asks) == 2 and (status, out, err) == (130, '', '') and _bytes(p) == b'j1\nj2\n'
+	assert asks == [1] and (status, out, err) == (130, '', '') and _bytes(p) == b'j1\nj2\n'
 
 
 @pytest.mark.parametrize('name', ['jobs.tsv', 'jobs.tsv.gz'])
@@ -39219,3 +39217,55 @@ def test_a_row_that_comes_as_a_damaged_store_commits_does_not_cost_what_others_a
 	t.rewrite(force=True)
 	t.close()
 	assert sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'during', 'later', 'mine']
+
+
+@pytest.mark.parametrize('kind', ['native', 'lockf'])
+@pytest.mark.parametrize('operation', [['popitem'], ['popitem', 'first'], ['pop', 'j2']], ids=['popitem', 'popitem-first', 'pop'])
+def test_a_pop_ends_beside_a_program_that_writes_the_line_end_first_without_a_pause(tmp_path, monkeypatch, operation, kind):
+	# (it waited for the last line of the list to get its end or to stand still, and there is always another one then: for as long as jobs came)
+	p, made, real = str(tmp_path / 'jobs.tsv'), ['j1', 'j2'], time.sleep
+	_touch(p, b'j1\nj2')
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL:
+			assert len(made) < 40, 'it goes on waiting'
+			made.append('late%d' % len(made))
+			_append_external(p, b'\n' + made[-1].encode())
+		real(seconds)
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', TSVZ._LOCK_KIND if kind == 'native' else 'lockf')
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	status, out, err = _run(operation[0], p, *operation[1:])
+	monkeypatch.undo()
+	assert status == 0 and len(made) > 2, err
+	left = list(TSVZ.readTabularFile(p, header='', verbose=False))
+	assert sorted(left + [out.strip()]) == sorted(made)
+
+
+@pytest.mark.parametrize('name', ['jobs.tsv', 'jobs.tsv.gz'])
+@pytest.mark.parametrize('kind', ['native', 'lockf'])
+def test_a_pop_gives_what_its_rewrite_finds_in_the_file_that_it_holds(tmp_path, monkeypatch, name, kind):
+	# (the store read the list again by its name, the rewrite by the file that it held: a job of the one was not in the other, so it was given and stayed, or the pop began again)
+	p = str(tmp_path / name)
+	_touch(p, _member(name, b'j1\nj2\nj3\n'))
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', TSVZ._LOCK_KIND if kind == 'native' else 'lockf')
+	did, real, opened, held = [], open, [], []
+	lock, unlock = TSVZ._lockFile, TSVZ._unlockFile
+
+	def locks(f, mode=TSVZ._REWRITE):
+		if mode == TSVZ._REWRITE:
+			did.append(1)
+			assert len(did) < 9, 'it begins again and again'
+			_touch(p, _member(name, b'n%d\nm%d\n' % (len(did), len(did))))
+			os.utime(p, (len(did), len(did)))
+			held.append(1)
+		return lock(f, mode)
+
+	def unlocks(f, *args):
+		held.clear()
+		return unlock(f, *args)
+	monkeypatch.setattr(TSVZ, '_lockFile', locks)
+	monkeypatch.setattr(TSVZ, '_unlockFile', unlocks)
+	monkeypatch.setattr(TSVZ, 'open', lambda *args, **kwargs: held and args[0] == p and opened.append(args) or real(*args, **kwargs), raising=False)
+	assert _run('popitem', p)[:2] == (0, 'm2\n') and len(did) == 2 and opened == []
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['n2']
