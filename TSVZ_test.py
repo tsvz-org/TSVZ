@@ -39356,7 +39356,7 @@ def test_an_append_waits_for_a_member_that_is_just_being_written(tmp_path, monke
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-@pytest.mark.parametrize('ago', [0, 60, 'touched all the time'])
+@pytest.mark.parametrize('ago', [0, -60, 60, 'touched all the time'])  # (-60: a time still to come, as a server's clock that is ahead gives a file that is being written)
 def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeypatch, suffix, ago):
 	# (until nothing has come for 1 s)
 	p, waits, real = str(tmp_path / ('q.' + suffix)), [], time.sleep

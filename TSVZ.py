@@ -2732,7 +2732,7 @@ def _atRest(f, size):
 	came some 14 ms apart, and further on a busy machine: so once nothing has come for _CUT_WAIT, by the file's time (nor for _HOLD_STILL: a server's clock can be
 	another)."""
 	time.sleep(_HOLD_STILL)
-	return f.seek(0, os.SEEK_END) == size and not 0 <= time.time() - os.fstat(f.fileno()).st_mtime < _CUT_WAIT
+	return f.seek(0, os.SEEK_END) == size and not time.time() - os.fstat(f.fileno()).st_mtime < _CUT_WAIT  # (a time still to come counts as just now)
 
 
 def _awaitMember(f, codec, most=None):
