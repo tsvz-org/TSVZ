@@ -11537,7 +11537,9 @@ class _ServeWriter(object):
 		jobs = [job for job in self.batch + list(self.queue) if job[0] != b'']  # (a barrier's writes nothing: left or not, it is not waited for)
 		if jobs and all(left and not begun for _, _, _, _, left, begun in jobs):
 			return
-		while self.thread.is_alive() and not self.ended.wait(0.1):  # (join() alone: on Python 3.9 to 3.12 a Ctrl-C in it marks the thread over, and the end of the program then cuts the write)
+		# (join() alone: on Python 3.9 to 3.12 a Ctrl-C in it marks the thread over, and the end of the program then cuts the write. From the thread itself, where the collector can run a
+		# client's close, the join raises: a wait for its own end would never end)
+		while self.thread is not threading.current_thread() and self.thread.is_alive() and not self.ended.wait(0.1):
 			pass
 		self.thread.join()
 		_SERVE_OPEN_WRITERS.discard(self)  # (not before: a Ctrl-C in that wait leaves the write under way to the end of the program)

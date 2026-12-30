@@ -40189,6 +40189,20 @@ def test_a_ctrl_c_in_a_closes_wait_leaves_the_next_close_to_wait_for_the_write(t
 	assert _bytes(p) == b'a\t1\nb\t2\n'
 
 
+def test_a_close_from_the_writers_own_thread_does_not_wait_for_its_own_end(tmp_path):
+	# (a client that the collector takes there closes: a join of the thread itself raises, where a wait for its end would go on for ever)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	store, got = TSVZ._ServeStore(p, delimiter='\t'), []
+
+	def closes(goes):
+		with pytest.raises(RuntimeError):
+			store.writer.close()
+		got.append(True)
+	_within(20, lambda: store.writer.run(closes) or True)
+	assert got == [True]
+
+
 def test_a_close_that_a_ctrl_c_ends_leaves_a_write_under_way_to_the_end_of_the_program(tmp_path, monkeypatch):
 	# (a second Ctrl-C cut a long `popitem` from a job list: the end of the program waited no more for what it had begun)
 	p = str(tmp_path / 's.tsv')
