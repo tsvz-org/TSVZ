@@ -1277,7 +1277,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     Proposed, not approved yet: a program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does one that begins a block while an append waits for the file's lock, or looks at the file's end:
     beside a program that writes blocks of 400 rows all the time, some 3 ms apart, one program's appends broke 348 and 370 of some 1,500 blocks (5.36: all), four programs' 1,063 and 1,122 (5.36: all), and two programs', beside blocks
     in two writes 5 ms apart, 435 and 449 of some 580 (5.36: all). The way out: `... | tsvz append s.gz -`. And where blocks of more than about 1 MB compressed follow each other without a pause of 1 s (a loop of
-    `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 s, and `timeout` or a Ctrl-C ends it.
+    `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 s, and `timeout` or a Ctrl-C ends it. (A `tsvz serve` answers its other requests meanwhile, some 2 s late at the most; a `tsvz stop` waits for the append.)
   - **A program that is within a line** at each of three tries, and goes on with it within 10 ms, as a local `cp` does: the scrub gives up, exit 1 (`kept changing`), nothing written. (A line that stands still
     longer is taken for a whole one, as one edited by hand is.)
   - **A copy over the store** can be lost, or mixed with old rows. One that stands still meanwhile, or stands at a line's end, goes on behind the cut: mostly that leaves empty lines or zero bytes, which a read passes

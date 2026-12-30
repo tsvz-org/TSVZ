@@ -2734,23 +2734,23 @@ def _atRest(f, size):
 	return f.seek(0, os.SEEK_END) == size and not 0 <= time.time() - os.fstat(f.fileno()).st_mtime < _CUT_WAIT
 
 
-def _awaitMember(f, codec):
+def _awaitMember(f, codec, most=None):
 	"""Before an append takes its lock, so that whoever waits holds nothing and has asked for nothing (a Ctrl-C ends it then, and nothing is written; no other writer
 	stands behind it): wait until the last member of the open file ``f``, compressed in ``codec``, is whole (_lastByte) or at rest (_atRest). By what comes to the
 	file alone: a lease (_alone) would tell a writer from a reader only on a read-only descriptor, and a TSVZedLite holds its part open for writing, so it would wait
-	for ever behind a killed writer's half. No limit: _tellOfWaits says after _LOCK_TOLD that it waits."""
+	for ever behind a killed writer's half. No limit, but for one of ``most`` seconds: _tellOfWaits says after _LOCK_TOLD that it waits."""
 	if not codec or not _codecSupported(codec):
 		return
 	try:
-		_untilWhole(f, codec)
+		_untilWhole(f, codec, most)
 	finally:
 		_WAITS.pop(f.fileno(), None)
 		f.seek(0, os.SEEK_END)  # (where 'a+b' opens it: msvcrt locks from the raw position)
 
 
-def _untilWhole(f, codec):
+def _untilWhole(f, codec, most=None):
 	"""The wait of _awaitMember, a function of its own for its loops (as _writeAll is)."""
-	size = f.seek(0, os.SEEK_END)
+	began, size = time.monotonic(), f.seek(0, os.SEEK_END)
 	# (not even zero bytes may stand behind the last member here: another program's rewrite, a pop's, puts its copy and a page of them behind a block that is under way,
 	# while it works. Such an end counts once it is at rest.)
 	while size and _lastByte(f, codec, size, b'') is None:
@@ -2760,16 +2760,18 @@ def _untilWhole(f, codec):
 		while f.seek(0, os.SEEK_END) == size:
 			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT:  # (whatever its time says: a `touch` moves that too)
 				return
+		if most is not None and time.monotonic() - began >= most:
+			return
 		size = f.seek(0, os.SEEK_END)
 
 
-def _awaitBlockAt(path):
+def _awaitBlockAt(path, most=None):
 	"""_awaitMember for the file ``path``, through a descriptor of its own: before this process holds any lock for an append, ``_pathLock`` too, behind which its
-	other writes of the file, pops among them, would stand."""
+	other writes of the file, pops among them, would stand. ``most``: how many seconds at the most (None: no limit)."""
 	codec = _fileCodec(path)
 	if codec and os.path.isfile(path):
-		with contextlib.suppress(OSError), open(path, 'rb') as f:  # (what cannot be opened here fails at the write, which says so)
-			_awaitMember(f, codec)
+		with _unlessStopped(), open(path, 'rb') as f:  # (what cannot be opened here fails at the write, which says so)
+			_awaitMember(f, codec, most)
 
 
 def _writeAll(fd, data):
@@ -2902,12 +2904,12 @@ def _appendStamped(f, payload, *args):
 	return offset, before if after[1] == before[1] + sum(map(len, written)) else (), after
 
 
-def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None, codec=None, memberSize=None, wide=None):
+def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None, codec=None, memberSize=None, wide=None, most=None):
 	"""Append ``payload`` (whole records ending in b'\\n') to the file ``path`` (_appendStamped), compressed in
 	``codec`` when given, under its locks: ``_pathLock`` and the file lock (``_lockFile``), so that no other writer
-	that takes them writes between the look at what the file holds and the write. A missing file is created."""
+	that takes them writes between the look at what the file holds and the write. A missing file is created. ``most``: _awaitBlockAt's."""
 	lock = _pathLock(path)
-	_awaitBlockAt(path)
+	_awaitBlockAt(path, most)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 		with lock:
 			with open(path, 'a+b') as f:
@@ -6546,7 +6548,7 @@ _TIME_ORDINALS = 0x5e0be100
 _saidNumbered = set()  # the stores of which _specAppendTo has said that their rows go to such a part
 
 
-def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None):
+def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, header=None, most=None):
 	"""Append whole records to the open part ``f`` (``path``) under its locks (design §5.4), and return what _appendStamped does,
 	which also takes a function for ``payload`` (called at each look, so more than once: what it gives must follow from that look alone).
 
@@ -6556,7 +6558,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 	payload becomes new members of at most ``memberSize`` bytes (spec §16.7);
 	of the part only its end is read, to see that it ends a line (_awaitMember, _lastByte), and it is not checked for damage, since readers handle a damaged
 	member (spec §16.6).
-	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen).
+	``header``: _specBeginning, or a function that gives it, written first where the part holds nothing (_appendOpen). ``most``: _awaitBlockAt's.
 	"""
 	name = _parsePartName(path)
 	digits = '' if name.ordinal is None else '%x' % name.ordinal  # (as the name has it, but for zeros in front)
@@ -6566,7 +6568,7 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 					  'it holds what is written from now on (README, "Backups"). Name the next one {1}.bak'.format(path, name.store))
 	lock, end = _pathLock(path), None  # (end: where the last look found the part to end within a line)
 	while True:
-		_awaitBlockAt(path)
+		_awaitBlockAt(path, most)
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 			with lock:
 				_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
@@ -6587,11 +6589,11 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 		time.sleep(_HOLD_STILL)
 
 
-def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, header=None):
+def _specAppendPayload(path, payload, reporter, fsync=False, memberSize=None, header=None, most=None):
 	"""``_specAppendTo`` the part ``path``; a missing part is created."""
 	_requireCodec(_parsePartName(path).codec)
 	with open(path, 'a+b') as f:
-		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, header)
+		return _specAppendTo(f, path, payload, reporter, fsync, memberSize, header, most)
 
 
 #: Reads a scrub or clear makes before it gives up on a store that keeps changing: another program's rewrite (a scrub, a clear), a file moved
@@ -11605,6 +11607,9 @@ class _ServeStore(object):
 	"""
 
 	path = _keptPath
+	active = None  # a .tsvz store's active part, as the last append found it
+	blockWait = None  # how many seconds at the most the writer thread waits for a block that is being written: _CUT_WAIT in a `tsvz serve` (_ServeHandle.start)
+	gave = None  # the row that the last pop or popitem has taken out and given (_cliEngineOp)
 
 	def __init__(self, fileName, delimiter=..., header='', defaults=None, strict=False, teeLogger=None,
 				 verbose=False, create=False, createDefaults=None, lazy=False, kept=None):
@@ -12115,7 +12120,7 @@ class _ServeStore(object):
 		"""The wait of _awaitMember, before a request that appends takes this store's lock: held through that, or by the writer thread, it would hold up every other
 		request (a read waits for what the writer thread has in hand). ``drops``: a delete's or a pop's; in a loose list of one column their lines are taken out, and
 		such a block stays where it is."""
-		path = _storeParts(self.path)[1] if self.spec else self.path
+		path = (self.active or _storeParts(self.path)[1]) if self.spec else self.path
 		if _fileCodec(path) and not (drops and not self.spec and _legacyWidthNow(path, self.given, True, 'utf8', self.delimiter) <= 1):
 			_awaitBlockAt(path)
 
@@ -12161,7 +12166,7 @@ class _ServeStore(object):
 
 	def _atomic(self, act, sync, log, drops=False):
 		"""The answer of ``act()``, which looks at the view and gives ``(rows, answer)``: the rows to append for that answer, or
-		none. ``drops``: they delete (_dropKeys).
+		none. ``drops``: they delete (_dropKeys). The caller has waited for a block that is being written (_awaitBlock).
 
 		One step for this store's other requests (its lock) and for every program that takes the store's append lock (spec
 		§20.2.5): under that lock, on the writer thread (_ServeWriter.run), what was appended since the last look is followed, through
@@ -12211,7 +12216,6 @@ class _ServeStore(object):
 						if not drops:
 							raise
 						notSynced(e)
-		self._awaitBlock(drops)
 		with self.lock:
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, rows = False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
@@ -12239,6 +12243,7 @@ class _ServeStore(object):
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)
 						self.writer.run(append)
 					fresh = True
+				self.gave = drops and taken
 			except BaseException as e:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
 				# (its row is in nobody's hands then, whatever a signal handler raised: said now, as a second Ctrl-C would end that thread too, and to the store's
 				# logger, as no reply is going to carry it)
@@ -12252,6 +12257,7 @@ class _ServeStore(object):
 		def act():
 			name = self.resolve(key)
 			return (self._tombstone(name), list(self.data[name])) if name in self.data else ([], None)
+		self._awaitBlock(drops=True)
 		return self._atomic(act, sync, log, drops=True)
 
 	def popitem(self, last, sync, log):
@@ -12264,6 +12270,7 @@ class _ServeStore(object):
 			else:  # a dict is reversible from Python 3.8
 				key = next(reversed(self.data)) if hasattr(self.data, '__reversed__') else list(self.data)[-1]
 			return self._tombstone(key), list(self.data[key])
+		self._awaitBlock(drops=True)
 		return self._atomic(act, sync, log, drops=True)
 
 	def setdefault(self, cells, sync, log):
@@ -12271,6 +12278,7 @@ class _ServeStore(object):
 		def act():
 			row = self.data.get(self.resolve(cells[0]))
 			return ([(cells, False)], None) if row is None else ([], list(row))
+		self._awaitBlock()
 		with self.lock:
 			row = self._atomic(act, sync, log)
 			if row is None:  # written
@@ -12332,14 +12340,15 @@ class _ServeStore(object):
 	# -- called by the writer thread -----------------------------------------------
 	def _append(self, payload, fsync):
 		"""Append ``payload`` (_specAppendTo) to the active part. ``mine`` goes on naming it where nobody came between the last
-		look, or the last of these, and this one."""
+		look, or the last of these, and this one. It waits for a block that has been begun since _awaitBlock too, in a server for ``blockWait`` at the most: its other
+		requests, reads too, stand behind it, and would for as long as programs go on writing blocks."""
 		reporter = _Reporter(self.path, self.teeLogger)
 		try:
 			if self.spec:
-				active = _storeParts(self.path)[1]
+				active = self.active = _storeParts(self.path)[1]
 				done = _specAppendPayload(
 					active, payload, reporter, fsync=fsync, memberSize=getattr(self.state, 'memberSize', None),
-					header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter))
+					header=lambda: _specBeginning(active, self._keptName[0], self.given, self.createDefaults, self.delimiter), most=self.blockWait)
 			else:
 				codec = _fileCodec(self.path)
 				_requireCodec(codec)
@@ -12348,7 +12357,7 @@ class _ServeStore(object):
 					header = functools.partial(_encodeRow, _sanitize(self.given, delimiter=self.delimiter),
 											   self.delimiter, 'utf8', 'strict', what='header')
 				done = _lockedAppend(self.path, payload, 'newline', reporter, fsync=fsync, header=header, codec=codec,
-									 wide=_RowsAsWide(self.given, 'utf8', self.delimiter))
+									 wide=_RowsAsWide(self.given, 'utf8', self.delimiter), most=self.blockWait)
 			if done:
 				self.mine = done[2] if done[1] == self.mine else None
 		finally:
@@ -13039,6 +13048,7 @@ class _ServeHandle(object):
 		import socket
 		import tempfile
 		self.store = store
+		store.blockWait = _CUT_WAIT
 		classes = _serveClasses()
 		gid = _serveGroup(self.group)
 		mode = self.mode if self.mode is not None else (0o660 if gid is not None else 0o600)
@@ -14082,6 +14092,9 @@ def _cliEmitServed(args, delimiter, logger, stdout, response, header=None):
 	return status
 
 
+_CLI_TAKEN = 'tsvz: {}: interrupted ({} was taken out, and may not have been printed)'
+
+
 def _cliEmitTaken(args, delimiter, logger, stdout, response, backend, header=None):
 	"""_cliEmitServed; a row that ``pop`` or ``popitem`` took and that cannot be printed (a closed pipe, a full disk) goes back
 	into the store, through the ``backend`` it came from."""
@@ -14091,7 +14104,8 @@ def _cliEmitTaken(args, delimiter, logger, stdout, response, backend, header=Non
 		if args.operation not in ('pop', 'popitem') or not response[0]:
 			raise
 		if not isinstance(e, Exception):  # (a Ctrl-C: the row can be printed already, so it does not go back)
-			logger.teelog('tsvz: {}: interrupted ({} was taken out, and may not have been printed)'.format(args.store, delimiter.join(response[0][0])), 'error')
+			if not isinstance(backend, _ServeLocal):  # (else _cliEngineOp says it)
+				logger.teelog(_CLI_TAKEN.format(args.store, delimiter.join(response[0][0])), 'error')
 			raise
 		became = _serveGiveBack(backend, _serveRecordLine(response[0][0], False))
 		_cliDropOutput(stdout)
@@ -14178,6 +14192,10 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
 		status = _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
 							   header=store.header if any(store.header) else None)
+	except (KeyboardInterrupt, SystemExit):  # (_cliEmitTaken says nothing for this store)
+		if store.gave:  # (in its print, or in the few steps between that and the end of _atomic, which says it up to there)
+			logger.teelog(_CLI_TAKEN.format(args.store, delimiter.join(store.gave)), 'error')
+		raise
 	finally:
 		store.close()
 	# (a write that may not outlast a power cut has failed, but for a pop's: its row is printed, and a script that took it for failed would drop it)
