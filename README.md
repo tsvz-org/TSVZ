@@ -570,6 +570,9 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
   appending a `popitem` from a long list did not end before that program did: with 100,000 jobs, and some 20 more a second, 0 of 3 were done after 20 s, now each takes some 1.5 s.
 - **A Ctrl-C while a `pop` or `popitem` takes its job out names the job** (exit status 130, as before): `interrupted (job7 was not given, but can be out of the file)`. Where the list no longer has it and no other worker has taken it, put it
   back with `tsvz append`. Up to 5.35 it was gone without a word.
+- **On a nearly full share a `pop` or `delete` in a list of one column now fails, exit status 1, and leaves the list as it was,** where the room is less than about twice the list, on every network mount: a client cannot tell what its server runs on, and on
+  btrfs or ZFS such a `pop` could stop half way, with the job out of the list or a line there that nobody wrote. With room for 1.3 and 1.8 times the list 80 of 80 that 5.35 let through on an ext4 server fail, with 2.5 times none. On a mount with `sync` whose
+  server is on btrfs or ZFS it [can still stop half way](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way). Make room, or run `tsvz` on the server itself. A `scrub` and every other file are asked for the room once, as before.
 - **On a slow mount (FUSE) a `scrub` or `pop` beside a program that appends with `>>` holds the lock for as long as elsewhere:** with looks at the end of the file of 1 ms 0.03 s beside 50 to 100 rows a second, in 5.35 2 s.
 - **A row that `>>` appends while a `TSVZed`'s rewrite fails stays in the file** also where only the last sync fails. Where [the cut](docs/limitations.md#where-only-the-cut-of-a-stores-rewrite-fails-a-row-that--added-meanwhile-is-lost)
   fails it can still be lost.
