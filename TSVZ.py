@@ -2702,10 +2702,10 @@ def _fileHoldsNothing(fileName):
 _LAST_MEMBER_MAX = 1 << 16
 
 
-def _lastByte(f, codec, size):
+def _lastByte(f, codec, size, padding=b'\0'):
 	"""The last byte of the text of the open file ``f``, ``size`` bytes compressed in ``codec``, b'' where its last member holds nothing. None where that is not seen
 	to be whole: it begins within the file's last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes (TSVZ writes none that is longer, but for one line), and nothing but
-	zero bytes stands behind it."""
+	``padding`` bytes stands behind it."""
 	for look in (_LAST_MEMBER_MAX, _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE):
 		f.seek(max(size - look, 0))
 		tail = f.read(min(size, look))
@@ -2722,7 +2722,7 @@ def _lastByte(f, codec, size):
 			_raiseNoMemory(e)
 			return None
 		start, last = start + (1 << 12), text[-1:] or last
-	return last if decompressor.eof and not (decompressor.unused_data + tail[start:]).strip(b'\0') else None
+	return last if decompressor.eof and not (decompressor.unused_data + tail[start:]).strip(padding) else None
 
 
 def _atRest(f, size):
@@ -2751,7 +2751,9 @@ def _awaitMember(f, codec):
 def _untilWhole(f, codec):
 	"""The wait of _awaitMember, a function of its own for its loops (as _writeAll is)."""
 	size = f.seek(0, os.SEEK_END)
-	while size and _lastByte(f, codec, size) is None:
+	# (not even zero bytes may stand behind the last member here: another program's rewrite, a pop's, puts its copy and a page of them behind a block that is under way,
+	# while it works. Such an end counts once it is at rest.)
+	while size and _lastByte(f, codec, size, b'') is None:
 		if f.fileno() not in _WAITS:
 			_waitBegins(f.fileno(), f.name, _AT_BLOCK)
 		since = time.monotonic()

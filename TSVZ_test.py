@@ -39801,6 +39801,25 @@ def _within(seconds, call):
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.xz'])
+def test_zero_bytes_behind_a_whole_member_do_not_end_an_appends_wait_while_they_change(tmp_path, monkeypatch, suffix):
+	# (a pop's rewrite puts its copy, and a page of zero bytes, behind a block that is under way, while it works: an append took that for a whole end, and broke the
+	# block once the rewrite was done. 12 of 300 on Python 3.6)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\n')
+	as_far = _member(suffix, b'j1\n') + late[:12]
+	_touch(p, as_far + _member(suffix, b'j2\n') + b'\0' * 4096)
+	waits = _a_block_that_never_stands_still(monkeypatch)
+	appended = threading.Thread(target=TSVZ.appendTabularFile, args=(p, ['mine']), kwargs={'verbose': False}, daemon=True)
+	appended.start()
+	try:
+		assert waits.wait(20) and appended.is_alive()
+	finally:
+		os.truncate(p, len(as_far))  # (the rewrite is done: the block is at the end again)
+		_append_external(p, late[12:])
+		appended.join(20)
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j1', 'late', 'mine']
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.xz'])
 def test_an_append_that_waits_for_a_block_holds_no_lock_and_a_popitem_goes_on(tmp_path, monkeypatch, suffix):
 	# (it waited with the file locked: every other append and pop of the store stood behind it)
 	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\n')
