@@ -1509,7 +1509,11 @@ def _writeLines(f, header, lines, size=0, chunk=None, codec=None, **how):
 			yield b''.join(parts)
 	written, end, _ = _writeText(f.fileno(), size, _pieces(chunks(), codec), codec, **how)
 	if not written:
-		_fsync(f.fileno())  # (what an append before it wrote)
+		try:
+			_fsync(f.fileno())  # (what an append before it wrote)
+		except OSError as e:
+			e.wrote = end  # (the file holds the text: what stands behind it came meanwhile)
+			raise
 	return end
 
 

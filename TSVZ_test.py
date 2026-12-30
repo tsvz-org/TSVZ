@@ -39044,3 +39044,28 @@ def test_what_a_rewrite_was_to_go_over_does_not_come_back_where_it_fails_first(t
 	t.close()
 	got = TSVZ.readTabularFile(p, header='', verbose=False)
 	assert (got.pop('late', None) == ['late', '1']) == bool(came) and got == want, (got, want)
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsv.gz'])
+@pytest.mark.parametrize('call', ['mapToFile', 'hardMapToFile'])
+def test_a_row_appended_as_the_sync_of_a_file_that_holds_its_rows_fails_stays(tmp_path, monkeypatch, ext, call):
+	# (nothing was written, only synced, and the store took the file for one that ends where it had looked: its next rewrite left the row out)
+	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	_touch(p, pack(_both(_ROWS)))
+	t = _stopped(p, header='')
+	t.mapToFile()  # (the file holds its rows as the store writes them from here on)
+	sync, came = TSVZ._fsync, []
+
+	def fails(fd):
+		if not came:
+			came.append(_append_external(p, pack(b'late\t1\n')))
+			raise OSError(errno.EIO, 'Input/output error')
+		sync(fd)
+	monkeypatch.setattr(TSVZ, '_fsync', fails)
+	with contextlib.suppress(OSError):
+		getattr(t, call)()
+	monkeypatch.undo()
+	assert came
+	t.rewrite(force=True)
+	t.close()
+	assert TSVZ.readTabularFile(p, header='', verbose=False)['late'] == ['late', '1']
