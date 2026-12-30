@@ -38817,11 +38817,14 @@ def test_a_ctrl_c_as_a_pop_prints_its_job_names_it(tmp_path, monkeypatch):
 
 def test_a_sys_exit_as_a_pop_prints_its_job_names_it_too(tmp_path, monkeypatch):
 	# (a program's handler of SIGTERM that calls sys.exit())
-	p, err = str(tmp_path / 'jobs.tsv'), io.StringIO()
+	p, err, real, wrote = str(tmp_path / 'jobs.tsv'), io.StringIO(), TSVZ._cliWrite, []
 	_touch(p, b'j1\nj2\n')
 
 	def exits(stream, text):
-		raise SystemExit(3)
+		if not wrote:
+			wrote.append(text)
+			raise SystemExit(3)
+		return real(stream, text)
 	monkeypatch.setattr(TSVZ, '_cliWrite', exits)
 	with pytest.raises(SystemExit):
 		TSVZ._cliMain(['-q', 'pop', p, 'j2'], stdin=io.StringIO(), stdout=io.StringIO(), stderr=err)
