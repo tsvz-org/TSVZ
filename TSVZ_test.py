@@ -39997,3 +39997,19 @@ def test_a_close_waits_for_no_lock_after_a_ctrl_c_in_a_pop_behind_a_set_that_was
 	assert ended and _bytes(p) == b'a\t1\n'
 
 
+def test_an_empty_zst_list_is_read_without_a_word_where_this_python_has_no_zstd(tmp_path, monkeypatch, capsys):
+	# (each get, len and popitem of it said "Failed to open ... with zstd, trying bin")
+	p, real = str(tmp_path / 'q.tsv.zst'), TSVZ._codecModule
+	_touch(p)
+
+	def missing(codec):
+		if TSVZ._CODEC_NAMES.get(codec, codec) == 'zstd':
+			raise ImportError('no zstd in this Python')
+		return real(codec)
+	monkeypatch.setattr(TSVZ, '_codecModule', missing)
+	monkeypatch.setattr(TSVZ, '_CODEC_SUPPORT', {})
+	for command, status, out in (('popitem', 3, ''), ('len', 0, '0\n'), ('keys', 0, '')):
+		assert _run(command, p) == (status, out, ''), command
+	assert ''.join(capsys.readouterr()) == ''
+
+
