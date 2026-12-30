@@ -39850,7 +39850,7 @@ def test_a_command_with_q_says_nothing_of_a_long_wait(tmp_path, monkeypatch, cap
 	monkeypatch.setattr(TSVZ, '_tellers', [])
 	status, out, err = _run('-q', command[0], p, *command[1:])
 	holder.communicate()
-	assert status == 0 and 'waiting for' not in capfd.readouterr().err + err
+	assert status == 0 and 'lock service' not in capfd.readouterr().err + err
 	assert TSVZ._quietWaits == []
 
 
@@ -39877,7 +39877,7 @@ def test_a_command_ends_after_a_long_wait_where_nobody_reads_its_standard_error(
 			while True:
 				os.write(write, b'x' * 4096)
 		os.set_blocking(write, True)
-		holder = subprocess.Popen([sys.executable, '-c', _HOLDS, HERE, p, '1'], stdout=subprocess.PIPE)
+		holder = subprocess.Popen([sys.executable, '-c', _HOLDS, HERE, p, '2'], stdout=subprocess.PIPE)  # (room for a command that starts late on a loaded host)
 		assert holder.stdout.readline() == b'holds\n'
 		child = subprocess.Popen([sys.executable, '-c', _TOLD_SOON, HERE, 'append', p, 'k', 'v'], stderr=write)
 		try:
