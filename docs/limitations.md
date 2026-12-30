@@ -1366,7 +1366,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   fail half way" says.
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
-- On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was.
+- On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was. So is a
+  `delete` or a `pop` in a file of one column on a network mount (QT79, to be answered).
 - Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay) that lies on
   ZFS (one on btrfs is known by its count of inodes, and refused: 5.35), or on a
   FUSE mount that is not named here and lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
@@ -1406,15 +1407,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On a nearly full share whose server writes each block anew a rewrite can fail half way
 - Kind: known limitation
-- What the operator sees: over a share whose server writes each block anew (btrfs, ZFS), with room for the new text once to three times, a `scrub`, another rewrite, or a `delete` or `pop` in a file of one
-  column can pass the trial of the room, or have none, and still exit 1 as it writes over the old text. The job of a `pop` can then be out of the file though it was not given (the message names it), a line that
-  nobody wrote, pieces of two lines, can stand in it and look like any other, and the file can be left longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and
-  `async`: of 120 `pop`s 11 went through, 31 took the job out though they exited 1 and 23 left a line that nobody wrote; 5.34: 9, 36 and 33. A `scrub` lost no row; 20 of 120 left such a line, in 5.34 19.
-- The way out: make room, put back the job that the message names (`tsvz append`), delete such a line by hand before the next `pop`, then `scrub`.
-- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (on ext4 and XFS servers all 240 did).
+- What the operator sees: over a share whose server writes each block anew (btrfs, ZFS), and nearly full, a `scrub` or another rewrite can pass the trial of the room, or have none, and still exit 1 as it
+  writes over the old text. A line that nobody wrote, pieces of two lines, can stand in it and look like any other, in a file of one column a job that a later `pop` hands out, and the file can be left
+  longer. In tests on NFS with the server on btrfs, with room for 1.3, 1.8 and 2.5 times the text, `sync` and `async`: a `scrub` lost no row; 20 of 120 left such a line, in 5.34 19.
+  A `delete` or a `pop` in a file of one column asks there for room for the text twice, as on btrfs and ZFS: without it the command exits 1 (`No space left on device` or `Disk quota exceeded`) and the
+  file stays as it was. With that room it can still fail half way on a mount with `sync`: the job can be out of the file (the message names it), and a line that nobody wrote can stand in it, with a long
+  run of `#`. `pop`s from a list of 1 MB that failed so: 13 of 60 with room for 2.5 times the list, 9 of 40 with 3 times, 1 of 40 with 4 times. On other mounts none did, at 1.3 to 4 times.
+  Up to 5.35 it asked for room once: of 120 `pop`s 11 went through, 31 took the job out though they exited 1 and 23 left a line that nobody wrote; 5.34: 9, 36 and 33.
+- The way out: make room (on a mount with `sync` 4 times the list was not always enough), or run `tsvz` on the server itself, where btrfs is asked for the room twice and no `pop` failed half way (1.3 to
+  2.5 times). After a failure put back the job that the message names (`tsvz append`), delete a line that nobody wrote by hand before the next `pop`, then `scrub`.
+- Why: a client cannot tell which servers write so, and to ask for room twice would refuse what goes through on the others (up to 5.35 all 240 rewrites on ext4 and XFS servers did). A job list asks twice
+  all the same: a made-up line there is a job that a program then runs.
 - Revisit when: somebody loses a job so, or 5.36's synced filler ends the made-up lines.
 - Approved: the user, 2026-12-28: "Once on a share". The option as they saw it: "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out though the command
-  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended.
+  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended. That a `delete` or a `pop` of a job list asks for room twice: (QT79, to be answered).
 
 ### A rewrite that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred
