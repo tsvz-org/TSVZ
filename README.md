@@ -109,8 +109,8 @@ tsvz -V
   its read stay, behind the rows it compacted; those programs wait while the file
   is written and, where rows keep coming, compared with what was read. If one
   rewrites the store meanwhile, or is within a line of a write with no lock (a copy over
-  the store), it is read again (what a program with no lock, a shell's `>>`, writes in the very instant
-  of the rewrite can be lost, and over NFS what another host's `>>` writes at any time: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
+  the store), it is read again (what a program with no lock writes in the very instant
+  of the rewrite can be lost, a shell's `>>` on Linux only where another program has the file open or it is on a share, and over NFS what another host's `>>` writes at any time: let it use `tsvz append`, which takes the lock); after three reads nothing is written, with a warning
   (`clearTabularFile` does the same). The automatic rewrite options of
   3.39 (`rewrite_on_load`, `rewrite_on_exit`, `rewrite_interval`, `rewrite()`,
   `mapToFile()`, `hardMapToFile()`) are ignored for `.tsvz`, with a warning.
@@ -574,6 +574,9 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
   btrfs or ZFS such a `pop` could stop half way, with the job out of the list or a line there that nobody wrote. With room for 1.3 and 1.8 times the list 80 of 80 that 5.35 let through on an ext4 server fail, with 2.5 times none. On a mount with `sync` whose
   server is on btrfs or ZFS it [can still stop half way](docs/limitations.md#on-a-nearly-full-share-whose-server-writes-each-block-anew-a-rewrite-can-fail-half-way). Make room, or run `tsvz` on the server itself. A `scrub` and every other file are asked for the room once, as before.
 - **On a slow mount (FUSE) a `scrub` or `pop` beside a program that appends with `>>` holds the lock for as long as elsewhere:** with looks at the end of the file of 1 ms 0.03 s beside 50 to 100 rows a second, in 5.35 2 s.
+- **A row that a shell's `>>` appends just as a `scrub`, `pop` or rewrite cuts the file is all but never lost now,** on Linux, on a disk of the machine's own, where the file is yours: the shell waits those few microseconds. Beside a shell loop
+  without a pause 0 of 800 scrubs lost a row, in 5.35 314 of 1,800 and in 5.34 1,091 of 2,000, and others wait some 10 to 50 ms for the lock, in 5.35 up to 1 s. A program that keeps the store open (a logger, `done >> store`)
+  [can still lose one](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up), beside thousands of single rows a second in fewer scrubs than with 5.35, and on a share nothing has changed.
 - **A row that `>>` appends while a `TSVZed`'s rewrite fails stays in the file** also where only the last sync fails. Where [the cut](docs/limitations.md#where-only-the-cut-of-a-stores-rewrite-fails-a-row-that--added-meanwhile-is-lost)
   fails it can still be lost.
 - Also: a store's own append behind a last line that ends in zero bytes, as a loss of power can leave one, no longer takes that row's older value out at the next rewrite. A `.tsvz` file that holds one unfinished line alone has no

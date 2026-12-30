@@ -9047,6 +9047,12 @@ def test_tsvzed_legacy_own_writes_never_make_the_writer_rewrite_stress(tmp_path,
 	assert calls == [] and 'External changes detected' not in capsys.readouterr().out
 
 
+@pytest.fixture
+def kept_open(monkeypatch):
+	"""Another program keeps each file open: no cut has it for itself (TSVZ._alone). For a test whose other program is this process, which would wait for itself."""
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: False)
+
+
 def _append_external(p, line=b'ext\tB\n'):
 	with open(p, 'ab') as g:
 		g.write(line)
@@ -34108,6 +34114,7 @@ def test_a_row_that_a_program_with_no_lock_appends_as_a_store_rewrites_its_file_
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
 @pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, TSVZ.clearTabularFile], ids=['scrub', 'clear'])
+@pytest.mark.usefixtures('kept_open')
 def test_rows_that_a_program_with_no_lock_appends_as_a_scrub_writes_stay(tmp_path, monkeypatch, ext, change):
 	# (a row that came between the look at the file's size and the first write was written over, and one that came as such rows were moved up was cut off)
 	p = str(tmp_path / ('s' + ext))
@@ -36950,6 +36957,7 @@ def test_rows_appended_just_before_the_copy_say_their_keys_new_values_wherever_t
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsvz.gz'])
+@pytest.mark.usefixtures('kept_open')
 def test_a_scrub_that_fails_at_any_call_leaves_the_rows_that_others_append_beside_it(tmp_path, monkeypatch, ext):
 	# (a row that came behind the copy of a rewrite that then failed was cut off with it, and an error as the copy went over the old text left both there)
 	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
@@ -37111,6 +37119,7 @@ def test_a_file_with_no_last_line_end_that_is_as_long_as_the_size_limit_is_not_w
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz.gz'])
+@pytest.mark.usefixtures('kept_open')
 def test_a_file_beside_a_program_that_never_pauses_is_cut_as_soon_as_a_look_finds_nothing_and_keeps_every_row(tmp_path, monkeypatch, ext):
 	# (after a while: others wait for the lock. No row of it was a moment to cut behind, as each came right behind another)
 	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)  # (the trial of the room syncs a file of its own)
@@ -37149,11 +37158,14 @@ _CUT_BESIDE = {
 	'two at once': lambda part: ((1, 1.04, 8), 2, 1 / part),
 	'many at once': lambda part: ([1 + i / 1000.0 for i in range(40)] + [8], 40, 1 / part),
 	'two at once as often as the long wait': lambda part: ((0.1, 0.101, 0.101 + part, 0.102 + part, 12), 4, 1),
-	'many without a pause': lambda part: ([i / 200.0 for i in range(1, 601)], 600, part)}
+	'many without a pause': lambda part: ([i / 200.0 for i in range(1, 601)], 600, part),
+	# (by the longest pause the cut came after 40, each time as the next row was due)
+	'one at a time, after a longer pause': lambda part: ([1.6 + 0.4 * i for i in range(40)], 2, 0.4 / part)}
 
 
 @pytest.mark.parametrize('drawn', [0, 499, 998])
 @pytest.mark.parametrize('comes', sorted(_CUT_BESIDE) + ['nobody', 'many with short pauses'])
+@pytest.mark.usefixtures('kept_open')
 def test_the_cut_comes_in_the_middle_of_a_pause_of_a_program_that_appends_beside_it(tmp_path, monkeypatch, comes, drawn):
 	# (right behind each row that followed a pause it took one in every second rewrite beside a logger that writes two lines at once; and after a wait of a fixed length one beside a
 	# program that pauses for as long. Where no row came during the rewrite it waits for none, and after _CUT_WAIT a short pause is enough)
@@ -37178,9 +37190,39 @@ def test_the_cut_comes_in_the_middle_of_a_pause_of_a_program_that_appends_beside
 	assert 0 <= (cuts[0] - 100 - drawn / 1e6) * 1000 - (rows[n - 1] if n else 0) - still < 0.05
 
 
+def _hasLeases(path):
+	"""Whether a file can be had for this process alone there (TSVZ._alone): on Linux, on most file systems."""
+	with open(path, 'r+b') as f:
+		return TSVZ._mountType(f.fileno()) in TSVZ._LOCAL and TSVZ._alone(f.fileno())
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
+def test_a_shell_that_appends_as_the_file_is_cut_waits_until_it_is(tmp_path, monkeypatch, ext):
+	# (its row came between the last look and the cut, and was gone. And the kernel tells this process that somebody waits, by a signal that must not end it)
+	p, row, cut, shells = str(tmp_path / ('s' + ext)), str(tmp_path / 'row'), os.ftruncate, []
+	pack = gzip.compress if ext.endswith('.gz') else bytes
+	_touch(p, pack(_both(_ROWS)))
+	_touch(row, pack(b'late\t1\n'))
+	want = dict(TSVZ.readTabularFile(p, header='', verbose=False), late=['late', '1'])
+	if not _hasLeases(p):
+		pytest.skip('no leases here')
+
+	def slow(fd, size):
+		if not shells and TSVZ._fileIdentity(os.fstat(fd)) == TSVZ._fileIdentity(os.stat(p)):
+			shells.append(subprocess.Popen(['sh', '-c', 'cat "$1" >> "$0"', p, row]))
+			time.sleep(0.3)
+		cut(fd, size)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ.os, 'ftruncate', slow)
+		TSVZ.scrubTabularFile(p, header='', verbose=False)
+	assert shells[0].wait() == 0
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == want
+
+
 @pytest.mark.parametrize('drawn', [0, 499, 998])
 # (when the rows come, in s after the last, and how long the cut waits for stillness behind the last one at the least: 2 ms, or a quarter of a pause of 1 ms)
 @pytest.mark.parametrize('after, least', [((0,), 0.002), ((0.001, 0.0001), 0.00025)], ids=['no pause is known', 'a pause is known'])
+@pytest.mark.usefixtures('kept_open')
 def test_a_row_that_the_cut_finds_after_the_process_was_held_is_waited_behind_as_any_other(tmp_path, monkeypatch, after, least, drawn):
 	# (the time of a row was taken before the look that found it: held between the two for as long as the cut waits, by a preemption or a slow disk, this process took the row for an old one and cut 30 or 500
 	# looks behind it)
@@ -37217,6 +37259,7 @@ def test_a_row_that_the_cut_finds_after_the_process_was_held_is_waited_behind_as
 	(range(20, 5000, 20), 1, None),
 	# no pause is known: 500 looks, not the 2 to 4 ms
 	((), 0, 500)], ids=['one long pause', 'short pauses', 'no pause is known'])
+@pytest.mark.usefixtures('kept_open')
 def test_the_cut_waits_2_to_4_ms_at_the_most_and_500_looks_where_no_pause_is_known(tmp_path, monkeypatch, drawn, rows, n, after):
 	p, now, cuts, ends = str(tmp_path / 's.tsv'), [100 + drawn / 1e6], [], os.ftruncate
 	text, due = b'a\t1\n', [(100 + drawn / 1e6 + ms / 1000.0, b'cut%d\t1\n' % i) for i, ms in enumerate(rows)]
@@ -37978,6 +38021,7 @@ def test_a_ctrl_c_as_the_file_is_set_to_append_or_back_leaves_every_row_and_no_l
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
+@pytest.mark.usefixtures('kept_open')
 def test_a_file_that_another_program_begins_anew_while_the_cut_waits_is_left_as_that_program_made_it(tmp_path, monkeypatch, ext):
 	# (`awk ... > store`: the cut then made the file as long as the text was to be, with zero bytes behind what that program had written. Beside `>>` it waits, up to 2 s)
 	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
@@ -38242,6 +38286,7 @@ def test_beside_a_program_on_another_host_that_never_pauses_a_rewrite_ends(tmp_p
 
 @_needs_ofd
 @pytest.mark.parametrize('served, sync', [(None, False), ('nfs4', False), ('nfs4', True)], ids=['a local disk', 'a share', 'a sync share'])
+@pytest.mark.usefixtures('kept_open')
 def test_a_rewrite_ends_beside_a_program_whose_next_row_comes_within_each_byte_written_before_a_look(tmp_path, monkeypatch, served, sync):
 	# (on a mount that is `sync` each write waits for the disk some milliseconds, and so does theirs: with one in front of each look none was empty, and a store of 1 MB was locked for 200 s)
 	p, late = str(tmp_path / 's.tsvz'), []

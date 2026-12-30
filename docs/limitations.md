@@ -1239,27 +1239,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A program that takes no lock can lose a row to a rewrite or a scrub, or make a scrub give up
 - Kind: known limitation
 - What the operator sees: a program that takes no lock (a shell's `>>`, a copy or a `>` over the store, a `TSVZedLite` that writes to a `.tsv`-family file) writes while a `scrub`, a rewrite
-  (`rewrite()`, an automatic one, a key deleted from a file of one column) or a `clear` of a `.tsvz` runs. What comes while the file is read is kept. A row that comes in the very instant in which the
-  file is written or cut can be lost, with no message, and on a busy machine all that came in some milliseconds (2 rows in 36 scrubs of 10 MB beside 100 rows a second). Programs that lock the file lose none. Runs that lost a row (scrubs of 8 KB on XFS, of 1 MB on NFS; with blocks, scrubs and `pop`s):
+  (`rewrite()`, an automatic one, a key deleted from a file of one column) or a `clear` of a `.tsvz` runs. What comes while the file is read is kept. **On Linux, on a
+  disk of the machine's own, a program that opens the file for each row, as a shell does for each `>>`, loses next to nothing to the cut (5.36):** the file is cut while nobody else has it open, and who opens it waits
+  until it is. (Only a shell that a busy machine holds up with the file open can still meet the cut in a pause, below: 1 of 400 scrubs beside two endless loops on two processors.) A row of a program that keeps it open (a logger, `done >> store`, `prog >> store &`), or of any where another program has the file open, where the file is another user's or on a share, and on a Mac, can be lost
+  in the very instant in which the file is written or cut, with no message, and on a busy machine all that came in some milliseconds. Programs that lock the file lose none. Runs that lost a row (scrubs of 8 KB on XFS, of 1 MB on NFS; with blocks, scrubs and `pop`s):
 
-  | beside | 5.35 | 5.34 |
-  |---|---|---|
-  | shell loops, Python's logging, bursts (2 to 100 ms between), up to 2,000 single rows a second | 2 of 4,800 | 81 of 4,800 |
-  | a program that never pauses, a `.tsvz` of 8 KB (Rocky 8; CentOS 7) | 7 of 60; 23 of 600 | 25 of 60; 103 of 600 |
-  | one shell loop that never pauses, a `.tsv` of 1 MB (CentOS 7, 2 processors, as the rest of this kind) | 65 of 600, 479 rows in all | 372 of 600, 379 rows |
-  | **the same, 8 KB: worse than 5.34** | 232 of 600 | 170 of 600 |
-  | two such loops, 8 KB; 1 MB | 67; 147 of 600 | 470; 442 of 600 |
-  | **`gzip -c >>` for each row, some 1,300 a second, to a `.gz` of 8 KB; 1 MB (CentOS 7): worse than 5.34** | 4; 14 of 600, a row each | none |
-  | the same, 300 a second; blocks of 200 rows, ten a second | 1 of 1,200; 0 of 1,200 | 1; 0 |
-  | a program that writes a member for each row, some 2,700 a second, 8 KB; 1 MB | 2; 2 of 600 | 20; 115 of 600 |
-  | **some 4,000 to 10,000 single rows a second (a busy machine): worse than 5.34** | 65 of 2,400 | 29 of 3,000 |
-  | NFS: 20 rows a second of another host (a second mount stood in for it) | 4 of 260 | 50 of 260 |
-  | NFS: 100 to 1,000 rows a second of the host that scrubs | 0 of 260 | 2 of 260 |
-  | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | 20 of 20 | 0 of 20 |
-  | NFS: blocks of 4 to 450 KB of that host, at random times | 0 of 400 | 2 of 400 |
+  | beside | 5.36 | 5.35 | 5.34 |
+  |---|---|---|---|
+  | `>>` for each row: a shell loop without a pause | 0 of 800 | 314 of 1,800 | 1,091 of 2,000 |
+  | the same, two loops at once | 1 of 400 | 214 of 1,200 | 1,210 of 1,600 |
+  | `gzip -c >>` for each row, some 1,500 a second | 0 of 1,200 | 22 of 2,400 | 0 of 2,400 |
+  | a program that keeps the file open, single rows, 1,000 to 8,000 a second (busy machines) | 11 of 2,000 | 18 of 2,000 | 66 of 2,000 |
+  | the same, rows in twos and bursts, Python's logging | 0 of 2,600; on a very busy machine 8 of 3,300 | 2 of 4,800; 13 of 3,300 | 81 of 4,800; 3 of 3,300 |
+  | the same, without a pause | as 5.35 | 7 of 60 | 25 of 60 |
+  | NFS: 20 rows a second of another host (a second mount stood in for it) | as 5.35 | 4 of 260 | 50 of 260 |
+  | NFS: 100 to 1,000 rows a second of the host that scrubs | as 5.35 | 0 of 260 | 2 of 260 |
+  | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | as 5.35 | 20 of 20 | 0 of 20 |
+  | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
-  - **The wait.** Where rows came since the file was read, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, 2 to 4 ms at the most. Others wait for the
-    lock as long: up to 1 s beside 4,000 to 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
+  - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or
+    of the shorter of the last two where rows come singly (5.36), 2 to 4 ms at the most. Others wait for the lock as long: up to 1 s beside 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
     that compute, as in 5.34), and some 2 s longer beside another host's rows on NFS, or on a slow FUSE mount beside a program whose pauses are shorter than some five looks at the end of the
     file (of 1 ms each: 200 rows a second; in 5.35 beside 50, with the same few lost rows).
   - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. A `scrub` asks the
@@ -1273,7 +1272,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - **A copy over the store** can be lost, or mixed with old rows. One that stands still meanwhile, or stands at a line's end, goes on behind the cut: mostly that leaves empty lines or zero bytes, which a read passes
     over; rows are lost where the scrub makes the file longer, as with a `.tsvz` that has no `#_version_#` line yet (1 of 120 slow copies, up to 800 rows; with rows all 16 bytes long 38 of 40).
 - The way out: `tsvz append` in the script; put a new file in a store's place with `mv`.
-- Why: nothing holds such a program back; a cut takes with it what was appended since the last look (only ext4 and XFS can take whole blocks out from before such rows instead, by a call that Python has no name for), and NFS has no append that the server puts at the end.
+- Why: only one that opens the file can be held back (by a lease, which Linux gives while nobody else has it open); a cut takes with it what was appended since the last look (only ext4 and XFS can take whole blocks out from before such rows instead, by a call that Python has no name for), and NFS has no append that the server puts at the end.
 - Revisit when: somebody loses a row so, or needs it otherwise.
 - Approved: a rewrite: 2026-11-06, the user chose "Known limitation (Recommended)"; a scrub: 2026-12-25, the user chose "Known limitation, in the README
   (Recommended)". Narrowed in 5.31: a scrub gets through beside `>>`, where 5.30 gave up in 15 of those 36, and a row that is appended as it writes its first

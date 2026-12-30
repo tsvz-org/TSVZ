@@ -26,6 +26,7 @@ import itertools
 import operator
 import os
 import re
+import signal
 import stat
 import struct
 import threading
@@ -1145,6 +1146,24 @@ def _pieces(chunks, codec=None, memberSize=None):
 	return map(pack, itertools.chain((text[:line],), (text[line:],) if text[line:] else (), chunks))
 
 
+#: The file systems of a host's own, to which nobody writes but by way of it: a lease (_alone) holds back whoever opens a file there.
+_LOCAL = frozenset(('xfs', 'ext4', 'ext3', 'ext2', 'btrfs', 'zfs', 'bcachefs', 'f2fs', 'tmpfs', 'overlay', 'fuse.fuse-overlayfs'))
+
+
+def _alone(fd, stays=True):
+	"""Take a lease of the open file (Linux: fcntl(2), F_SETLEASE). Returns whether that went: then no other program has it open, and who opens it, as a shell does for each `>>`, waits until the
+	lease is given back (``stays`` False), or the file closed."""
+	try:
+		# (Whoever waits has the kernel send this process a signal: SIGIO, which ends a program, unless another is named. This one is passed over. Named each time: a lease that is given back sets it back.)
+		fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+		fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK if stays else fcntl.F_UNLCK)
+		return stays
+	except OSError as e:  # (another has it open; it is another user's; the file system has none)
+		if e.errno is None:  # (_unlessStopped)
+			raise
+		return False
+
+
 #: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. And when a server is asked that is not to be asked (again).
 _CUT_WAIT, _NEVER = 1, float('inf')
 
@@ -1153,9 +1172,12 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	"""Cut the open file at ``stop``, once what programs that take no lock have appended behind ``end`` is moved up to there. Returns whether they have appended any, or had before
 	(``beside``: during the rewrite).
 
-	What comes between the last look at the end and the cut is lost. So beside such a program the cut comes once it has been still for a quarter to a half of the longest pause seen of it (2 to 4 ms at the most), or
-	for 2 to 4 ms and 500 looks where none is known of which that is 0.1 ms. (Not by the last pause alone, as rows come in twos: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of
-	them was the worst moment: 104 of 200 scrubs beside a logger of two lines every 2 ms lost a row.) Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and
+	What comes between the last look at the end and the cut is lost. Where a program opens the file for each row, as a shell does for each `>>`, nothing does: the file is cut while nobody else has it open, and who opens
+	it then waits (_alone; not on a share). Beside one that keeps it open (a logger, `done >> f`; or a shell that is held up right then) the cut comes in a pause of that program: once it has been still for a quarter to a half of the shorter of its last
+	two pauses where that is 0.1 ms or more, else of the longest seen (2 to 4 ms at the most), or for 2 to 4 ms and 500 looks where none is known of which that part is 0.1 ms.
+	(The shorter of two: of any two pauses in a row one is between the rows of a burst, where rows come in bursts. Where they come singly a part of the longest was over just as each next row was due once one pause
+	had been twice as long as the others: 14 of 600 scrubs beside `gzip -c >>` for each row lost one. Not the last pause alone: `echo a >> f; echo b >> f` are some 40 us apart, and right behind the first of them was
+	the worst moment: 104 of 200 scrubs beside a logger of two lines every 2 ms lost a row.) Where there is no such moment within _CUT_WAIT, some looks that find nothing are enough (one that asks a server), and
 	after as long again one: the first that comes, which beside a program that never pauses, or while other threads compute, can be much later."""
 	if stop >= min(end, os.lseek(fd, 0, os.SEEK_END)):  # (nothing is to go, or another program has cut the file)
 		return beside
@@ -1167,6 +1189,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 	# When the server is asked next; when the last row was seen, and the last look that found none; the longest time between those two; how many looks have found none since that row; the time that
 	# the quickest look took (from one that found none to the next; 0: not known yet)
 	ask, last, quiet, pause, looks, quick = 0 if served else _NEVER, began, began, 0, 0, 0
+	gap = near = 0  # (the last pause, and the shorter of the last two: on NFS and SMB it was not measured)
+	alone, local = False, not served and _mountType(fd) in _LOCAL
 	while True:
 		now = time.monotonic()  # (before the look: a stall of this process is no pause of theirs)
 		over, late = now > began + _CUT_WAIT, now > began + 2 * _CUT_WAIT
@@ -1178,8 +1202,9 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		# beside such a program lost a row, with 30 of them 5. One that asks a server takes some 0.5 ms. Where each takes long, three take longer than those 30 do: on a slow mount 30
 		# were longer than the pauses of a program that appends 50 rows a second, and the cut came after 2 s. 500 looks and 2 ms: then a row comes in the cut once in 500 times at the most.)
 		few, long = 3 if asks or quick > 0.00002 else 30, 0.001 * part
-		still, least = (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
-		ready = sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
+		still, least = (min(near / part, long), min(few, 10)) if near >= 0.0001 and not served else (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
+		alone = alone or local and _alone(fd)
+		ready = alone or sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
 		if ready and not (asks or slow or late):
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
@@ -1190,6 +1215,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			return True
 		if ready and size <= end and not ((asks or slow) and _readAt(fd, end, 1)):
 			os.ftruncate(fd, stop)
+			if alone:  # (else it goes as the file is closed)
+				_alone(fd, False)
 			return beside
 		if asks:
 			ask = 2 * time.monotonic() - now  # (and then for as long not: a row that is seen meanwhile is this host's)
@@ -1199,7 +1226,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			beside, end, stop = True, end + len(more), stop + len(more)
 			# (the time of the row is taken here, after the look: held between the two for as long as the cut waits, this process took the row for an old one and cut right behind it. A program on this host also
 			# waits for our write, which a server can take milliseconds to sync: its next row is as far away from there)
-			pause, last, looks = max(pause, quiet - last), time.monotonic(), 0
+			near, gap = min(gap, quiet - last), quiet - last
+			pause, last, looks = max(pause, gap), time.monotonic(), 0
 			if not asks:
 				ask = _NEVER  # (this host sees its own rows as they come; to ask has them synced first, and more come meanwhile)
 		elif sees:
@@ -12965,7 +12993,6 @@ def _serveSignals(handle):
 	but for a Ctrl-C while close() waits for the requests under way, and has said so. A signal that is ignored (``nohup``)
 	stays ignored.
 	"""
-	import signal
 	if threading.current_thread() is not threading.main_thread():
 		return lambda: None
 
