@@ -39324,3 +39324,56 @@ def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeyp
 	assert waits.count(TSVZ._HOLD_STILL) == 1
 	monkeypatch.undo()
 	assert {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p, header='', verbose=False))
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.bz2', 'tsv.xz'])
+@pytest.mark.parametrize('columns', [1, 2])
+@pytest.mark.parametrize('how', ['delete', 'rewrite', 'mapToFile', 'look', 'open'])
+def test_a_stores_rewrite_keeps_a_block_that_is_just_being_written(tmp_path, monkeypatch, suffix, columns, how):
+	# (it read the half that was there as damage, and wrote the file again without the block: its jobs were in a .damaged- copy alone)
+	p, end = str(tmp_path / ('q.' + suffix)), b'\n' if columns == 1 else b'\tv\n'
+	_touch(p, _member(suffix, b''.join(b'j%d' % i + end for i in range(1, 4))))
+	late = _member(suffix, b''.join(b'late%d' % i + end for i in range(50)))
+	t = None if how == 'open' else _stopped(p, header='', verbose=False)
+	_append_external(p, late[:20])
+	left = _goes_on_in_pieces(monkeypatch, p, [late[20:60], late[60:]])
+	if how == 'open':
+		t = _stopped(p, header='', verbose=False)
+	elif how == 'look':
+		t.checkExternalChanges()
+		t.rewrite()
+	if how in ('open', 'delete', 'look'):
+		del t['j2']
+		t.commitAppendToFile()
+	else:
+		t['j2'] = ['j2'] if columns == 1 else ['j2', 'new']
+		t.rewrite(force=True) if how == 'rewrite' else t.mapToFile()
+	t.close()
+	assert left == []
+	monkeypatch.undo()
+	jobs = ['j1', 'j3'] if how in ('open', 'delete', 'look') else ['j1', 'j2', 'j3']
+	assert sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted(jobs + ['late%d' % i for i in range(50)]) and _kept_copies(p) == []
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.bz2', 'tsv.xz'])
+def test_a_block_that_is_begun_as_a_store_reads_what_others_appended_is_no_damage(tmp_path, monkeypatch, capsys, suffix):
+	# (the store read on past the end that it had measured, into the half that had come by then, said that the file is damaged, and wrote it from memory)
+	p, real, begun = str(tmp_path / ('q.' + suffix)), TSVZ._readAfter, []
+	_touch(p, _member(suffix, b'j1\nj2\nj3\n'))
+	late = _member(suffix, b''.join(b'late%d\n' % i for i in range(50)))
+	t = _stopped(p, header='', verbose=False)
+	_append_external(p, _member(suffix, b'more\n'))
+	left = _goes_on_in_pieces(monkeypatch, p, [late[43:60], late[60:]])
+
+	def reads(*args):
+		if not begun:
+			begun.append(_append_external(p, late[:43]))
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_readAfter', reads)
+	del t['j2']
+	t.commitAppendToFile()
+	t.close()
+	monkeypatch.undo()
+	assert begun and left == []
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j1', 'j3', 'more'] + ['late%d' % i for i in range(50)] and _kept_copies(p) == []
+	assert 'damaged' not in ''.join(capsys.readouterr())

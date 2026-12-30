@@ -1523,7 +1523,7 @@ class _UpTo(object):
 	lands in its tell().)"""
 
 	def __init__(self, f, size):
-		self.f, self.size = f, size
+		self.f, self.size, self.name = f, size, f.name
 		self.seek, self.tell, self.fileno, self.flush = f.seek, f.tell, f.fileno, f.flush
 
 	def _left(self):
@@ -1558,11 +1558,13 @@ class _UpTo(object):
 			yield line
 
 
-def _settled(f):
-	"""The size of the open file ``f`` once its last line has its end, or has stood still for _HOLD_STILL (then a program or an editor left it so): a program
-	that takes no lock may be writing it just now, and half a line is another row. Where more has come by then, the end of the last whole line, which that one can
-	be: a program that writes the line end in front of each row never leaves one behind the last."""
+def _settled(f, codec=None):
+	"""The size of the open file ``f`` once its last member is whole (_endsLine) where it is compressed in ``codec``. Else once its last line has its end, or has stood
+	still for _HOLD_STILL (then a program or an editor left it so): a program that takes no lock may be writing it just now, and half a line is another row. Where more
+	has come by then, the end of the last whole line, which that one can be: a program that writes the line end in front of each row never leaves one behind the last."""
 	size = f.seek(0, os.SEEK_END)
+	if codec:
+		return _endsLine(f, codec, size)[0] if size and _codecSupported(codec) else size
 	while size:
 		f.seek(size - 1)
 		if f.read(1) == b'\n':
@@ -9147,6 +9149,11 @@ memoryOnly:{self.memoryOnly}
 			f.close()
 			raise
 
+	def _asFar(self, f):
+		"""The open, locked file ``f`` as far as it goes now, once what a program that takes no lock is writing at its end is whole (_settled): half a member reads as
+		damage, and a rewrite would leave its rows out. What comes from then on is no part of it: it stays behind what is written, and the next look reads it."""
+		return _UpTo(f, _settled(f, _fileCodec(self._fileName)))
+
 	def _changedSince(self, f):
 		"""True when the open file ``f`` may hold more than memory took in: it moved (_movedSince), or holds another
 		process's change not read yet (_unseen: _known may then reach past it, as far as a commit looked for damage)."""
@@ -9208,14 +9215,15 @@ memoryOnly:{self.memoryOnly}
 					removed()  # (since that look: this open made it)
 				codec = _fileCodec(self._fileName)
 				for attempt in range(3):
-					size = os.fstat(f.fileno()).st_size if codec else _settled(f)  # (what a program with no lock appends behind it stays)
+					seen = self._asFar(f)
+					size = seen.size
 					if sync == 'appended' and not self._damaged:
-						sync = sync if not self._changedSince(f) or self._takeAppended(f) else False  # (any other change is written over)
+						sync = sync if not self._changedSince(f) or self._takeAppended(seen) else False  # (any other change is written over)
 					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
-						self._syncFrom(f, True)
+						self._syncFrom(seen, True)
 					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
-					header, lines, queued = snapshot() if snapshot else self._snapshotForRewrite(f, commit)
+					header, lines, queued = snapshot() if snapshot else self._snapshotForRewrite(seen, commit)
 					if not sync or self._damaged or attempt == 2 or not self._changedSince(f):
 						break
 					# A writer that takes no lock appended while the rows were taken: taken in too, and taken again.
@@ -9299,7 +9307,7 @@ memoryOnly:{self.memoryOnly}
 		except OSError:
 			return
 		try:
-			read(f)
+			read(self._asFar(f))
 		finally:
 			try:
 				_unlockFile(f)
@@ -10009,10 +10017,11 @@ memoryOnly:{self.memoryOnly}
 					if self._unseen and not self._movedSince(f):
 						looked = self._known  # (as this store's last commit looked at it and left it)
 					else:
-						found = _readAfter(f, self._known)
+						seen = self._asFar(f)
+						found = _readAfter(seen, self._known)
 						if found is None or _decodeMembers(codec, found[0])[1]:
 							try:
-								self._syncFrom(f, True)
+								self._syncFrom(seen, True)
 							except Exception as e:  # the rows are appended all the same
 								self._failed('sync', f"Failed to read {self._fileName}: {e}", trace=False)
 							if self._remakeDue():

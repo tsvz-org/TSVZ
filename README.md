@@ -570,6 +570,7 @@ The file formats are unchanged. Restart a running `tsvz serve`.
   Where only `lockf` locks work (and on Windows, by the code; not run there) it also ends beside a program that rewrites the list all the time.
 - **A `tsvz append` (and any append of TSVZ's own) to a compressed file no longer breaks a block that another program is just writing** (`gzip -c >>` of many rows, which writes it in pieces): it waits until the block is
   whole, or has stood still for 10 ms. Up to 5.36 it wrote between two pieces, and the block's rows were lost: in a test 1,193 of 1,195 blocks, now 22 of 2,163, on a busy machine. An append to a file with no such block takes as long as before.
+  A `TSVZed` waits so too, before it appends, rewrites its file or takes in what others have written there: its own rewrite left out a block that was not all there yet, with a `.damaged-` copy.
 
 ## Upgrading to 5.36 from 5.35
 
