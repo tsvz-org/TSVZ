@@ -38770,6 +38770,22 @@ def test_a_ctrl_c_after_a_look_that_took_nothing_names_no_job(tmp_path, monkeypa
 	assert len(asks) == 2 and (status, out, err) == (130, '', '') and _bytes(p) == b'j1\nj2\n'
 
 
+@pytest.mark.parametrize('name', ['jobs.tsv', 'jobs.tsv.gz'])
+@pytest.mark.parametrize('operation', [('pop', 'j2'), ('popitem',)], ids=['pop', 'popitem'])
+def test_a_pop_whose_lock_is_refused_says_that_the_job_is_in_the_file(tmp_path, monkeypatch, name, operation):
+	# (such as a share whose lock service is gone: nothing was written, and it said that the job can be out of the file)
+	p, data, lock = str(tmp_path / name), _member(name, b'j1\nj2\n'), TSVZ._lockFile
+	_touch(p, data)
+
+	def refused(f, mode=TSVZ._REWRITE):
+		if mode == TSVZ._REWRITE:
+			raise OSError(errno.ENOLCK, 'No locks available')
+		return lock(f, mode=mode)
+	monkeypatch.setattr(TSVZ, '_lockFile', refused)
+	status, out, err = _run(operation[0], p, *operation[1:])
+	assert (status, out) == (1, '') and 'No locks available (j2 was not given, and is in the file)' in err and _bytes(p) == data
+
+
 def test_a_ctrl_c_as_a_pop_prints_its_job_names_it(tmp_path, monkeypatch):
 	# (it is out of the list by then, and may be printed or not: it does not go back)
 	p, real, wrote = str(tmp_path / 'jobs.tsv'), TSVZ._cliWrite, []

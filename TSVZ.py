@@ -6518,7 +6518,11 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 		with lock:
 			with open(path, 'r+b') as f:
-				_lockFile(f, mode=_REWRITE)
+				try:
+					_lockFile(f, mode=_REWRITE)
+				except OSError as e:
+					e.unchanged = True  # (nothing is written yet: a pop says that its job is in the file)
+					raise
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
