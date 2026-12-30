@@ -1325,7 +1325,8 @@ def test_spec_append_to_a_compressed_part_reads_no_more_than_its_end(tmp_path, m
 		def __exit__(self, *exc):
 			self._f.close()
 
-	monkeypatch.setattr(TSVZ, 'open', lambda *args, **kwargs: Counting(real_open(*args, **kwargs)), raising=False)
+	# (of the part's reads alone: the first lock of a process on a disk reads /proc/self/mountinfo too)
+	monkeypatch.setattr(TSVZ, 'open', lambda path, *args, **kwargs: Counting(real_open(path, *args, **kwargs)) if path == p else real_open(path, *args, **kwargs), raising=False)
 	TSVZ.appendLinesTabularFile(p, [['new', 'v']])
 	monkeypatch.undo()
 	# (twice: a look before the lock, which waits for a block that is being written, and one under it, as one can begin between the two)
@@ -39869,15 +39870,16 @@ def test_an_append_that_waits_for_a_block_holds_no_lock_and_a_popitem_goes_on(tm
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-@pytest.mark.parametrize('request_', ['set', 'pop', 'setdefault'])
+@pytest.mark.parametrize('request_', ['set', 'pop', 'delete', 'setdefault'])
 def test_a_request_that_waits_for_a_block_holds_up_no_other_request_of_a_store(tmp_path, monkeypatch, suffix, request_):
 	# (the writer thread waited with the request queued, and a pop with the store's lock, as a setdefault did: each `get` of a server stood behind it)
 	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\t1\n')
 	_touch(p, _member(suffix, b'a\t1\nb\t2\n') + late[:12])
 	waits = _a_block_that_never_stands_still(monkeypatch)
 	store, done = TSVZ._ServeStore(p, delimiter='\t'), []
-	asks = threading.Thread(target=lambda: done.append(store.write([(['mine', '1'], False)], False, None, True) if request_ == 'set' else store.pop('b', False, None)
-														if request_ == 'pop' else store.setdefault(['mine', '1'], False, None)), daemon=True)
+	asks = threading.Thread(target=lambda: done.append(
+		store.write([(['mine', '1'], False)], False, None, True) if request_ == 'set' else store.pop('b', False, None) if request_ == 'pop'
+		else store.delete([(['b'], False)], False, None, True) if request_ == 'delete' else store.setdefault(['mine', '1'], False, None)), daemon=True)
 	asks.start()
 	try:
 		assert waits.wait(20)
@@ -39887,7 +39889,7 @@ def test_a_request_that_waits_for_a_block_holds_up_no_other_request_of_a_store(t
 		asks.join(20)
 		store.close()
 	assert done and (request_ != 'pop' or done == [['b', '2']])
-	assert TSVZ.readTabularFile(p, header='', verbose=False).keys() == ({'a', 'b', 'late', 'mine'} if request_ != 'pop' else {'a', 'late'})
+	assert TSVZ.readTabularFile(p, header='', verbose=False).keys() == ({'a', 'late'} if request_ in ('pop', 'delete') else {'a', 'b', 'late', 'mine'})
 
 
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
