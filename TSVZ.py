@@ -48,7 +48,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.35'
+version = '5.36'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-27'

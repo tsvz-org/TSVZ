@@ -1241,7 +1241,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program that takes no lock (a shell's `>>`, a copy or a `>` over the store, a `TSVZedLite` that writes to a `.tsv`-family file) writes while a `scrub`, a rewrite
   (`rewrite()`, an automatic one, a key deleted from a file of one column) or a `clear` of a `.tsvz` runs. What comes while the file is read is kept. **On Linux, on a
   disk of the machine's own, a program that opens the file for each row, as a shell does for each `>>`, loses next to nothing to the cut (5.36):** the file is cut while nobody else has it open, and who opens it waits
-  until it is. (Only a shell that a busy machine holds up with the file open can still meet the cut in a pause, below: 1 of 400 scrubs beside two endless loops on two processors.) A row of a program that keeps it open (a logger, `done >> store`, `prog >> store &`), or of any where another program has the file open (a reader such as `tail -f`, or a `tsvz` that waits for the lock, as where several workers take jobs from one list: beside a shell loop without a pause four of them lost 13 rows in 70 `popitem`s), where the file is another user's or on a share, where the program that rewrites handles SIGURG itself, and on a Mac, can be lost
+  until it is. (Only a shell that a busy machine holds up with the file open can still meet the cut in a pause, below: 1 of 400 scrubs beside two endless loops on two processors.) A row of a program that keeps it open (a logger, `done >> store`, `prog >> store &`), or of any where another program has the file open (a reader such as `tail -f`, or a `tsvz` that waits for the lock, as where several workers take jobs from one list: beside a shell loop without a pause four of them lost 7 jobs in some 2,000 `popitem`s on CentOS 7, 26 in 30 on a Mac; a `popitem` on an NFS server beside a client's loop 54 in 700. 5.35's mostly did not end before such a loop did, and lost 1 in 503, none in 7 and 5 in 684), where the file is another user's or on a share, where the program that rewrites handles SIGURG itself, and on a Mac, can be lost
   in the very instant in which the file is written or cut, with no message, and on a busy machine all that came in some milliseconds. Programs that lock the file lose none. Runs that lost a row (scrubs of 8 KB on XFS, of 1 MB on NFS; with blocks, scrubs and `pop`s):
 
   | beside | 5.36 | 5.35 | 5.34 |
@@ -1250,7 +1250,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | the same, two loops at once | 1 of 400 | 214 of 1,200 | 1,210 of 1,600 |
   | `gzip -c >>` for each row, some 1,500 a second | 0 of 1,200 | 22 of 2,400 | 0 of 2,400 |
   | a program that keeps the file open, single rows, 1,000 to 8,000 a second (busy machines) | 11 of 2,000 | 18 of 2,000 | 66 of 2,000 |
-  | **the same, 10,000 a second, on CentOS 7 (one run): worse than 5.35** | **18 of 200** | **3 of 200** | **68 of 200** |
+  | **the same, 10,000 a second, on CentOS 7: worse than 5.35** | 22 of 600 | 14 of 600 | 68 of 200 |
   | the same, 10,000 a second, on other machines | 11 of 1,500 | 13 of 1,500 | 9 of 300 |
   | the same, rows in twos and bursts, Python's logging | 0 of 2,600; on a very busy machine 8 of 3,300 | 2 of 4,800; 13 of 3,300 | 81 of 4,800; 3 of 3,300 |
   | the same, without a pause | as 5.35 | 7 of 60 | 25 of 60 |
@@ -1259,8 +1259,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | as 5.35 | 20 of 20 | 0 of 20 |
   | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
-  - **In the instant of the cut (proposed, not approved yet).** A program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) in the microseconds of the cut is told `Resource temporarily unavailable`: run it again. A
-    signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it.
+  - **In the moment of the cut** (on CentOS 7 0.1 ms for 8 KB, 1 ms for 10 MB, 3.8 ms at the longest; 5.36) a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (Of 10,000 `tar`s one after another
+    beside a loop of `popitem`s 63 failed so or as the file changed, with 5.35 42.) A signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it: open no store in a signal handler.
   - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or
     of the shorter of the last two where rows come singly (5.36), 2 to 4 ms at the most. Others wait for the lock as long: up to 1 s beside 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
     that compute, as in 5.34), and some 2 s longer beside another host's rows on NFS, or on a slow FUSE mount beside a program whose pauses are shorter than some five looks at the end of the
@@ -1270,7 +1270,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - **A block on a share.** Where `>>`, from any host, appends more than the rewrite has room for (some 12 KB, more for a large store) just as it begins to write, the rewrite fails, exit 1, and the old text stays (5.35):
     run it again. Of a block longer than the store by some 20 KB or more about a page is lost then (of a compressed file the member that held it), and a line made of the front of one row and the
     end of another can be left, a row that nobody wrote.
-  - **A compressed `.tsv`-family file,** where the program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of rows): that whole block is lost. A `pop` or `delete` of `tsvz`, a `TSVZClient` or a `TSVZedLite` in a
+  - **A compressed `.tsv`-family file,** where the program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of rows): that whole block is lost. A `pop`, `popitem` or `delete` of `tsvz`, a `TSVZClient` or a `TSVZedLite` in a
     list of one column (not a `TSVZed`'s own) leaves a block that is not all there yet behind the text (5.36), and loses it only where a piece of it comes in the instant of the cut.
   - **A program that is within a line** at each of three tries, and goes on with it within 10 ms, as a local `cp` does: the scrub gives up, exit 1 (`kept changing`), nothing written. (A line that stands still
     longer is taken for a whole one, as one edited by hand is.)
@@ -1285,7 +1285,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
   "the scrub compares the old text once more before it writes". Widened in 5.35 to 4,000 to 10,000 single rows a second: chief's decision C1814, 2026-12-29, not the user's words; to undo:
   "both wait for a cut that knows an even stream and cuts right behind a row there". The long block of this host on a share: chief's decision C1815, 2026-12-29, not the user's words; to undo:
-  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB).
+  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB). The moment of the cut: chief's decision C1838, 2026-12-30, not the user's words; to undo: "TSVZ: no lease, a cut goes by the pauses alone".
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
