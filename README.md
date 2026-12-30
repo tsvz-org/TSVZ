@@ -573,6 +573,10 @@ The file formats are unchanged. Restart a running `tsvz serve`.
   A `TSVZed` waits so too, before it appends, rewrites its file or takes in what others have written there: its own rewrite left out a block that was not all there yet, with a `.damaged-` copy.
 - **One Ctrl-C ends a `tsvz append`, `set`, `pop` or `popitem` that waits for another program's lock,** exit status 130, and nothing is written. Up to 5.36 it went on waiting, and an `append` or a `set` wrote its row once it had
   the lock, though it exited 130. The same holds for a `TSVZClient` without a server. A write that has begun is finished.
+- **Who waits long for a file's lock says so after 5 to 10 s, once, on standard error, with the file's name,** and goes on waiting (commands, `TSVZClient`, `TSVZedLite` and `TSVZed`; `-q` too): another program holds it, or, on an NFS mount, the
+  lock service does not answer. `timeout` or a Ctrl-C ends such a wait.
+- **A write that is refused with `No locks available`** (exit status 1, as before, and the file as it was; an NFSv3 mount without its lock service) **says what ends that:** `systemctl start rpc-statd` on the host that lacks it, or, where one host alone writes, the
+  mount option `nolock`.
 
 ## Upgrading to 5.36 from 5.35
 

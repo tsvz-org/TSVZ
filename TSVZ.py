@@ -2378,6 +2378,8 @@ def _locksAfterFork():
 	descriptor that holds one is pointed at /dev/null, so the child holds none and the parent's lock is as it was (a
 	copy of a get_file_obj() holder then fails its writes with EBADF)."""
 	_PATH_LOCKS.clear()
+	_WAITS.clear()
+	_tellers.clear()
 	held = list(_HELD.items())
 	_HELD.clear()
 	inherited = [fd for fd, (kind, _, _, ref) in held if kind != 'lockf' and ref() is not None and not ref().closed]
@@ -2393,6 +2395,39 @@ def _locksAfterFork():
 #: What a lock call fails with on a file system that has no locks at all. Not ENOLCK: it has them, and none is free (or, on NFS, no lock daemon answers).
 _NO_LOCKS = frozenset(getattr(errno, name) for name in ('ENOSYS', 'ENOTSUP', 'EOPNOTSUPP') if hasattr(errno, name))
 _saidNoLocks = []  # _lockFile's warning, once it was given
+#: What an ENOLCK means and what ends it, for the message (tried on CentOS 7 and Rocky 8: a mount whose lock service had died before its first lock).
+_NO_LOCK_SERVICE = (': on a network mount, the lock service of this host or of the server is not running (`systemctl start rpc-statd` starts it); where one host '
+					'alone writes, the mount option `nolock` does without it')
+
+#: What a lock call that is not to wait fails with where another holds the lock.
+_BUSY = (errno.EAGAIN, errno.EACCES)
+
+#: Seconds after which who waits for a file's lock says so, once: 1 to 3 s are usual beside a program that appends without a pause
+#: (docs/limitations.md, "A program that takes no lock ...": the wait).
+_LOCK_TOLD = 5
+_SERVED = {}  # device number -> whether a server keeps the files there (_lockFile)
+
+
+_WAITS = {}  # descriptor -> [the file's name (None once it is said), since when], of each wait for a lock that is under way
+_tellers = []  # what tells of them (_tellOfWaits), while it runs
+
+
+def _tellOfWaits():
+	"""Say once of each wait for a lock that it takes long, for as long as there is one. By a thread: the kernel can hold the call, one that is not to wait too, for as
+	long as the server of a network mount does not answer. One for all of them, that goes on for a while: one for each wait cost workers on one list a fifth of their jobs."""
+	while True:
+		time.sleep(_LOCK_TOLD)
+		for wait in list(_WAITS.values()):
+			name, waited = wait[0], time.monotonic() - wait[1]
+			if name is not None and waited >= _LOCK_TOLD:
+				wait[0] = None
+				eprint('TSVZ warning: {}: has waited for its lock for {:.0f} s and goes on waiting: another program holds it, or, on a network mount, its lock service does '
+					   'not answer'.format(name, waited), flush=True)  # (up to Python 3.8 what a file takes of stderr is kept back until the program ends)
+		if not _WAITS:
+			_tellers.clear()
+			if not _WAITS or _tellers:  # (one that began in between found this one still there)
+				return
+			_tellers.append(1)
 
 
 def _lockFile(f, mode=_REWRITE):
@@ -2414,6 +2449,7 @@ def _lockFile(f, mode=_REWRITE):
 	not taken (a shared lockf would replace this process's own write lock), nor
 	when its lock fails in any way: False, and the read goes on unlocked. Where the file
 	system has no locks at all (_NO_LOCKS) an append goes on so too, with one warning a program; a rewrite raises.
+	Who waits long says so (_tellOfWaits), a read too: a pop, or a scrub, begins with one.
 	Windows: msvcrt for writers (from the raw position: see _seekRawStart),
 	nothing for READ. Unlock with _unlockFile, before the file is closed.
 	"""
@@ -2428,21 +2464,24 @@ def _lockFile(f, mode=_REWRITE):
 	if mode == _READ and kind not in ('ofd', 'flock'):
 		return False
 	fd = f.fileno()
-	entry = [kind, _fileIdentity(os.fstat(fd)), threading.get_ident(), weakref.ref(f)]
+	st = os.fstat(fd)
+	entry = [kind, _fileIdentity(st), threading.get_ident(), weakref.ref(f)]
 	_HELD[fd] = entry  # before the lock call: a fork from now on finds it (an entry left by a file closed unlocked goes)
-	try:
+
+	def take(wait):
+		now = 0 if wait else fcntl.LOCK_NB
 		try:
 			if kind == 'ofd':
 				if mode == _READ:
-					ok = _ofdLock(f, fcntl.F_RDLCK, 2, 1) and _ofdLock(f, fcntl.F_RDLCK, 0, 1)
+					ok = _ofdLock(f, fcntl.F_RDLCK, 2, 1, wait) and _ofdLock(f, fcntl.F_RDLCK, 0, 1, wait)
 					if ok:
 						_ofdLock(f, fcntl.F_UNLCK, 2, 1)  # through the gate
 				else:
-					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1) and (mode == _APPEND or (
-						_ofdLock(f, fcntl.F_WRLCK, 2, 1) and _ofdLock(f, fcntl.F_WRLCK)))
+					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1, wait) and (mode == _APPEND or (
+						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and _ofdLock(f, fcntl.F_WRLCK, wait=wait)))
 			elif kind == 'flock':
 				try:
-					fcntl.flock(fd, fcntl.LOCK_SH if mode == _READ else fcntl.LOCK_EX)
+					fcntl.flock(fd, (fcntl.LOCK_SH if mode == _READ else fcntl.LOCK_EX) | now)
 					ok = True
 				except OSError as e:
 					if e.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
@@ -2450,17 +2489,40 @@ def _lockFile(f, mode=_REWRITE):
 					ok = False
 			else:
 				ok = False
-		except OSError:
-			if mode == _READ:
-				ok = False
-			else:
+		except OSError as e:
+			if mode != _READ or not wait and e.errno in _BUSY:
 				raise
+			ok = False
+		if not ok and mode != _READ:
+			fcntl.lockf(f, fcntl.LOCK_EX | now)
+			entry[0], ok = 'lockf', True
+		return ok
+	try:
+		if st.st_dev not in _SERVED:
+			_SERVED[st.st_dev] = _mountType(fd) in _KEPT_BY_SERVERS
+		busy = _SERVED[st.st_dev]  # (there also a call that does not wait can wait for the server)
+		if not busy:
+			try:
+				ok = take(False)
+			except OSError as e:
+				if e.errno not in _BUSY:
+					raise
+				busy = True
+		if busy:
+			_WAITS[fd] = [f.name, time.monotonic()]
+			try:
+				if not _tellers:
+					_tellers.append(1)
+					try:
+						threading.Thread(target=_tellOfWaits, name='tsvz-lock', daemon=True).start()
+					except RuntimeError:  # (none can be started: at a limit, or at the interpreter's end)
+						_tellers.clear()
+				ok = take(True)
+			finally:
+				_WAITS.pop(fd, None)
 		if not ok:
-			if mode == _READ:
-				_HELD.pop(fd, None)
-				return False
-			fcntl.lockf(f, fcntl.LOCK_EX)
-			entry[0] = 'lockf'
+			_HELD.pop(fd, None)
+			return False
 	except BaseException as e:
 		if _HELD.get(fd) is entry:
 			del _HELD[fd]
@@ -2469,6 +2531,8 @@ def _lockFile(f, mode=_REWRITE):
 				_ofdLock(f, fcntl.F_UNLCK)  # a Ctrl-C in a later step: the bytes taken before it (byte 1, the gate)
 			except BaseException:
 				pass
+		if getattr(e, 'errno', None) == errno.ENOLCK:
+			e.strerror = '{}{}'.format(e.strerror, _NO_LOCK_SERVICE)
 		if mode != _APPEND or getattr(e, 'errno', None) not in _NO_LOCKS:
 			raise
 		if not _saidNoLocks:

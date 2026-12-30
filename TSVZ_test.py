@@ -39491,3 +39491,140 @@ def test_a_set_that_is_under_way_as_its_waiter_leaves_is_written_whole(tmp_path,
 		c['b'] = ['b', '2']
 	c.close()  # (waits for it)
 	assert TSVZ.readTabularFile(p, header='', verbose=False) == {'a': ['a', '1'], 'b': ['b', '2']}
+
+
+def _no_lock_service(monkeypatch):
+	"""Each lock for a write is refused as an NFSv3 mount without its lock service refuses it."""
+	def refused(f, kind, *args, **kwargs):
+		if kind != TSVZ.fcntl.F_UNLCK:
+			raise OSError(errno.ENOLCK, 'No locks available')
+		return True
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'ofd')
+	monkeypatch.setattr(TSVZ, '_ofdLock', refused)
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='its locks')
+@pytest.mark.parametrize('by', ['append', 'set', 'pop', 'popitem', 'delete', 'scrub', 'clear', 'client', 'lite', 'store', 'function'])
+@pytest.mark.parametrize('name', ['s.tsv', 'jobs.tsv', 's.tsvz'])
+def test_a_write_that_gets_no_lock_says_what_ends_that(tmp_path, monkeypatch, capsys, name, by):
+	p = str(tmp_path / name)
+	_touch(p, b'j1\nj2\n' if name == 'jobs.tsv' else b'a\t1\nj2\t2\na\t3\n')
+	before = _bytes(p)
+	lite = TSVZ.TSVZedLite(p, header='', verbose=False) if by == 'lite' else None
+	client = TSVZ.TSVZClient(p) if by == 'client' else None
+	store = _stopped(p, header='', verbose=False) if by == 'store' else None
+	capsys.readouterr()
+	_no_lock_service(monkeypatch)
+	if by in ('client', 'function', 'lite'):
+		with pytest.raises(OSError) as caught:
+			if by == 'client':
+				client.pop('j2')
+			elif by == 'function':
+				TSVZ.scrubTabularFile(p, header='', verbose=False)
+			else:
+				del lite['j2']
+				if name == 's.tsv':  # (it takes no lock there)
+					raise OSError(TSVZ._NO_LOCK_SERVICE)
+		text = str(caught.value)
+	elif by == 'store':
+		store['new'] = ['new', '1']
+		store.commitAppendToFile()
+		text = ''.join(capsys.readouterr())
+	else:
+		status, out, text = _run(by, p, *{'append': ['k', 'v'], 'set': ['k', 'v'], 'pop': ['j2'], 'delete': ['j2']}.get(by, []))
+		assert (status, out) == (1, '')
+	assert text.count('systemctl start rpc-statd') >= 1 and '`nolock`' in text, text
+	monkeypatch.undo()
+	assert _bytes(p) == before or (by, name) == ('lite', 's.tsv')
+
+
+#: ARGV: TSVZ's directory, the file, seconds: holds its lock so long.
+_HOLDS = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+with open(sys.argv[2], 'r+b') as f:
+	TSVZ._lockFile(f)
+	print('holds', flush=True)
+	time.sleep(float(sys.argv[3]))
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='its locks')
+@pytest.mark.parametrize('kind', ['native', 'flock', 'lockf'])
+@pytest.mark.parametrize('told, says', [(0.2, 1), (3, 0)])
+@pytest.mark.parametrize('name, command', [('s.tsv', ['append', 'k', 'v']), ('s.tsvz', ['append', 'k', 'v']), ('jobs.tsv', ['popitem']), ('s.tsv', ['scrub'])])
+def test_a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on(tmp_path, monkeypatch, capfd, name, command, told, says, kind):
+	p = str(tmp_path / name)
+	_touch(p, b'j1\nj2\n' if name == 'jobs.tsv' else b'a\t1\nb\t2\nb\t3\n')
+	holder = subprocess.Popen([sys.executable, '-c', _HOLDS if kind == 'native' else _HOLDS.replace('import TSVZ', 'import TSVZ; TSVZ._LOCK_KIND = %r' % kind), HERE, p, '1'], stdout=subprocess.PIPE)
+	assert holder.stdout.readline() == b'holds\n'
+	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', told)
+	monkeypatch.setattr(TSVZ, '_tellers', [])  # (one of an earlier test can still be there)
+	if kind != 'native':
+		monkeypatch.setattr(TSVZ, '_LOCK_KIND', kind)
+	before = _bytes(p)
+	status, out, err = _run(command[0], p, *command[1:])
+	assert status == 0 and _bytes(p) != before
+	holder.communicate()
+	said = [line for line in capfd.readouterr().err.splitlines() if 'has waited for its lock' in line]
+	assert len(said) == says and all(p in line for line in said)
+	assert not [t for t in threading.enumerate() if t.name == 'tsvz-lock' and t.join(20) is None and t.is_alive()]  # (it ends once nobody waits)
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='its locks')
+def test_a_write_on_a_share_whose_server_does_not_answer_says_that_it_waits(tmp_path, monkeypatch, capfd):
+	# (there the kernel holds also the call that is not to wait)
+	p, real = str(tmp_path / 's.tsv'), TSVZ._ofdLock
+	_touch(p, b'a\t1\n')
+
+	def slow(f, kind, *args, **kwargs):
+		if kind == TSVZ.fcntl.F_WRLCK:
+			time.sleep(0.5)
+		return real(f, kind, *args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs')
+	monkeypatch.setattr(TSVZ, '_ofdLock', slow)
+	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', 0.1)
+	monkeypatch.setattr(TSVZ, '_tellers', [])
+	assert _run('append', p, 'k', 'v')[0] == 0
+	assert capfd.readouterr().err.count('its lock service does not answer') == 1
+	assert _bytes(p) == b'a\t1\nk\tv\n'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='its locks')
+def test_a_lock_that_is_free_is_taken_without_a_thread(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	monkeypatch.setattr(TSVZ, '_tellers', [])
+	TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
+	TSVZ.scrubTabularFile(p, header='', verbose=False)
+	assert TSVZ._tellers == []
+
+
+#: ARGV: TSVZ's directory, the file: a process that has told of a wait forks, and its child waits for the lock that it holds.
+_FORKS_WHILE_IT_TELLS = r"""
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+TSVZ._LOCK_TOLD = 0.2
+TSVZ._tellers.append(1)  # (as while its thread is there, which the child has not)
+with open(sys.argv[2], 'r+b') as f:
+	TSVZ._lockFile(f, TSVZ._APPEND)
+	pid = os.fork()
+	if not pid:
+		TSVZ.appendTabularFile(sys.argv[2], ['b', '2'], verbose=False)
+		os._exit(0)
+	time.sleep(1)
+	TSVZ._unlockFile(f)
+sys.exit(os.waitpid(pid, 0)[1])
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork()')
+def test_a_forked_child_that_waits_long_for_a_lock_says_so_too(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	r = subprocess.run([sys.executable, '-c', _FORKS_WHILE_IT_TELLS, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+	assert r.returncode == 0 and r.stderr.decode().count('has waited for its lock') == 1, r.stderr
+	assert _bytes(p) == b'a\t1\nb\t2\n'
