@@ -2741,20 +2741,24 @@ def _awaitMember(f, codec):
 	for ever behind a killed writer's half. No limit: _tellOfWaits says after _LOCK_TOLD that it waits."""
 	if not codec or not _codecSupported(codec):
 		return
-	fd = f.fileno()
 	try:
-		size = f.seek(0, os.SEEK_END)
-		while size and _lastByte(f, codec, size) is None:
-			if fd not in _WAITS:
-				_waitBegins(fd, f.name, _AT_BLOCK)
-			since = time.monotonic()
-			while f.seek(0, os.SEEK_END) == size:
-				if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT:  # (whatever its time says: a `touch` moves that too)
-					return
-			size = f.seek(0, os.SEEK_END)
+		_untilWhole(f, codec)
 	finally:
-		_WAITS.pop(fd, None)
+		_WAITS.pop(f.fileno(), None)
 		f.seek(0, os.SEEK_END)  # (where 'a+b' opens it: msvcrt locks from the raw position)
+
+
+def _untilWhole(f, codec):
+	"""The wait of _awaitMember, a function of its own for its loops (as _writeAll is)."""
+	size = f.seek(0, os.SEEK_END)
+	while size and _lastByte(f, codec, size) is None:
+		if f.fileno() not in _WAITS:
+			_waitBegins(f.fileno(), f.name, _AT_BLOCK)
+		since = time.monotonic()
+		while f.seek(0, os.SEEK_END) == size:
+			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT:  # (whatever its time says: a `touch` moves that too)
+				return
+		size = f.seek(0, os.SEEK_END)
 
 
 def _awaitBlockAt(path):
