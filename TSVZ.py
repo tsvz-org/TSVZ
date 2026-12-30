@@ -1213,7 +1213,7 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 		still, least = (min(near / part, long), min(few, 10)) if near >= 0.0001 and not served else (min(pause / part, long), few) if pause / part >= 0.0001 else (long, 500)
 		alone = alone or local and _alone(fd)
 		ready = alone or sees and (not beside or now - last >= still and looks >= least or over and (asks or looks >= few) or late)
-		if ready and not (asks or slow or late):
+		if ready and not (alone or asks or slow or late):
 			with _unlessStopped():  # (as it is there: an append at work ends before this write, and is seen; the cut would wait for it too, and take its row. A full btrfs has no room for it)
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
 		# (A read waits for an append at work too, in an NFS client from Linux 4.8 on, but not as well: 8 of 900 scrubs lost a row with it, none with the write. Where the write takes

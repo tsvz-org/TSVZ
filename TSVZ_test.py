@@ -27871,6 +27871,7 @@ def test_a_ctrl_c_as_a_short_write_of_a_rewrite_goes_on_leaves_the_old_bytes_and
 	# the traceback lived, so a write of the program's own except clause waited for ever.
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\tthe old bytes\n')
+	monkeypatch.setattr(TSVZ, '_LOCAL', frozenset())  # (the cut as where others can have the file open: a byte is written before it)
 	with pytest.raises(KeyboardInterrupt) as raised, _a_ctrl_c_as_a_short_write_goes_on(monkeypatch) as (wrote, made):
 		TSVZ._specRewriteInPlace(p, b'b\tthe new bytes\n')
 	assert raised.tb is not None and TSVZ._fileIdentity(os.stat(p)) not in TSVZ._heldHere()
@@ -34049,10 +34050,11 @@ def test_a_compressed_rewrite_that_grows_stands_whole_behind_where_it_is_to_end(
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsv.gz'])
-def test_a_rewrite_is_synced_before_the_file_is_cut(tmp_path, ext):
+def test_a_rewrite_is_synced_before_the_file_is_cut(tmp_path, monkeypatch, ext):
 	# (a disk may take the cut before what was written: the old text, cut to the length of the new one, is no text)
 	p = str(tmp_path / ('s' + ext))
 	_touch(p, gzip.compress(_both(_ROWS)) if ext.endswith('.gz') else _both(_ROWS))
+	monkeypatch.setattr(TSVZ, '_LOCAL', frozenset())  # (the cut as where others can have the file open: a byte is written before it)
 	with _writes_of(p) as made:
 		TSVZ.scrubTabularFile(p)
 	steps = ''.join(done[0] for done in made)
@@ -34078,8 +34080,9 @@ def test_a_rewrite_holds_few_copies_of_a_large_text(tmp_path):
 
 
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
-def test_a_rewrite_of_what_is_there_or_goes_on_behind_it_writes_no_more_than_that(tmp_path, ext):
+def test_a_rewrite_of_what_is_there_or_goes_on_behind_it_writes_no_more_than_that(tmp_path, monkeypatch, ext):
 	p = str(tmp_path / ('s' + ext))
+	monkeypatch.setattr(TSVZ, '_LOCAL', frozenset())  # (the cut as where others can have the file open: a byte is written before it)
 	_touch(p, _ROWS)
 	with _writes_of(p) as made:
 		assert TSVZ._specRewriteInPlace(p, _ROWS)[0] is False
@@ -35867,6 +35870,7 @@ def test_a_pop_of_a_job_list_whose_write_fails_anywhere_loses_no_job(tmp_path, m
 						raise OSError(errno.EIO, 'Input/output error')
 				return real(fd, *rest)
 			return call
+		monkeypatch.setattr(TSVZ, '_LOCAL', frozenset())  # (the cut as where others can have the file open: a byte is written before it)
 		for function in ('write', 'ftruncate', 'fsync'):
 			monkeypatch.setattr(TSVZ.os, function, fail(function, getattr(os, function)))
 		status, out, err = _run('-q', 'pop', p, 'j2', *(['--x-header', header] if header else []))
@@ -36168,6 +36172,7 @@ def test_a_rewrite_with_no_room_for_a_copy_that_fails_at_any_call_leaves_the_fil
 	old = b''.join(b'k%d\told\n' % i for i in range(200 if grows else 3000))  # (a longer text goes over the old one without a copy only where it needs no page more)
 	new = old.replace(b'old', b'changed' if grows else b'n')
 	_no_room_for_a_copy(monkeypatch)
+	monkeypatch.setattr(TSVZ, '_LOCAL', frozenset())  # (the cut as where others can have the file open: a byte is written before it)
 	_touch(p, old)
 	with monkeypatch.context() as m:
 		made = _fail_a_call(m, p, None)
@@ -39377,3 +39382,17 @@ def test_a_block_that_is_begun_as_a_store_reads_what_others_appended_is_no_damag
 	assert begun and left == []
 	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j1', 'j3', 'more'] + ['late%d' % i for i in range(50)] and _kept_copies(p) == []
 	assert 'damaged' not in ''.join(capsys.readouterr())
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='a lease')
+@pytest.mark.parametrize('alone', [True, False])
+def test_the_first_byte_is_written_again_before_a_cut_only_where_others_can_have_the_file_open(tmp_path, monkeypatch, alone):
+	# (it waits for an append that is at work: none is where nobody else has the file open)
+	p, wrote, real = str(tmp_path / 's.tsv'), [], TSVZ._writeAt
+	_touch(p, b'a\t1\n' * 50)
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'xfs')
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: alone and stays)
+	monkeypatch.setattr(TSVZ, '_writeAt', lambda fd, at, data: wrote.append((at, len(data))) or real(fd, at, data))
+	with open(p, 'r+b') as f:
+		TSVZ._cutBehind(f.fileno(), 200, 100)
+	assert wrote == ([] if alone else [(0, 1)]) and _bytes(p) == b'a\t1\n' * 25
