@@ -1307,7 +1307,7 @@ def test_spec_one_shot_append_after_a_cut_member_keeps_its_lines(tmp_path):
 def test_spec_append_to_a_compressed_part_reads_no_more_than_its_end(tmp_path, monkeypatch):
 	# An append costs the same whatever the part's size: it looks at the last member alone (spec §16.4), and no further back than a member that TSVZ writes.
 	p = str(tmp_path / 'big.tsvz.gz')
-	_touch(p, gzip.compress(b''.join(b'k%d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(100000))))
+	_touch(p, gzip.compress(b''.join(b'k%d\t%s\n' % (i, os.urandom(16).hex().encode()) for i in range(200000))))
 	read = []
 	real_open = open
 
@@ -1328,7 +1328,8 @@ def test_spec_append_to_a_compressed_part_reads_no_more_than_its_end(tmp_path, m
 	monkeypatch.setattr(TSVZ, 'open', lambda *args, **kwargs: Counting(real_open(*args, **kwargs)), raising=False)
 	TSVZ.appendLinesTabularFile(p, [['new', 'v']])
 	monkeypatch.undo()
-	assert 0 < sum(read) <= 2 * TSVZ._LAST_MEMBER_MAX + TSVZ._DEFAULT_MEMBER_SIZE < os.path.getsize(p)
+	# (twice: a look before the lock, which waits for a block that is being written, and one under it, as one can begin between the two)
+	assert 0 < sum(read) <= 2 * (2 * TSVZ._LAST_MEMBER_MAX + TSVZ._DEFAULT_MEMBER_SIZE) < os.path.getsize(p)
 	assert TSVZ.readTabularFile(p)['new'] == ['new', 'v']
 
 def test_engine_writes_a_cut_members_lines_again(tmp_path):
@@ -1744,7 +1745,8 @@ def test_spec_header_check_of_an_append_reads_only_the_first_lines(tmp_path, mon
 	read = _counting_reads(monkeypatch)
 	TSVZ.appendLinesTabularFile(p, [['new', 'v']], header='key\tvalue', verifyHeader=True, strict=True)
 	monkeypatch.undo()
-	assert sum(read) <= TSVZ._CHUNK + 2 * TSVZ._LAST_MEMBER_MAX + TSVZ._DEFAULT_MEMBER_SIZE < os.path.getsize(p)  # (and the look at the end)
+	# (and two looks at the end: one before the lock, which waits for a block that is being written, and one under it, as one can begin between the two)
+	assert sum(read) <= TSVZ._CHUNK + 2 * (2 * TSVZ._LAST_MEMBER_MAX + TSVZ._DEFAULT_MEMBER_SIZE) < os.path.getsize(p)
 
 
 def test_spec_header_check_of_an_append_skips_gzip_zero_padding(tmp_path):
@@ -10528,6 +10530,7 @@ def test_tsvzed_legacy_merge_keeps_an_intact_member_another_process_appended_bef
 	rng = random.Random(3)
 	cut = _compressedAs(suffix, b''.join(b'c%d\t%x\n' % (i, rng.getrandbits(32)) for i in range(30000)))
 	_append_external(p, _compressedAs(suffix, b'B1\tfromB\nB2\tfromB\n') + cut[:len(cut) // 2])
+	os.utime(p, (time.time() - 60,) * 2)  # (a minute ago: a block that has come within the last second is left to its writer)
 	capsys.readouterr()
 	assert t.rewrite()
 	err = capsys.readouterr().err
@@ -11721,6 +11724,7 @@ def test_tsvzed_legacy_commit_after_damage_while_a_rewrite_waits_out_its_back_of
 	s._failed('rewrite', 'a rewrite that failed before', trace=False)  # its back-off runs
 	torn = TSVZ._compressBytes('gzip', b''.join(b'n%d\tN\n' % i for i in range(300)))
 	_append_external(p, torn[:len(torn) // 2])  # a writer killed part way
+	os.utime(p, (time.time() - 60,) * 2)  # (a minute ago: a block that has come within the last second is left to its writer)
 	s['x'] = ['x', 'X']
 	s.commitAppendToFile()
 	b['b1'] = ['b1', 'B']
@@ -26763,6 +26767,7 @@ def test_a_whole_write_a_program_asks_for_warns_over_a_damaged_member_another_pr
 		member = member[:-6] if how == 'cut-short' else member[:-8] + bytes(4) + member[-4:]
 		with open(p, 'ab') as f:
 			f.write(member)
+		os.utime(p, (time.time() - 60,) * 2)  # (a minute ago: a block that has come within the last second is left to its writer)
 		capsys.readouterr()
 		getattr(t, method)()
 		expected = {'k': ['k', 'old'], 'other': ['other', '1']}
@@ -39320,13 +39325,18 @@ def test_an_append_waits_for_a_member_that_is_just_being_written(tmp_path, monke
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeypatch, suffix):
+@pytest.mark.parametrize('ago', [0, 60, 'touched all the time'])
+def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeypatch, suffix, ago):
+	# (until nothing has come for 1 s)
 	p, waits, real = str(tmp_path / ('q.' + suffix)), [], time.sleep
 	_touch(p, _member(suffix, b'a\t1\n') + _member(suffix, b'dead\t1\n')[:-3])
-	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: waits.append(seconds) or real(seconds))
-	for key in ('b', 'c'):
-		TSVZ.appendTabularFile(p, [key, '1'], verbose=False)
-	assert waits.count(TSVZ._HOLD_STILL) == 1
+	touched = isinstance(ago, str)
+	os.utime(p, None if touched else (time.time() - ago,) * 2)
+	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: waits.append(seconds) or touched and os.utime(p) or real(seconds))
+	TSVZ.appendTabularFile(p, ['b', '1'], verbose=False)
+	n = waits.count(TSVZ._HOLD_STILL)
+	TSVZ.appendTabularFile(p, ['c', '1'], verbose=False)
+	assert waits.count(TSVZ._HOLD_STILL) == n and (n == 1 if ago == 60 else 1 < n <= 101)
 	monkeypatch.undo()
 	assert {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p, header='', verbose=False))
 
@@ -39557,7 +39567,7 @@ with open(sys.argv[2], 'r+b') as f:
 def test_a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on(tmp_path, monkeypatch, capfd, name, command, told, says, kind):
 	p = str(tmp_path / name)
 	_touch(p, b'j1\nj2\n' if name == 'jobs.tsv' else b'a\t1\nb\t2\nb\t3\n')
-	holder = subprocess.Popen([sys.executable, '-c', _HOLDS if kind == 'native' else _HOLDS.replace('import TSVZ', 'import TSVZ; TSVZ._LOCK_KIND = %r' % kind), HERE, p, '1'], stdout=subprocess.PIPE)
+	holder = subprocess.Popen([sys.executable, '-c', _HOLDS if kind == 'native' else _HOLDS.replace('import TSVZ', 'import TSVZ; TSVZ._LOCK_KIND = %r' % kind), HERE, p, '2' if says else '1'], stdout=subprocess.PIPE)
 	assert holder.stdout.readline() == b'holds\n'
 	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', told)
 	monkeypatch.setattr(TSVZ, '_tellers', [])  # (one of an earlier test can still be there)
@@ -39567,7 +39577,7 @@ def test_a_write_that_waits_long_for_a_lock_says_so_once_and_goes_on(tmp_path, m
 	status, out, err = _run(command[0], p, *command[1:])
 	assert status == 0 and _bytes(p) != before
 	holder.communicate()
-	said = [line for line in capfd.readouterr().err.splitlines() if 'has waited for its lock' in line]
+	said = [line for line in capfd.readouterr().err.splitlines() if 'waiting for its lock' in line]
 	assert len(said) == says and all(p in line for line in said)
 	assert not [t for t in threading.enumerate() if t.name == 'tsvz-lock' and t.join(20) is None and t.is_alive()]  # (it ends once nobody waits)
 
@@ -39626,7 +39636,7 @@ def test_a_forked_child_that_waits_long_for_a_lock_says_so_too(tmp_path):
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'a\t1\n')
 	r = subprocess.run([sys.executable, '-c', _FORKS_WHILE_IT_TELLS, HERE, p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-	assert r.returncode == 0 and r.stderr.decode().count('has waited for its lock') == 1, r.stderr
+	assert r.returncode == 0 and r.stderr.decode().count('waiting for its lock') == 1, r.stderr
 	assert _bytes(p) == b'a\t1\nb\t2\n'
 
 
@@ -39664,3 +39674,219 @@ def test_a_stores_rewrite_ends_beside_a_program_that_is_always_part_way_through_
 	_append_external(p, rest[0])
 	t.close()
 	assert waits and sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted((['j1', 'j3'] if how == 'delete' else ['j1', 'j2', 'j3']) + made) and _kept_copies(p) == []
+
+
+
+
+#: ARGV: TSVZ's directory, a store (beside it, `.block`: a block), then a command line of tsvz: run, while another program writes a byte of the block into the store whenever this one waits
+#: for the store to stand still. It says so on standard output.
+_WHILE_A_BLOCK_COMES = r"""
+import os, signal, sys, time
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+p, real = sys.argv[2], time.sleep
+with open(p + '.block', 'rb') as f:
+	left = list(f.read())
+fd = os.open(p, os.O_WRONLY | os.O_APPEND)
+
+def sleeps(seconds):
+	if seconds == TSVZ._HOLD_STILL and left:
+		os.write(fd, bytes([left.pop(0)]))
+		os.write(1, b'waits\n')
+	real(seconds)
+signal.signal(signal.SIGINT, signal.default_int_handler)
+time.sleep = sleeps
+sys.argv[1:] = sys.argv[3:]
+TSVZ.__main__()
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='SIGINT')
+@pytest.mark.parametrize('name, command', [
+	('s.tsv.gz', ['append', 'k', 'v']), ('s.tsv.gz', ['set', 'k', 'v']), ('s.tsv.gz', ['pop', 'a']), ('s.tsvz.gz', ['append', 'k', 'v']), ('s.tsvz.gz', ['popitem'])])
+def test_one_ctrl_c_ends_a_command_that_waits_for_a_block_that_another_program_writes_and_nothing_is_written(tmp_path, name, command):
+	# (it ended only once the block was whole, and then its row was written, or the job taken out, though it exited 130)
+	p, late = str(tmp_path / name), [b'late%d\t%x\n' % (i, random.getrandbits(400)) for i in range(80)]
+	before, block = _member(name, b'a\t1\nb\t2\n'), _member(name, b''.join(late))
+	assert len(block) > 4000  # (of 10 ms each, so it is not done in the 20 s)
+	_touch(p, before + block[:30])
+	_touch(p + '.block', block[30:])
+	child = subprocess.Popen([sys.executable, '-c', _WHILE_A_BLOCK_COMES, HERE, p, command[0], p] + command[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	try:
+		assert child.stdout.readline() == b'waits\n', child.stderr.read()
+		time.sleep(0.3)  # (the main thread waits for the write by then)
+		child.send_signal(signal.SIGINT)
+		assert child.wait(timeout=20) == 130
+	finally:
+		child.kill()
+		assert b'can be out' not in child.communicate()[1]
+	came = len(_bytes(p)) - len(before)
+	assert _bytes(p) == before + block[:came]
+	_append_external(p, block[came:])
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'b'] + ['late%d' % i for i in range(80)]
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.xz', 'tsvz.gz'])
+def test_a_pop_that_waits_for_a_block_that_is_just_being_written_gives_the_row_that_the_block_has(tmp_path, monkeypatch, suffix):
+	# (it gave the row from in front of the block, and its deletion line went behind the block: the block's row was in nobody's hands)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'a\tnew\nz\t9\n')
+	_touch(p, _member(suffix, b'a\told\nb\t1\n') + late[:12])
+	left = _goes_on_in_pieces(monkeypatch, p, [late[12:20], late[20:]])
+	assert _run('pop', p, 'a')[:2] == (0, 'a\tnew\n') and left == []
+	assert _run('popitem', p)[:2] == (0, 'z\t9\n')
+	monkeypatch.undo()
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == {'b': ['b', '1']}
+
+
+@pytest.mark.parametrize('pieces, says', [(12, 1), (0, 0)])
+def test_an_append_that_waits_long_for_a_block_says_so_once(tmp_path, monkeypatch, capfd, pieces, says):
+	p, late = str(tmp_path / 's.tsv.gz'), _member('gz', b'late\t1\n')
+	_touch(p, _member('gz', b'a\t1\n') + late[:12])
+	left = _goes_on_in_pieces(monkeypatch, p, [late[i:i + 1] for i in range(12, 12 + pieces)] + [late[12 + pieces:]])
+	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', 0.03 if pieces else 60)
+	monkeypatch.setattr(TSVZ, '_tellers', [])  # (one of an earlier test can still be there)
+	assert _run('append', p, 'mine', '1')[0] == 0 and left == []
+	said = [line for line in capfd.readouterr().err.splitlines() if 'compressed block' in line]
+	assert len(said) == says and all(p in line for line in said)
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'late', 'mine']
+
+
+@pytest.mark.parametrize('by', ['append', 'append in a list', 'delete', 'rewrite', 'mapToFile'])
+def test_a_block_whose_writer_is_held_up_for_a_moment_is_kept(tmp_path, by):
+	# (after 10 ms it was taken for a killed one's, and the block was lost: the pieces of gzip 1.13 came some 14 ms apart, so 72 of 72 blocks of 1 to 12 MB of rows were)
+	end = b'\n' if by in ('append in a list', 'delete') else b'\tv\n'
+	p, late = str(tmp_path / 'q.tsv.gz'), gzip.compress(b''.join(b'late%d' % i + end for i in range(50)))
+	_touch(p, gzip.compress(b''.join(b'j%d' % i + end for i in range(1, 4))))
+	t = None if by.startswith('append') else _stopped(p, header='', verbose=False)
+	with open(p, 'ab', buffering=0) as writer:
+		writer.write(late[:40])
+		rest = threading.Timer(0.15, writer.write, (late[40:],))
+		rest.start()
+		if by.startswith('append'):
+			TSVZ.appendTabularFile(p, ['mine'] if by == 'append in a list' else ['mine', 'v'], verbose=False)
+		elif by == 'delete':
+			del t['j2']
+			t.commitAppendToFile()
+		else:
+			t['mine'] = ['mine', 'v']
+			getattr(t, by)(**({'force': True} if by == 'rewrite' else {}))
+		rest.join()
+	if t is not None:
+		t.close()
+	jobs = ['j1', 'j3'] if by == 'delete' else ['j1', 'j2', 'j3', 'mine']
+	assert sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted(jobs + ['late%d' % i for i in range(50)]) and _kept_copies(p) == []
+
+
+def _a_block_that_never_stands_still(monkeypatch):
+	"""A compressed block that another program goes on with, as far as this process can see: ``waits`` is set once somebody looks whether it is at rest."""
+	waits, real = threading.Event(), time.sleep
+
+	def at_rest(f, size):
+		waits.set()
+		real(0.01)
+		return False
+	monkeypatch.setattr(TSVZ, '_atRest', at_rest)
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 1000)
+	return waits
+
+
+def _within(seconds, call):
+	"""What ``call()`` gives, run in a thread of its own; AssertionError where it has not ended after ``seconds``."""
+	gave = []
+	thread = threading.Thread(target=lambda: gave.append(call()), daemon=True)
+	thread.start()
+	thread.join(seconds)
+	assert gave, 'it waits'
+	return gave[0]
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.xz'])
+def test_an_append_that_waits_for_a_block_holds_no_lock_and_a_popitem_goes_on(tmp_path, monkeypatch, suffix):
+	# (it waited with the file locked: every other append and pop of the store stood behind it)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\n')
+	_touch(p, _member(suffix, b'j1\nj2\n') + late[:12])
+	waits = _a_block_that_never_stands_still(monkeypatch)
+	appended = threading.Thread(target=TSVZ.appendTabularFile, args=(p, ['mine']), kwargs={'verbose': False}, daemon=True)
+	appended.start()
+	try:
+		assert waits.wait(20)
+		assert _within(20, lambda: _run('popitem', p))[:2] == (0, 'j2\n') and appended.is_alive()
+	finally:
+		_append_external(p, late[12:])
+		appended.join(20)
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j1', 'late', 'mine']
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+@pytest.mark.parametrize('request_', ['set', 'pop'])
+def test_a_request_that_waits_for_a_block_holds_up_no_other_request_of_a_store(tmp_path, monkeypatch, suffix, request_):
+	# (the writer thread waited with the request queued, and a pop with the store's lock: each `get` of a server stood behind it)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\t1\n')
+	_touch(p, _member(suffix, b'a\t1\nb\t2\n') + late[:12])
+	waits = _a_block_that_never_stands_still(monkeypatch)
+	store, done = TSVZ._ServeStore(p, delimiter='\t'), []
+	asks = threading.Thread(target=lambda: done.append(store.write([(['mine', '1'], False)], False, None, True) if request_ == 'set'
+														else store.pop('b', False, None)), daemon=True)
+	asks.start()
+	try:
+		assert waits.wait(20)
+		assert _within(20, lambda: store.get(['a'], None)) == ([['a', '1']], False) and asks.is_alive()
+	finally:
+		_append_external(p, late[12:])
+		asks.join(20)
+		store.close()
+	assert done and (request_ == 'set' or done == [['b', '2']])
+	assert TSVZ.readTabularFile(p, header='', verbose=False).keys() == ({'a', 'b', 'late', 'mine'} if request_ == 'set' else {'a', 'late'})
+
+
+@pytest.mark.parametrize('name, command', [('s.tsv', ['append', 'k', 'v']), ('s.tsv', ['scrub'])])
+def test_a_command_with_q_says_nothing_of_a_long_wait(tmp_path, monkeypatch, capfd, name, command):
+	# (-q prints errors only)
+	p = str(tmp_path / name)
+	_touch(p, b'a\t1\nb\t2\nb\t3\n')
+	holder = subprocess.Popen([sys.executable, '-c', _HOLDS, HERE, p, '1'], stdout=subprocess.PIPE)
+	assert holder.stdout.readline() == b'holds\n'
+	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', 0.1)
+	monkeypatch.setattr(TSVZ, '_tellers', [])
+	status, out, err = _run('-q', command[0], p, *command[1:])
+	holder.communicate()
+	assert status == 0 and 'waiting for' not in capfd.readouterr().err + err
+	assert TSVZ._quietWaits == []
+
+
+#: ARGV: TSVZ's directory, then a command line of tsvz: run, with a long wait said after 0.1 s.
+_TOLD_SOON = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+TSVZ._LOCK_TOLD = 0.1
+sys.argv[1:] = sys.argv[2:]
+TSVZ.__main__()
+"""
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='a pipe that does not block')
+def test_a_command_ends_after_a_long_wait_where_nobody_reads_its_standard_error(tmp_path):
+	# (the print of the wait stood in sys.stderr, whose lock the interpreter's last flush then waited for: the row was written, and the program did not end)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	read, write = os.pipe()
+	try:
+		os.set_blocking(write, False)
+		with contextlib.suppress(BlockingIOError):
+			while True:
+				os.write(write, b'x' * 4096)
+		os.set_blocking(write, True)
+		holder = subprocess.Popen([sys.executable, '-c', _HOLDS, HERE, p, '1'], stdout=subprocess.PIPE)
+		assert holder.stdout.readline() == b'holds\n'
+		child = subprocess.Popen([sys.executable, '-c', _TOLD_SOON, HERE, 'append', p, 'k', 'v'], stderr=write)
+		try:
+			assert child.wait(timeout=30) == 0
+		finally:
+			child.kill()
+			child.wait()
+			holder.communicate()
+	finally:
+		os.close(read)
+		os.close(write)
+	assert _bytes(p) == b'a\t1\nk\tv\n'
