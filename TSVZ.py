@@ -1171,7 +1171,7 @@ def _alone(fd, stays=True):
 		return False
 
 
-#: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. And when a server is asked that is not to be asked (again).
+#: How long the cut of a file, or an append to a compressed one, looks for a good moment, in seconds, and then for any: others wait for it as long. And when a server is asked that is not to be asked (again).
 _CUT_WAIT, _NEVER = 1, float('inf')
 
 
@@ -2606,17 +2606,16 @@ def _fileHoldsNothing(fileName):
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
-#: How many of the last bytes of a compressed file an append looks at first (_endsLine): one read gives this many, and a member that a few rows were
+#: How many of the last bytes of a compressed file an append looks at first (_lastByte): one read gives this many, and a member that a few rows were
 #: appended as is some hundred bytes long. Many rows in one call make one of up to _DEFAULT_MEMBER_SIZE of text: where these bytes begin no member, it
 #: looks that much further.
 _LAST_MEMBER_MAX = 1 << 16
 
 
-def _endsLine(f, codec, size):
-	"""True when the text of the open file ``f``, ``size`` bytes compressed in ``codec``, is seen to end a line: its last member begins
-	within its last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes, holds no more text than _DEFAULT_MEMBER_SIZE (TSVZ writes none with more, but for one
-	longer line), is whole, and ends in b'\\n' or holds nothing. (An empty line that goes in front of an append for nothing is one more line under a
-	checksum of the program's own, spec §15.4.)"""
+def _lastByte(f, codec, size):
+	"""The last byte of the text of the open file ``f``, ``size`` bytes compressed in ``codec``, b'' where its last member holds nothing. None where that is not seen
+	to be whole: it begins within the file's last _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE bytes, holds no more text than _DEFAULT_MEMBER_SIZE (TSVZ writes none with
+	more, but for one longer line), and nothing but zero bytes stands behind it."""
 	for look in (_LAST_MEMBER_MAX, _LAST_MEMBER_MAX + _DEFAULT_MEMBER_SIZE):
 		f.seek(max(size - look, 0))
 		tail = f.read(min(size, look))
@@ -2624,16 +2623,32 @@ def _endsLine(f, codec, size):
 		if start >= 0 or size <= look:
 			break
 	if start < 0:
-		return False
+		return None
 	decompressor, view, held, last = _newDecompressor(codec), memoryview(tail), 0, b''
 	while start < len(tail) and not decompressor.eof and held <= _DEFAULT_MEMBER_SIZE:
 		try:
 			text = decompressor.decompress(view[start:start + (1 << 12)])  # (small pieces: what one decodes to is held, and xz text can shrink 40-fold)
 		except Exception as e:  # (damage, or a member's bytes that look like a beginning)
 			_raiseNoMemory(e)
-			return False
+			return None
 		start, held, last = start + (1 << 12), held + len(text), text[-1:] or last
-	return decompressor.eof and last in b'\n'
+	return last if decompressor.eof and not (decompressor.unused_data + tail[start:]).strip(b'\0') else None
+
+
+def _endsLine(f, codec, size):
+	"""``(size, whether)`` the open file ``f``, compressed in ``codec``, is seen to end a line (_lastByte), once its last member is whole or has stood still for
+	_HOLD_STILL (a killed writer's, or one too long to look at): a program that takes no lock may be writing it just now, in pieces, as `gzip -c >>` does, and
+	what is put between two of them is lost with it. (An empty line that goes in front of an append for nothing is one more line under a checksum of the program's
+	own, spec §15.4.)"""
+	while True:
+		last = _lastByte(f, codec, size)
+		if last is not None:
+			return size, last in b'\n'
+		time.sleep(_HOLD_STILL)
+		now = f.seek(0, os.SEEK_END)
+		if now == size:
+			return size, False
+		size = now
 
 
 def _writeAll(fd, data):
@@ -2648,7 +2663,7 @@ def _writeAll(fd, data):
 
 
 #: Seconds between two looks at a file that ends within a line: a .tsvz part before an append (_specAppendTo), a .tsv file before that line
-#: is taken for a row (_lineWhole). A copy under way (`cp new.tsvz s.tsvz`) has written more by
+#: is taken for a row (_lineWhole); or within a member (_endsLine). A copy under way (`cp new.tsvz s.tsvz`) has written more by
 #: then: looks 10 ms apart took none of 600 for an end that a program left behind, 1 ms apart 10 of 200 (measured with tsvz-rs).
 _HOLD_STILL = 0.01
 
@@ -2694,9 +2709,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	f.flush()
 	size = f.seek(0, os.SEEK_END)
 	prefix = b''
-	if size and payload and codec:
-		prefix = b'' if _endsLine(f, codec, size) else b'\n'
-	elif size and payload:
+	if size and payload and not codec:
 		f.seek(size - 1)
 		if f.read(1) != b'\n':
 			if tailPolicy == 'newline':
@@ -2724,6 +2737,12 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 		return size
 	if codec:
 		data = _compressBytes(codec, data, memberSize=memberSize)
+		until = time.monotonic() + _CUT_WAIT
+		while size and begun:  # (last, and again where more has come since: a member that a program with no lock has begun meanwhile is waited for too)
+			size, ends = _endsLine(f, codec, f.seek(0, os.SEEK_END))
+			if f.seek(0, os.SEEK_END) == size or time.monotonic() > until:
+				data = data if ends else _compressBytes(codec, b'\n') + data
+				break
 	fd = f.fileno()
 	start = f.seek(0, os.SEEK_END)
 	try:

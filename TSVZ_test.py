@@ -39269,3 +39269,58 @@ def test_a_pop_gives_what_its_rewrite_finds_in_the_file_that_it_holds(tmp_path, 
 	assert _run('popitem', p)[:2] == (0, 'm2\n') and len(did) == 2 and opened == []
 	monkeypatch.undo()
 	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['n2']
+
+
+def _goes_on_in_pieces(monkeypatch, p, pieces):
+	"""Another program that writes the rest of a member into ``p``, a piece each time this one waits for the file to stand still."""
+	real, left = time.sleep, list(pieces)
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL and left:
+			_append_external(p, left.pop(0))
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	return left
+
+
+@pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
+@pytest.mark.parametrize('first', [1, 40, None], ids=['a-byte', 'some', 'all-but-one'])
+@pytest.mark.parametrize('how', ['command', 'function', 'lite', 'store', 'client'])
+def test_an_append_waits_for_a_member_that_is_just_being_written(tmp_path, monkeypatch, suffix, first, how):
+	# (it went right behind the half that was there, and the other program's next piece behind that: the jobs of both were damaged and left out)
+	p = str(tmp_path / ('q.' + suffix))
+	data = b''.join(b'late%d\tv%d\n' % (i, i * i) for i in range(50))
+	late = _member(suffix, data)
+	cut = [0, len(late) - 1 if first is None else first]
+	cut += [(cut[1] + len(late)) // 2, len(late)]
+	_touch(p, _member(suffix, b'a\t1\n'))
+	t = _stopped(p, header='', verbose=False) if how == 'store' else TSVZ.TSVZedLite(p, header='', verbose=False) if how == 'lite' else None
+	_append_external(p, late[:cut[1]])
+	left = _goes_on_in_pieces(monkeypatch, p, [late[a:b] for a, b in zip(cut[1:], cut[2:]) if b > a])
+	if how == 'command':
+		assert _run('append', p, 'mine', '1')[0] == 0
+	elif how == 'function':
+		TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	elif how == 'client':
+		with TSVZ.TSVZClient(p) as c:
+			c['mine'] = ['mine', '1']
+	else:
+		t['mine'] = ['mine', '1']
+		if how == 'store':
+			t.commitAppendToFile()
+		t.close()
+	assert left == []
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a'] + ['late%d' % i for i in range(50)] + ['mine'] and _kept_copies(p) == []
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeypatch, suffix):
+	p, waits, real = str(tmp_path / ('q.' + suffix)), [], time.sleep
+	_touch(p, _member(suffix, b'a\t1\n') + _member(suffix, b'dead\t1\n')[:-3])
+	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: waits.append(seconds) or real(seconds))
+	for key in ('b', 'c'):
+		TSVZ.appendTabularFile(p, [key, '1'], verbose=False)
+	assert waits.count(TSVZ._HOLD_STILL) == 1
+	monkeypatch.undo()
+	assert {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p, header='', verbose=False))

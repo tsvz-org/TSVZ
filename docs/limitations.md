@@ -1272,6 +1272,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     end of another can be left, a row that nobody wrote.
   - **A compressed `.tsv`-family file,** where the program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of rows): that whole block is lost. A `pop`, `popitem` or `delete` of `tsvz`, a `TSVZClient` or a `TSVZedLite` in a
     list of one column (not a `TSVZed`'s own) leaves a block that is not all there yet behind the text (5.36), and loses it only where a piece of it comes in the instant of the cut.
+    A `tsvz append` (and any append of TSVZ's own) waits until such a block is whole, or has stood still for 10 ms (5.37): a program that pauses longer within a block still loses it (22 of 2,163 blocks in three pieces
+    0.5 ms apart, on a busy machine; up to 5.36 nearly all beside a program that appends row after row, 1,193 of 1,195).
   - **A program that is within a line** at each of three tries, and goes on with it within 10 ms, as a local `cp` does: the scrub gives up, exit 1 (`kept changing`), nothing written. (A line that stands still
     longer is taken for a whole one, as one edited by hand is.)
   - **A copy over the store** can be lost, or mixed with old rows. One that stands still meanwhile, or stands at a line's end, goes on behind the cut: mostly that leaves empty lines or zero bytes, which a read passes
