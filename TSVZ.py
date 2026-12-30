@@ -1231,7 +1231,8 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 			ask = 2 * time.monotonic() - now  # (and then for as long not: a row that is seen meanwhile is this host's)
 		if size > end:
 			more = _readAt(fd, end, size - end)
-			_writeAt(fd, stop, more if codec else more + (b'#' if end - stop > 1 else b'\n'))  # (the rest of an old line may go on there)
+			# (the rest of an old line may go on there; and a job that came with its line end in front has none behind it yet: the `#` would go on the job)
+			_writeAt(fd, stop, more if codec else more + ((b'' if more.endswith(b'\n') else b'\n') + b'#' if end - stop > 1 else b'\n'))
 			beside, end, stop = True, end + len(more), stop + len(more)
 			# (the time of the row is taken here, after the look: held between the two for as long as the cut waits, this process took the row for an old one and cut right behind it. A program on this host also
 			# waits for our write, which a server can take milliseconds to sync: its next row is as far away from there)
@@ -1436,7 +1437,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				late = behind[torn:]
 				text += late
 				stop = len(text)
-				old = _readAt(fd, 0, min(size, stop + 1) if twice or bare else size)  # (all that is written over: of an unfinished line, what stands in its place by now)
+				ended = codec or text.endswith(b'\n')  # (else the text goes over the old one with the line end that it lacks, one byte more)
+				old = _readAt(fd, 0, min(size, stop + 1 + (twice and not ended)) if twice or bare else size)  # (all that is written over: of an unfinished line, what stands in its place by now)
 				if not twice:
 					if stop > stays:
 						pages = -(-stays // _PAGE) * _PAGE
@@ -1460,7 +1462,6 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 					_hide(fd, stop, first, b'\0')  # (over the old members: the head of one of them and the tail of a new one could decode to rows)
 					_fillIn(fd, 0, text)
 				else:
-					ended = text.endswith(b'\n')
 					_layOver(fd, text if ended else text + b'\n', delimiter)  # (the `#` behind it begins a line)
 				_fsync(fd)  # (before the cut, which the disk may else take first; and a network file system may say only here that there is no room)
 				break
@@ -1473,7 +1474,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				# (where there is no room for the copy, and nothing is left of it, once more without one. A size limit says nothing of the room, which was looked for)
 				if not back or old is not None or not twice or code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd):
 					raise
-		came, i = bool(late), max(stop + 1 + (twice and not codec and not ended) - stays, 0)
+		came, i = bool(late), max(stop + 1 + (twice and not ended) - stays, 0)
 		mark = (lead.rjust(begin - stays, blank) + copy[:_PAGE])[i:] if copied else b''
 		if _readAt(fd, stays + i, len(mark)) != mark:
 			# A program that writes at places of its own (a copy over the file, `cp`) goes on where it was, at the old end, and has done so meanwhile: nothing is cut.
@@ -11462,6 +11463,7 @@ class _ServeWriter(object):
 		self.closing = False
 		self.failing = None  # the last write error, until a batch is written again
 		self.syncError = None  # of a sync that a pop, a stop or the close made: what was written before it may not be on the disk
+		self.ended = _Flag()  # set as the thread ends (close)
 		self.thread = threading.Thread(target=self._run, name='tsvz-writer')
 		self.thread.daemon = True
 		self.thread.start()
@@ -11534,6 +11536,8 @@ class _ServeWriter(object):
 		jobs = [job for job in self.batch + list(self.queue) if job[0] != b'']  # (a barrier's writes nothing: left or not, it is not waited for)
 		if jobs and all(left and not begun for _, _, _, _, left, begun in jobs):
 			return
+		while self.thread.is_alive() and not self.ended.wait(0.1):  # (join() alone: on Python 3.9 to 3.12 a Ctrl-C in it marks the thread over, and the end of the program then cuts the write)
+			pass
 		self.thread.join()
 		_SERVE_OPEN_WRITERS.discard(self)  # (not before: a Ctrl-C in that wait leaves the write under way to the end of the program)
 		self.store = None  # no cycle: a closed store's rows are freed now, not by the collector at exit
@@ -11587,6 +11591,7 @@ class _ServeWriter(object):
 			except Exception as e:
 				self.syncError = e
 				_warn('TSVZ error: {}: fsync failed: {}'.format(self.store.path, e), self.store.teeLogger, 'error')
+		self.ended.set()
 
 
 class _ServeStore(object):

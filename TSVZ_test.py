@@ -40011,6 +40011,56 @@ def test_a_command_ends_after_a_long_wait_where_nobody_reads_its_standard_error(
 	assert _bytes(p) == b'a\t1\nk\tv\n'
 
 
+@pytest.mark.parametrize('jobs', [3, 2000])  # (under a page, and over one)
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'EIO'), KeyboardInterrupt()], ids=['the sync', 'a Ctrl-C'])
+def test_a_pop_that_fails_behind_its_write_over_the_old_list_leaves_every_byte(tmp_path, monkeypatch, jobs, error):
+	# (beside a job with no line end yet, that write is one byte longer: it was not put back, and a `#` stayed inside a job)
+	p, real_sleep, real_lay = str(tmp_path / 'jobs.tsv'), time.sleep, TSVZ._layOver
+	old = b''.join(b'job-%04d\n' % i for i in range(jobs))
+	_touch(p, old[:-1])
+	added = []
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL and not added:
+			added.append(1)
+			_append_external(p, b'\nz')  # printf '\nz' >> jobs
+		real_sleep(seconds)
+
+	def lay(*args):
+		real_lay(*args)
+		raise error
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	monkeypatch.setattr(TSVZ, '_layOver', lay)
+	with pytest.raises(type(error)):
+		TSVZ._legacyDropKeys(p, ['job-0000'], [], True, 'utf8', '\t')
+	assert added and _bytes(p) == old + b'z'
+
+
+@pytest.mark.parametrize('jobs', [3, 2000])  # (under a page, and over one)
+def test_a_job_that_is_moved_up_to_the_end_of_a_rewrite_is_a_line_of_its_own_before_the_cut(tmp_path, monkeypatch, jobs):
+	# (added behind the rewrite with the line end in front: the `#` that went behind it made `z#...` of it, and a kill left that)
+	p, real_lay, real_cut = str(tmp_path / 'jobs.tsv'), TSVZ._layOver, os.ftruncate
+	old = [b'job-%04d' % i for i in range(jobs)]
+	_touch(p, b''.join(job + b'\n' for job in old))
+	left = []
+
+	def lay(*args):
+		real_lay(*args)
+		_append_external(p, b'\nz')  # printf '\nz' >> jobs
+
+	def cut(fd, length):
+		left.append(_bytes(p))  # (what a kill here leaves)
+		return real_cut(fd, length)
+	monkeypatch.setattr(TSVZ, '_layOver', lay)
+	monkeypatch.setattr(os, 'ftruncate', cut)
+	TSVZ._legacyDropKeys(p, ['job-0000'], [], True, 'utf8', '\t')
+	monkeypatch.undo()
+	for state in left + [_bytes(p)]:
+		lines = set(line for line in state.split(b'\n') if line and not line.startswith(b'#'))
+		assert b'z' in lines and lines <= set(old) | {b'z'}
+	assert left
+
+
 @pytest.mark.parametrize('how', ['popitem', 'a store'])
 def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_with_the_line_end_in_front(tmp_path, monkeypatch, how):
 	# (that job has no line end yet: it was put aside, out of the copy, and a kill before the end lost it, or left it as `late#`)
@@ -40075,6 +40125,32 @@ def test_a_store_that_is_cleared_beside_a_block_that_is_just_being_written_says_
 	t.close()
 	assert 'damaged' not in said and _kept_copies(p) == []
 	assert sorted(TSVZ.readTabularFile(p, header='k\tv', verbose=False)) == sorted(['late%d' % i for i in range(50)] + ['mine'])
+
+
+@pytest.mark.skipif(not hasattr(signal, 'setitimer'), reason='a signal in the wait')
+def test_a_ctrl_c_in_a_closes_wait_leaves_the_next_close_to_wait_for_the_write(tmp_path, monkeypatch):
+	# (Python 3.9 to 3.12: an interrupted join() marks the thread over; the end of the program then cut the write under way)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	store = TSVZ._ServeStore(p, delimiter='\t')
+	writer, append, there = store.writer, store._append, threading.Event()
+
+	def slow(*args, **kwargs):
+		there.set()
+		time.sleep(1)
+		return append(*args, **kwargs)
+	monkeypatch.setattr(store, '_append', slow)
+	writer.submit(b'b\t2\n', False)
+	assert there.wait(20)
+	old = signal.signal(signal.SIGALRM, signal.default_int_handler)
+	try:
+		signal.setitimer(signal.ITIMER_REAL, 0.2)
+		with pytest.raises(KeyboardInterrupt):
+			writer.close()
+	finally:
+		signal.signal(signal.SIGALRM, old)
+	writer.close()  # (as the end of the program calls it)
+	assert _bytes(p) == b'a\t1\nb\t2\n'
 
 
 def test_a_close_that_a_ctrl_c_ends_leaves_a_write_under_way_to_the_end_of_the_program(tmp_path, monkeypatch):
