@@ -11375,7 +11375,7 @@ class _ServeWriter(object):
 					try:
 						job[0]()
 					except Exception as e:
-						job[3] = e
+						e.ofJob, job[3] = True, e  # (its own error: _atomic tells it from one that a signal handler raised in the thread that waits)
 					job[0] = None
 			writes = [job for job in batch if job[0]]
 			error = None
@@ -11898,8 +11898,11 @@ class _ServeStore(object):
 			return rows, first  # (a look at the first lines: what is queued cannot change them, so no wait for it)
 		self.writer.barrier()
 
+		asked = []  # (_legacyDropKeys asks twice, and takes out what the second ask gives: ``asNow`` is told which it is)
+
 		def drop():
-			return _legacyDropKeys(self.path, (lambda f: named(asNow(f))) if asNow else keys, self.given, True, 'utf8', self.delimiter, True)
+			return _legacyDropKeys(self.path, (lambda f: named(asNow(f, asked.append(1) or len(asked) > 1))) if asNow else keys,
+								   self.given, True, 'utf8', self.delimiter, True)
 		dropped = self.writer.run(drop) if asNow else drop()  # (a delete's here, where a Ctrl-C ends the wait for another program's lock)
 		if dropped is False:
 			return rows, self._lineOneNow()
@@ -11978,7 +11981,7 @@ class _ServeStore(object):
 		def look():
 			return ([], _SERVE_PARTIAL) if self.unreadable else act()
 
-		def asNow(f):
+		def asNow(f, last=True):  # (``last``: what it gives is taken out, so a Ctrl-C from here on is told which job that is)
 			nonlocal rows, answer, taken
 			rows = taken = None
 			if self.parts is None or not self._current(log, f):
@@ -11990,7 +11993,7 @@ class _ServeStore(object):
 				if self.parts is not None and os.fstat(f.fileno()).st_ino not in [(_specFileStamp(p) or (0,))[0] for p in self.parts[-1:]]:
 					return None  # (another file was put in its place, or a newer part begun: that one is to be locked)
 			rows, answer = look()
-			taken = answer if rows else None
+			taken = answer if rows and last else None
 			if cut:  # (asked last: to compare a big file is nearly all of a pop's time)
 				rows = taken = None  # (nobody waits for the answer any more: the row stays)
 			return rows
@@ -12019,6 +12022,7 @@ class _ServeStore(object):
 			taken = None  # (the answer whose row the writer thread takes out just now, or has)
 			try:
 				while rows is None:
+					taken = None  # (a look that was given up has taken nothing)
 					if fresh or self.parts is None or self._farBehind():
 						self.sync(log)
 					rows, answer = look()
@@ -12042,8 +12046,10 @@ class _ServeStore(object):
 					fresh = True
 			except BaseException as e:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
 				cut = True
-				if drops and taken and not isinstance(e, Exception):  # (its row is in nobody's hands then: said now, as a second Ctrl-C would end that thread too)
-					_warn('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)'.format(self.path, self.delimiter.join(taken)), log, 'error')
+				# (its row is in nobody's hands then, whatever a signal handler raised: said now, as a second Ctrl-C would end that thread too, and to the store's
+				# logger, as no reply is going to carry it)
+				if drops and taken and not getattr(e, 'ofJob', False):
+					_warn('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)'.format(self.path, self.delimiter.join(taken)), self.teeLogger, 'error')
 				raise
 		return answer
 

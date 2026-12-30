@@ -38689,11 +38689,11 @@ def test_the_first_bytes_of_a_file_are_read_as_a_file_that_ends_there(tmp_path):
 
 @pytest.mark.parametrize('name, where, named', [
 	('jobs.tsv', '_cutBehind', True), ('jobs.tsv.gz', '_cutBehind', True), ('jobs.tsvz', '_appendOpen', True), ('two.tsv', '_appendOpen', True),
-	('jobs.tsv', '_lockFile', False), ('jobs.tsvz', '_lockFile', False)])
+	('jobs.tsv', '_lockFile', False), ('jobs.tsvz', '_lockFile', False), ('jobs.tsv', '_legacyLinesIn', False), ('jobs.tsv.gz', '_legacyLinesIn', False)])
 @pytest.mark.parametrize('operation', [('pop', 'j2'), ('popitem',)], ids=['pop', 'popitem'])
 def test_a_ctrl_c_while_a_pop_takes_its_job_out_names_the_job(tmp_path, monkeypatch, name, where, named, operation):
-	# (the writer thread goes on: before the cut it can wait for 2 s and more. The job was out of the list then, exit 130, and nothing said which one it was. While another program holds the lock
-	# the pop has taken nothing, and says nothing)
+	# (the writer thread goes on: before the cut it can wait for 2 s and more. The job was out of the list then, exit 130, and nothing said which one it was. While another program holds the lock,
+	# or while the list is read, the pop has taken nothing, and says nothing: a job named then was in the list still, and who put it back had it twice)
 	p, job = str(tmp_path / name), 'j2' if name in ('jobs.tsv', 'jobs.tsv.gz') else 'j2\tb'
 	_touch(p, _member(name, b'j1\nj2\n' if job == 'j2' else b'j1\ta\nj2\tb\n'))
 	main, there, cut, real, wait = threading.current_thread(), threading.Event(), threading.Event(), getattr(TSVZ, where), TSVZ._ServeWriter.wait
@@ -38706,7 +38706,7 @@ def test_a_ctrl_c_while_a_pop_takes_its_job_out_names_the_job(tmp_path, monkeypa
 
 	def interrupted(job):
 		if there.wait(20) and not cut.is_set():
-			threading.Timer(0.05, cut.set).start()  # (once the Ctrl-C has gone up)
+			threading.Timer(0.5, cut.set).start()  # (once the Ctrl-C has gone up and set the flag that the writer asks for: 50 ms was short of that on a loaded host)
 			raise KeyboardInterrupt
 		return wait(job)
 	monkeypatch.setattr(TSVZ, where, works)
@@ -38715,6 +38715,59 @@ def test_a_ctrl_c_while_a_pop_takes_its_job_out_names_the_job(tmp_path, monkeypa
 	monkeypatch.undo()
 	assert (status, out) == (130, '') and ('j2' in TSVZ.readTabularFile(p, header='', verbose=False)) == (not named)
 	assert err == ('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)\n'.format(p, job) if named else '')
+
+
+@pytest.mark.parametrize('what', [KeyboardInterrupt, TimeoutError], ids=['ctrl-c', 'time-limit'])
+def test_a_client_that_is_stopped_in_a_pop_is_told_which_job_can_be_out_of_the_file(tmp_path, monkeypatch, capsys, what):
+	# (a client without a server said nothing; and a time limit, an ordinary exception that a signal handler raises, named nothing either: the job was gone)
+	p = str(tmp_path / 'jobs.tsv')
+	_touch(p, b'j1\nj2\n')
+	main, there, cut, real, wait = threading.current_thread(), threading.Event(), threading.Event(), TSVZ._cutBehind, TSVZ._ServeWriter.wait
+
+	def works(*args, **kwargs):
+		if threading.current_thread() is not main:
+			there.set()
+			assert cut.wait(20)
+		return real(*args, **kwargs)
+
+	def stopped(job):
+		if there.wait(20) and not cut.is_set():
+			threading.Timer(0.5, cut.set).start()
+			raise what('time limit') if what is TimeoutError else what
+		return wait(job)
+	client = TSVZ.TSVZClient(p)
+	monkeypatch.setattr(TSVZ, '_cutBehind', works)
+	monkeypatch.setattr(TSVZ._ServeWriter, 'wait', staticmethod(stopped))
+	with pytest.raises((KeyboardInterrupt, OSError)):
+		client.pop('j2')
+	monkeypatch.undo()
+	assert 'interrupted (j2 was not given, but can be out of the file)' in capsys.readouterr().err
+	client.close()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['j1']
+
+
+def test_a_ctrl_c_after_a_look_that_took_nothing_names_no_job(tmp_path, monkeypatch):
+	# (the second ask in the file gave another job than the first, so nothing was written: the pop began again, and a Ctrl-C then named the job of the look that it had given up)
+	p, real, reload, asks = str(tmp_path / 'jobs.tsv'), TSVZ._ServeStore._current, TSVZ._ServeStore.reload, []
+	_touch(p, b'j1\nj2\n')
+
+	def current(store, log, f=None):
+		ok = real(store, log, f)
+		if f is not None:
+			asks.append(1)
+			if len(asks) == 2:
+				store.data['j3'] = ['j3']  # (what a view that had grown would say)
+		return ok
+
+	def stops(store, *args):
+		if len(asks) >= 2:
+			raise KeyboardInterrupt
+		return reload(store, *args)
+	monkeypatch.setattr(TSVZ._ServeStore, '_current', current)
+	monkeypatch.setattr(TSVZ._ServeStore, 'reload', stops)
+	status, out, err = _run('-q', 'popitem', p)
+	monkeypatch.undo()
+	assert len(asks) == 2 and (status, out, err) == (130, '', '') and _bytes(p) == b'j1\nj2\n'
 
 
 def test_a_ctrl_c_as_a_pop_prints_its_job_names_it(tmp_path, monkeypatch):
