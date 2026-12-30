@@ -1250,6 +1250,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | `gzip -c >>` for each row, some 1,500 a second | 0 of 1,200 | 22 of 2,400 | 0 of 2,400 |
   | a program that keeps the file open, single rows, 1,000 to 8,000 a second (busy machines) | 11 of 2,000 | 18 of 2,000 | 66 of 2,000 |
   | **the same, 10,000 a second, on CentOS 7: worse than 5.35** | 22 of 600 | 14 of 600 | 68 of 200 |
+  | **the same, some 9,000 a second, on CentOS 7, scrubs of 1 MB: worse than 5.34** (scrubs of 8 KB: 54 and 67 of 300) | 52 of 300 | not counted | 34 of 300 |
   | the same, 10,000 a second, on other machines | 11 of 1,500 | 13 of 1,500 | 9 of 300 |
   | the same, rows in twos and bursts, Python's logging | 0 of 2,600; on a very busy machine 8 of 3,300 | 2 of 4,800; 13 of 3,300 | 81 of 4,800; 3 of 3,300 |
   | the same, without a pause | as 5.35 | 7 of 60 | 25 of 60 |
@@ -1271,8 +1272,12 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     end of another can be left, a row that nobody wrote.
   - **A compressed `.tsv`-family file,** where the program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of rows): that whole block is lost. A `pop`, `popitem` or `delete` of `tsvz`, a `TSVZClient` or a `TSVZedLite` in a
     list of one column (not a `TSVZed`'s own) leaves a block that is not all there yet behind the text (5.36), and loses it only where a piece of it comes in the instant of the cut.
-    A `tsvz append` (and any append of TSVZ's own) waits until such a block is whole, or has stood still for 10 ms (5.37): a program that pauses longer within a block still loses it (22 of 2,163 blocks in three pieces
-    0.5 ms apart, on a busy machine; up to 5.36 nearly all beside a program that appends row after row, 1,193 of 1,195). A `TSVZed`'s own rewrite leaves such a block there too, unless it has stood still for 10 ms (5.37).
+    A `tsvz append` (and any append of TSVZ's own) waits, before it takes the lock, until a block that is under way is whole, or nothing has come for 1 s (5.37; beside `gzip -c` of 1 to 12 MB of rows, on a quiet and a busy machine,
+    all 432 such blocks stayed whole, up to 5.36 none). A `TSVZed`'s own rewrite leaves such a block there too, unless nothing has come for 1 s (5.37).
+    Proposed, not approved yet: a program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does one that begins a block while an append waits for the file's lock, or looks at the file's end:
+    beside a program that writes blocks of 400 rows all the time, some 3 ms apart, one program's appends broke 348 and 370 of some 1,500 blocks (5.36: all), four programs' 1,063 and 1,122 (5.36: all), and two programs', beside blocks
+    in two writes 5 ms apart, 435 and 449 of some 580 (5.36: all). The way out: `... | tsvz append s.gz -`. And where blocks of more than about 1 MB compressed follow each other without a pause of 1 s (a loop of
+    `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 s, and `timeout` or a Ctrl-C ends it.
   - **A program that is within a line** at each of three tries, and goes on with it within 10 ms, as a local `cp` does: the scrub gives up, exit 1 (`kept changing`), nothing written. (A line that stands still
     longer is taken for a whole one, as one edited by hand is.)
   - **A copy over the store** can be lost, or mixed with old rows. One that stands still meanwhile, or stands at a line's end, goes on behind the cut: mostly that leaves empty lines or zero bytes, which a read passes

@@ -1580,3 +1580,11 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: the write runs on a thread of its own, which nothing can call back from the kernel's wait for a lock, and the end of the program waited for that thread, whatever it was at.
 - Lesson: a wait that nobody can end from outside is left behind, not waited for. The work asks once more, with the lock in its hand and before its first change, whether anybody still wants it. Whoever leaves says so first and looks
   then whether the work has begun; the work says first that it begins and looks then whether anybody is left: so one of the two always sees the other, and only what has begun is waited for.
+
+## 2026-12-30 TSVZ 5.37: a wait for another program comes before the lock
+- Changed: an append to a compressed file that another program is writing a block into waits before it takes a lock (in a `tsvz serve`, before the store's own lock, in the request's thread), and under the file's lock it only looks once.
+  A block counts as a killed writer's once nothing has come to it for 1 s, not 10 ms.
+- Why we had to change: it waited with the file locked, after its write had said that it begins: a Ctrl-C did not end it and the row was written (or a popped job was gone), every other append and pop stood behind it, and a
+  pop gave the row in front of the block. And with 10 ms nearly every block of a real gzip, whose pieces come some 14 ms apart, was taken for a dead one and broken.
+- Original design was wrong because: the wait was put where the look already was, right at the write, where the caller holds everything it has. And the time it waited was measured on a stand-in that wrote every 0.5 ms.
+- Lesson: a wait for another program comes before the lock and before the question whether anybody still wants the write, so whoever waits holds nothing and has asked for nothing. The pauses that end it are measured on the real program.

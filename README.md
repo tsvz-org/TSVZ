@@ -279,6 +279,9 @@ status stay the same.
   or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, a file system that
   does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
   row can still be given twice and an append be lost.
+  Write a list that workers already take jobs from with `>>`, never with `>`: a
+  program that writes with `>` goes on where it was, and each `pop` meanwhile can
+  break a job. Or write it under another name and `mv` it there.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`
@@ -566,16 +569,20 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 **Upgrade if programs append to compressed files with `gzip -c >>` while others use them, or if scripts are stopped with a Ctrl-C.** The file formats are unchanged. Restart a running `tsvz serve`.
 
-- **A `pop` or `popitem` from a job list ends beside a program that appends each job with the line end in front of it** (`printf '\njob'`), one right after another. Up to 5.36 it waited until that program paused for 10 ms
-  (beside 200 jobs a second one `popitem` took 87 s).
+**Worse than in 5.36:** an append to a compressed file (and a `pop` from one of two columns or more) can now wait for as long as somebody goes on writing blocks into it, such as `cat big.gz >> store`.
+
+- **A `tsvz append` (and any append of TSVZ's own) to a compressed file no longer breaks a block that is under way as the append comes** (`gzip -c >>` of many rows, which writes it in pieces): it waits, holding no lock, until
+  the block is whole, or nothing has come for 1 s. Up to 5.36 it wrote between two pieces and the block's rows were lost: beside `gzip -c` of 1 to 12 MB of rows, quiet or busy, all 432 such blocks stayed whole, up to 5.36 none.
+  Behind a block of more than about 1 MB compressed, or a writer killed within the last second, it waits up to 1 s, once. A `pop` from a compressed file of two columns or more, or a `.tsvz`, waits so too and gives what
+  the block says; one from a list of one column does not wait, takes its job from in front of the block, and a `delete` of a job inside it does nothing, exit status 0: run it again once the writer is done.
+  A `TSVZed`'s own rewrite, or its `close()`, now leaves such a block where it is. Up to 5.36 it left the block out, with a `.damaged-` copy.
+- **A `pop` or `popitem` from a job list ends beside a program that appends each job with the line end in front of it** (`printf '\njob'`), one right after another; one that is killed there keeps that program's newest job.
+  Up to 5.36 it waited until that program paused for 10 ms (beside 200 jobs a second one `popitem` took 87 s).
   Where only `lockf` locks work (and on Windows, by the code; not run there) it also ends beside a program that rewrites the list all the time.
-- **A `tsvz append` (and any append of TSVZ's own) to a compressed file no longer breaks a block that another program is just writing** (`gzip -c >>` of many rows, which writes it in pieces): it waits until the block is
-  whole, or has stood still for 10 ms. Up to 5.36 it wrote between two pieces, and the block's rows were lost: in a test 1,193 of 1,195 blocks, now 22 of 2,163, on a busy machine. An append to a file with no such block takes as long as before.
-  A `TSVZed`'s own rewrite, or its `close()`, now leaves such a block where it is, behind what it writes. Up to 5.36 it left the block out, with a `.damaged-` copy. (One that has stood still for 10 ms counts as a killed writer's, as before.)
-- **One Ctrl-C ends a `tsvz append`, `set`, `pop` or `popitem` that waits for another program's lock,** exit status 130, and nothing is written. Up to 5.36 it went on waiting, and an `append` or a `set` wrote its row once it had
-  the lock, though it exited 130. The same holds for a `TSVZClient` without a server. A write that has begun is finished.
-- **Who waits long for a file's lock says so after 5 to 10 s, once, on standard error, with the file's name,** and goes on waiting (commands, `TSVZClient`, `TSVZedLite` and `TSVZed`; `-q` too): another program holds it, or, on an NFS mount, the
-  lock service does not answer. `timeout` or a Ctrl-C ends such a wait.
+- **One Ctrl-C ends a `tsvz append`, `set`, `pop` or `popitem` that waits for another program's lock, or for such a block,** exit status 130, and nothing is written. Up to 5.36 it went on waiting, and an `append` or a `set`
+  wrote its row once it had the lock, though it exited 130. The same holds for a `TSVZClient`. (A `tsvz serve` still makes the write that it was sent, and a program with a `TSVZed` ends once its own writes are done, or at a
+  second Ctrl-C.) A write that has begun is finished.
+- **Who waits long for a file's lock, or for such a block, says so after 5 to 10 s, once, on standard error, with the file's name,** and goes on waiting (not with `-q`); on an NFS mount the lock service may not answer. `timeout` or a Ctrl-C ends such a wait.
 - **A write that is refused with `No locks available`** (exit status 1, as before, and the file as it was; an NFSv3 mount without its lock service) **says what ends that:** `systemctl start rpc-statd` on the host that lacks it, or, where one host alone writes, the
   mount option `nolock`.
 
