@@ -2757,6 +2757,15 @@ def _awaitMember(f, codec):
 		f.seek(0, os.SEEK_END)  # (where 'a+b' opens it: msvcrt locks from the raw position)
 
 
+def _awaitBlockAt(path):
+	"""_awaitMember for the file ``path``, through a descriptor of its own: before this process holds any lock for an append, ``_pathLock`` too, behind which its
+	other writes of the file, pops among them, would stand."""
+	codec = _fileCodec(path)
+	if codec and os.path.isfile(path):
+		with contextlib.suppress(OSError), open(path, 'rb') as f:  # (what cannot be opened here fails at the write, which says so)
+			_awaitMember(f, codec)
+
+
 def _writeAll(fd, data):
 	"""Write all of ``data`` where ``fd`` stands, unbuffered: os.write may take only part of it.
 
@@ -2892,10 +2901,10 @@ def _lockedAppend(path, payload, tailPolicy, reporter, fsync=False, header=None,
 	``codec`` when given, under its locks: ``_pathLock`` and the file lock (``_lockFile``), so that no other writer
 	that takes them writes between the look at what the file holds and the write. A missing file is created."""
 	lock = _pathLock(path)
+	_awaitBlockAt(path)
 	try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 		with lock:
 			with open(path, 'a+b') as f:
-				_awaitMember(f, codec)
 				_lockFile(f, mode=_APPEND)
 				try:
 					return _appendStamped(f, payload, codec, header, tailPolicy, reporter, fsync, memberSize, wide)
@@ -6551,9 +6560,9 @@ def _specAppendTo(f, path, payload, reporter, fsync=False, memberSize=None, head
 					  'it holds what is written from now on (README, "Backups"). Name the next one {1}.bak'.format(path, name.store))
 	lock, end = _pathLock(path), None  # (end: where the last look found the part to end within a line)
 	while True:
+		_awaitBlockAt(path)
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 			with lock:
-				_awaitMember(f, name.codec)
 				_seekRawStart(f)  # msvcrt locks from the raw position: lock and unlock the same range
 				_lockFile(f, mode=_APPEND)
 				try:
@@ -12101,10 +12110,8 @@ class _ServeStore(object):
 		request (a read waits for what the writer thread has in hand). ``drops``: a delete's or a pop's; in a loose list of one column their lines are taken out, and
 		such a block stays where it is."""
 		path = _storeParts(self.path)[1] if self.spec else self.path
-		codec = _fileCodec(path)
-		if codec and os.path.isfile(path) and not (drops and not self.spec and _legacyWidthNow(path, self.given, True, 'utf8', self.delimiter) <= 1):
-			with contextlib.suppress(OSError), open(path, 'rb') as f:  # (what cannot be opened here fails at the write, which says so)
-				_awaitMember(f, codec)
+		if _fileCodec(path) and not (drops and not self.spec and _legacyWidthNow(path, self.given, True, 'utf8', self.delimiter) <= 1):
+			_awaitBlockAt(path)
 
 	def write(self, rows, sync, log, written=False):
 		"""Append ``rows`` (``[(cells, marker), ...]``) as one batch: ``set`` and its bulk input."""
