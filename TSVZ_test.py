@@ -39190,3 +39190,31 @@ def test_a_cut_that_fails_while_the_file_is_held_lets_the_shell_go_on(tmp_path, 
 			TSVZ.scrubTabularFile(p, header='', verbose=False)
 		assert shells and shells[0].wait(timeout=20) == 0
 	assert TSVZ.readTabularFile(p, header='', verbose=False)['late'] == ['late', '1']
+
+
+def test_a_row_that_comes_as_a_damaged_store_commits_does_not_cost_what_others_append(tmp_path, monkeypatch):
+	# (the commit took the file for one that ends in its own row, the next rewrite found other bytes there and wrote over all that others had appended)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t0\n')
+	t = TSVZ.TSVZed(p, verbose=False, header='', append_check_delay=1000)
+	t.stopAppendThread()
+
+	def fails(fd):
+		raise OSError(errno.EIO, 'Input/output error')
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_fsync', fails)
+		t.hardMapToFile()
+	assert t._damaged
+	real = TSVZ._appendOpen
+
+	def racing(*args, **kwargs):
+		_append_external(p, b'during\t1\n')  # (between the commit's look and its write)
+		return real(*args, **kwargs)
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, '_appendOpen', racing)
+		t['mine'] = ['mine', '1']
+		t.commitAppendToFile()
+	_append_external(p, b'later\t1\n')
+	t.rewrite(force=True)
+	t.close()
+	assert sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'during', 'later', 'mine']

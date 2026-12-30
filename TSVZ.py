@@ -10042,7 +10042,9 @@ memoryOnly:{self.memoryOnly}
 						reporter.flush()
 					mark = known if known is not None else looked if self._unseen else None  # (not once damaged: _known
 					# is then what the merge rule takes in after, _syncFrom)
-					if mark is not None and stat.S_ISREG(os.fstat(f.fileno()).st_mode):  # /dev/null holds none of it
+					# (while damaged not past a row of another program that came since the look: the next rewrite finds other bytes there, and writes over all others appended)
+					if mark is not None and stat.S_ISREG(os.fstat(f.fileno()).st_mode) and (  # /dev/null holds none of it
+							not self._damaged or os.fstat(f.fileno()).st_size == mark[1] + len(written[0])):
 						# What it wrote, not what the file now holds: another writer's append that lands meanwhile
 						# (one that takes no lock) is still to be read, and one that landed first fails the next look.
 						digest = mark[2].copy()
