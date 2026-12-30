@@ -11514,11 +11514,11 @@ class _ServeWriter(object):
 		it writes nothing then, and ends with the program or once it has the lock."""
 		self.closing = True
 		self.wake.set()
-		_SERVE_OPEN_WRITERS.discard(self)
-		jobs = self.batch + list(self.queue)
+		jobs = [job for job in self.batch + list(self.queue) if job[0] != b'']  # (a barrier's writes nothing: left or not, it is not waited for)
 		if jobs and all(left and not begun for _, _, _, _, left, begun in jobs):
 			return
 		self.thread.join()
+		_SERVE_OPEN_WRITERS.discard(self)  # (not before: a Ctrl-C in that wait leaves the write under way to the end of the program)
 		self.store = None  # no cycle: a closed store's rows are freed now, not by the collector at exit
 
 	def _run(self):

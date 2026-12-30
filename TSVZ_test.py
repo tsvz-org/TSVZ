@@ -39956,3 +39956,44 @@ def test_a_store_that_is_cleared_beside_a_block_that_is_just_being_written_says_
 	t.close()
 	assert 'damaged' not in said and _kept_copies(p) == []
 	assert sorted(TSVZ.readTabularFile(p, header='k\tv', verbose=False)) == sorted(['late%d' % i for i in range(50)] + ['mine'])
+
+
+def test_a_close_that_a_ctrl_c_ends_leaves_a_write_under_way_to_the_end_of_the_program(tmp_path, monkeypatch):
+	# (a second Ctrl-C cut a long `popitem` from a job list: the end of the program waited no more for what it had begun)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	writer = TSVZ._ServeStore(p, delimiter='\t').writer
+
+	def stops():
+		raise KeyboardInterrupt
+	with monkeypatch.context() as m:
+		m.setattr(writer.thread, 'join', stops)
+		with pytest.raises(KeyboardInterrupt):
+			writer.close()
+	assert writer in TSVZ._SERVE_OPEN_WRITERS
+	writer.close()
+	assert writer not in TSVZ._SERVE_OPEN_WRITERS and not writer.thread.is_alive()
+
+
+@pytest.mark.skipif(not hasattr(signal, 'setitimer'), reason='a signal in the wait')
+def test_a_close_waits_for_no_lock_after_a_ctrl_c_in_a_pop_behind_a_set_that_was_ended_too(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	c, old = TSVZ.TSVZClient(p), signal.signal(signal.SIGALRM, signal.default_int_handler)
+	try:
+		with open(p, 'r+b') as f:
+			TSVZ._lockFile(f, TSVZ._APPEND)
+			for act in (lambda: c.__setitem__('gone', ['gone', '1']), c.popitem):
+				signal.setitimer(signal.ITIMER_REAL, 0.3)
+				with pytest.raises(KeyboardInterrupt):
+					act()
+			closed = threading.Thread(target=c.close, daemon=True)
+			closed.start()
+			closed.join(20)
+			ended = not closed.is_alive()
+			TSVZ._unlockFile(f)
+	finally:
+		signal.signal(signal.SIGALRM, old)
+	assert ended and _bytes(p) == b'a\t1\n'
+
+
