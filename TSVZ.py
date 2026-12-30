@@ -1283,7 +1283,7 @@ def _putBack(fd, e, old, began, behind, stays, past, codec, copied):
 		_warn('TSVZ warning: ' + damaged)  # (an interrupt stays an interrupt)
 
 
-def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None, jobList=False):
+def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=False, keep=None, torn=0, wholeLines=False, path=None, jobList=False, lastIsRow=False):
 	"""Make the open, locked file, compressed in ``codec``, hold the text ``pieces`` (_pieces) in place (spec §19.8), and sync it.
 	``size``: how much of the file its writer knows. What stands behind that, or a program that takes no lock appends meanwhile, stays, byte for
 	byte, behind the text. Returns ``(written, length, more)``: whether anything was, how long the text is there, and whether such bytes follow.
@@ -1303,7 +1303,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	``wholeLines``: write nothing and return None where such bytes end within a line (a copy over the file, that goes on where it is, may write them).
 	A compressed file has no line to pass over: zero bytes take its place, behind the member of line 1, and both texts are written last page first
 	too. A reader leaves out a member that it meets part way, and reads on (_checkedMembers; up to 5.30 it stopped there).
+	``lastIsRow``: a list of one column (``jobList``'s too): a last line without its end is most often a whole job, of a program that writes the line end in front of
+	each, and a kill would lose it where it was put aside. It goes into the copy with an end.
 	"""
+	lastIsRow = lastIsRow or jobList
 	pieces = iter(pieces)
 	first = next(pieces, b'')
 	at = 0
@@ -1364,8 +1367,10 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			says += b''.join(line.group() for line in _SAYS.finditer(_decodeMembers(codec, first)[0] if codec else first))
 		at, began = len(text), size - torn
 		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
-		whole = len(behind) if codec else max(behind.rfind(b'\n') + 1, torn)  # (how much of it is in the copy: no piece of a line)
-		copy = text[known:] + behind[torn:whole]
+		# (how much of it is in the copy: no piece of a line, but for a last one that is a row: lastIsRow)
+		whole = len(behind) if codec or lastIsRow else max(behind.rfind(b'\n') + 1, torn)
+		lacks = b'\n' if not codec and behind[torn:whole][-1:] not in (b'', b'\n') else b''
+		copy = text[known:] + behind[torn:whole] + lacks
 		if codec and copy and says and not any(b'#_' in part and _SAYS.search(part) for part in _checkedMembers(io.BytesIO(text + behind), codec, [])):
 			says = b''  # (as _inPages has it: the writer's own defaults would else be every reader's where a kill leaves the copy. What others have appended counts too)
 		if copy and not codec:
@@ -1377,7 +1382,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				dead = re.compile(br'^%s(?:%s)*\n' % (re.escape(key), re.escape(delimiter)), re.M)
 				if dead.search(copy, 0, last):  # (looked for first: the copy is not made anew for nothing)
 					copy = dead.sub(b'', copy[:last]) + copy[last:]
-		own = len(copy) - (whole - torn)  # (behind that comes what others have appended)
+		own = len(copy) - (whole - torn) - len(lacks)  # (behind that comes what others have appended)
 		if not codec:
 			copy = _inPages(copy, says)
 		# The copy begins ``ahead`` bytes behind what others have appended, or at the next page: behind where the text will end (and one byte more, _layOver), and a line end, or
@@ -1404,7 +1409,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				if twice:
 					end, begin = stays, -(-(stays + ahead) // align) * align
 					place = memoryview(place)[gap - (begin - end):]
-					if not codec and not behind.endswith(b'\n') and end > began:  # (a line that is not whole is put aside)
+					if not codec and not lastIsRow and not behind.endswith(b'\n') and end > began:  # (a line that is not whole is put aside)
 						aside = began + behind.rfind(b'\n') + 1
 						_writeAt(fd, aside, b'\n' * (end - aside))
 					# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it. (In one write, of lines that end where
@@ -1455,7 +1460,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 					_hide(fd, stop, first, b'\0')  # (over the old members: the head of one of them and the tail of a new one could decode to rows)
 					_fillIn(fd, 0, text)
 				else:
-					_layOver(fd, text, delimiter)
+					ended = text.endswith(b'\n')
+					_layOver(fd, text if ended else text + b'\n', delimiter)  # (the `#` behind it begins a line)
 				_fsync(fd)  # (before the cut, which the disk may else take first; and a network file system may say only here that there is no room)
 				break
 			except BaseException as e:
@@ -1467,7 +1473,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 				# (where there is no room for the copy, and nothing is left of it, once more without one. A size limit says nothing of the room, which was looked for)
 				if not back or old is not None or not twice or code not in _NO_ROOM or code != errno.EFBIG and not _writesInPlace(fd):
 					raise
-		came, i = bool(late), max(stop + 1 - stays, 0)
+		came, i = bool(late), max(stop + 1 + (twice and not codec and not ended) - stays, 0)
 		mark = (lead.rjust(begin - stays, blank) + copy[:_PAGE])[i:] if copied else b''
 		if _readAt(fd, stays + i, len(mark)) != mark:
 			# A program that writes at places of its own (a copy over the file, `cp`) goes on where it was, at the old end, and has done so meanwhile: nothing is cut.
@@ -9345,7 +9351,8 @@ memoryOnly:{self.memoryOnly}
 				# row. (5.4's in-place write of mapToFile() padded a shorter line with spaces, which readers show as cells.)
 				end = _writeLines(f, header, lines, size, codec=codec, path=self._fileName, headed=self.verifyHeader and any(self.header),
 								  delimiter=_inLine(self.delimiter, self.encoding or 'utf8', 'replace'),
-								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding))  # (as its next start reads)
+								  says=_legacySays(self._constructorDefaults, self.correctColumnNum, self.delimiter, self.encoding),  # (as its next start reads)
+								  lastIsRow=self.correctColumnNum == 1)
 				f.seek(0, os.SEEK_END)  # (its own bytes end at ``end``: a writer that takes no lock may append after them)
 				self._damaged = self._remake = self.deSynced = False
 				self.dirty = self._dirty is True  # (by a row deleted or set again since the lines were listed: its line comes behind them)

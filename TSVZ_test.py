@@ -39890,3 +39890,47 @@ def test_a_command_ends_after_a_long_wait_where_nobody_reads_its_standard_error(
 		os.close(read)
 		os.close(write)
 	assert _bytes(p) == b'a\t1\nk\tv\n'
+
+
+@pytest.mark.parametrize('how', ['popitem', 'a store'])
+def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_with_the_line_end_in_front(tmp_path, monkeypatch, how):
+	# (that job has no line end yet: it was put aside, out of the copy, and a kill before the end lost it, or left it as `late#`)
+	p, real = str(tmp_path / 'jobs.tsv'), time.sleep
+	names = ['_writeAt', '_writeAtEnd', '_fsync', '_cutBehind']
+	calls = {name: getattr(TSVZ, name) for name in names}
+	for stops in itertools.count(1):
+		_touch(p, b''.join(b'j%d\n' % i for i in range(2000))[:-1])
+		made, count, left = [], [], []
+		t = _stopped(p, header='', verbose=False) if how == 'a store' else None
+
+		def sleeps(seconds):
+			if seconds == TSVZ._HOLD_STILL and len(made) < (2 if t is None else 8):  # (a store looks up to three times)
+				made.append('late%d' % len(made))
+				_append_external(p, b'\n' + made[-1].encode())
+			real(seconds)
+
+		def counted(name):
+			def call(*args, **kwargs):
+				count.append(1)
+				if len(count) >= stops:
+					left.append(left[0] if left else _bytes(p))  # (what a kill here leaves)
+				return calls[name](*args, **kwargs)
+			return call
+		if t is not None:
+			del t['j0']
+		monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+		for name in names:
+			monkeypatch.setattr(TSVZ, name, counted(name))
+		if t is None:
+			assert _run('popitem', p, 'first')[:2] == (0, 'j0\n')
+		else:
+			assert t.rewrite(force=True)
+		monkeypatch.undo()
+		if t is not None:
+			t.close()
+		if not left:
+			break
+		assert made, stops
+		_touch(p, left[0])
+		assert set(TSVZ.readTabularFile(p, header='', verbose=False)) | {'j0'} == {'j%d' % i for i in range(2000)} | set(made), stops
+	assert stops > 5
