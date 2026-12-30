@@ -1245,7 +1245,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | beside | 5.35 | 5.34 |
   |---|---|---|
   | shell loops, Python's logging, bursts (2 to 100 ms between), up to 2,000 single rows a second | 2 of 4,800 | 81 of 4,800 |
-  | a program that never pauses | 7 of 60 | 25 of 60 |
+  | a program that never pauses, a `.tsvz` of 8 KB (Rocky 8; CentOS 7) | 7 of 60; 23 of 600 | 25 of 60; 103 of 600 |
+  | one shell loop that never pauses, a `.tsv` of 1 MB (CentOS 7, 2 processors, as the rest of this kind) | 65 of 600, 479 rows in all | 372 of 600, 379 rows |
+  | **the same, 8 KB: worse than 5.34** | 232 of 600 | 170 of 600 |
+  | two such loops, 8 KB; 1 MB | 67; 147 of 600 | 470; 442 of 600 |
+  | **`gzip -c >>` for each row, some 1,300 a second, to a `.gz` of 8 KB; 1 MB (CentOS 7): worse than 5.34** | 4; 14 of 600, a row each | none |
+  | the same, 300 a second; blocks of 200 rows, ten a second | 1 of 1,200; 0 of 1,200 | 1; 0 |
+  | a program that writes a member for each row, some 2,700 a second, 8 KB; 1 MB | 2; 2 of 600 | 20; 115 of 600 |
   | **some 4,000 to 10,000 single rows a second (a busy machine): worse than 5.34** | 65 of 2,400 | 29 of 3,000 |
   | NFS: 20 rows a second of another host (a second mount stood in for it) | 4 of 260 | 50 of 260 |
   | NFS: 100 to 1,000 rows a second of the host that scrubs | 0 of 260 | 2 of 260 |
@@ -1367,7 +1373,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - A `TSVZed` on a file of one column still gives the row that it pops, from memory. Until there is room the row stays in the file, where another program can take it again, and what the store
   sets after it waits in memory. A `close()` before that leaves the row in the file, and says so.
 - On btrfs and ZFS room for the new text once is too little: up to 5.34 such a rewrite could fail once the second text was there; from 5.35 on it is refused (exit status 1), and the file stays as it was. So is a
-  `delete` or a `pop` in a file of one column on a network mount (QT79, to be answered).
+  `delete` or a `pop` in a file of one column on a network mount (the user, 2026-12-29).
 - Rows can still be gone or old, and the error then says that the file is damaged, where nothing tells that the old text cannot be written over: in a container's own layer (overlay) that lies on
   ZFS (one on btrfs is known by its count of inodes, and refused: 5.35), or on a
   FUSE mount that is not named here and lies on btrfs or ZFS; on mergerfs where the program does not see its disks (in a container); on Linux before 3.15 (CentOS 7 before 7.2), and in a
@@ -1420,7 +1426,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   all the same: a made-up line there is a job that a program then runs.
 - Revisit when: somebody loses a job so, or 5.36's synced filler ends the made-up lines.
 - Approved: the user, 2026-12-28: "Once on a share". The option as they saw it: "One text's room is enough on a share, as in 5.34; the damage on a btrfs or ZFS server (a job taken out though the command
-  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended. That a `delete` or a `pop` of a job list asks for room twice: (QT79, to be answered).
+  failed, made-up lines) is written down as a known limitation." It was not the option that was recommended. That a `delete` or a `pop` of a job list asks for room twice: the user, 2026-12-29: "Job lists ask twice (Recommended)": "Only a file of one column (a job list) asks for the room twice: a `pop` or `delete` without that room exits 1, says so and changes nothing, also on an ext4 or XFS server with room between once and about twice the list. Every store, `scrub` and `clear` stays as picked. In tsvz-rs 0.2.15 and TSVZ 5.36."
 
 ### A rewrite that finds a full NFS share only as it writes can leave the file longer
 - Kind: deferred
@@ -1447,14 +1453,14 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Noted: 2026-12-28, found by the review of 5.35; narrowed in 5.36.
 
 ### On a share a killed rewrite can leave a line of zero bytes
-- Kind: deferred
+- Kind: known limitation
 - What the operator sees: a rewrite of a file on an NFS or SMB share is killed just as it begins to write (53 of 537 kills of a `pop` or `scrub` on NFS, 1 of 355 on SMB; in 5.34 none). A run of zero bytes up to about as long as the store itself, and some 20 KB or more on top,
   then stands behind the last row, as a line of its own, until the next rewrite. No row is lost, and `tsvz` reads every row; `awk` takes the line for a row, a shell's `read` does not. In a `.tsvz` store a read warns of it, `tsvz verify` exits 1, and the next `scrub` leaves a copy of
   the damaged part. One that says `#_on_corruption_#` `stop` ends each read there, exit 1: a row written behind it is not shown, though `tsvz set` exits 0, and that `scrub` (exit 1) keeps it in the copy alone.
 - The way out: `scrub` after a kill, before you write to a store that says `stop`; in a script pass over lines of zero bytes.
 - Why: the last page of what a rewrite writes there goes in first, so that nothing that another host appends meanwhile is written over; the bytes in front of it are zero until the next write.
-- Revisit when: 5.36, which is to take such a line for what it is.
-- Noted: 2026-12-29.
+- Revisit when: somebody meets it.
+- Approved: the user, 2026-12-29: "Known limitation (Recommended)". The option as they saw it: "It stays as its entry says: a kill has to meet a few milliseconds on a share, one `scrub` ends it; nothing is built."
 
 ### On a share that is mounted `sync` a killed rewrite can leave a line that nobody wrote
 - Kind: known limitation

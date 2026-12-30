@@ -581,7 +581,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **Upgrade if programs append with a shell's `>>` to a store that you scrub or rewrite, or pop jobs from a list of one column, or if a disk can fail or fill up under a store.** The file formats
 are unchanged. Restart a running `tsvz serve`.
 
-**Worse than in 5.34, each told below:** a `scrub` beside some 4,000 to 10,000 `>>` rows a second; a Ctrl-C while a `pop` waits; on a share a longer lock, a long block of the scrubbing host's own `>>`, and what a
+**Worse than in 5.34, each told below:** a `scrub` beside some 4,000 to 10,000 `>>` rows a second, beside `gzip -c >>` for each row at some 1,300 a second, or of a small store beside one shell loop that never pauses; a Ctrl-C while a `pop` waits; on a share a longer lock, a long block of the scrubbing host's own `>>`, and what a
 kill can leave; rewrites that are refused with little room on btrfs, ZFS, a share and a Mac.
 
 - **A rewrite that fails puts back what the file held**, and a failed `tsvz pop` leaves its job in the list (exit status 1). Up to 5.34 an I/O error could leave old and new text both in the file and lose the job. The exceptions: where the
@@ -590,8 +590,8 @@ kill can leave; rewrites that are refused with little room on btrfs, ZFS, a shar
   [can be out of the list](docs/limitations.md#a-pop-from-a-file-of-one-column-whose-rewrite-fails-can-lose-its-row).
 - **Rows that a shell's `>>` appends beside a rewrite are safer in most cases** (`tsvz append` still loses none). Where some came during a scrub, the file is cut
   [in a pause between them](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up). In tests with scrubs of 8 KB beside shell loops, Python's logging, bursts and up to 2,000
-  single rows a second 2 of 4,800 lost a row, in 5.34 81; beside a program that never pauses 7 of 60, in 5.34 25. **Beside some 4,000 to 10,000 single rows a second it is worse than 5.34:** about 27 of 1,000 lost a row, in 5.34 10, and
-  others can wait up to 1 s for the lock. Beside a program that leaves no pause others wait 1 to 2 s, at times much longer, and on a slow FUSE mount too. A Ctrl-C in that wait of a `pop` (exit 130)
+  single rows a second 2 of 4,800 lost a row, in 5.34 81; beside two shell loops that never pause 214 of 1,200, in 5.34 912. **It is worse than 5.34** beside some 4,000 to 10,000 single rows a second (about 27 of 1,000 lost a row, in 5.34 10), for a `.gz` beside `gzip -c >>` for each row,
+  some 1,300 a second (18 of 1,200, in 5.34 none), and for a store of 8 KB beside one shell loop that never pauses (232 of 600, in 5.34 170; of 1 MB 65, in 5.34 372). Others can wait up to 1 s for the lock there. Beside a program that leaves no pause others wait 1 to 2 s, at times much longer, and on a slow FUSE mount too. A Ctrl-C in that wait of a `pop` (exit 130)
   can take the job out without naming it (5.34 too, more rarely; from 5.36 on it is named). Rows that come while a rewrite fails stay, though after a failed cut, last sync or
   putting back a `TSVZed`'s next write can leave them out.
 - **On NFS, `>>` from another host than the one that scrubs is still not safe.** A `scrub` now asks the server where the file ends: beside 20 rows a second of another host 4 of 260 scrubs of 1 MB lost a row,
