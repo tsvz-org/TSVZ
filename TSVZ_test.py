@@ -40910,10 +40910,11 @@ def test_another_header_is_said_once_by_an_append_that_is_not_strict(tmp_path, c
 		assert 'c' in TSVZ.readTabularFile(p, header='', verbose=False)
 
 
-@pytest.mark.parametrize('suffix, value', [('tsv.gz', b'1'), ('tsvz.gz', b'1'), ('tsv.xz', b'1'), ('tsv.bz2', b'1'), ('tsv.bz2', b'%x' % random.Random(5).getrandbits(1 << 18))],
-						 ids=['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsv.bz2', 'tsv.bz2 of 32 KB'])
+@pytest.mark.parametrize('suffix, value', [('tsv.gz', b'1'), ('tsvz.gz', b'1'), ('tsv.xz', b'1'), ('tsv.bz2', b'1'), ('tsv.bz2', b'%x' % random.Random(5).getrandbits(1 << 18)),
+										  pytest.param('tsv.zst', b'%x' % random.Random(5).getrandbits(1 << 18), marks=pytest.mark.skipif(not _has_zstd(), reason='zstd needs Python 3.14'))],
+						 ids=['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsv.bz2', 'tsv.bz2 of 32 KB', 'tsv.zst of 32 KB'])
 def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_member_in_two_pieces(tmp_path, monkeypatch, suffix, value):
-	# (a look that met half a member lost the last whole end: it never counted to three, and the append waited for as long as that program wrote. So it did beside bz2 blocks of over 4 KB,
+	# (a look that met half a member lost the last whole end: it never counted to three, and the append waited for as long as that program wrote. So it did beside bz2 and zstd blocks of over 4 KB,
 	# whose first 4 KB say nothing of their text)
 	p, made, rest, real = str(tmp_path / ('q.' + suffix)), [], [], time.sleep
 	_touch(p, _member(suffix, b'a\t1\nb\t2'))
