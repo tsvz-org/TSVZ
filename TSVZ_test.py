@@ -38133,11 +38133,13 @@ class _Share(object):
 	"""While it is entered this process has the file ``p`` as an NFS client has one. It goes by the length that it last saw, for its appends too, until it takes a lock on the file; and
 	a write behind that length goes out as a whole page, with zero bytes for what it has not seen. ``comes(self)`` is called before each call for the file from the first write lock on (``now``, its name;
 	``calls``: those of the ones before it), and may raise what the call fails with.
-	``row``: another host appends."""
+	``row``: another host appends. ``learns``: an fstat says the length that the server has, and what a read finds between the old one and the end of that page is zero bytes until the next lock
+	(seen in six traces of a CentOS 7 client: the page that it had stayed)."""
 
-	def __init__(self, p, comes=lambda share: None):
+	def __init__(self, p, comes=lambda share: None, learns=False):
 		st = os.stat(p)
 		self.p, self.file, self.comes, self.calls, self.busy = p, (st.st_dev, st.st_ino), comes, [], False
+		self.learns, self.had = learns, 0  # (had: how far its pages hold what the server has)
 		self.seen, self.appends, self.asked, self.cut = None, False, [], None  # (asked: the numbers of the calls that learned the length; cut: that of the cut)
 		self.real = {name: getattr(os, name) for name in ('lseek', 'fstat', 'read', 'write', 'ftruncate')}
 
@@ -38146,12 +38148,13 @@ class _Share(object):
 		if here:
 			os.pwrite(self.fd, data, self.size())
 			self.seen += len(data)
+			self.had = self.seen
 		else:
 			_append_external(self.p, data)
 
 	def size(self):
 		if self.seen is None:
-			self.seen = self.real['fstat'](self.fd).st_size
+			self.seen = self.had = self.real['fstat'](self.fd).st_size
 			self.asked.append(len(self.calls))
 		return self.seen
 
@@ -38190,13 +38193,20 @@ class _Share(object):
 			st = real['fstat'](fd)
 			if self.ours(fd, 'fstat'):
 				st = types.SimpleNamespace(**{name: getattr(st, name) for name in dir(st) if name.startswith('st_')})
+				if self.learns:
+					self.seen = max(self.size(), st.st_size)
 				st.st_size = self.size()
 			return st
 
 		def read(fd, length):
-			if self.ours(fd, 'read'):
-				length = max(min(length, self.size() - real['lseek'](fd, 0, os.SEEK_CUR)), 0)
-			return real['read'](fd, length)
+			if not self.ours(fd, 'read'):
+				return real['read'](fd, length)
+			at = real['lseek'](fd, 0, os.SEEK_CUR)
+			data = bytearray(real['read'](fd, max(min(length, self.size() - at), 0)))
+			blind = range(max(self.had - at, 0), min(-(-self.had // TSVZ._PAGE) * TSVZ._PAGE - at, len(data)))
+			if self.learns and blind:
+				data[blind.start:blind.stop] = b'\0' * len(blind)
+			return bytes(data)
 
 		def write(fd, data):
 			if not self.ours(fd, 'write'):
@@ -38206,12 +38216,12 @@ class _Share(object):
 			begin = max(at // TSVZ._PAGE * TSVZ._PAGE, size) if at > size else at
 			assert os.pwrite(fd, b'\0' * (at - begin) + bytes(data), begin) == at - begin + len(data)
 			real['lseek'](fd, at + len(data), os.SEEK_SET)
-			self.seen = max(size, at + len(data))
+			self.seen, self.had = max(size, at + len(data)), max(self.had, at + len(data))
 			return len(data)
 
 		def cut(fd, size):
 			if self.ours(fd, 'cut'):
-				self.cut, self.seen = len(self.calls) - 1, size
+				self.cut, self.seen, self.had = len(self.calls) - 1, size, min(self.had, size)
 			real['ftruncate'](fd, size)
 		self.patch = pytest.MonkeyPatch()
 		for name, new in ('lseek', seek), ('fstat', stat), ('read', read), ('write', write), ('ftruncate', cut):
@@ -38252,6 +38262,28 @@ def test_a_row_that_another_host_appends_to_a_file_on_a_share_is_lost_in_the_cut
 		if not came:
 			break
 	assert at > 20 and 0 < len(lost) <= 3
+
+
+@_needs_ofd
+@pytest.mark.parametrize('jobs', [5, 900], ids=['within-a-page', 'over-pages'])
+def test_a_job_that_a_share_shows_the_length_of_and_not_the_bytes_is_no_row_of_zero_bytes(tmp_path, jobs):
+	# (a script on the server adds a job in the instant between two looks of a `popitem`: the client learns the new length and shows zero bytes behind what it had read. They went into the list
+	# as a row: 77 in 997 popitems of 5.36 on CentOS 7, each for one job and on the end of the one before it, so two were lost)
+	p, begin, lost = str(tmp_path / 'jobs.tsv'), b'\n'.join(b'job%d' % i for i in range(jobs)), []
+	for at in itertools.count():
+		_touch(p, begin)
+		with _Share(p, lambda share: len(share.calls) == at and share.row(b'\nlate'), learns=True) as share:
+			given = _run('popitem', p)[1].split()
+		left = _bytes(p).decode('latin1').split()
+		assert not [job for job in given + left if '\0' in job], (at, share.calls)
+		missing = {b.decode() for b in begin.split()} | ({'late'} if len(share.calls) > at else set())
+		missing -= set(given + left)
+		if missing:
+			assert missing == {'late'} and share.asked[-1] <= at <= share.cut, (at, missing, share.calls)  # (between the last look and the cut)
+			lost.append(at)
+		if len(share.calls) <= at:
+			break
+	assert at > 20 and len(lost) <= 3
 
 
 @_needs_ofd
@@ -40456,15 +40488,14 @@ def test_the_only_job_of_a_list_is_given_once_the_program_that_writes_it_has_end
 	assert _bytes(p) == (b'' if given else b'job5\n')
 
 
-@pytest.mark.parametrize('lease', [None, True], ids=['no lease can be had', 'nobody else has it open'])
 @pytest.mark.parametrize('command, given, left', [(['popitem'], 'j3\n', b'j1\nj2\n'), (['popitem', 'first'], 'j1\n', b'j2\nj3\n'), (['pop', 'j2'], 'j2\n', b'j1\nj3\n')])
-def test_a_last_line_without_its_end_is_a_job_where_nobody_else_can_be_seen(tmp_path, monkeypatch, lease, command, given, left):
+def test_a_last_line_without_its_end_is_a_job_where_nobody_else_has_the_list_open(tmp_path, monkeypatch, command, given, left):
 	# (it was waited for, 10 ms under the lock, and by then the next one had begun: beside `printf '\njob' >>` four workers took a fifth of the jobs that came)
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'j1\nj2\nj3')
 	os.utime(p, (time.time() - 5,) * 2)
 	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: lease and stays)
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
 	monkeypatch.setattr(TSVZ, '_cutBehind', lambda fd, end, stop, codec=None, beside=False: os.ftruncate(fd, stop) or beside)
 	waits, real = [], TSVZ._settled
 	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
@@ -40488,8 +40519,9 @@ def test_a_popitem_asks_the_kernel_whether_somebody_else_has_the_list_open(tmp_p
 
 
 @pytest.mark.skipif(not hasattr(getattr(TSVZ, 'fcntl', None), 'F_SETSIG'), reason='leases')
-@pytest.mark.parametrize('code, given', [(errno.EAGAIN, 'j2\n'), (errno.EINVAL, 'j3\n'), (errno.EACCES, 'j3\n')], ids=['somebody has it open', 'the system gives none', 'another user has the file'])
-def test_only_one_refusal_of_a_lease_says_that_somebody_else_has_the_list_open(tmp_path, monkeypatch, code, given):
+@pytest.mark.parametrize('code', [errno.EAGAIN, errno.EINVAL, errno.EACCES], ids=['somebody has it open', 'the system gives none', 'another user has the file'])
+def test_a_last_line_without_its_end_is_left_where_no_lease_is_had_however_old_it_is(tmp_path, monkeypatch, code):
+	# (`find >> list` on a slow tree stands within a line for minutes. By the list's age, on a share, a worker that took a job every 0.3 s was given the pieces of 40 jobs beside 40 such blocks)
 	p, real = str(tmp_path / 'jobs.tsv'), TSVZ.fcntl.fcntl
 	_touch(p, b'j1\nj2\nj3')
 	os.utime(p, (time.time() - 5,) * 2)
@@ -40500,9 +40532,10 @@ def test_only_one_refusal_of_a_lease_says_that_somebody_else_has_the_list_open(t
 		return real(fd, command, *args)
 	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
 	monkeypatch.setattr(TSVZ.fcntl, 'fcntl', refuses)
-	assert _run('popitem', p)[:2] == (0, given)
-	monkeypatch.undo()
-	assert _bytes(p) == (b'j1\nj3' if given == 'j2\n' else b'j1\nj2\n')
+	waits, wait = [], TSVZ._settled
+	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or wait(*args))
+	assert _run('popitem', p)[:2] == (0, 'j2\n') and _bytes(p) == b'j1\nj3' and waits == []
+	assert _run('pop', p, 'j3')[:2] == (0, 'j3\n') and _bytes(p) == b'j1\n' and waits == [1, 1]
 
 
 @pytest.mark.parametrize('by', ['client', 'server'])
@@ -40524,11 +40557,23 @@ def test_a_client_goes_on_giving_the_last_whole_job_and_then_the_open_one(tmp_pa
 			c.popitem()
 
 
-@pytest.mark.parametrize('lease', [None, True], ids=['no lease can be had', 'nobody else has it open'])
+def test_a_last_line_of_several_cells_is_one_of_the_list_though_it_has_no_end(tmp_path, monkeypatch, kept_open):
+	# (it was left, like the front of a job, until it stood alone in the file: that was then one of two columns, where each job that came was read as the deletion of a key)
+	p = str(tmp_path / 'jobs.tsv')
+	_touch(p, b'a\nc\nd\nb\tx')
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+	with TSVZ.TSVZClient(p) as c:
+		assert [c.popitem(last=False)[0] for _ in range(3)] == ['a', 'c', 'd']
+		assert _bytes(p) == b'b\nb\tx\n'
+		_append_external(p, b'e\nf\n')
+		assert [c.popitem(last=False)[0] for _ in range(3)] == ['b', 'e', 'f']
+	_touch(p, b'a\nb\tx')
+	assert _run('popitem', p)[:2] == (0, 'b\tx\n') and _bytes(p) == b'a\n'
+
+
 @pytest.mark.parametrize('ago', [0, 0.02, -0.02, 5, -5])
-def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path, monkeypatch, lease, ago):
-	# (a share, a Mac, another user's file: a program that writes `job5` in two writes had its `job` taken as it stood. A script that opens the list for each piece,
-	# `printf job >> f; id -un >> f`, had so in every list. -5: a server's clock that is ahead)
+def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path, monkeypatch, ago):
+	# (a script that opens the list for each piece, `printf job >> f; id -un >> f`, had its `job` taken as it stood. -5: a clock that was set back)
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'j1\nj2\nj')
 	os.utime(p, (1000000000,) * 2)
@@ -40537,8 +40582,8 @@ def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path
 
 	def looks(f):  # (the clock, for this look alone)
 		with monkeypatch.context() as m:
-			m.setattr(TSVZ, '_leasable', lambda fd: lease, raising=False)
-			m.setattr(TSVZ, '_alone', lambda fd, stays=True: lease and stays)
+			m.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+			m.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
 			m.setattr(TSVZ.time, 'time', lambda: 1000000000 + ago)
 			return real(f)
 	monkeypatch.setattr(TSVZ, '_openLine', looks)
@@ -40546,29 +40591,13 @@ def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path
 	assert _bytes(p) == (b'j1\nj' if abs(ago) < 1 else b'j1\nj2\n')
 
 
-@pytest.mark.parametrize('ago, given, left, waited', [(61, 'j3\n', b'j1\nj2\n', 2), (55, 'j2\n', b'j1\nj3', 0)], ids=['a minute old', 'younger'])
-def test_a_last_line_that_is_a_minute_old_is_a_job_whoever_has_the_list_open(tmp_path, monkeypatch, ago, given, left, waited):
-	# (who has it open can be the next of several workers, or a `tail -f`: a list without a last line end was written anew at every popitem until it was empty, however old it was.
-	# It still stands still first: the file's time can be wrong)
-	p, waits, real = str(tmp_path / 'jobs.tsv'), [], TSVZ._settled
-	_touch(p, b'j1\nj2\nj3')
-	os.utime(p, (time.time() - ago,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: False)
-	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
-	assert _run('popitem', p)[:2] == (0, given)
-	assert _bytes(p) == left and waits == [1] * waited
-
-
-@pytest.mark.parametrize('lease', [None, True], ids=['a server that is 2 s behind', 'a file system of whole seconds'])
-def test_a_clock_that_is_off_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch, lease):
-	# (each list looks old there. Beside a program that writes each job in two writes one client lost 437 of 3,000 on such a share, with 5.37 19; on ext3, where a file's time is a whole second,
-	# beside a script that writes each with two commands 135 of 3,000, with 5.37 none)
+def test_a_file_time_of_whole_seconds_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch):
+	# (each list looks old on ext3: beside a script that writes each job with two commands one client lost 135 of 3,000, with 5.37 none)
 	p, rest, real = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep
 	_touch(p, b'j1\nj2\nj')
 	os.utime(p, (time.time() - 5,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: lease, raising=False)
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: lease and stays)
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
 	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (rest and _append_external(p, rest.pop()), real(seconds))[1])
 	assert _run('popitem', p)[:2] == (0, 'j3\n')
 	assert _bytes(p) == b'j1\nj2\n'
@@ -40944,7 +40973,8 @@ def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_t
 	p, rest, real, slept = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep, []
 	_touch(p, lines)
 	os.utime(p, (time.time() - ago,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: False, raising=False)
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
 
 	def sleeps(seconds):
 		if seconds == TSVZ._HOLD_STILL:

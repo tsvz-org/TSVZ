@@ -1195,7 +1195,7 @@ def _leasable(fd):
 
 def _alone(fd, stays=True):
 	"""Take a lease of the open file (Linux: fcntl(2), F_SETLEASE). Returns whether that went: then no other program has it open, and who opens it, as a shell does for each `>>`, waits until the
-	lease is given back (``stays`` False), or the file closed. None where that says nothing of others: another user's file has none."""
+	lease is given back (``stays`` False), or the file closed."""
 	try:
 		# (Whoever waits has the kernel send this process a signal: SIGIO, which ends a program, unless another is named. This one is passed over. Named each time: a lease that is given back sets it back.)
 		fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
@@ -1204,7 +1204,7 @@ def _alone(fd, stays=True):
 	except OSError as e:  # (another has it open; it is another user's; the file system has none)
 		if e.errno is None:  # (_unlessStopped)
 			raise
-		return False if e.errno == errno.EAGAIN else None
+		return False
 
 
 #: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. How long nothing is to come to a compressed block before it counts as a killed
@@ -1399,7 +1399,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 		if says and known:  # (what stands there is not in the copy: where it says how rows are read, the copy says it again)
 			says += b''.join(line.group() for line in _SAYS.finditer(_decodeMembers(codec, first)[0] if codec else first))
 		at, began = len(text), size - torn
-		behind = _readAt(fd, began, os.fstat(fd).st_size - began)
+		behind = _readAt(fd, began, end - began)  # (as far as the server said, no further: an NFS client that learns of a longer file shows zero bytes there until it asks again, at the last look below)
 		# (how much of it is in the first copy: no piece of a line)
 		whole = len(behind) if codec else max(behind.rfind(b'\n') + 1, torn)
 		copy = text[known:] + behind[torn:whole]
@@ -1630,29 +1630,30 @@ def _stoodStill(f):
 
 
 #: How long ago the last change of a list may be, in seconds, for a program to be within its last line still, though nobody is seen to have it open: a script opens the list for each piece
-#: (`printf a >> f; id -un >> f`: with 0, one client took 216 fronts of 3,000 such jobs, 5.37 4), and on a share, on a Mac or in another user's file no lease says who has it open.
+#: (`printf a >> f; id -un >> f`: with 0, one client took 216 fronts of 3,000 such jobs, 5.37 4).
 #: Beside one that writes each job in two writes, on a busy machine some 20 ms apart, four workers took 79 fronts of jobs in 3,269 with 0.01 s, and 11 with this and with 0.1 s (5.37, which
-#: waited 10 ms, 14). No longer: a `tsvz popitem` right behind `printf 'a\nb' > jobs` takes some 60 ms to start, and is to give b. (Either way: a server's clock can be ahead or behind.)
+#: waited 10 ms, 14). No longer: a `tsvz popitem` right behind `printf 'a\nb' > jobs` takes some 60 ms to start, and is to give b.
 _JUST_NOW = 0.03
 
 
 def _openLine(f):
 	"""Set how far the list ``f`` (_UpTo; not compressed) goes for who takes lines out of it, and return the last line, which has no end yet, where that is to be left out: another
 	program can be within it just now, and it is left to that one. b'' where there is none, or where it is one of the list.
-	No wait but for the only line that is left (_legacyDropKeys), and for an old one: a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and
-	has begun the next one after any. An old one has to stand still too, as long as in 5.37 (_stoodStill): that it is old, the file's time says, and that is a server's, whose clock can be off (by
-	2 s: one client lost 437 of 3,000 jobs that a program wrote in two writes each, 5.37 19), or a whole second (ext3: 135 of 3,000 that a script wrote with two commands each, 5.37 none).
-	Old: not changed for _JUST_NOW where nobody is seen to have the list open; for _LONG_AGO where somebody has: that can be the next of several workers, or a `tail -f`, which keeps it open
-	for as long as jobs are left."""
+	That is one where a lease says that nobody has the list open, where it has not changed for _JUST_NOW, and where the line has then stood still too (_stoodStill): a file's time can be a whole second
+	(ext3: of 3,000 jobs that a script wrote with two commands each one client lost 135, 5.37 none). Where somebody has the list open, or no lease says who has (a share, a Mac, another user's file), the
+	line is left, however old it is: `find >> list` stands within one for as long as it takes to find 4 KiB more. (By the time, on a share, a worker that took a job every 0.3 s was given the
+	pieces of 40 jobs beside 40 such blocks, as with 5.36; after a minute, on a disk of the host's own, those of 3 beside 9.)
+	No wait but there, and for the only line that is left (_legacyDropKeys): a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and has begun the next
+	one after any."""
 	f.seek(max(f.size - 1, 0))
 	if f.read(1) in (b'', b'\n'):
 		return b''
 	fd = f.fileno()
-	alone = _alone(fd) if _leasable(fd) else None
+	alone = _leasable(fd) and _alone(fd)
 	f.size = size = f.seek(0, os.SEEK_END)  # (under the lease: what was being written is whole)
 	if alone:
 		_alone(fd, False)
-	if abs(time.time() - os.fstat(fd).st_mtime) >= (_JUST_NOW if alone is not False else _LONG_AGO):  # (who has it open can be the next worker, or a `tail -f`)
+	if alone and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW:
 		f.size = _stoodStill(f.f)
 		return b''
 	f.seek(_lastNewlineEnd(f, size))
@@ -2834,7 +2835,7 @@ def _atRest(f, size):
 	return f.seek(0, os.SEEK_END) == size and not time.time() - os.fstat(f.fileno()).st_mtime < 2 * _CUT_WAIT  # (a time still to come counts as just now)
 
 
-#: How old a store's last change is, in seconds, for nobody to be within a block of it (_awaitBlock), or within a list's open last line (_openLine): a minute. Of a program that pauses that long within a block nobody would wait for the next piece
+#: How old a store's last change is, in seconds, for nobody to be within a block of it (_awaitBlock): a minute. Of a program that pauses that long within one nobody would wait for the next piece
 #: anyway (_atRest), and a server's clock that is behind makes a file look older than it is, by some seconds mostly.
 _LONG_AGO = 60
 #: The requests that append to a store: a pop and a delete too, their deletion lines.
@@ -4932,8 +4933,8 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	gives, nothing is done and None returned. So where ``take``, called once the lines are read, right before the write, gives
 	nothing: whoever waits for it may have left by then. OSError when the read or the write fails.
 
-	A last line without its end that somebody may be writing (_openLine) stays as it is, but where it holds a key that is to go, or the lines in front of it hold
-	none: then it goes too, once it has stood still (_settled)."""
+	A last line without its end that somebody may be writing (_openLine) stays as it is, but where it holds a key that is to go, or several cells, or the lines in front
+	of it hold no key: then it is one of the list, once it has stood still (_settled)."""
 	consumed = bool(any(header) and verifyHeader)
 	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
@@ -4943,7 +4944,9 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 			f.wholeMembers(codec)  # (the keys are named from the list as far as it is read here)
 		rest = b'' if codec else _openLine(f)
 		named = keys(f) if callable(keys) else keys
-		if rest and named is not None and (not named or _legacyLineKind(rest.decode(encoding or 'utf8', errors='replace'), 1, False, delimiter)[1] in named):
+		line = rest.decode(encoding or 'utf8', errors='replace')
+		# (one of several cells is not the front of a job, and left behind alone it would make the list one of as many columns: _legacyDropLines sees to that)
+		if rest and named is not None and (not named or delimiter in line or _legacyLineKind(line, 1, False, delimiter)[1] in named):
 			f.size = _stoodStill(f.f)  # (now it is waited for)
 			named = keys(f) if callable(keys) else keys
 		if not named:
