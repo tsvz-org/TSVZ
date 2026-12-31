@@ -1060,7 +1060,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a `TSVZClient`'s `pop()` or `popitem()`, or `tsvz pop`, goes through `tsvz serve`. The handler is killed
   (SIGKILL, out of memory) after it wrote the deletion and before it answered: the command exits 1 (a `TSVZClient` raises
   `ConnectionError`) naming no row, and the row is gone. Or the client is killed after the answer was sent and before it used it. Without a
-  server the same: the program is killed, or cut by a Ctrl-C, after it deleted the row and before it used or printed it (from 5.36 a Ctrl-C names the row, but for the moment between the end of the `pop` and its printing). An answer that
+  server the same: the program is killed, or cut by a Ctrl-C, after it deleted the row and before it used or printed it (from 5.36 a Ctrl-C names the row, from 5.37 also between the end of the `pop` and its printing). An answer that
   cannot be sent, or a row that the command cannot print, is put back into the store; where that fails (the server is stopping, the store takes no write) the row is
   printed on standard error.
 - The way out, where one program takes the rows: `get` the row, use it, then `delete` it.
@@ -1073,8 +1073,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A killed `pop` can lose a job that another program is just adding
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a `pop` or `popitem` from a list of one column (a `delete`, or a `TSVZed`'s own rewrite of it) is killed (SIGKILL, out of memory) while a program that takes no lock adds a job.
-  A job written in two writes that part within its name (`find`, awk or Python through a buffer) can be lost, and its pieces are jobs. Seldom, a job that lies across the end of a 4 KiB page of the file (as one longer than a page always does) or ends right at it, or
-  that comes as a `TSVZed` writes its list a page or more longer than it was, is lost or cut. Else a job written in one write, within one page, stays (in bash `printf '\njob'` writes the name in one).
+  A job written in two writes that part within its name (`find`, awk or Python through a buffer; bash's `printf '\njob'` writes the name in one) can be lost, and its pieces are jobs. Seldom, a job written in one write is lost or cut too: one at the end
+  of a 4 KiB page of the file (as one longer than a page always is), or one that comes as a `TSVZed`'s rewrite makes its list longer.
+  In a `.tsv`-family file of two columns or more that is not compressed, a `TSVZed`'s own rewrite that is killed while another program is between the two writes of a row whose key is there can leave the key's older value gone, or half of the new one in
+  its place (worse than 5.36, which mostly kept the older value there); one killed beside a row that came with its line end in front can bring the older value back, which 5.36 did too.
 - The way out: `tsvz append`.
 - Why: a kill ends a write between two pages, and nobody can tell where a writer goes on.
 - Revisit when: somebody loses a job so.
@@ -1268,6 +1270,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | as 5.35 | 20 of 20 | 0 of 20 |
   | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
+  - **With the line end in front** (5.37, proposed, not approved yet): several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (9 of 54,000 jobs and
+    9 of 9,000 in two runs; up to 5.36 none, as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`.
   - **In the moment of the cut** (on CentOS 7 0.1 ms for 8 KB, 1 ms for 10 MB, 3.8 ms at the longest; 5.36) a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (Of 10,000 `tar`s one after another
     beside a loop of `popitem`s 63 failed, 30 of them so, with 5.35 42.) A signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it: open no store in a signal handler.
   - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or

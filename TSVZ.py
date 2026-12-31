@@ -1107,7 +1107,7 @@ def _layOver(fd, text, delimiter):
 	reader takes the column count, that every reader passes over (a marker that none knows, spec §12.3: a comment could be taken for the header), up to the page in which
 	the text ends; then that page, with _behindText; then the text in front of it (_fillIn). That page takes the place of the old one at once: so the last line of what
 	others have appended, which has no end yet and is in no copy, is there at any time, but where it goes on from the page before or ends right at the end of one, or where the text is longer than what it goes
-	over, so that the line is hidden before that page is written (a TSVZed's rewrite that adds a page of rows). (It is a whole job where a program writes the line end in front of
+	over, so that the line is hidden before that page is written (a TSVZed's rewrite that takes its list over the end of a page). (It is a whole job where a program writes the line end in front of
 	each: `printf '\\njob' >> list`.)"""
 	tail = _behindText(text)
 	end, last = len(text) + len(tail), max(len(text) - 1, 0) // _PAGE * _PAGE

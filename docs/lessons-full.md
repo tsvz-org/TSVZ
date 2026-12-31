@@ -1595,4 +1595,4 @@ entries go last, in the same commit as the change:
 - Why we had to change: a program that writes the line end in front of each job (`printf '\njob'`) leaves its newest job without one, and a rewrite put that line aside: a kill lost the job. Putting it into the first copy, and then into the
   copy behind that, joined with what had come since, each needed rules of its own (the room for the copy, what goes behind the text, what a job in two writes becomes), and each reading of them found new states where a job was lost or made up.
 - Original design was wrong because: the one line that no copy holds was handled as a part of the copy, with rules for a writer that goes on. It only has to stay where it is until the write that takes its page's place holds it.
-- Lesson: what is not in the copy has to give way to itself: write the page that it lies in first and whole, and copy no line that another program may still be writing.
+- Lesson: what is not in the copy has to give way to itself: hide only what stands in front of the page that it lies in, then write that page, whole, before the text in front of it, and copy no line that another program may still be writing.
