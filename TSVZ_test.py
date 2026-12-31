@@ -27743,6 +27743,7 @@ _BACK_JUMPS_THAT_DO_NO_HARM = {
 	'_ServeConnection.request': 'the client drops a connection whose request was cut, and its lock with it (TSVZClient._request)',
 	'_ServeStore._atomic': ("_serveRespond lets go of the store's lock on the way out of a Ctrl-C (a command line's own request "
 							"ends with the command)"),
+	'_beginsWithLineEnd': 'its except clause raises on again what a signal raised (_raiseUndecoded), so a skip of it changes nothing',
 	'_gzipUnpad': 'its except clause is for zlib.error, which no signal raises',
 	'_iterPartLines': _ONLY_READS,
 	'_read_last_valid_line_forward': _ONLY_READS,
