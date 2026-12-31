@@ -40888,3 +40888,27 @@ def test_another_header_is_said_once_by_an_append_that_is_not_strict(tmp_path, c
 	out = capsys.readouterr()
 	assert (out.out + out.err).count('Header mismatch') == 1
 	assert 'c' in TSVZ.readTabularFile(p, header='', verbose=False)
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz'])
+def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_member_in_two_pieces(tmp_path, monkeypatch, suffix):
+	# (a look that met half a member lost the last whole end: it never counted to three, and the append waited for as long as that program wrote)
+	p, made, rest, real = str(tmp_path / ('q.' + suffix)), [], [], time.sleep
+	_touch(p, _member(suffix, b'a\t1\nb\t2'))
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL:
+			if rest:
+				_append_external(p, rest.pop())
+			else:
+				made.append('late%d' % len(made))
+				assert len(made) < 40, 'it goes on waiting'
+				whole = _member(suffix, b'\n%s\t1' % made[-1].encode())
+				_append_external(p, whole[:len(whole) // 2])
+				rest.append(whole[len(whole) // 2:])
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	monkeypatch.undo()
+	assert len(made) == TSVZ._ENDS_FIRST and rest == []
+	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b', 'mine'} | set(made)

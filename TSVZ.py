@@ -2866,17 +2866,17 @@ def _untilWhole(f, codec, size, seen):
 	"""The loops of _awaitBlock, in a function of their own (as _writeAll's is), from the look that saw ``seen`` (_lastByte) at the end of ``size`` bytes. Not even zero bytes
 	may stand behind the last member here: another program's rewrite, a pop's, puts its copy and a page of them behind a block that is under way, while it works. Such an
 	end counts once it is at rest. No longer than the file has its name: the one that is put in its place is the one written to."""
-	first = 0
+	first, whole = 0, size if seen else None  # (whole: where the last member that was seen whole ended)
 	while size and seen not in (b'', b'\n') and first < _ENDS_FIRST and _fileIdentity(os.stat(f.name)) == _fileIdentity(os.fstat(f.fileno())):
-		since, end = time.monotonic(), size
+		since = time.monotonic()
 		while f.seek(0, os.SEEK_END) == size:
 			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT and f.seek(0, os.SEEK_END) == size:  # (whatever its time says: a `touch` moves that too. Looked at once
 				# more: this process can have been held up itself, by a Ctrl-Z or a busy host, while the other went on)
 				return
-		size, whole = f.seek(0, os.SEEK_END), seen
+		size = f.seek(0, os.SEEK_END)
 		seen = _lastByte(f, codec, size, b'')
-		if whole and seen is not None:
-			first = first + 1 if _beginsWithLineEnd(f, codec, end) else 0
+		if seen is not None:
+			first, whole = first + 1 if whole and _beginsWithLineEnd(f, codec, whole) else 0, size
 
 
 def _writeAll(fd, data):
