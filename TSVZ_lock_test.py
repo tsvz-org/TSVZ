@@ -2016,3 +2016,65 @@ def test_a_signal_handler_that_waits_for_a_writer_does_not_wait_for_the_read_it_
 	assert ended == [True] and len(reads) == 1
 	if not (inside and operation == 'clear'):  # (such a clear may have read the rows)
 		assert _text(p).endswith((b'' if operation == 'clear' else NEW) + b'w\tx\nh\tx\n')
+
+
+#: ARGV: TSVZ's directory. Run where the kernel lacks open file description locks: which kind of lock does TSVZ take?
+_OLD_KERNEL = r'''
+import errno, fcntl, sys
+real = fcntl.fcntl
+
+def refuses(f, command, *args):
+	if command in (36, 37, 38):
+		raise OSError(errno.EINVAL, 'Invalid argument')
+	return real(f, command, *args)
+fcntl.fcntl = refuses
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+print(TSVZ._LOCK_KIND)
+'''
+
+
+@linux_only
+def test_a_kernel_without_open_file_description_locks_is_known_as_the_module_is_loaded():
+	assert subprocess.check_output([sys.executable, '-c', _OLD_KERNEL, HERE]).split() == [b'lockf']
+	assert NATIVE == 'ofd'
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+@pytest.mark.parametrize('by', ['the client', 'appendTabularFile'])
+def test_with_lockf_a_look_for_a_block_lets_go_of_no_lock_that_another_thread_holds(tmp_path, monkeypatch, suffix, by):
+	# (a lockf lock goes with any close of the file in the process: while one thread's pop held it, another one's set looked for a block, and another program was given the same job)
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'lockf', raising=False)
+	p = str(tmp_path / ('q.' + suffix))
+	with gzip.open(p, 'wb') as f:
+		f.write(b'job\t1\na\t1\n')
+	client = TSVZ.TSVZClient(p)
+	inside, go, looked, gave = threading.Event(), threading.Event(), threading.Event(), []
+	appends, awaits = TSVZ._appendOpen, TSVZ._awaitBlock
+
+	def paused(*args, **kwargs):
+		if not inside.is_set():
+			inside.set()
+			go.wait(20)
+		return appends(*args, **kwargs)
+
+	def looks(*args, **kwargs):
+		awaits(*args, **kwargs)
+		if inside.is_set():
+			looked.set()
+	monkeypatch.setattr(TSVZ, '_appendOpen', paused)
+	monkeypatch.setattr(TSVZ, '_awaitBlock', looks)
+	pops = threading.Thread(target=lambda: gave.append(client.pop('job')), daemon=True)
+	sets = threading.Thread(target=lambda: client.__setitem__('x', ['x', '1']) if by == 'the client' else TSVZ.appendTabularFile(p, ['x', '1'], verbose=False), daemon=True)
+	pops.start()
+	try:
+		assert inside.wait(20) and _other(p, 'lockf') == 'busy'
+		sets.start()
+		assert looked.wait(20)
+		assert _other(p, 'lockf') == 'busy', 'the look let go of the lock of the pop'
+	finally:
+		go.set()
+		pops.join(20)
+		sets.join(20)
+		client.close()
+	assert gave == [['job', '1']] and set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'x'}

@@ -1563,3 +1563,37 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: three forms looked for a moment in which the program happens not to write, and none asked whether it can be kept from writing. It opens the file for each row, and that the kernel can hold up.
 - Lesson: before a moment is hidden from programs that you cannot ask, see whether the system can close it to them. A holder of a lease is told by a signal that somebody waits, SIGIO, which ends it: name another
   one (F_SETSIG), each time, as to give the lease back sets it back. And one odd reading must not set a wait for good: go by what two readings in a row agree on.
+
+## 2026-12-30 TSVZ 5.37: a pop reads its list through the file that it holds
+- Changed: a `pop` or `popitem` from a `.tsv`-family file that has changed since the store's last look reads it through the open file that its rewrite holds and changes, up to the end that the rewrite measured. It opened
+  the file again by its name, read up to a length that was handed over, and asked a second time, once the lines were read, whether the answer was still the same. The wait for a last line that has no end is over once another
+  line has begun behind it.
+- Why we had to change: a job that the one view showed and the other lacked was given and stayed, or was not found, and the pop began again for as long as jobs came. 5.36 made the two agree with a length, a second question and
+  a condition on the kind of the lock (under a `lockf` lock the file cannot be opened again, so there a pop waited until the list held still).
+- Original design was wrong because: the store and the rewrite were two parts that each knew how to read the file; the lock made sure that nobody wrote between them, but only for programs that take it.
+- Lesson: what a step decides by and what it changes are read through one handle, up to one end. With two views each way in which they can differ needs a rule of its own.
+
+## 2026-12-30 TSVZ 5.37: a write that waits for the lock is taken back by the Ctrl-C that ends it
+- Changed: a `tsvz` command, or a `TSVZClient` that works on the files itself, whose `append`, `set`, `delete`, `pop`, `popitem` or `setdefault` is cut by a Ctrl-C (or by what a signal handler raises) while it waits for another
+  program's lock writes nothing, and the command ends at once with 130. An `append` and a `set` wrote their row once they had the lock, also minutes later; a `pop` kept its row, and the command ended only then.
+- Why we had to change: a command that somebody has ended, exit status 130, wrote its row all the same. On a network share whose lock service did not answer it did so ten minutes later, and only a second Ctrl-C ended it.
+- Original design was wrong because: the write runs on a thread of its own, which nothing can call back from the kernel's wait for a lock, and the end of the program waited for that thread, whatever it was at.
+- Lesson: a wait that nobody can end from outside is left behind, not waited for. The work asks once more, with the lock in its hand and before its first change, whether anybody still wants it. Whoever leaves says so first and looks
+  then whether the work has begun; the work says first that it begins and looks then whether anybody is left: so one of the two always sees the other, and only what has begun is waited for.
+
+## 2026-12-30 TSVZ 5.37: who asks for an append waits, before anybody has taken the row
+- Changed: a `tsvz` command, `appendTabularFile()` and a `TSVZClient` wait for a compressed block that another program is writing, by the file's name, before they open it, take a lock or ask a server. A `TSVZed`, a `TSVZedLite`
+  and a `tsvz serve` never wait. A block counts as a killed writer's once nothing has come to it for 1 s, not 10 ms.
+- Why we had to change: the wait lay where the look at the file's end already was, right at the write, in seven places. There the caller holds what it has: a lock (every other append, and a server's reads, stood behind it), the open file
+  (`mv new store` meanwhile, and the row went into the file that was gone, with success), and rows that a program had been told are taken (a kill lost them). Each reading found another of these, and each got a rule of its own.
+  And with 10 ms nearly every block of a real gzip, whose pieces come some 14 ms apart, was taken for a dead one and broken.
+- Original design was wrong because: it asked where the block is met, not who may wait. And the time it waited was measured on a stand-in that wrote every 0.5 ms.
+- Lesson: a wait for another program belongs to the one who asks, before anything is opened, locked, sent or promised; who holds what others have been promised does not wait. The pauses that end it are measured on the real program.
+
+## 2026-12-30 TSVZ 5.37: a pop writes the page in which its text ends first, and whole
+- Changed: a rewrite of a `.tsv`-family file that is not compressed hides what stands in front of the page in which the new text ends, then writes that page, in one write, and only then the text in front of it. A last line without its end is no longer put into
+  the first copy; in a `.tsvz` store it is put aside, as before, and in other files it stays where it is until that write takes its place.
+- Why we had to change: a program that writes the line end in front of each job (`printf '\njob'`) leaves its newest job without one, and a rewrite put that line aside: a kill lost the job. Putting it into the first copy, and then into the
+  copy behind that, joined with what had come since, each needed rules of its own (the room for the copy, what goes behind the text, what a job in two writes becomes), and each reading of them found new states where a job was lost or made up.
+- Original design was wrong because: the one line that no copy holds was handled as a part of the copy, with rules for a writer that goes on. It only has to stay where it is until the write that takes its page's place holds it.
+- Lesson: what is not in the copy has to give way to itself: hide only what stands in front of the page that it lies in, then write that page, whole, before the text in front of it, and copy no line that another program may still be writing.
