@@ -40747,3 +40747,26 @@ def test_what_is_said_while_a_file_is_locked_comes_right_behind_the_unlock(tmp_p
 		TSVZ._warn('three')
 	TSVZ._warn('four')
 	assert capsys.readouterr().err == 'three\nfour\n'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='fcntl')
+@pytest.mark.parametrize('text, argv, left', [
+	(b'job1\njob2\njob3\n' * 2000 + b'last\n', ('popitem',), b'job1\njob2\njob3\n' * 2000), (b'k\tv\n' + b'a\t1\nb\t2\n' * 2000, ('clear', '--x-header', 'k\\tv'), b'k\tv\n'),
+	(b'a\t1\nb\t2\n' * 2000, ('clear',), b'')], ids=['the last job', 'a clear that keeps line 1', 'a clear of a .tsvz store'])
+def test_what_a_cut_alone_does_needs_no_room(tmp_path, monkeypatch, text, argv, left):
+	# (a full disk that writes each block anew, as btrfs does, and has none free. Up to 5.34 the byte that is written again before the cut failed there: nobody could clear a store to get room)
+	p, real = str(tmp_path / ('s.tsv' if left else 's.tsvz')), os.write
+	_touch(p, text)
+	st, refused = os.stat(p), []
+
+	def write(fd, data):
+		if os.fstat(fd).st_ino == st.st_ino and len(data):
+			refused.append(len(data))
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		return real(fd, data)
+	with monkeypatch.context() as m:
+		m.setattr(os, 'write', write)
+		m.setattr(TSVZ, '_alone', lambda fd, stays=True: None)  # (else nothing is written before the cut)
+		status, out, err = _run(argv[0], p, *argv[1:])
+	assert (status, out, _bytes(p)) == (0, 'last\n' if argv[0] == 'popitem' else '', left), err
+	assert refused == [1]
