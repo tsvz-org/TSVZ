@@ -1168,9 +1168,14 @@ def _pieces(chunks, codec=None, memberSize=None):
 _LOCAL = frozenset(('xfs', 'ext4', 'ext3', 'ext2', 'btrfs', 'zfs', 'bcachefs', 'f2fs', 'tmpfs', 'overlay', 'fuse.fuse-overlayfs'))
 
 
+def _leasable(fd):
+	"""Whether a lease of the open file says who has it open (_alone): on a local disk of Linux, where the program does not handle SIGURG, _alone's signal, itself."""
+	return _mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN)
+
+
 def _alone(fd, stays=True):
 	"""Take a lease of the open file (Linux: fcntl(2), F_SETLEASE). Returns whether that went: then no other program has it open, and who opens it, as a shell does for each `>>`, waits until the
-	lease is given back (``stays`` False), or the file closed."""
+	lease is given back (``stays`` False), or the file closed. None where that says nothing of others: another user's file has none."""
 	try:
 		# (Whoever waits has the kernel send this process a signal: SIGIO, which ends a program, unless another is named. This one is passed over. Named each time: a lease that is given back sets it back.)
 		fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
@@ -1179,7 +1184,7 @@ def _alone(fd, stays=True):
 	except OSError as e:  # (another has it open; it is another user's; the file system has none)
 		if e.errno is None:  # (_unlessStopped)
 			raise
-		return False
+		return False if e.errno == errno.EAGAIN else None
 
 
 #: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. How long nothing is to come to a compressed block before it counts as a killed
@@ -1595,6 +1600,33 @@ def _settled(f, codec=None):
 			break
 		size = size + more.rfind(b'\n') + 1 if b'\n' in more else f.seek(0, os.SEEK_END)
 	return size
+
+
+#: Where a lease does not say who has a list open (a share, a Mac, another user's file): how long ago its last change may be, in seconds, for a program to be within its last line still.
+#: Beside one that writes each job in two writes, on a busy machine some 20 ms apart, four workers took 79 fronts of jobs in 3,269 with 0.01 s, and 11 with this and with 0.1 s (5.37, which
+#: waited 10 ms, 14). No longer: a `tsvz popitem` right behind `printf 'a\nb' > jobs` takes some 60 ms to start, and is to give b. (Either way: a server's clock can be ahead or behind.)
+_JUST_NOW = 0.03
+
+
+def _openLine(f):
+	"""Set how far the list ``f`` (_UpTo; not compressed) goes for who takes lines out of it, and return the last line, which has no end yet, where that is to be left out: another
+	program can be within it just now, and it is left to that one. b'' where there is none, or where it is one of the list.
+	Without a wait, but where only that line is left (_legacyDropKeys): a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and has begun
+	the next one after any."""
+	f.seek(max(f.size - 1, 0))
+	if f.read(1) in (b'', b'\n'):
+		return b''
+	fd = f.fileno()
+	alone = _alone(fd) if _leasable(fd) else None
+	f.size = size = f.seek(0, os.SEEK_END)  # (under the lease: what was being written is whole)
+	if alone:
+		_alone(fd, False)
+	if alone or alone is None and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW:
+		return b''
+	f.seek(_lastNewlineEnd(f, size))
+	line = f.read()
+	f.size -= len(line)
+	return line
 
 
 def _closeUnflushed(f):
@@ -3696,7 +3728,7 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 	Returns ``(correctColumnNum, committed, lineNo)``: the column count after
 	the last line, the offset just past the last line that ends in b'\\n'
 	(decompressed bytes for a compressed file) and the number of lines read. ``waits``: a last line with no line break may be one that
-	another program is appending just now (_lineWhole). A file that is not compressed is read to where it ends now (_asItIs).
+	another program is appending just now (_lineWhole; ``'wide'``: not in a file of one column). A file that is not compressed is read to where it ends now (_asItIs).
 	"""
 	upto = os.fstat(file.fileno()).st_size if fileName and not _isCompressedFile(fileName) else 0  # (a pipe says 0)
 	committed = file.tell()
@@ -3712,7 +3744,7 @@ def _legacyReadLoop(file, fileName, taskDic, correctColumnNum, lineNo, strict, d
 				raise
 			reporter.note('damaged', None, _streamDamage(e))
 			break
-		if waits and not line.endswith(b'\n') and not _isCompressedFile(fileName):  # (the line's end first: the look at the name took a tenth of a read)
+		if waits and not line.endswith(b'\n') and not _isCompressedFile(fileName) and (waits != 'wide' or correctColumnNum != 1):  # (the line's end first: the look at the name took a tenth of a read)
 			line = _lineWhole(file, line)
 		lineNo += 1
 		try:
@@ -4819,7 +4851,10 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 	(an append beside it) cannot fall between the read and the write: no retry, and none is lost. ``keys`` may be a function
 	of the open file, called under that lock, to read through it what this reads: where it gives None, or no line holds a key it
 	gives, nothing is done and None returned. So where ``take``, called once the lines are read, right before the write, gives
-	nothing: whoever waits for it may have left by then. OSError when the read or the write fails."""
+	nothing: whoever waits for it may have left by then. OSError when the read or the write fails.
+
+	A last line without its end that somebody may be writing (_openLine) stays as it is, but where it holds a key that is to go, or the lines in front of it hold
+	none: then it goes too, once it has stood still (_settled)."""
 	consumed = bool(any(header) and verifyHeader)
 	done, damage, headed = [], [], []  # (each is filled as the file is read; headed: line 1 is written as the header, which would be a row in the first copy)
 
@@ -4827,7 +4862,11 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		codec = _fileCodec(fileName)
 		if codec and callable(keys):
 			f.wholeMembers(codec)  # (the keys are named from the list as far as it is read here)
+		rest = b'' if codec else _openLine(f)
 		named = keys(f) if callable(keys) else keys
+		if rest and named is not None and (not named or _legacyLineKind(rest.decode(encoding or 'utf8', errors='replace'), 1, False, delimiter)[1] in named):
+			f.size = _settled(f.f)  # (now it is waited for)
+			named = keys(f) if callable(keys) else keys
 		if not named:
 			done.append(None if named is None else True)
 			return None
@@ -6705,7 +6744,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
 						torn = size - read
-					if expect is None and not codec:
+					if expect is None and not codec and not jobList:  # (jobList: ``build`` looks, _openLine)
 						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
 						upTo = _UpTo(f, size)  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
@@ -11627,6 +11666,7 @@ class _ServeStore(object):
 
 	path = _keptPath
 	gave = None  # the row that the last pop or popitem has taken out and given (_cliEngineOp)
+	waits = True  # _legacyReadLoop's: 'wide' while a pop looks, which asks once more under the lock what it takes (_atomic, _openLine)
 
 	def __init__(self, fileName, delimiter=..., header='', defaults=None, strict=False, teeLogger=None,
 				 verbose=False, create=False, createDefaults=None, lazy=False, kept=None):
@@ -11794,7 +11834,7 @@ class _ServeStore(object):
 							self._apply(raw, reporter)  # line 1 is a row
 					self.width, self.offset, self.lineNo = _legacyReadLoop(
 						f, self.path, self.data, self.width, self.lineNo, self.strict, self.delimiter,
-						self.legacyDefaults, False, 'utf8', reporter, waits=True)
+						self.legacyDefaults, False, 'utf8', reporter, waits=not isinstance(held, _UpTo) and self.waits)  # (_UpTo: how far it goes is decided)
 					# (not where the last member is damaged or the last line has no newline, nor with a codec this Python lacks)
 					if self.offset == f.tell() and (not codec or isinstance(f, _MemberReader) and len(f.raw.damage) == f.raw.noted):
 						hashed = f.raw.f if codec else f
@@ -12189,8 +12229,10 @@ class _ServeStore(object):
 		def asNow(f):  # (the rows by the store as it is, its active part open and locked as ``f``; None: to be looked at again)
 			nonlocal rows, answer, taken
 			rows = taken = None
-			if self.parts is None or not self._current(log, f):
-				if not fresh or self.spec and _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
+			current = self.parts is not None and self._current(log, f)
+			# (a plain list's view goes as far as ``f`` does, no line more or less: _openLine. Without ``known`` it ends within a line, where the file did)
+			if not current or isinstance(f, _UpTo) and not _isCompressedFile(self.path) and f.size != (self.known or self.stamps.get(self.path) or (0, 0))[1]:
+				if not (current or fresh) or self.spec and _HELD.get(f.fileno(), (None,))[0] not in ('ofd', 'flock'):
 					return None  # (a .tsvz store is opened and closed by its parts' names, which only those two locks allow)
 				f.seek(0)
 				self.reload(log, f)
@@ -12229,6 +12271,7 @@ class _ServeStore(object):
 			self.writer.barrier()  # (nothing is queued from here on, but by a signal handler, which waits until it is written)
 			fresh, rows = False, None  # (the view at hand first: where it has rows to write, the files are compared once, under the lock)
 			taken = None  # (the answer whose row the writer thread takes out just now, or has)
+			self.waits = 'wide' if drops else True
 			try:
 				while rows is None:
 					if fresh or self.parts is None or self._farBehind():
@@ -12259,6 +12302,8 @@ class _ServeStore(object):
 				if drops and taken and not getattr(e, 'ofJob', False):
 					_warn('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)'.format(self.path, self.delimiter.join(taken)), self.teeLogger, 'error')
 				raise
+			finally:
+				self.waits = True
 		return answer
 
 	def pop(self, key, sync, log):

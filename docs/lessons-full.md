@@ -1597,3 +1597,11 @@ entries go last, in the same commit as the change:
   copy behind that, joined with what had come since, each needed rules of its own (the room for the copy, what goes behind the text, what a job in two writes becomes), and each reading of them found new states where a job was lost or made up.
 - Original design was wrong because: the one line that no copy holds was handled as a part of the copy, with rules for a writer that goes on. It only has to stay where it is until the write that takes its page's place holds it.
 - Lesson: what is not in the copy has to give way to itself: hide only what stands in front of the page that it lies in, then write that page, whole, before the text in front of it, and copy no line that another program may still be writing.
+
+## 2026-12-31 TSVZ 5.38: a pop leaves a list's open last line to a program that has the list open
+- Changed: a `popitem`, `pop` or `delete` from a plain job list no longer waits 10 ms, under the lock, for a last line without its end. A lease says whether anybody else has the list open: if nobody has, the line is a job; if somebody has, it is left to that
+  one, and the job in front of it is taken. Where no lease can be had, a list that changed within the last 0.03 s counts as open. Only where the line is named, or nothing else is left, is it waited for.
+- Why we had to change: beside `printf '\njob' >>` there is always such a line. The wait gave each job to the next one's arrival, and four workers on CentOS 7 took a fifth of what came.
+- Original design was wrong because: it asked time a question (is somebody within this line?) that the system answers at once, and it asked it under the lock, though there were other jobs to give.
+- Lesson: before a wait for something that is not finished, look whether there is finished work to take instead, and take that. Try the rule for the case where the system cannot answer against a writer that is slow within a line too: to take the line
+  at once there lost 3,626 of 18,809 jobs, the older wait 149 of 15,328, and this rule 92 of 15,278.

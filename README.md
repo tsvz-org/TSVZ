@@ -567,6 +567,17 @@ Where a copy has taken rows so, do not remove it: it holds every row since. Stop
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
 
+## Upgrading to 5.38 from 5.37
+
+**Upgrade if scripts take jobs from a list with `tsvz popitem` or `pop` while others add them with `>>`, or if programs append to a compressed file that `bgzip` or `pbzip2` writes into.** The file formats are unchanged. Restart a running `tsvz serve`.
+
+**Worse than in 5.37:**
+- While another program has a job list open whose last line has no end yet (`printf '\njob' >>`, another worker), a `popitem` gives the job in front of that line, not that one. So it does on a share, a Mac or in another user's file where the list has changed within the last 0.03 s.
+- Such a `popitem` writes the list anew instead of cutting off its end, with three syncs for one: on a slow disk, or with some thousand jobs or more, it can take longer than in 5.37 (beside a `tail -f` 14 ms for 25 with 200 jobs, 43 for 41 with 3,000).
+
+**What a script would notice:**
+- **A `popitem`, `pop` or `delete` from a job list no longer waits 10 ms, under the lock, for a last line without its end,** unless there is no other job to take or it reads like the one that is taken: a line that a program can be within just now is left to it. With 200 jobs one takes 4 ms for 25 where nobody else has the list open. Beside `printf '\njob' >>` four workers of a very busy machine took 6.9 jobs a second by commands and 14.3 through a `TSVZClient`, with 5.37 5.5 and 8.8, and lost 15 of 4,224 and 2 of 2,695, with 5.37 13 of 2,168 and 4 of 1,545. Beside a program that writes each job in two writes they lost 9 of 2,010 and 155 of 15,339, with 5.37 52 of 1,959 and 198 of 15,375.
+
 ## Upgrading to 5.37 from 5.36
 
 **Upgrade if programs append to compressed files with `gzip -c >>` while others use them, or if scripts are stopped with a Ctrl-C.** The file formats are unchanged. Restart a running `tsvz serve`.
