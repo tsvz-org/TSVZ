@@ -1073,8 +1073,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### A killed `pop` can lose a job that another program is just adding
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a `pop` or `popitem` from a list of one column (a `delete`, or a `TSVZed`'s own rewrite of it) is killed (SIGKILL, out of memory) while a program that takes no lock adds a job.
-  A job written in two writes that part within its name (`find`, awk or Python through a buffer) can be lost, and its pieces are jobs. Seldom, a job that lies across the end of a 4 KiB page of the file (as one longer than a page always does) is
-  lost or cut. A job written in one write, within one page, stays (in bash `printf '\njob'` writes the name in one).
+  A job written in two writes that part within its name (`find`, awk or Python through a buffer) can be lost, and its pieces are jobs. Seldom, a job that lies across the end of a 4 KiB page of the file (as one longer than a page always does) or ends right at it, or
+  that comes as a `TSVZed` writes its list a page or more longer than it was, is lost or cut. Else a job written in one write, within one page, stays (in bash `printf '\njob'` writes the name in one).
 - The way out: `tsvz append`.
 - Why: a kill ends a write between two pages, and nobody can tell where a writer goes on.
 - Revisit when: somebody loses a job so.
@@ -1282,11 +1282,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - **A compressed `.tsv`-family file,** where the program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of rows): that whole block is lost. A `pop`, `popitem` or `delete` of `tsvz`, a `TSVZClient` or a `TSVZedLite` in a
     list of one column (a `TSVZed`'s own from 5.37 only) leaves a block that is not all there yet behind the text (5.36), and loses it only where a piece of it comes in the instant of the cut.
     A `tsvz append` (and any append of TSVZ's own) waits, before it takes the lock, until a block that is under way is whole, or nothing has come for 1 s (5.37; beside `gzip -c` of 1 to 12 MB of rows, on a quiet and a busy machine,
-    all 432 such blocks stayed whole, up to 5.36 none). A `TSVZed`'s own rewrite leaves such a block there too, unless nothing has come for 1 s (5.37).
-    Proposed, not approved yet: a program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does any block on a share whose server's clock is 1 s or more behind, where an append waits 10 ms only. So does one that begins a block while an append waits for the file's lock, or looks at the file's end:
+    all 432 such blocks stayed whole, up to 5.36 none). A `TSVZed`'s own rewrite leaves such a block there too, unless nothing has come for 2 s (5.37).
+    Proposed, not approved yet: a program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does any block on a share whose server's clock is 2 s or more behind, where an append waits 10 ms only. So does one that begins a block while an append waits for the file's lock, or looks at the file's end:
     beside a program that writes blocks of 400 rows all the time, some 3 ms apart, one program's appends broke 348 and 370 of some 1,500 blocks (5.36: all), four programs' 1,063 and 1,122 (5.36: all), and two programs', beside blocks
     in two writes 5 ms apart, 435 and 449 of some 580 (5.36: all). The way out: `... | tsvz append s.gz -`. And where blocks of more than about 1 MB compressed follow each other without a pause of 1 s (a loop of
-    `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 s, and `timeout` or a Ctrl-C ends it. (A `tsvz serve` answers its other requests meanwhile: the wait holds them up some 2 s at the most, and a file that grows so is slow to read for every program; a `tsvz stop` waits for the append.)
+    `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 to 10 s, and `timeout` or a Ctrl-C ends it. (A `tsvz serve` answers its other requests meanwhile: the wait holds them up some 2 s at the most, and a file that grows so is slow to read for every program; a `tsvz stop` waits for the append.)
   - **A program that is within a line** at each of three tries, and goes on with it within 10 ms, as a local `cp` does: the scrub gives up, exit 1 (`kept changing`), nothing written. (A line that stands still
     longer is taken for a whole one, as one edited by hand is.)
   - **A copy over the store** can be lost, or mixed with old rows. One that stands still meanwhile, or stands at a line's end, goes on behind the cut: mostly that leaves empty lines or zero bytes, which a read passes

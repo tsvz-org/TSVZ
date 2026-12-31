@@ -1106,8 +1106,9 @@ def _layOver(fd, text, delimiter):
 	"""Write ``text`` over the start of a longer file so that no piece of a line is left wherever a kill cuts it: first one line, behind the lines of the text from which a
 	reader takes the column count, that every reader passes over (a marker that none knows, spec §12.3: a comment could be taken for the header), up to the page in which
 	the text ends; then that page, with _behindText; then the text in front of it (_fillIn). That page takes the place of the old one at once: so the last line of what
-	others have appended, which has no end yet and is in no copy, is there at any time, but where it goes on from the page before. (It is a whole job where a program writes
-	the line end in front of each: `printf '\\njob' >> list`.)"""
+	others have appended, which has no end yet and is in no copy, is there at any time, but where it goes on from the page before or ends right at the end of one, or where the text is longer than what it goes
+	over, so that the line is hidden before that page is written (a TSVZed's rewrite that adds a page of rows). (It is a whole job where a program writes the line end in front of
+	each: `printf '\\njob' >> list`.)"""
 	tail = _behindText(text)
 	end, last = len(text) + len(tail), max(len(text) - 1, 0) // _PAGE * _PAGE
 	if end > _PAGE:  # (else it goes in whole)
@@ -2733,10 +2734,10 @@ def _lastByte(f, codec, size, padding=b'\0'):
 def _atRest(f, size):
 	"""Whether the open file ``f``, seen ``size`` bytes long with no whole member at its end, stays like that: that is a killed writer's, or one too long to look at.
 	A program that takes no lock may be writing it just now, in pieces, as `gzip -c >>` does, and what is put between two of them is lost with it. Those of gzip 1.13
-	came some 14 ms apart, and further on a busy machine: so once nothing has come for _CUT_WAIT, by the file's time (nor for _HOLD_STILL: a server's clock can be
-	another)."""
+	came some 14 ms apart, and further on a busy machine: so once nothing has come for _CUT_WAIT, by the file's time twice that, as this can be a second old already as it
+	is set (ext3 keeps whole seconds; nor for _HOLD_STILL: a server's clock can be another)."""
 	time.sleep(_HOLD_STILL)
-	return f.seek(0, os.SEEK_END) == size and not time.time() - os.fstat(f.fileno()).st_mtime < _CUT_WAIT  # (a time still to come counts as just now)
+	return f.seek(0, os.SEEK_END) == size and not time.time() - os.fstat(f.fileno()).st_mtime < 2 * _CUT_WAIT  # (a time still to come counts as just now)
 
 
 def _awaitMember(f, codec, most=None):

@@ -1590,7 +1590,7 @@ entries go last, in the same commit as the change:
 - Lesson: a wait for another program comes before the lock and before the question whether anybody still wants the write, so whoever waits holds nothing and has asked for nothing. The pauses that end it are measured on the real program.
 
 ## 2026-12-30 TSVZ 5.37: a pop writes the page in which its text ends first, and whole
-- Changed: a rewrite of a `.tsv`-family file that is not compressed writes the page in which the new text ends first, in one write, and only then hides and fills what stands in front of it. A last line without its end is no longer put into
+- Changed: a rewrite of a `.tsv`-family file that is not compressed hides what stands in front of the page in which the new text ends, then writes that page, in one write, and only then the text in front of it. A last line without its end is no longer put into
   the first copy; in a `.tsvz` store it is put aside, as before, and in other files it stays where it is until that write takes its place.
 - Why we had to change: a program that writes the line end in front of each job (`printf '\njob'`) leaves its newest job without one, and a rewrite put that line aside: a kill lost the job. Putting it into the first copy, and then into the
   copy behind that, joined with what had come since, each needed rules of its own (the room for the copy, what goes behind the text, what a job in two writes becomes), and each reading of them found new states where a job was lost or made up.

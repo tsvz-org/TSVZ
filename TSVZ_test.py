@@ -39376,6 +39376,20 @@ def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeyp
 	assert {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p, header='', verbose=False))
 
 
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_an_append_waits_for_a_block_whose_time_is_a_second_old_as_it_is_written(tmp_path, monkeypatch, suffix):
+	# (on a file system that keeps whole seconds the pause between two pieces that lay over the end of one ended the wait: 6 of 60 blocks of 0.3 s were broken, 18 of 40 of 1.5 s)
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 20)  # (in place of the second: room for a loaded host)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\t1\n')
+	_touch(p, _member(suffix, b'a\t1\n') + late[:12])
+	os.utime(p, (time.time() - 25,) * 2)
+	left = _goes_on_in_pieces(monkeypatch, p, [b'', late[12:]])
+	TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	assert left == []
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'late', 'mine']
+
+
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.bz2', 'tsv.xz'])
 @pytest.mark.parametrize('columns', [1, 2])
 @pytest.mark.parametrize('how', ['delete', 'rewrite', 'mapToFile', 'look', 'open'])
