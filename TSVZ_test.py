@@ -40806,3 +40806,39 @@ def test_what_a_cut_alone_does_needs_no_room(tmp_path, monkeypatch, text, argv, 
 		status, out, err = _run(argv[0], p, *argv[1:])
 	assert (status, out, _bytes(p)) == (0, 'last\n' if argv[0] == 'popitem' else '', left), err
 	assert refused == [1]
+
+
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+def test_a_command_reads_its_input_before_it_asks_for_the_server(tmp_path, served):
+	# (it connected first: a server that stopped while the input was read left the request to a dead connection)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'#id\tv\na\t1\n')
+	handle = served(p)
+
+	class Stops(object):
+		def read(self):
+			handle.stop()
+			handle.thread.join(20)
+			handle.close()
+			return 'b\t2\n'
+	out, err = io.StringIO(), io.StringIO()
+	assert TSVZ._cliMain(['set', p, '-'], stdin=Stops(), stdout=out, stderr=err) == 0
+	assert err.getvalue() == '' and set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b'}
+
+
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+def test_a_ctrl_c_as_a_client_connects_anew_after_a_wait_leaves_it_to_the_next_request(tmp_path, monkeypatch, served):
+	# (it kept the closed connection: the next popitem raised ConnectionError, "may or may not have been applied", though nothing was sent)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\nb\t2\n')
+	served(p)
+	with TSVZ.TSVZClient(p) as c:
+		monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: True)
+
+		def cut(client):
+			raise KeyboardInterrupt
+		monkeypatch.setattr(TSVZ.TSVZClient, '_connect', cut)
+		with pytest.raises(KeyboardInterrupt):
+			c.popitem()
+		monkeypatch.undo()
+		assert c.popitem()[0] == 'b'

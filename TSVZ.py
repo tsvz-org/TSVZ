@@ -13507,9 +13507,10 @@ class TSVZClient(MutableMapping):
 				# A Ctrl-C cut the last request: its reply may still come, and would answer this one. After a wait: the handler can have stopped meanwhile, and
 				# a pop, which is sent once, would then be told as one that may have been made.
 				if self._cut or waited and isinstance(self._backend, _ServeConnection):
+					self._cut = True  # (a connect that fails, or a Ctrl-C in it, leaves the next request to connect)
 					self._backend.close()
 					self._connect()
-					self._cut = False  # (after the connect: one that fails leaves the next request to try again)
+					self._cut = False
 				try:
 					for tries in (1, 2):
 						try:
@@ -14281,9 +14282,8 @@ def _cliBulk(args, delimiter, logger, stdin):
 	return [_serveRecordLine(cells, marker) for cells, marker in rows]
 
 
-def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
-	"""Every operation but ``serve`` and ``stop``, on the files (spec §20.2). ``bulk``: _cliBulk's records, where standard
-	input is read already.
+def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk):
+	"""Every operation but ``serve`` and ``stop``, on the files (spec §20.2). ``bulk``: _cliBulk's records.
 
 	It is one request to an in-process write-handler engine, so it behaves as it does through a handler
 	(§20.8), except that a ``delete`` that reads the store is not atomic against other writers (§20.2.5).
@@ -14301,8 +14301,6 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 			_checkRow(args.defaults, delimiter, 'utf8', 'strict', what='defaults')
 		if args.writeArgs is not None:
 			_checkRow(_sanitize(args.writeArgs, delimiter=delimiter), delimiter, 'utf8', 'strict', None)  # raises
-	if bulk is None:
-		bulk = _cliBulk(args, delimiter, logger, stdin)
 	store = _ServeStore(args.store, delimiter=delimiter, header=args.header, defaults=args.defaults,
 						strict=args.strict, teeLogger=logger, verbose=args.verbose,
 						create=not exists and operation != 'clear' and _isSpecPath(args.store),  # (clear creates it itself; a loose file: _serveDispatch)
@@ -14319,7 +14317,6 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk=None):
 		if args.writeArgs is not None:
 			return _cliSetdefaultLookup(args, delimiter, logger, stdout, request)
 		written = ['--x-written'] if operation in ('set', 'append', 'delete') else []  # a failed write fails
-		_awaitBlock(args.store, operation, delimiter)
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
 		status = _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
 							   header=store.header if any(store.header) else None)
@@ -14479,7 +14476,7 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk):
 		except _ServeLost as e:  # a lookup only: the files answer it as well
 			logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e),
 						  'warning')
-			return _cliEngineOp(args, delimiter, logger, stdin, stdout)
+			return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
 	try:
 		written = ['--x-written'] if args.operation in ('set', 'append', 'delete') else []
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
@@ -14548,22 +14545,17 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 				# (which cannot carry it) is sent.
 				_checkRow(_sanitize(args.args, delimiter=delimiter), delimiter, 'utf8', 'strict',
 						  _formatHeader(args.header, delimiter=delimiter))
+			run = {'serve': _cliServe, 'stop': _cliStop}.get(args.operation)
+			if run is not None:
+				return run(args, delimiter, logger, stdin, stdout)
+			# (all that can take long comes before the handler is asked for: one that stops meanwhile is not then one that may have made a `pop`)
+			bulk = _cliBulk(args, delimiter, logger, stdin)
+			_awaitBlock(args.store, args.operation, delimiter)
 			connection = _cliHandler(args, delimiter, logger)
 			if connection is not None:
-				try:
-					bulk = _cliBulk(args, delimiter, logger, stdin)
-					if not _awaitBlock(args.store, args.operation, delimiter):
-						return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
-				finally:
-					connection.close()
-				# (the handler can have stopped in that wait, and a `pop`, which is sent once, would then be told as one that may have been made)
-				connection = _cliHandler(args, delimiter, logger)
-				if connection is None:
-					return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
 				with contextlib.closing(connection):
 					return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
-			run = {'serve': _cliServe, 'stop': _cliStop}.get(args.operation, _cliEngineOp)
-			return run(args, delimiter, logger, stdin, stdout)
+			return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
 	except _CliUsageError as e:
 		_cliWrite(stderr, 'tsvz: {}\n{}\n'.format(e, _CLI_USAGE))
 		return 2
