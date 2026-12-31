@@ -2357,7 +2357,7 @@ def _rewriteOption(name, when):
 		elif name not in _saidRewrites:
 			_saidRewrites.add(name)
 			_warn(f'TSVZ warning: {store._fileName}: {name}={value!r} works as before, but a later version will ignore it, in every store: '
-				  f'call rewrite(force=True) {when} instead, but copy a damaged compressed file first (see "Upgrading to 5.29" in TSVZ\'s README; '
+				  f'call rewrite(force=True) {when} instead, but copy a damaged compressed file first (see "Upgrading to 5.29" in TSVZ\'s docs/upgrading.md; '
 				  'said once)', store.teeLogger)
 	return property(lambda store: store.__dict__[name], put)
 

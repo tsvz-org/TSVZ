@@ -800,7 +800,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     `d\tX\nd\n#_defaults_#\tP\nd\tY\n`); left are that line wider or narrower than line 1 (as here), another key's line,
     or a defaults line first that stops the search (a reset, or a first value that comes later).
   - No row is lost to any reader in these shapes but the old line-1 row that the widening by a rewrite asked for takes
-    (README, "Upgrading to 5.8", item 3).
+    ([upgrading.md](upgrading.md#upgrading-to-58-from-57), item 3).
 - Why: no layout serves both readers. A reader given H counts from the line after line 1, so only a one-cell line keeps
   its count there, and any one-cell keyed line is a row to a reader at one column: 3.39's strict reader, which drops
   `b\t1` there, would show `b`. Where the command deletes it reads line 1 as a row, so 5.08 kept 3.39's strict reader's
@@ -831,7 +831,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   reopened store, `TSVZedLite` and every loose `readTabularFile` given the header list `a, d`. No row or cell changes, and
   5.11 writes the same bytes. From 5.14 another key's row first stands in where the deleted line had one cell (past
   defaults lines and resets too), and line 1's key is looked for past defaults lines whose first value is in their second
-  cell, or in their third where line 1 has two cells (README, "Upgrading to 5.14 from 5.13"). The bytes shown are the
+  cell, or in their third where line 1 has two cells ([upgrading.md](upgrading.md#upgrading-to-514-from-513)). The bytes shown are the
   command's and `TSVZedLite`'s; from 5.14 a `TSVZed` delete and commit also compacts away the stand-in key's later line
   without a value (`d\tX\na\nd\t1\t2\n`), which every reader reads as it reads the command's output. Three shapes are
   left, with the same effect (5.12 and 5.13 choose the same stand-in in each):

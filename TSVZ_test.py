@@ -32408,7 +32408,7 @@ def test_each_tsvz_store_says_that_it_ignores_an_automatic_rewrite(tmp_path, mon
 @pytest.mark.parametrize('ext', ['tsv', 'tsv.gz'])
 @pytest.mark.parametrize('name', ['rewrite_on_load', 'rewrite_on_exit', 'rewrite_interval'])
 def test_the_call_leaves_the_file_as_the_automatic_rewrite_does(tmp_path, name, ext):
-	# README, "Upgrading to 5.29": the call for each option, on a file with a superseded line, a deletion, a comment, a line 1 that
+	# docs/upgrading.md, "Upgrading to 5.29": the call for each option, on a file with a superseded line, a deletion, a comment, a line 1 that
 	# is the beginning of the header given, and defaults given that it does not hold.
 	content, left = b'id\tv\na\t1\n# note\na\t2\nb\t1\nc\t1\nb\t\n', []
 	for how in ('option', 'call'):

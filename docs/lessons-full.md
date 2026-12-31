@@ -696,7 +696,7 @@ entries go last, in the same commit as the change:
   that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there
   (but for a move to the beginning that a handler keeps changing the store under: `RecursionError`).
   The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
-  more (README, "Upgrading to 5.20").
+  more (docs/upgrading.md, "Upgrading to 5.20").
 - Why we had to change: memory and the queue changed one after the other under a lock. A caught Ctrl-C between the two left
   the key apart from the file. A signal handler that used the store there had to be let through the lock its own thread
   held, so the change made itself again afterwards (5.15): it wrote lines twice, lost a new key's place, and could itself be
