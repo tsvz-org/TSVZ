@@ -1588,3 +1588,11 @@ entries go last, in the same commit as the change:
   pop gave the row in front of the block. And with 10 ms nearly every block of a real gzip, whose pieces come some 14 ms apart, was taken for a dead one and broken.
 - Original design was wrong because: the wait was put where the look already was, right at the write, where the caller holds everything it has. And the time it waited was measured on a stand-in that wrote every 0.5 ms.
 - Lesson: a wait for another program comes before the lock and before the question whether anybody still wants the write, so whoever waits holds nothing and has asked for nothing. The pauses that end it are measured on the real program.
+
+## 2026-12-30 TSVZ 5.37: a pop writes the page in which its text ends first, and whole
+- Changed: a rewrite of a `.tsv`-family file that is not compressed writes the page in which the new text ends first, in one write, and only then hides and fills what stands in front of it. A last line without its end is no longer put into
+  the first copy; in a `.tsvz` store it is put aside, as before, and in other files it stays where it is until that write takes its place.
+- Why we had to change: a program that writes the line end in front of each job (`printf '\njob'`) leaves its newest job without one, and a rewrite put that line aside: a kill lost the job. Putting it into the first copy, and then into the
+  copy behind that, joined with what had come since, each needed rules of its own (the room for the copy, what goes behind the text, what a job in two writes becomes), and each reading of them found new states where a job was lost or made up.
+- Original design was wrong because: the one line that no copy holds was handled as a part of the copy, with rules for a writer that goes on. It only has to stay where it is until the write that takes its page's place holds it.
+- Lesson: what is not in the copy has to give way to itself: write the page that it lies in first and whole, and copy no line that another program may still be writing.

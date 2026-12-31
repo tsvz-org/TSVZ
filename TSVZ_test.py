@@ -40111,8 +40111,7 @@ def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_w
 
 
 @pytest.mark.parametrize('rest', [b'te\n', b''], ids=['two-writes', 'one-write'])
-@pytest.mark.parametrize('then', ['_lookForRoom', '_writeAtEnd'])  # (before the last look at what stands behind the text, and between that look and the place of the copy)
-@pytest.mark.parametrize('jobs', [1, 3, 2000])  # (the only job, under a page and over one)
+@pytest.mark.parametrize('jobs, then', [(1, '_sizeNow'), (3, '_lookForRoom'), (3, '_writeAtEnd'), (2000, '_lookForRoom'), (2000, '_writeAtEnd')])  # (the only job, for which no copy is made; under a page and over one: before the last look at what stands behind the text, and between that look and the place of the copy)
 def test_a_job_that_a_pop_meets_without_its_end_is_one_job_wherever_the_pop_is_killed(tmp_path, monkeypatch, jobs, then, rest):
 	# (its front went into the first copy, with an end of its own, and its rest behind it: a kill lost the job and left two that nobody wrote)
 	p, begin = str(tmp_path / 'jobs.tsv'), b''.join(b'j%d\n' % i for i in range(jobs))
@@ -40137,6 +40136,31 @@ def test_a_job_that_a_pop_meets_without_its_end_is_one_job_wherever_the_pop_is_k
 	want = {'j%d' % i for i in range(1, jobs)} | {job}
 	assert len(came) == 2 and set(TSVZ.readTabularFile(p, header='', verbose=False)) == want
 	for n, state in enumerate(_states(begin + job.encode() + b'\n' * bool(rest), made, TSVZ._PAGE)):
+		_touch(p, state)
+		assert set(TSVZ.readTabularFile(p, header='', verbose=False)) - {'j0'} == want, n
+
+
+def test_a_pop_without_room_for_a_copy_leaves_no_mark_on_the_job_behind_it_where_it_is_killed(tmp_path, monkeypatch):
+	# (the `#` that hides the rest of the old text went right behind a job that has no line end yet)
+	p, begin = str(tmp_path / 'jobs.tsv'), b''.join(b'j%d\n' % i for i in range(300))
+	_touch(p, begin)
+	write, came = TSVZ._writeText, []
+
+	def writes(*args, **kwargs):
+		came.append(_append_external(p, b'late'))
+		return write(*args, **kwargs)
+
+	def full(*args):
+		raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+	monkeypatch.setattr(TSVZ, '_writeText', writes)
+	monkeypatch.setattr(TSVZ, '_lookForRoom', full)
+	monkeypatch.setattr(TSVZ, '_writesInPlace', lambda fd: True)
+	with _writes_of(p) as made:
+		assert _run('popitem', p, 'first')[:2] == (0, 'j0\n')
+	monkeypatch.undo()
+	want = {'j%d' % i for i in range(1, 300)} | {'late'}
+	assert came and set(TSVZ.readTabularFile(p, header='', verbose=False)) == want
+	for n, state in enumerate(_states(begin + b'late', made, TSVZ._PAGE)):
 		_touch(p, state)
 		assert set(TSVZ.readTabularFile(p, header='', verbose=False)) - {'j0'} == want, n
 
