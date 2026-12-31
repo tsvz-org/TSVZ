@@ -1622,6 +1622,13 @@ def _settled(f, codec=None):
 	return size
 
 
+def _stoodStill(f):
+	"""How far the list ``f`` goes once its last line, which has no end, has stood still for twice _HOLD_STILL (_settled), for who takes jobs out of it. One wait of 10 ms gave four times 5.37's fronts
+	of jobs beside programs that write one in pieces, on a share whose clock is off (a fuzz: 98 of 43,461 for 23): 5.37 waited in its read and once more in its rewrite."""
+	_settled(f)
+	return _settled(f)
+
+
 #: How long ago the last change of a list may be, in seconds, for a program to be within its last line still, though nobody is seen to have it open: a script opens the list for each piece
 #: (`printf a >> f; id -un >> f`: with 0, one client took 216 fronts of 3,000 such jobs, 5.37 4), and on a share, on a Mac or in another user's file no lease says who has it open.
 #: Beside one that writes each job in two writes, on a busy machine some 20 ms apart, four workers took 79 fronts of jobs in 3,269 with 0.01 s, and 11 with this and with 0.1 s (5.37, which
@@ -1634,7 +1641,7 @@ def _openLine(f):
 	program can be within it just now, and it is left to that one. b'' where there is none, or where it is one of the list.
 	No wait but for the only line that is left (_legacyDropKeys): a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and has begun
 	the next one after any. And but for an old one where no lease is to be had: that it is old, a server's clock says, and where that is 2 s off, one client lost 437 of 3,000 jobs that
-	a program wrote in two writes each (5.37 19). So the line has to stand still too, as up to 5.37."""
+	a program wrote in two writes each (5.37 19). So the line has to stand still too, as long as in 5.37 (_stoodStill)."""
 	f.seek(max(f.size - 1, 0))
 	if f.read(1) in (b'', b'\n'):
 		return b''
@@ -1643,7 +1650,9 @@ def _openLine(f):
 	f.size = size = f.seek(0, os.SEEK_END)  # (under the lease: what was being written is whole)
 	if alone:
 		_alone(fd, False)
-	if alone is not False and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW and (alone or _settled(f.f) == size):
+	if alone is not False and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW:
+		if not alone:  # (a server's clock can be off: the line has to stand still too)
+			f.size = _stoodStill(f.f)
 		return b''
 	f.seek(_lastNewlineEnd(f, size))
 	line = f.read()
@@ -4930,7 +4939,7 @@ def _legacyDropKeys(fileName, keys, header, verifyHeader, encoding, delimiter, x
 		rest = b'' if codec else _openLine(f)
 		named = keys(f) if callable(keys) else keys
 		if rest and named is not None and (not named or _legacyLineKind(rest.decode(encoding or 'utf8', errors='replace'), 1, False, delimiter)[1] in named):
-			f.size = _settled(f.f)  # (now it is waited for)
+			f.size = _stoodStill(f.f)  # (now it is waited for)
 			named = keys(f) if callable(keys) else keys
 		if not named:
 			done.append(None if named is None else True)

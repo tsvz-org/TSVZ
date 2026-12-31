@@ -40419,13 +40419,13 @@ def test_an_empty_compressed_list_that_may_not_be_read_fails_as_a_plain_one_does
 	(b'j1\nj2\nj3', ['pop', 'j1'], 'j1\n', b'j2\nj3', 0),
 	(b'j1\nj2\nj3', ['delete', 'j2'], '', b'j1\nj3', 0),
 	(b'j1\nj2\nj3', ['pop', 'j9'], None, b'j1\nj2\nj3', 0),
-	# (it is named, or there is nothing else to take: it is waited for, and twice where it can be the front of a first row of two columns)
-	(b'j1\nj2\nj3', ['pop', 'j3'], 'j3\n', b'j1\nj2\n', 1),
-	(b'j1\nj3\nj2\nj3', ['pop', 'j3'], 'j3\n', b'j1\nj2\n', 1),
-	(b'j1\nj2\nj3', ['delete', 'j1', 'j3'], '', b'j2\n', 1),
-	(b'j1\nj2\nj2', ['popitem'], 'j2\n', b'j1\n', 1),
-	(b'j3', ['popitem'], 'j3\n', b'', 2),
-	(b'\nj3', ['popitem'], 'j3\n', b'\n', 2)])
+	# (it is named, or there is nothing else to take: it has to stand still twice 10 ms, and 10 ms more where it can be the front of a first row of two columns)
+	(b'j1\nj2\nj3', ['pop', 'j3'], 'j3\n', b'j1\nj2\n', 2),
+	(b'j1\nj3\nj2\nj3', ['pop', 'j3'], 'j3\n', b'j1\nj2\n', 2),
+	(b'j1\nj2\nj3', ['delete', 'j1', 'j3'], '', b'j2\n', 2),
+	(b'j1\nj2\nj2', ['popitem'], 'j2\n', b'j1\n', 2),
+	(b'j3', ['popitem'], 'j3\n', b'', 3),
+	(b'\nj3', ['popitem'], 'j3\n', b'\n', 3)])
 def test_a_last_line_without_its_end_is_left_to_a_program_that_has_the_list_open(tmp_path, monkeypatch, kept_open, text, command, given, left, waited):
 	p, waits, real = str(tmp_path / 'jobs.tsv'), [], time.sleep
 	_touch(p, text)
@@ -40468,7 +40468,7 @@ def test_a_last_line_without_its_end_is_a_job_where_nobody_else_can_be_seen(tmp_
 	waits, real = [], TSVZ._settled
 	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
 	assert _run(command[0], p, *command[1:])[:2] == (0, given)
-	assert _bytes(p) == left and waits == [1] * (lease is None)  # (a server's clock can be off)
+	assert _bytes(p) == left and waits == [1, 1] * (lease is None)  # (a server's clock can be off)
 
 
 @pytest.mark.skipif(not hasattr(getattr(TSVZ, 'fcntl', None), 'F_SETSIG'), reason='leases')
@@ -40914,3 +40914,22 @@ def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_mem
 	monkeypatch.undo()
 	assert len(made) == TSVZ._ENDS_FIRST and rest == []
 	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b', 'mine'} | set(made)
+
+
+@pytest.mark.parametrize('lines, ago', [(b'j1\nj2\nj', 5), (b'j', 5), (b'j', 0)], ids=['others in front, an old list', 'the only line, an old list', 'the only line, just written'])
+def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_taken(tmp_path, monkeypatch, lines, ago):
+	# (one wait of 10 ms. Up to 5.37 a pop waited so in its read and again in its rewrite: beside such writers on a share whose clock is off the one wait gave four times the fronts)
+	p, rest, real, slept = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep, []
+	_touch(p, lines)
+	os.utime(p, (time.time() - ago,) * 2)
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: False, raising=False)
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL:
+			slept.append(1)
+			if len(slept) == 2 and rest:  # (in the second 10 ms)
+				_append_external(p, rest.pop())
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	assert _run('popitem', p)[:2] == (0, 'j3\n')
+	assert _bytes(p) == lines[:-1]
