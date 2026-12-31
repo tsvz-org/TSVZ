@@ -40854,3 +40854,26 @@ def test_the_first_strict_append_to_a_new_file_writes_its_rows_whatever_its_head
 	p = str(tmp_path / ('new.' + suffix))
 	TSVZ.appendLinesTabularFile(p, [['k1', '1']], header=header, createIfNotExist=True, errors=errors, strict=True, verbose=False)
 	assert 'k1' in TSVZ.readTabularFile(p, header='', verbose=False)
+
+
+@pytest.mark.parametrize('message', ['nothing was appended', 'a key cannot be empty', '1 queued change(s) are not written'])
+def test_what_a_program_that_holds_the_file_loses_rows_by_is_said_at_once(tmp_path, capsys, message):
+	# (held back until it let go of the file, and never said where it ended first: rows were lost without a word)
+	p, other, none = str(tmp_path / 's.tsv'), str(tmp_path / 'o.tsv'), str(tmp_path / 'none.tsv')
+	_touch(p, b'a\t1\n')
+	_touch(other)
+	held, closed = TSVZ.TSVZed(p, header='', verbose=False), TSVZ.TSVZed(other, header='', verbose=False)
+	closed.close()
+	says = {'nothing was appended': lambda: TSVZ.appendTabularFile(none, ['b', '2'], createIfNotExist=False, strict=False, verbose=False),
+			'a key cannot be empty': lambda: client.__setitem__('', ['', '2']),
+			'1 queued change(s) are not written': lambda: (closed.__setitem__('b', ['b', '2']), closed.close())}[message]
+	with TSVZ.TSVZClient(other) as client:
+		f = held.get_file_obj('ab')
+		try:
+			capsys.readouterr()
+			says()
+			out = capsys.readouterr()
+			assert message in out.err + out.out
+		finally:
+			held.release_file_obj(f)
+			held.close()
