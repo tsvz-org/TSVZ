@@ -456,13 +456,33 @@ _daemonsPrinting = set()
 _DAEMON_PRINT_WAIT = 5.0
 
 
+#: The prints that wait until their thread holds no file's lock any more (_say): its ident -> [(write, message)].
+_unsaid = {}
+
+
+def _sayUnsaid():
+	"""What this thread did not say while it held a file's lock (_unlockFile)."""
+	if _unsaid and not _heldHere():
+		for write, message in _unsaid.pop(threading.get_ident(), ()):
+			try:
+				_say(write, message)
+			except Exception:  # (a logger that fails: as _warn has it)
+				eprint(message)
+
+
 def _say(write, message):
 	"""Run ``write()``, the print of ``message``: the prints of a store's thread pass here (``eprint``, ``_warn``, the
 	store's own). Not ``format_bytes`` and ``get_resource_usage``, which no store thread calls, nor the ``logger.teelog`` calls
 	of ``tsvz serve``'s handler, which has its own threads. The interpreter's end freezes a
 	daemon thread (a store's writer) where it stands, and one frozen inside a print keeps the stream's lock, so the last
 	flush dies with ``Fatal Python error: _enter_buffered_busy``. Once the exit has passed _closeStreamsToDaemons a daemon
-	thread never enters a stream: ``message`` goes to file descriptor 2 by a system call, which holds no lock."""
+	thread never enters a stream: ``message`` goes to file descriptor 2 by a system call, which holds no lock.
+	While the thread holds a file's lock, it is kept until that is let go of: a pipe that is full and that nobody reads holds a print up, and
+	would hold up every other program that waits for the lock."""
+	if _heldHere():
+		_unsaid.setdefault(threading.get_ident(), []).append((write, message))
+		return
+	_sayUnsaid()  # (of a file that was closed without an unlock)
 	me = threading.current_thread()
 	if not me.daemon:
 		return write()
@@ -2435,6 +2455,7 @@ def _locksAfterFork():
 	descriptor that holds one is pointed at /dev/null, so the child holds none and the parent's lock is as it was (a
 	copy of a get_file_obj() holder then fails its writes with EBADF)."""
 	_PATH_LOCKS.clear()
+	_unsaid.clear()  # (the parent says it)
 	_WAITS.clear()
 	_tellers.clear()
 	held = list(_HELD.items())
@@ -2687,6 +2708,7 @@ def _unlockFile(f, kind=None):
 			msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 2147483647)
 	except Exception:
 		pass
+	_sayUnsaid()
 
 
 def _seekRawStart(f):

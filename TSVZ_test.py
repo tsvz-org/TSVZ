@@ -40693,3 +40693,57 @@ def test_an_append_does_not_wait_for_an_end_beside_a_program_that_writes_the_lin
 	assert len(made) == TSVZ._ENDS_FIRST
 	_append_external(p, _member(suffix, b'\nlast\t1\n'))
 	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b', 'mine', 'last'} | set(made)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='a pipe that is full')
+@pytest.mark.parametrize('call', ['TSVZ.TSVZed(p, header="", verbose=False)', 'TSVZ.readTabularFile(p, header=["job", "state"], strict=False, verbose=False)'], ids=['damage', 'another header'])
+def test_a_warning_that_nobody_reads_holds_no_other_program_up(tmp_path, call):
+	# (it was written with the file locked: a program whose standard error is a full pipe kept every other one from the list)
+	import fcntl
+	p = str(tmp_path / 'jobs.tsv.gz')
+	_touch(p, _member('tsv.gz', b'j1\nj2\n') + _member('tsv.gz', b'x1\nx2\n')[:-9] + b'\1' * 9 + _member('tsv.gz', b'j3\nj4\n'))
+	reads, writes = os.pipe()
+	try:
+		fcntl.fcntl(writes, fcntl.F_SETFL, os.O_NONBLOCK)
+		with contextlib.suppress(BlockingIOError):
+			while True:
+				os.write(writes, b'x' * 512)
+		fcntl.fcntl(writes, fcntl.F_SETFL, 0)
+		child = subprocess.Popen([sys.executable, '-c', 'import sys\nsys.path.insert(0, sys.argv[1])\nimport TSVZ\np = sys.argv[2]\nopen(p + ".goes", "w").close()\n' + call, HERE, p],
+								 stdin=subprocess.DEVNULL, stdout=writes, stderr=writes)
+		try:
+			assert _wait_for(lambda: os.path.exists(p + '.goes'), 60)
+			with pytest.raises(subprocess.TimeoutExpired):  # (it stands in its warning)
+				child.wait(3)
+			assert _within(20, lambda: _run('popitem', p))[0] == 0
+		finally:
+			child.kill()
+			child.wait()
+	finally:
+		os.close(reads)
+		os.close(writes)
+
+
+def test_what_is_said_while_a_file_is_locked_comes_right_behind_the_unlock(tmp_path, capsys):
+	p, other, said = str(tmp_path / 's.tsv'), str(tmp_path / 'o.tsv'), []
+	_touch(p, b'a\t1\n')
+	_touch(other)
+
+	class Fails(object):
+		def teelog(self, message, *args, **kwargs):
+			raise RuntimeError('no disk for the log')
+	with open(p, 'r+b') as f, open(other, 'r+b') as g:
+		TSVZ._lockFile(f)
+		TSVZ._lockFile(g, TSVZ._APPEND)
+		TSVZ._warn('one')
+		TSVZ._warn('two', Fails())
+		threading.Thread(target=lambda: (TSVZ._warn('of a thread that holds none'), said.append(1))).start()
+		assert _wait_for(lambda: said) and capsys.readouterr().err == ('' if os.name == 'nt' else 'of a thread that holds none\n')
+		TSVZ._unlockFile(g)
+		assert capsys.readouterr().err == ''
+		TSVZ._unlockFile(f)
+		assert capsys.readouterr().err == 'one\ntwo\n' and TSVZ._unsaid == {}
+		TSVZ._lockFile(f)
+		TSVZ._warn('three')
+	TSVZ._warn('four')
+	assert capsys.readouterr().err == 'three\nfour\n'

@@ -1605,3 +1605,9 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: it asked time a question (is somebody within this line?) that the system answers at once, and it asked it under the lock, though there were other jobs to give.
 - Lesson: before a wait for something that is not finished, look whether there is finished work to take instead, and take that. Try the rule for the case where the system cannot answer against a writer that is slow within a line too: to take the line
   at once there lost 3,626 of 18,809 jobs, the older wait 149 of 15,328, and this rule 92 of 15,278.
+
+## 2026-12-31 TSVZ 5.38: what is said under a file's lock is said behind it
+- Changed: a message of a thread that holds a store's file lock is kept until that thread has let go of it. All of them pass one function (`_say`), so none of the 30 places that say something had to change.
+- Why we had to change: a program whose standard error is a pipe that is full and that nobody reads stands in its print for ever, and with it the lock that every other program waits for.
+- Original design was wrong because: a print was taken for a step that ends.
+- Lesson: no lock that others wait for is held over a write to somebody who may not read. Mend it in the one function that all of them pass, not at each place.
