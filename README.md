@@ -571,8 +571,8 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 **Upgrade if programs append to compressed files with `gzip -c >>` while others use them, or if scripts are stopped with a Ctrl-C.** The file formats are unchanged. Restart a running `tsvz serve`.
 
-**Worse than in 5.36:** several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (5 of 2,782 on CentOS 7, 9 of 9,000 and 9 of 54,000 elsewhere; up to 5.36 none,
-as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`. A write to a compressed file by a `tsvz` command, `appendTabularFile()` or a `TSVZClient` (but a `delete` or `pop` in a list of
+**Worse than in 5.36:** several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (46 of 17,858 on CentOS 7, 9 of 9,000 and 9 of 54,000 elsewhere; up to 5.36 none,
+as its `pop`s mostly stood still until the shell paused, 368 jobs taken in that time on CentOS 7): add jobs with `tsvz append`. A write to a compressed file by a `tsvz` command, `appendTabularFile()` or a `TSVZClient` (but a `delete` or `pop` in a list of
 one column) can now wait for as long as somebody goes on writing blocks into it, such as `cat big.gz >> store` (killed meanwhile, it has written nothing; a client's `timeout` does not end this wait), and takes up to 1 s longer right behind a block of more than about 1 MB compressed.
 
 - **A `tsvz` command, `appendTabularFile()` or a `TSVZClient` that appends to a compressed file no longer breaks a block that is under way as it comes** (`gzip -c >>` of many rows, which writes it in pieces): before it opens the file, takes a

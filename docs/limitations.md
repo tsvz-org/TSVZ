@@ -1284,8 +1284,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | as 5.35 | 20 of 20 | 0 of 20 |
   | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
-  - **With the line end in front** (5.37, proposed, not approved yet): several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (5 of 2,782 on CentOS 7, 9 of 9,000 and
-    9 of 54,000 elsewhere; up to 5.36 none, as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`.
+  - **With the line end in front** (5.37, proposed, not approved yet): several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (46 of 17,858 on CentOS 7, 9 of 9,000 and
+    9 of 54,000 elsewhere; up to 5.36 none, as its `pop`s mostly stood still until the shell paused, 368 jobs taken in that time on CentOS 7): add jobs with `tsvz append`.
   - **In the moment of the cut** (on CentOS 7 0.1 ms for 8 KB, 1 ms for 10 MB, 3.8 ms at the longest; 5.36) a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (Of 10,000 `tar`s one after another
     beside a loop of `popitem`s 63 failed, 30 of them so, with 5.35 42.) A signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it: open no store in a signal handler.
   - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or
