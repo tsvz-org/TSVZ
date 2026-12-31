@@ -1601,7 +1601,8 @@ entries go last, in the same commit as the change:
 ## 2026-12-31 TSVZ 5.38: a pop leaves a list's open last line to a program that has the list open
 - Changed: a `popitem`, `pop` or `delete` from a plain job list no longer waits 10 ms, under the lock, for a last line without its end. A lease says whether anybody else has the list open: if nobody has, the line is a job; if somebody has, it is left to that
   one, and the job in front of it is taken. A list that changed within the last 0.03 s counts as open too: a script opens it for each piece of a job. It is waited for, twice 10 ms, only where the line is named, nothing else is left, or the list is old (a file's time says that, and it can be a server's or a whole second). From a list that has not changed for a minute the line is a job whoever has it open (several workers keep it open for each other).
-- Why we had to change: beside `printf '\njob' >>` there is always such a line. The wait gave each job to the next one's arrival, and four workers on CentOS 7 took a fifth of what came.
+- Why we had to change: beside `printf '\njob' >>` there is always such a line. In 5.36 a `popitem` stood still until the script paused: four workers on CentOS 7 took 368 of 90,000 jobs, one after 93 s; with the wait ended by the next job they took a fifth.
+  And a program that writes in blocks (`find`, awk) leaves such a line behind each block, for longer than any wait of 10 ms: beside 40 blocks one worker was given 76 pieces of jobs.
 - Original design was wrong because: it asked time a question (is somebody within this line?) that the system answers at once, and it asked it under the lock, though there were other jobs to give.
 - Lesson: before a wait for something that is not finished, look whether there is finished work to take instead, and take that. Try the rule for the case where the system cannot answer against a writer that is slow within a line too: to take the line
   at once there lost 3,626 of 18,809 jobs, the older wait 149 of 15,328, and this rule's first form 92 of 15,278.
@@ -1613,3 +1614,10 @@ entries go last, in the same commit as the change:
 - Why we had to change: a program whose standard error is a pipe that is full and that nobody reads stands in its print for ever, and with it the lock that every other program waits for.
 - Original design was wrong because: a print was taken for a step that ends.
 - Lesson: no lock that others wait for is held over a write to somebody who may not read. Mend it in the one function that all of them pass, not at each place. Only the library's own locks: what a program holds by get_file_obj() can be held for ever, and what was said under it was never said.
+
+## 2026-12-31 TSVZ 5.38: a wait that is made shorter is run where it was long
+- Changed: 5.37 was not released; its changes went out with 5.38, whose rule for a list's last line looks for another job in place of a wait.
+- Why we had to change: 5.37 ended a `popitem`'s wait for a last line without its end as soon as the next job had come. On the machine's own disk that cured a `popitem` that stood still for a minute, and next to no job was lost. On an NFS share, beside a
+  script on another host (`printf '\njob' >>`), it lost 1,149 jobs beside 594 `popitem`s: ten times as many for each one as 5.36 (98 beside 505). 5.38 lost 173 beside 1,240.
+- Original design was wrong because: the long wait was taken for time lost and nothing else, and its change was measured on a local disk alone. On the share the wait had also kept the list's rewrite to the pauses of the other host, which writes where it last saw the end of the file.
+- Lesson: before a wait is made shorter, ask what it kept apart besides what it was meant for, and run the new rule where the wait was long: over a share, beside another host.
