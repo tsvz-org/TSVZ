@@ -39359,7 +39359,7 @@ def test_an_append_that_is_held_up_itself_as_it_waits_looks_at_the_block_once_mo
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-@pytest.mark.parametrize('ago', [0, -60, 60, 'touched all the time'])  # (-60: a time still to come, as a server's clock that is ahead gives a file that is being written)
+@pytest.mark.parametrize('ago', [0, -60, 30, 90, 'touched all the time'])  # (-60: a time still to come, as a server's clock that is ahead gives a file that is being written)
 def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeypatch, suffix, ago):
 	# (until nothing has come for 1 s)
 	p, waits, real = str(tmp_path / ('q.' + suffix)), [], time.sleep
@@ -39370,7 +39370,7 @@ def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeyp
 	TSVZ.appendTabularFile(p, ['b', '1'], verbose=False)
 	n = waits.count(TSVZ._HOLD_STILL)
 	TSVZ.appendTabularFile(p, ['c', '1'], verbose=False)
-	assert waits.count(TSVZ._HOLD_STILL) == n and (n == 1 if ago == 60 else 1 < n <= 101)
+	assert waits.count(TSVZ._HOLD_STILL) == n and (n == 1 if ago == 30 else n == 0 if ago == 90 else 1 < n <= 101)
 	monkeypatch.undo()
 	assert {'a', 'b', 'c'} <= set(TSVZ.readTabularFile(p, header='', verbose=False))
 
@@ -40635,3 +40635,19 @@ def test_a_client_that_another_thread_closes_as_a_set_of_it_waits_for_a_block_st
 	assert done == [None] and list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'late', 'mine']
 	with pytest.raises(AttributeError):  # (it stays closed)
 		client['a']
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_a_client_looks_for_no_block_in_a_store_that_nothing_was_written_to_for_a_minute(tmp_path, monkeypatch, suffix):
+	# (a store that `gzip` made in one block of over 1 MB: 14 ms for each `setdefault` of a key that is there and each `pop` of one that is not, 5.36 0.2)
+	p, looks = str(tmp_path / ('q.' + suffix)), []
+	_touch(p, _member(suffix, b'a\t1\n'))
+	real = TSVZ._lastByte
+	monkeypatch.setattr(TSVZ, '_lastByte', lambda *args: looks.append(1) or real(*args))
+	with TSVZ.TSVZClient(p) as c:
+		for ago, seen in ((90, 0), (0, 1)):
+			os.utime(p, (time.time() - ago,) * 2)
+			del looks[:]
+			assert c.setdefault('a', '2') == ['a', '1'] and bool(looks) == seen
+			del looks[:]
+			assert c.pop('b', None) is None and bool(looks) == seen

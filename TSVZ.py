@@ -2781,6 +2781,9 @@ def _atRest(f, size):
 	return f.seek(0, os.SEEK_END) == size and not time.time() - os.fstat(f.fileno()).st_mtime < 2 * _CUT_WAIT  # (a time still to come counts as just now)
 
 
+#: How old a store's last change is, in seconds, for nobody to be within a block of it (_awaitBlock): a minute. Of a program that pauses that long within one nobody would wait for the next piece
+#: anyway (_atRest), and a server's clock that is behind makes a file look older than it is, by some seconds mostly.
+_LONG_AGO = 60
 #: The requests that append to a store: a pop and a delete too, their deletion lines.
 _APPENDS = ('set', 'append', 'setdefault', 'delete', 'pop', 'popitem')
 
@@ -2796,6 +2799,8 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 	if not codec or _LOCK_KIND == 'lockf' or not _codecSupported(codec) or not os.path.isfile(path):
 		return False  # (lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
 	with _unlessStopped(TimeoutError), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
+		if time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO:  # (to look at the end of one member of many MB, and to see it at rest, took 14 ms at each request)
+			return False
 		size = f.seek(0, os.SEEK_END)
 		if not size or _lastByte(f, codec, size, b'') is not None:
 			return
