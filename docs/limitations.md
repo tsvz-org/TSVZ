@@ -1076,7 +1076,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   A job written in two writes that part within its name (`find`, awk or Python through a buffer; bash's `printf '\njob'` writes the name in one) can be lost, and its pieces are jobs. Seldom, a job written in one write is lost or cut too: one at the end
   of a 4 KiB page of the file (as one longer than a page always is), or one that comes as a `TSVZed`'s rewrite makes its list longer.
   In a `.tsv`-family file of two columns or more that is not compressed, a `TSVZed`'s own rewrite that is killed while another program is between the two writes of a row whose key is there can leave the key's older value gone, or half of the new one in
-  its place (worse than 5.36, which mostly kept the older value there); one killed beside a row that came with its line end in front can bring the older value back, which 5.36 did too.
+  its place (worse than 5.36, which mostly kept the older value there); one killed beside a row that came with its line end in front can bring the older value back, which 5.36 did too. A new key is then left with half a value more often than in
+  5.36, which more often lost its row whole.
 - The way out: `tsvz append`.
 - Why: a kill ends a write between two pages, and nobody can tell where a writer goes on.
 - Revisit when: somebody loses a job so.
