@@ -40739,6 +40739,7 @@ def test_a_warning_that_nobody_reads_holds_no_other_program_up(tmp_path, call):
 		os.close(writes)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='nothing is held back on Windows: _lockFile notes no lock there')
 def test_what_is_said_while_a_file_is_locked_comes_right_behind_the_unlock(tmp_path, capsys):
 	p, other, said = str(tmp_path / 's.tsv'), str(tmp_path / 'o.tsv'), []
 	_touch(p, b'a\t1\n')
@@ -40764,6 +40765,7 @@ def test_what_is_said_while_a_file_is_locked_comes_right_behind_the_unlock(tmp_p
 	assert capsys.readouterr().err == 'three\nfour\n'
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='nothing is held back on Windows')
 def test_a_program_that_holds_the_file_itself_is_told_at_once(tmp_path, capsys):
 	# (what was said while it held get_file_obj() came once it let go of that, and never where it ended first)
 	p, other = str(tmp_path / 's.tsv'), str(tmp_path / 'o.tsv')

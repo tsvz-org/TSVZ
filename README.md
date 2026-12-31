@@ -583,7 +583,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 - A `setdefault` of a key that is there, and a `pop` of one that is not, through a `TSVZClient` are as quick as in 5.36 again on a store that `gzip` made in one block of over 1 MB, once nothing has been written to it for a minute (14 ms each in 5.37).
 - **A `tsvz` command, `appendTabularFile()` or a `TSVZClient` that appends to a compressed file waits where its text stops within a row** until the program that writes it has gone on, or nothing has come for 1 s. `bgzip` and `pbzip2` cut their text at a count of bytes, and the row that lay across the cut was lost, its pieces rows: of 12 appends beside such a program 11 rows lost and 22 made up, now none.
   Beside a program that writes each line end first (`printf '\nk\tv' | gzip -c >>`) it waits for three more rows, or a few.
-- **A program whose standard error is a full pipe that nobody reads no longer keeps a store locked while it stands in a warning:** what it has to say comes once the lock is let go of.
+- **A program whose standard error is a full pipe that nobody reads no longer keeps a store locked while it stands in a warning:** what it has to say comes once the lock is let go of (not on Windows).
 - The upgrade notes of 5.29 and older are in [docs/upgrading.md](docs/upgrading.md).
 
 ## Upgrading to 5.37 from 5.36
