@@ -40651,3 +40651,45 @@ def test_a_client_looks_for_no_block_in_a_store_that_nothing_was_written_to_for_
 			assert c.setdefault('a', '2') == ['a', '1'] and bool(looks) == seen
 			del looks[:]
 			assert c.pop('b', None) is None and bool(looks) == seen
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.bz2', 'tsv.xz'])
+@pytest.mark.parametrize('how', ['command', 'function', 'client'])
+def test_an_append_waits_for_the_rest_of_a_row_that_a_program_cuts_at_a_count_of_bytes(tmp_path, monkeypatch, suffix, how):
+	# (`bgzip` and `pbzip2` do: the row that lay across two members was lost, and its pieces were rows: over 12 appends 15 to 20 lost and 10 made up)
+	p, text = str(tmp_path / ('q.' + suffix)), b''.join(b'late%d\tv%d\n' % (i, i * i) for i in range(50))
+	pieces = [_member(suffix, text[i:i + 61]) for i in range(0, len(text), 61)]
+	_touch(p, _member(suffix, b'a\t1\n') + pieces[0])
+	left = _goes_on_in_pieces(monkeypatch, p, pieces[1:])
+	if how == 'command':
+		assert _run('append', p, 'mine', '1')[0] == 0
+	elif how == 'function':
+		TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	else:
+		with TSVZ.TSVZClient(p) as c:
+			c['mine'] = ['mine', '1']
+	monkeypatch.undo()
+	assert left == [] or any(text[:61 * (len(pieces) - len(left))].endswith(b'\n') for _ in left)  # (a member that ends right where a row does is an end)
+	for piece in left:
+		_append_external(p, piece)
+	assert TSVZ.readTabularFile(p, header='', verbose=False) == dict([('a', ['a', '1']), ('mine', ['mine', '1'])] + [('late%d' % i, ['late%d' % i, 'v%d' % (i * i)]) for i in range(50)])
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz'])
+def test_an_append_does_not_wait_for_an_end_beside_a_program_that_writes_the_line_end_first(tmp_path, monkeypatch, suffix):
+	# (`printf '\nk\tv' | gzip -c >>` again and again: no member of it ends a line, and there is always another one)
+	p, made, real = str(tmp_path / ('q.' + suffix)), [], time.sleep
+	_touch(p, _member(suffix, b'a\t1\nb\t2'))
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL:
+			made.append('late%d' % len(made))
+			assert len(made) < 40, 'it goes on waiting'
+			_append_external(p, _member(suffix, b'\n%s\t1' % made[-1].encode()))
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	monkeypatch.undo()
+	assert len(made) == TSVZ._ENDS_FIRST
+	_append_external(p, _member(suffix, b'\nlast\t1\n'))
+	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b', 'mine', 'last'} | set(made)

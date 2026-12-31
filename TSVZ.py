@@ -2764,12 +2764,27 @@ def _lastByte(f, codec, size, padding=b'\0'):
 		try:
 			text = decompressor.decompress(view[start:start + (1 << 12)])  # (small pieces: what one decodes to is held, and xz text can shrink 40-fold)
 		except Exception as e:  # (damage, or a member's bytes that look like a beginning)
-			_raiseNoMemory(e)
-			if not (type(e) is OSError or type(e).__name__ in ('error', 'LZMAError', 'ZstdError', 'EOFError')):
-				raise  # (a signal handler's, such as a time limit's TimeoutError: it ends the wait)
+			_raiseUndecoded(e)
 			return None
 		start, last = start + (1 << 12), text[-1:] or last
 	return last if decompressor.eof and not (decompressor.unused_data + tail[start:]).strip(padding) else None
+
+
+def _raiseUndecoded(e):
+	"""Raise ``e``, which a decoder's call raised, where it is no word of the decoder on its bytes: no memory, or a signal handler's (a time limit's TimeoutError ends a wait)."""
+	_raiseNoMemory(e)
+	if not (type(e) is OSError or type(e).__name__ in ('error', 'LZMAError', 'ZstdError', 'EOFError')):
+		raise e
+
+
+def _beginsWithLineEnd(f, codec, at):
+	"""Whether the member at ``at`` of the open file is seen to begin with a line end."""
+	f.seek(at)
+	try:
+		return _newDecompressor(codec).decompress(f.read(1 << 12))[:1] == b'\n'
+	except Exception as e:
+		_raiseUndecoded(e)
+		return False
 
 
 def _atRest(f, size):
@@ -2789,8 +2804,8 @@ _APPENDS = ('set', 'append', 'setdefault', 'delete', 'pop', 'popitem')
 
 
 def _awaitBlock(path, operation='append', delimiter='\t'):
-	"""Wait until the last member of the compressed file ``path`` is whole (_lastByte) or at rest (_atRest), where a program that takes no lock is writing it just now
-	(`gzip -c rows >> store`): an append between two of its pieces would break it. Asked by path, right before the request itself, by a command, a TSVZClient and
+	"""Wait until the last member of the compressed file ``path`` is whole and ends a line (_lastByte), or is at rest (_atRest), where a program that takes no lock is writing it just now
+	(`gzip -c rows >> store`; `bgzip` and `pbzip2` cut their text into members at a count of bytes): an append between two of its pieces would break it, or the row that goes on in the next. Asked by path, right before the request itself, by a command, a TSVZClient and
 	appendTabularFile(), which hold nothing then, have the file not open and have told nobody that a row is taken: so a Ctrl-C or a time limit in here leaves everything as it
 	was, and a file that is put in the place of this one meanwhile is the one written to. Nobody else waits: a TSVZed and the writer of a `tsvz serve` hold rows that
 	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits.
@@ -2802,34 +2817,42 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 		if time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO:  # (to look at the end of one member of many MB, and to see it at rest, took 14 ms at each request)
 			return False
 		size = f.seek(0, os.SEEK_END)
-		if not size or _lastByte(f, codec, size, b'') is not None:
-			return
+		seen = _lastByte(f, codec, size, b'') if size else b''
+		if seen in (b'', b'\n'):
+			return False
 		if operation in ('delete', 'pop', 'popitem') and not _isSpecPath(path) and _legacyFileWidth(
 				map(_legacyRawLine, _firstLines(f, codec)), (), False, 'utf8', delimiter) <= 1:
 			return False  # (a list of one column, out of which the key's lines are taken: such a block stays where it is, _dropKeys)
 		try:
 			_waitBegins(f.fileno(), path, _AT_BLOCK)
-			_untilWhole(f, codec, size)
+			_untilWhole(f, codec, size, seen)
 		finally:
 			_WAITS.pop(f.fileno(), None)
 		return True
 	return False
 
 
+#: After how many members in a row that begin with a line end, each behind one that ends within a line, an append takes it that their program writes the line end first
+#: (`printf '\njob' | gzip -c >>`): each line is whole then, and there is no end to wait for. Text that is cut at a count of bytes is so by chance: of rows of 50 bytes one cut
+#: in 50, three in a row one in 125,000.
+_ENDS_FIRST = 3
 
-def _untilWhole(f, codec, size):
-	"""The loops of _awaitBlock, in a function of their own (as _writeAll's is), from the look that found no whole member at the end of ``size`` bytes. Not even zero bytes
+
+def _untilWhole(f, codec, size, seen):
+	"""The loops of _awaitBlock, in a function of their own (as _writeAll's is), from the look that saw ``seen`` (_lastByte) at the end of ``size`` bytes. Not even zero bytes
 	may stand behind the last member here: another program's rewrite, a pop's, puts its copy and a page of them behind a block that is under way, while it works. Such an
 	end counts once it is at rest. No longer than the file has its name: the one that is put in its place is the one written to."""
-	seen = None
-	while size and seen is None and _fileIdentity(os.stat(f.name)) == _fileIdentity(os.fstat(f.fileno())):
-		since = time.monotonic()
+	first = 0
+	while size and seen not in (b'', b'\n') and first < _ENDS_FIRST and _fileIdentity(os.stat(f.name)) == _fileIdentity(os.fstat(f.fileno())):
+		since, end = time.monotonic(), size
 		while f.seek(0, os.SEEK_END) == size:
 			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT and f.seek(0, os.SEEK_END) == size:  # (whatever its time says: a `touch` moves that too. Looked at once
 				# more: this process can have been held up itself, by a Ctrl-Z or a busy host, while the other went on)
 				return
-		size = f.seek(0, os.SEEK_END)
+		size, whole = f.seek(0, os.SEEK_END), seen
 		seen = _lastByte(f, codec, size, b'')
+		if whole and seen is not None:
+			first = first + 1 if _beginsWithLineEnd(f, codec, end) else 0
 
 
 def _writeAll(fd, data):

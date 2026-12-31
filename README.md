@@ -574,12 +574,15 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **Worse than in 5.37:**
 - While another program has a job list open whose last line has no end yet (`printf '\njob' >>`, another worker), a `popitem` gives the job in front of that line, not that one. So it does on a share, a Mac or in another user's file where the list has changed within the last 0.03 s.
 - Such a `popitem` writes the list anew instead of cutting off its end, with three syncs for one: on a slow disk, or with some thousand jobs or more, it can take longer than in 5.37 (beside a `tail -f` 14 ms for 25 with 200 jobs, 43 for 41 with 3,000).
+- An append to a compressed file whose text stops within a row, and that was written less than 2 s ago (`printf 'a\t1' | gzip > s.tsv.gz`), takes some 1 s longer, once.
 
 **What a script would notice:**
 - **A `popitem`, `pop` or `delete` from a job list no longer waits 10 ms, under the lock, for a last line without its end,** unless there is no other job to take or it reads like the one that is taken: a line that a program can be within just now is left to it. With 200 jobs one takes 4 ms for 25 where nobody else has the list open. Beside `printf '\njob' >>` four workers of a very busy machine took 6.9 jobs a second by commands and 14.3 through a `TSVZClient`, with 5.37 5.5 and 8.8, and lost 15 of 4,224 and 2 of 2,695, with 5.37 13 of 2,168 and 4 of 1,545. Beside a program that writes each job in two writes they lost 9 of 2,010 and 155 of 15,339, with 5.37 52 of 1,959 and 198 of 15,375.
 - **An append with a header and `strict=True` looks at the header of the file that it writes to,** once it has the lock. Up to 5.37 a file put in the store's place while it waited got the row under another header.
 - **A `tsvz stop` while a `pop`, `popitem` or `setdefault` waits for a compressed block no longer fails it** (exit status 1, "may or may not have been applied", though nothing was sent): it is made on the files. A `TSVZClient` that another thread closes while a write of it waits so writes the row; it raised `AttributeError`.
 - A `setdefault` of a key that is there, and a `pop` of one that is not, through a `TSVZClient` are as quick as in 5.36 again on a store that `gzip` made in one block of over 1 MB, once nothing has been written to it for a minute (14 ms each in 5.37).
+- **A `tsvz` command, `appendTabularFile()` or a `TSVZClient` that appends to a compressed file waits where its text stops within a row** until the program that writes it has gone on, or nothing has come for 1 s. `bgzip` and `pbzip2` cut their text at a count of bytes, and the row that lay across the cut was lost, its pieces rows: of 12 appends beside such a program 11 rows lost and 22 made up, now none.
+  Beside a program that writes each line end first (`printf '\nk\tv' | gzip -c >>`) it waits for three more rows, or a few.
 
 ## Upgrading to 5.37 from 5.36
 
