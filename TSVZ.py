@@ -1641,7 +1641,9 @@ def _openLine(f):
 	program can be within it just now, and it is left to that one. b'' where there is none, or where it is one of the list.
 	No wait but for the only line that is left (_legacyDropKeys), and for an old one: a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and
 	has begun the next one after any. An old one has to stand still too, as long as in 5.37 (_stoodStill): that it is old, the file's time says, and that is a server's, whose clock can be off (by
-	2 s: one client lost 437 of 3,000 jobs that a program wrote in two writes each, 5.37 19), or a whole second (ext3: 135 of 3,000 that a script wrote with two commands each, 5.37 none)."""
+	2 s: one client lost 437 of 3,000 jobs that a program wrote in two writes each, 5.37 19), or a whole second (ext3: 135 of 3,000 that a script wrote with two commands each, 5.37 none).
+	Old: not changed for _JUST_NOW where nobody is seen to have the list open; for _LONG_AGO where somebody has: that can be the next of several workers, or a `tail -f`, which keeps it open
+	for as long as jobs are left."""
 	f.seek(max(f.size - 1, 0))
 	if f.read(1) in (b'', b'\n'):
 		return b''
@@ -1650,7 +1652,7 @@ def _openLine(f):
 	f.size = size = f.seek(0, os.SEEK_END)  # (under the lease: what was being written is whole)
 	if alone:
 		_alone(fd, False)
-	if alone is not False and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW:
+	if abs(time.time() - os.fstat(fd).st_mtime) >= (_JUST_NOW if alone is not False else _LONG_AGO):  # (who has it open can be the next worker, or a `tail -f`)
 		f.size = _stoodStill(f.f)
 		return b''
 	f.seek(_lastNewlineEnd(f, size))
@@ -2832,7 +2834,7 @@ def _atRest(f, size):
 	return f.seek(0, os.SEEK_END) == size and not time.time() - os.fstat(f.fileno()).st_mtime < 2 * _CUT_WAIT  # (a time still to come counts as just now)
 
 
-#: How old a store's last change is, in seconds, for nobody to be within a block of it (_awaitBlock): a minute. Of a program that pauses that long within one nobody would wait for the next piece
+#: How old a store's last change is, in seconds, for nobody to be within a block of it (_awaitBlock), or within a list's open last line (_openLine): a minute. Of a program that pauses that long within a block nobody would wait for the next piece
 #: anyway (_atRest), and a server's clock that is behind makes a file look older than it is, by some seconds mostly.
 _LONG_AGO = 60
 #: The requests that append to a store: a pop and a delete too, their deletion lines.

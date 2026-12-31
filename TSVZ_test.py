@@ -40545,6 +40545,20 @@ def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path
 	assert _bytes(p) == (b'j1\nj' if abs(ago) < 1 else b'j1\nj2\n')
 
 
+@pytest.mark.parametrize('ago, given, left, waited', [(61, 'j3\n', b'j1\nj2\n', 2), (55, 'j2\n', b'j1\nj3', 0)], ids=['a minute old', 'younger'])
+def test_a_last_line_that_is_a_minute_old_is_a_job_whoever_has_the_list_open(tmp_path, monkeypatch, ago, given, left, waited):
+	# (who has it open can be the next of several workers, or a `tail -f`: a list without a last line end was written anew at every popitem until it was empty, however old it was.
+	# It still stands still first: the file's time can be wrong)
+	p, waits, real = str(tmp_path / 'jobs.tsv'), [], TSVZ._settled
+	_touch(p, b'j1\nj2\nj3')
+	os.utime(p, (time.time() - ago,) * 2)
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: False)
+	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
+	assert _run('popitem', p)[:2] == (0, given)
+	assert _bytes(p) == left and waits == [1] * waited
+
+
 @pytest.mark.parametrize('lease', [None, True], ids=['a server that is 2 s behind', 'a file system of whole seconds'])
 def test_a_clock_that_is_off_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch, lease):
 	# (each list looks old there. Beside a program that writes each job in two writes one client lost 437 of 3,000 on such a share, with 5.37 19; on ext3, where a file's time is a whole second,
