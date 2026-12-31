@@ -571,13 +571,13 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 **Upgrade if programs append to compressed files with `gzip -c >>` while others use them, or if scripts are stopped with a Ctrl-C.** The file formats are unchanged. Restart a running `tsvz serve`.
 
-**Worse than in 5.36:** several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (9 of 54,000 jobs and 9 of 9,000 in two runs; up to 5.36 none,
-as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`. A `tsvz append` or `set` to a compressed file (and a `delete` or `pop` in one of two columns or more) can now wait for as long as somebody goes on writing
-blocks into it, such as `cat big.gz >> store` (killed meanwhile, it has written nothing), and takes up to 1 s longer right behind a block of more than about 1 MB compressed.
+**Worse than in 5.36:** several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (5 of 2,782 on CentOS 7, 9 of 9,000 and 9 of 54,000 elsewhere; up to 5.36 none,
+as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`. A write to a compressed file by a `tsvz` command, `appendTabularFile()` or a `TSVZClient` (but a `delete` or `pop` in a list of
+one column) can now wait for as long as somebody goes on writing blocks into it, such as `cat big.gz >> store` (killed meanwhile, it has written nothing; a client's `timeout` does not end this wait), and takes up to 1 s longer right behind a block of more than about 1 MB compressed.
 
 - **A `tsvz` command, `appendTabularFile()` or a `TSVZClient` that appends to a compressed file no longer breaks a block that is under way as it comes** (`gzip -c >>` of many rows, which writes it in pieces): before it opens the file, takes a
   lock or asks a server, it waits until the block is whole, or nothing has come for 1 s. Up to 5.36 it wrote between two pieces and the block's rows were lost: beside `gzip -c` of 1 to 12 MB of rows all 120 such blocks stayed whole, up to 5.36 1 of 120.
-  A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait, and breaks such a block as up to 5.36.
+  A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait, and breaks such a block as up to 5.36; so does a write into a numbered part of a `.tsvz` store.
   On a share whose server's clock is 2 s or more behind, it waits 10 ms only, and the block can still be broken. So can one that begins while the
   append is made: beside a program that writes blocks one right after another, give your rows to `tsvz append` too (`... | tsvz append STORE -`).
   Behind a writer killed within the last 2 s, it waits up to 1 s, once. A `pop` from a compressed file of two columns or more, or a `.tsvz`, waits so too and gives what
