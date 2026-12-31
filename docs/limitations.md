@@ -1071,7 +1071,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   tsvz serve must never lose its row to a kill".
 
 ### A killed `pop` can lose a job that another program is just adding
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a `pop` or `popitem` from a list of one column (a `delete`, or a `TSVZed`'s own rewrite of it) is killed (SIGKILL, out of memory) while a program that takes no lock adds a job.
   A job written in two writes that part within its name (`find`, awk or Python through a buffer; bash's `printf '\njob'` writes the name in one) can be lost, and its pieces are jobs. Seldom, a job written in one write is lost or cut too: one at the end
   of a 4 KiB page of the file (as one longer than a page always is), or one that comes as a `TSVZed`'s rewrite makes its list longer.
@@ -1080,20 +1080,23 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `tsvz append`.
 - Why: a kill ends a write between two pages, and nobody can tell where a writer goes on.
 - Revisit when: somebody loses a job so.
+- Approved: chief's decision C1940, 2026-12-31, not the user's words. The user did not ask for it. No undo is known.
 
 ### A job list that is written with `>` while workers take from it loses jobs
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within a line, and that line reads as another job.
   A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. In every version so far.
 - The way out: write the list with `>>`, or under another name and `mv` it there.
 - Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
 - Revisit when: somebody loses a job so.
+- Approved: chief's decision C1940, 2026-12-31, not the user's words. The user did not ask for it. No undo is known.
 
 ### An append to a new store that gets no lock leaves an empty file
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: on an NFS mount without its lock service `tsvz append new.tsv k v` fails with `No locks available`, exit status 1, and an empty `new.tsv` is there. It reads as an empty store.
 - Why: the file is made before it can be locked. To remove it again could take a row that another host has just written into it.
 - Revisit when: somebody is misled by such a file.
+- Approved: chief's decision C1940, 2026-12-31, not the user's words. The user did not ask for it. To undo, the user says: "remove it again".
 
 ### A delete made while a popped row is put back is undone
 - Kind: known limitation
@@ -1301,7 +1304,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     list of one column (a `TSVZed`'s own from 5.37 only) leaves a block that is not all there yet behind the text (5.36), and loses it only where a piece of it comes in the instant of the cut.
     A `tsvz` command, `appendTabularFile()` and a `TSVZClient` wait, before they open the file, take a lock or ask a server, until a block that is under way is whole, or nothing has come for 1 s (5.37; beside `gzip -c` of 1 to 12 MB
     of rows all 120 such blocks stayed whole, up to 5.36 1 of 120). A `TSVZed`'s own rewrite leaves such a block there too, unless nothing has come for 2 s (5.37).
-    Proposed, not approved yet: a program that keeps a `TSVZed` or a `TSVZedLite` open does not wait, and breaks such a block, as up to 5.36: a `TSVZed` holds rows that it has taken, which a kill in the wait would lose, and a `TSVZedLite` is made for
+    A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait, and breaks such a block, as up to 5.36: a `TSVZed` holds rows that it has taken, which a kill in the wait would lose, and a `TSVZedLite` is made for
     one writer. A program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does any block on a share whose server's clock is 2 s or more behind, where an append waits 10 ms only. So does one that goes into a numbered part of a `.tsvz` store (`s.tsvz.2.gz`), which is not looked at. So does any on a kernel that has `lockf` locks alone (CentOS 7.0 to 7.4), where nobody waits. So does one that begins a block while an append is made:
     beside a program that writes blocks of 400 rows all the time, some 3 ms apart, one program's appends broke 153 of 674 and 160 of 629 blocks (5.36: 305 of 618 and 379 of 613), four programs' 416 of 725 and 428 of 674 (5.36: 614 of 767 and 433 of 677). The way out: `... | tsvz append s.gz -`. And where blocks of more than about 1 MB compressed follow each other without a pause of 1 s (a loop of
     `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 to 10 s, and `timeout` or a Ctrl-C ends it.
@@ -1318,7 +1321,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
   "the scrub compares the old text once more before it writes". Widened in 5.35 to 4,000 to 10,000 single rows a second: chief's decision C1814, 2026-12-29, not the user's words; to undo:
   "both wait for a cut that knows an even stream and cuts right behind a row there". The long block of this host on a share: chief's decision C1815, 2026-12-29, not the user's words; to undo:
-  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB). The moment of the cut: chief's decision C1838, 2026-12-30, not the user's words; to undo: "TSVZ: no lease, a cut goes by the pauses alone". Widened to several workers that take jobs from one list beside a shell's `>>`: chief's decision C1844, 2026-12-30, not the user's words; to undo: "TSVZ: a pop writes spaces over its job's line in place of the cut", in 5.37. Then the user, 2026-12-30: "Leave it, use tsvz append (Recommended)". The option as they saw it: "It stays as in 5.36, a known limitation; README and the notes tell scripts to add jobs with `tsvz append`. Nothing more is built."
+  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB). The moment of the cut: chief's decision C1838, 2026-12-30, not the user's words; to undo: "TSVZ: no lease, a cut goes by the pauses alone". Widened to several workers that take jobs from one list beside a shell's `>>`: chief's decision C1844, 2026-12-30, not the user's words; to undo: "TSVZ: a pop writes spaces over its job's line in place of the cut", in 5.37. Then the user, 2026-12-30: "Leave it, use tsvz append (Recommended)". The option as they saw it: "It stays as in 5.36, a known limitation; README and the notes tell scripts to add jobs with `tsvz append`. Nothing more is built." What an append's wait for a compressed block does not cover, and that this wait has no limit: chief's decision C1940, 2026-12-31, not the user's words; to undo: "take the wait out of 5.37", "a limit on that wait".
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
