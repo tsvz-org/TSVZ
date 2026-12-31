@@ -572,16 +572,17 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **Upgrade if programs append to compressed files with `gzip -c >>` while others use them, or if scripts are stopped with a Ctrl-C.** The file formats are unchanged. Restart a running `tsvz serve`.
 
 **Worse than in 5.36:** several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (9 of 54,000 jobs and 9 of 9,000 in two runs; up to 5.36 none,
-as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`. An append to a compressed file (and a `pop` from one of two columns or more) can now wait for as long as somebody goes on writing blocks into it,
-such as `cat big.gz >> store`, and a `tsvz serve` can answer its other requests some 2 s later meanwhile.
+as its `pop`s mostly stood still until the shell paused): add jobs with `tsvz append`. A `tsvz append` to a compressed file (and a `pop` from one of two columns or more) can now wait for as long as somebody goes on writing blocks into it,
+such as `cat big.gz >> store` (killed meanwhile, it has written nothing), and takes up to 1 s longer right behind a block of more than about 1 MB compressed.
 
-- **A `tsvz append` (and any append of TSVZ's own) to a compressed file no longer breaks a block that is under way as the append comes** (`gzip -c >>` of many rows, which writes it in pieces): it waits, holding no lock, until
-  the block is whole, or nothing has come for 1 s. Up to 5.36 it wrote between two pieces and the block's rows were lost: beside `gzip -c` of 1 to 12 MB of rows, quiet or busy, all 432 such blocks stayed whole, up to 5.36 none.
+- **A `tsvz` command, `appendTabularFile()` or a `TSVZClient` that appends to a compressed file no longer breaks a block that is under way as it comes** (`gzip -c >>` of many rows, which writes it in pieces): before it opens the file, takes a
+  lock or asks a server, it waits until the block is whole, or nothing has come for 1 s. Up to 5.36 it wrote between two pieces and the block's rows were lost: beside `gzip -c` of 1 to 12 MB of rows all 120 such blocks stayed whole, up to 5.36 1 of 120.
+  A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait, and breaks such a block as up to 5.36.
   On a share whose server's clock is 2 s or more behind, it waits 10 ms only, and the block can still be broken. So can one that begins while the
-  append waits for the lock or looks: beside a program that writes blocks one right after another, give your rows to `tsvz append` too (`... | tsvz append STORE -`).
-  Behind a block of more than about 1 MB compressed, or a writer killed within the last 2 s, it waits up to 1 s, once. A `pop` from a compressed file of two columns or more, or a `.tsvz`, waits so too and gives what
+  append is made: beside a program that writes blocks one right after another, give your rows to `tsvz append` too (`... | tsvz append STORE -`).
+  Behind a writer killed within the last 2 s, it waits up to 1 s, once. A `pop` from a compressed file of two columns or more, or a `.tsvz`, waits so too and gives what
   the block says; one from a list of one column does not wait, takes its job from in front of the block, and a `delete` of a job inside it does nothing, exit status 0: run it again once the writer is done.
-  A `TSVZed`'s own rewrite, or its `close()`, now leaves such a block where it is. Up to 5.36 it left the block out, with a `.damaged-` copy.
+  A `TSVZed`'s own rewrite now leaves such a block where it is. Up to 5.36 it left the block out, with a `.damaged-` copy.
 - **A `pop` or `popitem` from a job list ends beside a program that appends each job with the line end in front of it** (`printf '\njob'`), one right after another; one that is killed there keeps that program's newest job, unless that job stands at the end of a 4 KiB page of the file.
   Up to 5.36 it waited until that program paused for 10 ms (beside 200 jobs a second one `popitem` took 87 s).
   Where only `lockf` locks work (and on Windows, by the code; not run there) it also ends beside a program that rewrites the list all the time.
