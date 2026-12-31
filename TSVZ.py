@@ -2790,22 +2790,26 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 	(`gzip -c rows >> store`): an append between two of its pieces would break it. Asked by path, right before the request itself, by a command, a TSVZClient and
 	appendTabularFile(), which hold nothing then, have the file not open and have told nobody that a row is taken: so a Ctrl-C or a time limit in here leaves everything as it
 	was, and a file that is put in the place of this one meanwhile is the one written to. Nobody else waits: a TSVZed and the writer of a `tsvz serve` hold rows that
-	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits."""
+	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits.
+	Returns whether it waited: the caller's server can have stopped since."""
 	codec = operation in _APPENDS and _fileCodec(path)
 	if not codec or _LOCK_KIND == 'lockf' or not _codecSupported(codec) or not os.path.isfile(path):
-		return  # (lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
+		return False  # (lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
 	with _unlessStopped(TimeoutError), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
 		size = f.seek(0, os.SEEK_END)
 		if not size or _lastByte(f, codec, size, b'') is not None:
 			return
 		if operation in ('delete', 'pop', 'popitem') and not _isSpecPath(path) and _legacyFileWidth(
 				map(_legacyRawLine, _firstLines(f, codec)), (), False, 'utf8', delimiter) <= 1:
-			return  # (a list of one column, out of which the key's lines are taken: such a block stays where it is, _dropKeys)
+			return False  # (a list of one column, out of which the key's lines are taken: such a block stays where it is, _dropKeys)
 		try:
 			_waitBegins(f.fileno(), path, _AT_BLOCK)
 			_untilWhole(f, codec, size)
 		finally:
 			_WAITS.pop(f.fileno(), None)
+		return True
+	return False
+
 
 
 def _untilWhole(f, codec, size):
@@ -13438,10 +13442,19 @@ class TSVZClient(MutableMapping):
 				bulk = None if bulk is None else [self._encoded(text) for text in bulk]
 		options = (['--sync'] if write and self._sync else []) + (['--x-written'] if write else [])
 		line = '\t'.join(options + fields)
-		_awaitBlock(self._fileName, fields[0], self.delimiter)  # (before the lock: other threads' requests go on)
+		backend = self._backend
+		waited = _awaitBlock(self._fileName, fields[0], self.delimiter)  # (before the lock: other threads' requests go on)
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 			with self._lock:  # one request at a time on the shared connection
-				if self._cut:  # a Ctrl-C cut the last request: its reply may still come, and would answer this one
+				if waited and backend is not None and self._backend is None:  # (closed in that wait, which another thread's close() did not see: this row is still to go)
+					once = TSVZClient.__new__(TSVZClient)
+					once.__dict__.update(self.__dict__, _backend=_UNCONNECTED)
+					once._afterFork()
+					with once:
+						return once._request(fields, write, bulk, retry)
+				# A Ctrl-C cut the last request: its reply may still come, and would answer this one. After a wait: the handler can have stopped meanwhile, and
+				# a pop, which is sent once, would then be told as one that may have been made.
+				if self._cut or waited and isinstance(self._backend, _ServeConnection):
 					self._backend.close()
 					self._connect()
 					self._cut = False  # (after the connect: one that fails leaves the next request to try again)
@@ -14400,8 +14413,8 @@ def _cliRepeatable(args, delimiter, bulk):
 	return not any(_specStrippable(key, delimiter) for key in keys)
 
 
-def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
-	"""Run a command line through STORE's handler; print the response as the files would give it (§20.8).
+def _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk):
+	"""Run a command line through STORE's handler; print the response as the files would give it (§20.8). ``bulk``: _cliBulk's records.
 
 	Where the handler goes away before it answers, a read is done on the files, and so is a command that may be made
 	twice (_cliRepeatable), once that handler is gone. Any other may or may not have been applied."""
@@ -14415,8 +14428,6 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout):
 			logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e),
 						  'warning')
 			return _cliEngineOp(args, delimiter, logger, stdin, stdout)
-	bulk = _cliBulk(args, delimiter, logger, stdin)
-	_awaitBlock(args.store, args.operation, delimiter)
 	try:
 		written = ['--x-written'] if args.operation in ('set', 'append', 'delete') else []
 		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
@@ -14488,9 +14499,17 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 			connection = _cliHandler(args, delimiter, logger)
 			if connection is not None:
 				try:
-					return _cliRouted(connection, args, delimiter, logger, stdin, stdout)
+					bulk = _cliBulk(args, delimiter, logger, stdin)
+					if not _awaitBlock(args.store, args.operation, delimiter):
+						return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
 				finally:
 					connection.close()
+				# (the handler can have stopped in that wait, and a `pop`, which is sent once, would then be told as one that may have been made)
+				connection = _cliHandler(args, delimiter, logger)
+				if connection is None:
+					return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
+				with contextlib.closing(connection):
+					return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
 			run = {'serve': _cliServe, 'stop': _cliStop}.get(args.operation, _cliEngineOp)
 			return run(args, delimiter, logger, stdin, stdout)
 	except _CliUsageError as e:

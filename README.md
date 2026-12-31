@@ -578,6 +578,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 **What a script would notice:**
 - **A `popitem`, `pop` or `delete` from a job list no longer waits 10 ms, under the lock, for a last line without its end,** unless there is no other job to take or it reads like the one that is taken: a line that a program can be within just now is left to it. With 200 jobs one takes 4 ms for 25 where nobody else has the list open. Beside `printf '\njob' >>` four workers of a very busy machine took 6.9 jobs a second by commands and 14.3 through a `TSVZClient`, with 5.37 5.5 and 8.8, and lost 15 of 4,224 and 2 of 2,695, with 5.37 13 of 2,168 and 4 of 1,545. Beside a program that writes each job in two writes they lost 9 of 2,010 and 155 of 15,339, with 5.37 52 of 1,959 and 198 of 15,375.
 - **An append with a header and `strict=True` looks at the header of the file that it writes to,** once it has the lock. Up to 5.37 a file put in the store's place while it waited got the row under another header.
+- **A `tsvz stop` while a `pop`, `popitem` or `setdefault` waits for a compressed block no longer fails it** (exit status 1, "may or may not have been applied", though nothing was sent): it is made on the files. A `TSVZClient` that another thread closes while a write of it waits so writes the row; it raised `AttributeError`.
 
 ## Upgrading to 5.37 from 5.36
 
