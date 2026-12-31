@@ -40937,8 +40937,8 @@ def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_mem
 	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b', 'mine'} | set(made)
 
 
-@pytest.mark.parametrize('lines, ago', [(b'j1\nj2\nj', 5), (b'j', 5), (b'j', 0)], ids=['others in front, an old list', 'the only line, an old list', 'the only line, just written'])
-def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_taken(tmp_path, monkeypatch, lines, ago):
+@pytest.mark.parametrize('lines, ago, at', [(b'j1\nj2\nj', 5, 2), (b'j', 5, 3), (b'j', 0, 3)], ids=['others in front, an old list', 'the only line, an old list', 'the only line, just written'])
+def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_taken(tmp_path, monkeypatch, lines, ago, at):
 	# (one wait of 10 ms. Up to 5.37 a pop waited so in its read and again in its rewrite: beside such writers on a share whose clock is off the one wait gave four times the fronts)
 	p, rest, real, slept = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep, []
 	_touch(p, lines)
@@ -40948,7 +40948,7 @@ def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_t
 	def sleeps(seconds):
 		if seconds == TSVZ._HOLD_STILL:
 			slept.append(1)
-			if len(slept) == 2 and rest:  # (in the second 10 ms)
+			if len(slept) == at and rest:  # (in the second 10 ms of the pop's own wait: a list of one line is first waited for 10 ms as it is read)
 				_append_external(p, rest.pop())
 		real(seconds)
 	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
