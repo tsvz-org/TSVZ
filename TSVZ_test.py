@@ -40842,3 +40842,15 @@ def test_a_ctrl_c_as_a_client_connects_anew_after_a_wait_leaves_it_to_the_next_r
 			c.popitem()
 		monkeypatch.undo()
 		assert c.popitem()[0] == 'b'
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'csv', 'nsv', 'psv', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('header, errors', [(['job', 'size\n(KB)'], 'strict'), (['job', '<LF>'], 'strict'), (['<sep>', 'b'], 'strict'), (['job', 'x\udcff'], 'surrogateescape')],
+						 ids=['a line break', 'LF', 'sep', 'a surrogate'])
+def test_the_first_strict_append_to_a_new_file_writes_its_rows_whatever_its_header_holds(tmp_path, suffix, header, errors):
+	# (the header as given was compared with line 1 as it was written: "Header mismatch", and the new file held its header alone)
+	if 'tsvz' in suffix and errors == 'surrogateescape':
+		pytest.skip('raises "Header mismatch" up to 5.37 too')
+	p = str(tmp_path / ('new.' + suffix))
+	TSVZ.appendLinesTabularFile(p, [['k1', '1']], header=header, createIfNotExist=True, errors=errors, strict=True, verbose=False)
+	assert 'k1' in TSVZ.readTabularFile(p, header='', verbose=False)

@@ -3921,7 +3921,7 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 	def checked(f):  # (once more under the lock: another file can have been put in the place of the one looked at, as a block was waited for)
 		codec = _fileCodec(fileName)
 		line = next(_firstLines(f, codec), b'').decode(encoding or 'utf8', errors='replace')
-		if line and not _headerMatches(header, line, delimiter):
+		if line and not _headerMatches(header, line, delimiter) and not _headerMatches(_formatHeader(headerLine().decode(encoding or 'utf8', errors='replace'), delimiter=delimiter), line, delimiter):  # (as given, or as this writes it: <LF> for a line end in a cell, ? for what cannot be encoded)
 			f.seek(0)
 			if not codec or _firstLineIn(f, codec):  # (else line 1 was in a damaged member, and is taken for the header, as at the first look)
 				_lineContainHeader(header, line, teeLogger=teeLogger, strict=True, delimiter=delimiter)
