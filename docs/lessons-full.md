@@ -1600,12 +1600,13 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-31 TSVZ 5.38: a pop leaves a list's open last line to a program that has the list open
 - Changed: a `popitem`, `pop` or `delete` from a plain job list no longer waits 10 ms, under the lock, for a last line without its end. A lease says whether anybody else has the list open: if nobody has, the line is a job; if somebody has, it is left to that
-  one, and the job in front of it is taken. A list that changed within the last 0.03 s counts as open too: a script opens it for each piece of a job. It is waited for, twice 10 ms, only where the line is named, nothing else is left, or the list is old (a file's time says that, and it can be a server's or a whole second).
+  one, and the job in front of it is taken. A list that changed within the last 0.03 s counts as open too: a script opens it for each piece of a job. It is waited for, twice 10 ms, only where the line is named, nothing else is left, or the list is old (a file's time says that, and it can be a server's or a whole second). From a list that has not changed for a minute the line is a job whoever has it open (several workers keep it open for each other).
 - Why we had to change: beside `printf '\njob' >>` there is always such a line. The wait gave each job to the next one's arrival, and four workers on CentOS 7 took a fifth of what came.
 - Original design was wrong because: it asked time a question (is somebody within this line?) that the system answers at once, and it asked it under the lock, though there were other jobs to give.
 - Lesson: before a wait for something that is not finished, look whether there is finished work to take instead, and take that. Try the rule for the case where the system cannot answer against a writer that is slow within a line too: to take the line
-  at once there lost 3,626 of 18,809 jobs, the older wait 149 of 15,328, and this rule 92 of 15,278.
+  at once there lost 3,626 of 18,809 jobs, the older wait 149 of 15,328, and this rule's first form 92 of 15,278.
 - Lesson: a lease says who holds a file open now, not that its last line is done: a script opens it anew for each piece of a line. And what replaces a wait has to wait as long as what it replaces did in all: the older code waited in its read and again in its rewrite, and one wait of the two gave four times the fronts of jobs where the clock of a share is off.
+- Lesson: who has a file open can be the asker's own peers (four workers see each other), so a rule that leaves a line to whoever holds it needs an age at which it ends.
 
 ## 2026-12-31 TSVZ 5.38: what is said under a file's lock is said behind it
 - Changed: a message of a thread that holds a store's file lock is kept until that thread has let go of it. All of them pass one function (`_say`), so none of the 30 places that say something had to change.
