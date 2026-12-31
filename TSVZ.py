@@ -840,12 +840,13 @@ def _fsync(fd):
 _PAGE = 4096
 
 @contextlib.contextmanager
-def _unlessStopped():
-	"""Pass over an error of the file system, and no other: what a signal handler raises can be an OSError too (a time limit's TimeoutError), one without a number."""
+def _unlessStopped(but=()):
+	"""Pass over an error of the file system, and no other: what a signal handler raises can be an OSError too (a time limit's TimeoutError), one without a number.
+	``but``: a kind that is raised with one too."""
 	try:
 		yield
 	except OSError as e:
-		if e.errno is None:
+		if e.errno is None or isinstance(e, but):
 			raise
 
 
@@ -2372,6 +2373,12 @@ def _ofdLock(f, kind, start=0, length=0, wait=True):
 	return True
 
 
+if _LOCK_KIND == 'ofd':
+	with contextlib.suppress(OSError), open(os.devnull, 'rb') as _asked:  # (by letting go of a lock that is not held: a kernel that lacks these locks refuses that too)
+		if not _ofdLock(_asked, fcntl.F_UNLCK):
+			_LOCK_KIND = 'lockf'  # (known before the first look at a store: _awaitBlock)
+
+
 #: The descriptors TSVZ holds a lock on: fd -> [kind ('ofd', 'flock' or 'lockf': how it is unlocked), the file's
 #: _fileIdentity, the locking thread's ident, a weak reference to the file object]. Entered before the lock call,
 #: left at the unlock, so a fork at any moment finds every lock the child could inherit (_locksAfterFork).
@@ -2726,6 +2733,8 @@ def _lastByte(f, codec, size, padding=b'\0'):
 			text = decompressor.decompress(view[start:start + (1 << 12)])  # (small pieces: what one decodes to is held, and xz text can shrink 40-fold)
 		except Exception as e:  # (damage, or a member's bytes that look like a beginning)
 			_raiseNoMemory(e)
+			if not (type(e) is OSError or type(e).__name__ in ('error', 'LZMAError', 'ZstdError', 'EOFError')):
+				raise  # (a signal handler's, such as a time limit's TimeoutError: it ends the wait)
 			return None
 		start, last = start + (1 << 12), text[-1:] or last
 	return last if decompressor.eof and not (decompressor.unused_data + tail[start:]).strip(padding) else None
@@ -2751,9 +2760,9 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 	was, and a file that is put in the place of this one meanwhile is the one written to. Nobody else waits: a TSVZed and the writer of a `tsvz serve` hold rows that
 	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits."""
 	codec = operation in _APPENDS and _fileCodec(path)
-	if not codec or not _codecSupported(codec) or not os.path.isfile(path):
-		return
-	with _unlessStopped(), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
+	if not codec or _LOCK_KIND == 'lockf' or not _codecSupported(codec) or not os.path.isfile(path):
+		return  # (lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
+	with _unlessStopped(TimeoutError), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
 		size = f.seek(0, os.SEEK_END)
 		if not size or _lastByte(f, codec, size, b'') is not None:
 			return
@@ -2770,12 +2779,13 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 def _untilWhole(f, codec, size):
 	"""The loops of _awaitBlock, in a function of their own (as _writeAll's is), from the look that found no whole member at the end of ``size`` bytes. Not even zero bytes
 	may stand behind the last member here: another program's rewrite, a pop's, puts its copy and a page of them behind a block that is under way, while it works. Such an
-	end counts once it is at rest."""
+	end counts once it is at rest. No longer than the file has its name: the one that is put in its place is the one written to."""
 	seen = None
-	while size and seen is None:
+	while size and seen is None and _fileIdentity(os.stat(f.name)) == _fileIdentity(os.fstat(f.fileno())):
 		since = time.monotonic()
 		while f.seek(0, os.SEEK_END) == size:
-			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT:  # (whatever its time says: a `touch` moves that too)
+			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT and f.seek(0, os.SEEK_END) == size:  # (whatever its time says: a `touch` moves that too. Looked at once
+				# more: this process can have been held up itself, by a Ctrl-Z or a busy host, while the other went on)
 				return
 		size = f.seek(0, os.SEEK_END)
 		seen = _lastByte(f, codec, size, b'')
@@ -13299,7 +13309,8 @@ class TSVZClient(MutableMapping):
 	  ``TSVZed`` does (a string is split on the delimiter, the key goes first,
 	  the cells of a ``.tsv``-family file are right-stripped).
 	- ``sync=True`` acknowledges every write only after it is on disk.
-	- ``timeout``: seconds to wait for each answer (None: no limit).
+	- ``timeout``: seconds to wait for each answer (None: no limit); not for the wait for a compressed block that another program is
+	  writing, which comes before a write is asked for.
 	- ``fileName``: a relative path is taken as ``TSVZed`` takes it.
 	- ``errors``: 'strict' (the default) raises a ``ValueError`` (``TSVZEncodeError``) for a write whose
 	  key or value cannot be encoded as UTF-8 (a lone surrogate from a non-UTF-8 file name), before

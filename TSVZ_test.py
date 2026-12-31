@@ -39354,6 +39354,20 @@ def test_an_append_waits_for_a_member_that_is_just_being_written(tmp_path, monke
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_an_append_that_is_held_up_itself_as_it_waits_looks_at_the_block_once_more(tmp_path, monkeypatch, suffix):
+	# (stopped for more than 1 s between two looks, by a Ctrl-Z or a busy host, it took its own pause for the other program's, and broke a block that went on)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\t1\n')
+	_touch(p, _member(suffix, b'a\t1\n') + late[:12])
+	monkeypatch.setattr(TSVZ, '_HOLD_STILL', 0.06)
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 0.05)
+	left = _goes_on_in_pieces(monkeypatch, p, [late[12:16], late[16:20], late[20:]])
+	TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	assert left == []
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'late', 'mine']
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
 @pytest.mark.parametrize('ago', [0, -60, 60, 'touched all the time'])  # (-60: a time still to come, as a server's clock that is ahead gives a file that is being written)
 def test_an_append_behind_what_a_killed_writer_left_waits_once(tmp_path, monkeypatch, suffix, ago):
 	# (until nothing has come for 1 s)
@@ -39845,16 +39859,21 @@ def _within(seconds, call):
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsv.xz'])
-def test_zero_bytes_behind_a_whole_member_do_not_end_an_appends_wait_while_they_change(tmp_path, monkeypatch, suffix):
+@pytest.mark.parametrize('begun', [True, False], ids=['there before', 'as it waits'])
+def test_zero_bytes_behind_a_whole_member_do_not_end_an_appends_wait_while_they_change(tmp_path, monkeypatch, suffix, begun):
 	# (a pop's rewrite puts its copy, and a page of zero bytes, behind a block that is under way, while it works: an append took that for a whole end, and broke the
 	# block once the rewrite was done. 12 of 300 on Python 3.6)
 	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\n')
-	as_far = _member(suffix, b'j1\n') + late[:12]
-	_touch(p, as_far + _member(suffix, b'j2\n') + b'\0' * 4096)
+	as_far, copy = _member(suffix, b'j1\n') + late[:12], _member(suffix, b'j2\n') + b'\0' * 4096
+	_touch(p, as_far + copy * begun)
 	waits = _a_block_that_never_stands_still(monkeypatch)
 	appended = threading.Thread(target=TSVZ.appendTabularFile, args=(p, ['mine']), kwargs={'verbose': False}, daemon=True)
 	appended.start()
 	try:
+		assert waits.wait(20)
+		if not begun:
+			_append_external(p, copy)
+			waits.clear()
 		assert waits.wait(20) and appended.is_alive()
 	finally:
 		os.truncate(p, len(as_far))  # (the rewrite is done: the block is at the end again)
@@ -39882,7 +39901,7 @@ def test_an_append_that_waits_for_a_block_holds_no_lock_and_a_popitem_goes_on(tm
 
 @pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-@pytest.mark.parametrize('request_', ['set', 'pop', 'delete', 'setdefault'])
+@pytest.mark.parametrize('request_', ['set', 'pop', 'popitem', 'delete', 'setdefault'])
 @pytest.mark.parametrize('by', ['command', 'client', 'client without a server'])
 def test_a_request_that_waits_for_a_block_is_not_made_yet_and_holds_up_no_other(tmp_path, monkeypatch, served, suffix, request_, by):
 	# (a server waited, in the request's thread, under its lock or in the thread that writes: each `get` of it stood behind that, 12 to 41 s with several clients)
@@ -39897,13 +39916,15 @@ def test_a_request_that_waits_for_a_block_is_not_made_yet_and_holds_up_no_other(
 
 	def ask():
 		if by == 'command':
-			done.append(_run(request_, p, *{'set': ['mine', '1'], 'setdefault': ['mine', '1']}.get(request_, ['b']))[0])
+			done.append(_run(request_, p, *{'set': ['mine', '1'], 'setdefault': ['mine', '1']}.get(request_, [] if request_ == 'popitem' else ['b']))[0])
 		elif request_ == 'set':
 			client['mine'] = ['mine', '1']
 		elif request_ == 'setdefault':
 			client.setdefault('mine', '1')
 		elif request_ == 'pop':
 			done.append(client.pop('b'))
+		elif request_ == 'popitem':
+			done.append(client.popitem()[0])
 		else:
 			del client['b']
 	asks = threading.Thread(target=ask, daemon=True)
@@ -39916,9 +39937,9 @@ def test_a_request_that_waits_for_a_block_is_not_made_yet_and_holds_up_no_other(
 		_append_external(p, late[12:])
 		asks.join(20)
 		client.close()
-	assert not asks.is_alive() and (by == 'command' and done == [0] or request_ != 'pop' or done == [['b', '2']])
+	assert not asks.is_alive() and (by == 'command' and done == [0] or done == {'pop': [['b', '2']], 'popitem': ['late']}.get(request_, []))
 	rows = set(TSVZ.readTabularFile(p, header='', verbose=False))
-	assert rows == ({'a', 'late'} if request_ in ('pop', 'delete') else {'a', 'b', 'late', 'mine'})
+	assert rows == ({'a', 'late'} if request_ in ('pop', 'delete') else {'a', 'b'} if request_ == 'popitem' else {'a', 'b', 'late', 'mine'})
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
@@ -39992,18 +40013,59 @@ def test_a_file_put_in_a_stores_place_beside_a_block_gets_the_rows_from_then_on(
 	assert {'fresh', 'after'} <= rows and ('before' in rows or not waiting)
 
 
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.bz2', 'tsv.xz'])
+@pytest.mark.parametrize('error', [TimeoutError('too long'), RuntimeError('too long')], ids=['TimeoutError', 'a class of its own'])
+def test_what_a_signal_handler_raises_as_a_block_is_decoded_ends_the_wait(tmp_path, monkeypatch, suffix, error):
+	# (the look took it for damage and went on: 18 of 195 time limits were lost so, and beside blocks without an end the call never came back)
+	p = str(tmp_path / ('q.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n') + _member(suffix, b'late\t1\n')[:-3])
+	before = _bytes(p)
+
+	class Decodes(object):  # (a handler runs between two steps of Python: here as the decoder returns)
+		eof, unused_data = False, b''
+
+		def decompress(self, data):
+			raise error
+	monkeypatch.setattr(TSVZ, '_newDecompressor', lambda codec: Decodes())
+	with pytest.raises(type(error), match='too long'):
+		TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	assert _bytes(p) == before
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_an_append_waits_no_longer_for_a_file_once_another_one_is_in_its_place(tmp_path, monkeypatch, suffix):
+	# (`mv new store`: it waited for as long as the program that writes into the older file went on)
+	p, new, looks, real = str(tmp_path / ('q.' + suffix)), str(tmp_path / ('new.' + suffix)), [], time.sleep
+	_touch(p, _member(suffix, b'a\t1\n') + _member(suffix, b'late\t1\n')[:12])
+	_touch(new, _member(suffix, b'fresh\t1\n'))
+	with open(p, 'ab', buffering=0) as writer:
+		def sleeps(seconds):
+			if seconds == TSVZ._HOLD_STILL:
+				looks.append(1)
+				assert len(looks) < 40, 'it waits for the file that is gone'
+				writer.write(b'x')
+				if len(looks) == 3:
+					os.rename(new, p)
+			real(seconds)
+		monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+		TSVZ.appendTabularFile(p, ['mine', '1'], verbose=False)
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['fresh', 'mine']
+
+
 @pytest.mark.skipif(not hasattr(signal, 'setitimer'), reason='a signal in the wait')
 @pytest.mark.parametrize('how', ['append', 'a client', 'pop'])
-def test_a_time_limit_that_a_signal_handler_raises_in_the_wait_for_a_block_reaches_the_program(tmp_path, monkeypatch, how):
+@pytest.mark.parametrize('number', [(), (errno.ETIMEDOUT,)], ids=['no number', 'ETIMEDOUT'])
+def test_a_time_limit_that_a_signal_handler_raises_in_the_wait_for_a_block_reaches_the_program(tmp_path, monkeypatch, how, number):
 	# (its TimeoutError is an OSError too, and was passed over with those of the open: the row was written, and broke the block; a client waited on, with no limit)
 	p, late = str(tmp_path / 's.tsv.gz'), _member('gz', b'late\t1\n')
 	_touch(p, _member('gz', b'a\t1\nb\t2\n') + late[:12])
 	before, calls = _bytes(p), []
 	_a_block_that_never_stands_still(monkeypatch)
 
-	def limit(number, frame):
+	def limit(signum, frame):
 		calls.append(1)
-		raise TimeoutError('too long')
+		raise TimeoutError(*(number + ('too long',)))
 	client, old = None if how == 'append' else TSVZ.TSVZClient(p), signal.signal(signal.SIGALRM, limit)
 	try:
 		signal.setitimer(signal.ITIMER_REAL, 0.3, 20)
