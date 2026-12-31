@@ -40114,7 +40114,8 @@ def test_a_job_that_is_moved_up_to_the_end_of_a_rewrite_is_a_line_of_its_own_bef
 		_append_external(p, b'\nz')  # printf '\nz' >> jobs
 
 	def cut(fd, length):
-		left.append(_bytes(p))  # (what a kill here leaves)
+		if os.path.samestat(os.fstat(fd), os.stat(p)):  # (the store's own cuts alone: where a file system writes anew, the trial of the room cuts a file of its own first)
+			left.append(_bytes(p))  # (what a kill here leaves)
 		return real_cut(fd, length)
 	monkeypatch.setattr(TSVZ, '_layOver', lay)
 	monkeypatch.setattr(os, 'ftruncate', cut)
