@@ -462,7 +462,7 @@ _unsaid = {}
 
 def _sayUnsaid():
 	"""What this thread did not say while it held a file's lock (_unlockFile)."""
-	if _unsaid and not _heldHere():
+	if _unsaid and not _heldHere(True):
 		for write, message in _unsaid.pop(threading.get_ident(), ()):
 			try:
 				_say(write, message)
@@ -478,8 +478,8 @@ def _say(write, message):
 	flush dies with ``Fatal Python error: _enter_buffered_busy``. Once the exit has passed _closeStreamsToDaemons a daemon
 	thread never enters a stream: ``message`` goes to file descriptor 2 by a system call, which holds no lock.
 	While the thread holds a file's lock, it is kept until that is let go of: a pipe that is full and that nobody reads holds a print up, and
-	would hold up every other program that waits for the lock."""
-	if _heldHere():
+	would hold up every other program that waits for the lock. (Not while the program itself holds it, get_file_obj(): that can be until it ends, and then nothing was said.)"""
+	if _heldHere(True):
 		_unsaid.setdefault(threading.get_ident(), []).append((write, message))
 		return
 	_sayUnsaid()  # (of a file that was closed without an unlock)
@@ -1622,7 +1622,8 @@ def _settled(f, codec=None):
 	return size
 
 
-#: Where a lease does not say who has a list open (a share, a Mac, another user's file): how long ago its last change may be, in seconds, for a program to be within its last line still.
+#: How long ago the last change of a list may be, in seconds, for a program to be within its last line still, though nobody is seen to have it open: a script opens the list for each piece
+#: (`printf a >> f; id -un >> f`: with 0, one client took 216 fronts of 3,000 such jobs, 5.37 4), and on a share, on a Mac or in another user's file no lease says who has it open.
 #: Beside one that writes each job in two writes, on a busy machine some 20 ms apart, four workers took 79 fronts of jobs in 3,269 with 0.01 s, and 11 with this and with 0.1 s (5.37, which
 #: waited 10 ms, 14). No longer: a `tsvz popitem` right behind `printf 'a\nb' > jobs` takes some 60 ms to start, and is to give b. (Either way: a server's clock can be ahead or behind.)
 _JUST_NOW = 0.03
@@ -1631,8 +1632,9 @@ _JUST_NOW = 0.03
 def _openLine(f):
 	"""Set how far the list ``f`` (_UpTo; not compressed) goes for who takes lines out of it, and return the last line, which has no end yet, where that is to be left out: another
 	program can be within it just now, and it is left to that one. b'' where there is none, or where it is one of the list.
-	Without a wait, but where only that line is left (_legacyDropKeys): a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and has begun
-	the next one after any."""
+	No wait but for the only line that is left (_legacyDropKeys): a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and has begun
+	the next one after any. And but for an old one where no lease is to be had: that it is old, a server's clock says, and where that is 2 s off, one client lost 437 of 3,000 jobs that
+	a program wrote in two writes each (5.37 19). So the line has to stand still too, as up to 5.37."""
 	f.seek(max(f.size - 1, 0))
 	if f.read(1) in (b'', b'\n'):
 		return b''
@@ -1641,7 +1643,7 @@ def _openLine(f):
 	f.size = size = f.seek(0, os.SEEK_END)  # (under the lease: what was being written is whole)
 	if alone:
 		_alone(fd, False)
-	if alone or alone is None and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW:
+	if alone is not False and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW and (alone or _settled(f.f) == size):
 		return b''
 	f.seek(_lastNewlineEnd(f, size))
 	line = f.read()
@@ -2437,14 +2439,14 @@ if _LOCK_KIND == 'ofd':
 _HELD = {}
 
 
-def _heldHere():
+def _heldHere(own=False):
 	"""The _fileIdentity of every file this thread holds a TSVZ lock on, through a file object still open (one
-	closed without an unlock let go of its lock): a read of one takes no lock (_readLock)."""
+	closed without an unlock let go of its lock): a read of one takes no lock (_readLock). ``own``: without those that the program holds (get_file_obj())."""
 	me = threading.get_ident()
 	held = set()
 	for _, key, owner, ref in list(_HELD.values()):
 		f = ref()
-		if owner == me and f is not None and not f.closed:
+		if owner == me and f is not None and not f.closed and not (own and hasattr(f, '_tsvzRaw')):
 			held.add(key)
 	return held
 

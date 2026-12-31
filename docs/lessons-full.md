@@ -1600,7 +1600,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-31 TSVZ 5.38: a pop leaves a list's open last line to a program that has the list open
 - Changed: a `popitem`, `pop` or `delete` from a plain job list no longer waits 10 ms, under the lock, for a last line without its end. A lease says whether anybody else has the list open: if nobody has, the line is a job; if somebody has, it is left to that
-  one, and the job in front of it is taken. Where no lease can be had, a list that changed within the last 0.03 s counts as open. Only where the line is named, or nothing else is left, is it waited for.
+  one, and the job in front of it is taken. A list that changed within the last 0.03 s counts as open too: a script opens it for each piece of a job. Only where the line is named, nothing else is left, or no lease can be had (an old list may be a server's clock), is it waited for.
 - Why we had to change: beside `printf '\njob' >>` there is always such a line. The wait gave each job to the next one's arrival, and four workers on CentOS 7 took a fifth of what came.
 - Original design was wrong because: it asked time a question (is somebody within this line?) that the system answers at once, and it asked it under the lock, though there were other jobs to give.
 - Lesson: before a wait for something that is not finished, look whether there is finished work to take instead, and take that. Try the rule for the case where the system cannot answer against a writer that is slow within a line too: to take the line

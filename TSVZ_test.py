@@ -40468,7 +40468,7 @@ def test_a_last_line_without_its_end_is_a_job_where_nobody_else_can_be_seen(tmp_
 	waits, real = [], TSVZ._settled
 	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
 	assert _run(command[0], p, *command[1:])[:2] == (0, given)
-	assert _bytes(p) == left and waits == []
+	assert _bytes(p) == left and waits == [1] * (lease is None)  # (a server's clock can be off)
 
 
 @pytest.mark.skipif(not hasattr(getattr(TSVZ, 'fcntl', None), 'F_SETSIG'), reason='leases')
@@ -40481,6 +40481,7 @@ def test_a_popitem_asks_the_kernel_whether_somebody_else_has_the_list_open(tmp_p
 	with open(p, 'ab', buffering=0) as writer:
 		assert _run('popitem', p)[:2] == (0, 'j2\n')
 		writer.write(b'0')
+	os.utime(p, (time.time() - 5,) * 2)
 	assert _run('popitem', p)[:2] == (0, 'j30\n')
 	assert _bytes(p) == b'j1\n'
 
@@ -40522,23 +40523,37 @@ def test_a_client_goes_on_giving_the_last_whole_job_and_then_the_open_one(tmp_pa
 			c.popitem()
 
 
+@pytest.mark.parametrize('lease', [None, True], ids=['no lease can be had', 'nobody else has it open'])
 @pytest.mark.parametrize('ago', [0, 0.02, -0.02, 5, -5])
-def test_a_last_line_without_its_end_is_left_alone_right_after_a_change_where_no_lease_can_be_had(tmp_path, monkeypatch, ago):
-	# (a share, a Mac, another user's file: a program that writes `job5` in two writes had its `job` taken as it stood. -5: a server's clock that is ahead)
+def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path, monkeypatch, lease, ago):
+	# (a share, a Mac, another user's file: a program that writes `job5` in two writes had its `job` taken as it stood. A script that opens the list for each piece,
+	# `printf job >> f; id -un >> f`, had so in every list. -5: a server's clock that is ahead)
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'j1\nj2\nj')
 	os.utime(p, (1000000000,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: False, raising=False)
 	monkeypatch.setattr(TSVZ, '_JUST_NOW', 0.03, raising=False)
 	real = TSVZ._openLine
 
 	def looks(f):  # (the clock, for this look alone)
 		with monkeypatch.context() as m:
+			m.setattr(TSVZ, '_leasable', lambda fd: lease, raising=False)
+			m.setattr(TSVZ, '_alone', lambda fd, stays=True: lease and stays)
 			m.setattr(TSVZ.time, 'time', lambda: 1000000000 + ago)
 			return real(f)
 	monkeypatch.setattr(TSVZ, '_openLine', looks)
 	assert _run('popitem', p)[:2] == (0, 'j2\n' if abs(ago) < 1 else 'j\n')
 	assert _bytes(p) == (b'j1\nj' if abs(ago) < 1 else b'j1\nj2\n')
+
+
+def test_a_clock_that_is_off_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch):
+	# (a share whose server is 2 s behind: each list looks old there. Beside a program that writes each job in two writes one client lost 437 of 3,000, with 5.37 19)
+	p, rest, real = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep
+	_touch(p, b'j1\nj2\nj')
+	os.utime(p, (time.time() - 5,) * 2)
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: False, raising=False)
+	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (rest and _append_external(p, rest.pop()), real(seconds))[1])
+	assert _run('popitem', p)[:2] == (0, 'j3\n')
+	assert _bytes(p) == b'j1\nj2\n'
 
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'csv.xz', 'tsvz', 'tsvz.gz'])
@@ -40747,6 +40762,27 @@ def test_what_is_said_while_a_file_is_locked_comes_right_behind_the_unlock(tmp_p
 		TSVZ._warn('three')
 	TSVZ._warn('four')
 	assert capsys.readouterr().err == 'three\nfour\n'
+
+
+def test_a_program_that_holds_the_file_itself_is_told_at_once(tmp_path, capsys):
+	# (what was said while it held get_file_obj() came once it let go of that, and never where it ended first)
+	p, other = str(tmp_path / 's.tsv'), str(tmp_path / 'o.tsv')
+	_touch(p, b'a\t1\n')
+	_touch(other)
+	t = TSVZ.TSVZed(p, header='', verbose=False)
+	f = t.get_file_obj('ab')
+	try:
+		TSVZ._warn('one')
+		assert capsys.readouterr().err == 'one\n'
+		with open(other, 'r+b') as g:
+			TSVZ._lockFile(g)
+			TSVZ._warn('two')
+			assert capsys.readouterr().err == ''
+			TSVZ._unlockFile(g)
+			assert capsys.readouterr().err == 'two\n'
+	finally:
+		t.release_file_obj(f)
+		t.close()
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='fcntl')
