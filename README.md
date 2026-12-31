@@ -580,7 +580,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
   Behind a block of more than about 1 MB compressed, or a writer killed within the last second, it waits up to 1 s, once. A `pop` from a compressed file of two columns or more, or a `.tsvz`, waits so too and gives what
   the block says; one from a list of one column does not wait, takes its job from in front of the block, and a `delete` of a job inside it does nothing, exit status 0: run it again once the writer is done.
   A `TSVZed`'s own rewrite, or its `close()`, now leaves such a block where it is. Up to 5.36 it left the block out, with a `.damaged-` copy.
-- **A `pop` or `popitem` from a job list ends beside a program that appends each job with the line end in front of it** (`printf '\njob'`), one right after another; one that is killed there keeps that program's newest job.
+- **A `pop` or `popitem` from a job list ends beside a program that appends each job with the line end in front of it** (`printf '\njob'`), one right after another; one that is killed there keeps that program's newest job, unless that job lies across the end of a 4 KiB page of the file.
   Up to 5.36 it waited until that program paused for 10 ms (beside 200 jobs a second one `popitem` took 87 s).
   Where only `lockf` locks work (and on Windows, by the code; not run there) it also ends beside a program that rewrites the list all the time.
 - **One Ctrl-C ends a `tsvz append`, `set`, `pop` or `popitem` that waits for another program's lock, or for such a block,** exit status 130, and nothing is written. Up to 5.36 it went on waiting, and an `append` or a `set`
