@@ -29985,27 +29985,17 @@ def test_spec_a_clear_of_a_file_that_holds_nothing_writes_the_defaults_too(tmp_p
 
 def test_spec_an_append_that_another_programs_first_row_overtakes_does_not_raise(tmp_path, monkeypatch):
 	# The first lines of a new store were read, then whether it holds nothing was asked: another program's first write between
-	# the two raised "Header mismatch" (5.21's first build; 5.20 had a wider window).
+	# the two raised "Header mismatch" (5.21's first build; 5.20 had a wider window). From 5.38 on both are looked at under the lock.
 	p = str(tmp_path / 's.tsvz')
 	_touch(p)
-	holds, lines, others = TSVZ._fileHoldsNothing, TSVZ._specFirstLines, []
+	real, others = TSVZ._specAppendPayload, []
 
-	def other():
+	def other(*args, **kwargs):  # (the last step before the lock)
 		if not others:
 			others.append(None)
 			TSVZ.appendTabularFile(p, ['a', 'A'], header='id\tv', verifyHeader=False)
-
-	def holdsThen(name):
-		result = holds(name)
-		other()
-		return result
-
-	def linesThen(path):
-		result = list(lines(path))
-		other()
-		return (line for line in result)
-	monkeypatch.setattr(TSVZ, '_fileHoldsNothing', holdsThen)
-	monkeypatch.setattr(TSVZ, '_specFirstLines', linesThen)
+		return real(*args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_specAppendPayload', other)
 	TSVZ.appendTabularFile(p, ['b', 'B'], header='id\tv', strict=True, verbose=False)
 	assert others and _bytes(p) == b'#id\tv\na\tA\nb\tB\n'
 
@@ -40549,3 +40539,38 @@ def test_a_last_line_without_its_end_is_left_alone_right_after_a_change_where_no
 	monkeypatch.setattr(TSVZ, '_openLine', looks)
 	assert _run('popitem', p)[:2] == (0, 'j2\n' if abs(ago) < 1 else 'j\n')
 	assert _bytes(p) == (b'j1\nj' if abs(ago) < 1 else b'j1\nj2\n')
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'csv.xz', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('strict', [True, False])
+def test_a_strict_append_looks_at_the_header_of_the_file_that_it_writes_to(tmp_path, monkeypatch, capsys, suffix, strict):
+	# (at that of the one that was there before it waited for a block and for the lock: the row went under another header, and nothing said so)
+	p, new = str(tmp_path / ('s.' + suffix)), str(tmp_path / ('new.' + suffix))
+	comma, mark = suffix.startswith('csv'), '#' if 'tsvz' in suffix else ''
+	_touch(p, _member(suffix, (mark + 'id\tval\na\t1\n').replace('\t', ',' if comma else '\t').encode()))
+	_touch(new, _member(suffix, (mark + 'date\tcost\nb\t2\n').replace('\t', ',' if comma else '\t').encode()))
+	other = _bytes(new)
+	monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: os.path.exists(new) and os.replace(new, p))
+	if strict:
+		with pytest.raises(ValueError, match='Header mismatch'):
+			TSVZ.appendTabularFile(p, ['c', '3'], header=['id', 'val'], strict=True, verbose=False)
+		assert _bytes(p) == other
+	else:
+		TSVZ.appendTabularFile(p, ['c', '3'], header=['id', 'val'], strict=False, verbose=False)
+		assert len(_bytes(p)) > len(other)
+	TSVZ.appendTabularFile(p, ['d', '4'], header=['date', 'cost'], strict=True, verbose=False)
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('what', ['nothing', 'an empty member', 'a damaged first member', 'line 1 without its end'])
+def test_a_strict_append_under_a_header_goes_on_where_no_other_header_is(tmp_path, suffix, what):
+	p = str(tmp_path / ('s.' + suffix))
+	head = b'#id\tval\n' if 'tsvz' in suffix else b'id\tval\n'
+	if '.gz' not in suffix and what in ('an empty member', 'a damaged first member') or 'tsvz' in suffix and what == 'line 1 without its end':
+		pytest.skip('not of this kind')
+	first = _member(suffix, head)
+	_touch(p, {'nothing': b'', 'an empty member': _member(suffix, b''), 'a damaged first member': first[:-6] + b'\1' * 6 + _member(suffix, b'a\t1\n'),
+			   'line 1 without its end': _member(suffix, head[:-1])}[what])
+	for key in 'bc':
+		TSVZ.appendTabularFile(p, [key, '2'], header=['id', 'val'], strict=True, verbose=False)
+	assert {'b', 'c'} <= set(TSVZ.readTabularFile(p, header='', verbose=False))

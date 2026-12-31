@@ -3861,12 +3861,21 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 											 strict, delimiter, errors, rows, assume=header)
 	payload, count = formatted or _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeader, verbose,
 													   encoding, strict, delimiter, errors, rows)
-	_legacyWritePayload(fileName, payload, count, teeLogger, verbose, headerLine,
+
+	def checked(f):  # (once more under the lock: another file can have been put in the place of the one looked at, as a block was waited for)
+		codec = _fileCodec(fileName)
+		line = next(_firstLines(f, codec), b'').decode(encoding or 'utf8', errors='replace')
+		if line and not _headerMatches(header, line, delimiter):
+			f.seek(0)
+			if not codec or _firstLineIn(f, codec):  # (else line 1 was in a damaged member, and is taken for the header, as at the first look)
+				_lineContainHeader(header, line, teeLogger=teeLogger, strict=True, delimiter=delimiter)
+		return payload
+	_legacyWritePayload(fileName, checked if strict and verifyHeader and any(header) else payload, count, teeLogger, verbose, headerLine,
 						_RowsAsWide(header if verifyHeader else (), encoding, delimiter))
 
 
 def _legacyWritePayload(fileName, payload, count, teeLogger, verbose, header, wide):
-	"""Append the ``payload`` of ``count`` rows to the existing file (all of it, or nothing), after ``header`` (the
+	"""Append the ``payload`` of ``count`` rows (or a function that gives it: _appendStamped) to the existing file (all of it, or nothing), after ``header`` (the
 	header line or a function that makes it, None for none) when the file is empty, each as ``wide`` as the file's (_appendOpen)."""
 	if not count:
 		if verbose:
@@ -6808,8 +6817,8 @@ class _StartUnreadable(Exception):
 	"""The start of a part could not be decoded: its first lines are unknown."""
 
 
-def _specFirstLines(path):
-	"""Yield the committed lines at the start of a part as they decode, for the 3.39 header check.
+def _specFirstLines(path, held=None):
+	"""Yield the committed lines at the start of a part (``held``: open, and locked by the caller) as they decode, for the 3.39 header check.
 
 	Compressed members are streamed, not held until their check (spec §16.6
 	governs records; nothing is read or written from these lines), so the
@@ -6820,11 +6829,12 @@ def _specFirstLines(path):
 	if codec and not _codecSupported(codec):
 		raise _StartUnreadable()
 	try:
-		f = open(path, 'rb')
+		f = held or open(path, 'rb')
 	except OSError:
 		raise _StartUnreadable()
-	with f:
+	with contextlib.suppress() if held else f:
 		try:
+			f.seek(0)
 			if not codec:
 				for raw in f:
 					if not raw.endswith(b'\n'):
@@ -6865,8 +6875,9 @@ def _specFirstLines(path):
 			raise _StartUnreadable()
 
 
-def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
-	"""3.39 header verification against the first non-marker, non-blank line of part 0.
+def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger, held=None):
+	"""3.39 header verification against the first non-marker, non-blank line of part 0. ``held``: the active part, open and locked by the caller,
+	through which it is read where it is that one (a second descriptor, closed, would drop a lockf lock).
 
 	Skipped, as a read skips it, when the start of part 0 cannot be read, and for
 	a file that holds nothing, which the next append begins (_specBeginning).
@@ -6874,14 +6885,14 @@ def _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger):
 	parts, active = _storeParts(fileName)
 	if active == fileName:
 		try:  # before a line is read: another program's header, written between, is then read
-			if not parts or _fileHoldsNothing(fileName):
+			if not parts or (_holdsNothing(held, _parsePartName(fileName).codec, os.fstat(held.fileno()).st_size) if held else _fileHoldsNothing(fileName)):
 				return True
 		except OSError:
 			pass  # (the read below says what it can)
 	line = ''
 	if parts:
 		reporter = _Reporter(fileName)  # not flushed: the full read reports these
-		lines = _specFirstLines(parts[0])
+		lines = _specFirstLines(parts[0], held if held and parts[0] == held.name else None)
 		try:
 			for raw in lines:
 				text = _decodeLine(raw, reporter, None).lstrip('\ufeff')  # (a byte order mark, as an editor leaves, spec §4.7)
@@ -6944,11 +6955,14 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 		if verbose:
 			__teePrintOrNot(f"No lines to append to {fileName}",teeLogger=teeLogger)
 		return True
-	if any(header) and verifyHeader:
-		_specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger)
+	payload = _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors)
+
+	def checked(f):  # (under the lock: another file can have been put in this one's place as a block was waited for)
+		_specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger, f)
+		return payload
 	_awaitBlock(fileName)
 	_, active = _storeParts(fileName, reporter)
-	_specAppendPayload(active, _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors), reporter,
+	_specAppendPayload(active, checked if any(header) and verifyHeader else payload, reporter,
 					   header=lambda: _specBeginning(active, fileName, header, None, delimiter, errors))
 	if verbose:
 		__teePrintOrNot(f"Appended {len(records)} lines to {fileName}",teeLogger=teeLogger)
