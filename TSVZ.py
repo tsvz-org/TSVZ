@@ -1639,9 +1639,9 @@ _JUST_NOW = 0.03
 def _openLine(f):
 	"""Set how far the list ``f`` (_UpTo; not compressed) goes for who takes lines out of it, and return the last line, which has no end yet, where that is to be left out: another
 	program can be within it just now, and it is left to that one. b'' where there is none, or where it is one of the list.
-	No wait but for the only line that is left (_legacyDropKeys): a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and has begun
-	the next one after any. And but for an old one where no lease is to be had: that it is old, a server's clock says, and where that is 2 s off, one client lost 437 of 3,000 jobs that
-	a program wrote in two writes each (5.37 19). So the line has to stand still too, as long as in 5.37 (_stoodStill)."""
+	No wait but for the only line that is left (_legacyDropKeys), and for an old one: a program that writes the line end in front of each job (`printf '\\njob'`) leaves every line so, and
+	has begun the next one after any. An old one has to stand still too, as long as in 5.37 (_stoodStill): that it is old, the file's time says, and that is a server's, whose clock can be off (by
+	2 s: one client lost 437 of 3,000 jobs that a program wrote in two writes each, 5.37 19), or a whole second (ext3: 135 of 3,000 that a script wrote with two commands each, 5.37 none)."""
 	f.seek(max(f.size - 1, 0))
 	if f.read(1) in (b'', b'\n'):
 		return b''
@@ -1651,8 +1651,7 @@ def _openLine(f):
 	if alone:
 		_alone(fd, False)
 	if alone is not False and abs(time.time() - os.fstat(fd).st_mtime) >= _JUST_NOW:
-		if not alone:  # (a server's clock can be off: the line has to stand still too)
-			f.size = _stoodStill(f.f)
+		f.size = _stoodStill(f.f)
 		return b''
 	f.seek(_lastNewlineEnd(f, size))
 	line = f.read()
@@ -2814,10 +2813,14 @@ def _beginsWithLineEnd(f, codec, at):
 	"""Whether the member at ``at`` of the open file is seen to begin with a line end."""
 	f.seek(at)
 	try:
-		return _newDecompressor(codec).decompress(f.read(1 << 12))[:1] == b'\n'
+		reader = _newDecompressor(codec)
+		for piece in iter(functools.partial(f.read, 1 << 12), b''):  # (a bz2 block, of up to 900 KB, gives nothing until all of it is there)
+			text = reader.decompress(piece)
+			if text or reader.eof:
+				return text[:1] == b'\n'
 	except Exception as e:
 		_raiseUndecoded(e)
-		return False
+	return False
 
 
 def _atRest(f, size):
@@ -7021,11 +7024,11 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 			__teePrintOrNot(f"No lines to append to {fileName}",teeLogger=teeLogger)
 		return True
 	payload = _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors)
-	mismatched = []
+	looks = []
 
 	def checked(f):  # (under the lock: another file can have been put in this one's place as a block was waited for)
-		if not mismatched and not _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger, f):
-			mismatched.append(True)  # (strict=False: said once, not at each look, of which a copy over the store can make hundreds)
+		if False not in looks:  # (a mismatch with strict=False is said once, and so is what ``verbose`` says: a copy over the store can make hundreds of looks)
+			looks.append(_specCheckHeader(fileName, header, delimiter, strict, verbose and not looks, teeLogger, f))
 		return payload
 	_awaitBlock(fileName)
 	_, active = _storeParts(fileName, reporter)

@@ -40468,7 +40468,7 @@ def test_a_last_line_without_its_end_is_a_job_where_nobody_else_can_be_seen(tmp_
 	waits, real = [], TSVZ._settled
 	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
 	assert _run(command[0], p, *command[1:])[:2] == (0, given)
-	assert _bytes(p) == left and waits == [1, 1] * (lease is None)  # (a server's clock can be off)
+	assert _bytes(p) == left and waits == [1, 1]  # (the file's time can be wrong)
 
 
 @pytest.mark.skipif(not hasattr(getattr(TSVZ, 'fcntl', None), 'F_SETSIG'), reason='leases')
@@ -40545,12 +40545,15 @@ def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path
 	assert _bytes(p) == (b'j1\nj' if abs(ago) < 1 else b'j1\nj2\n')
 
 
-def test_a_clock_that_is_off_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch):
-	# (a share whose server is 2 s behind: each list looks old there. Beside a program that writes each job in two writes one client lost 437 of 3,000, with 5.37 19)
+@pytest.mark.parametrize('lease', [None, True], ids=['a server that is 2 s behind', 'a file system of whole seconds'])
+def test_a_clock_that_is_off_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch, lease):
+	# (each list looks old there. Beside a program that writes each job in two writes one client lost 437 of 3,000 on such a share, with 5.37 19; on ext3, where a file's time is a whole second,
+	# beside a script that writes each with two commands 135 of 3,000, with 5.37 none)
 	p, rest, real = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep
 	_touch(p, b'j1\nj2\nj')
 	os.utime(p, (time.time() - 5,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: False, raising=False)
+	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: lease, raising=False)
+	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: lease and stays)
 	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (rest and _append_external(p, rest.pop()), real(seconds))[1])
 	assert _run('popitem', p)[:2] == (0, 'j3\n')
 	assert _bytes(p) == b'j1\nj2\n'
@@ -40883,18 +40886,21 @@ def test_what_a_program_that_holds_the_file_loses_rows_by_is_said_at_once(tmp_pa
 
 @pytest.mark.parametrize('suffix', ['tsvz', 'tsvz.gz'])
 def test_another_header_is_said_once_by_an_append_that_is_not_strict(tmp_path, capsys, suffix):
-	# (at each look at a store that ends within a line: 288 times beside a copy of 3 s over it)
+	# (at each look at a store that ends within a line: 288 times beside a copy of 3 s over it. So was what verbose=True says of a header that is the same)
 	p = str(tmp_path / ('s.' + suffix))
-	_touch(p, _member(suffix, b'#id\tval\na\t1'))
-	TSVZ.appendTabularFile(p, ['c', '3'], header=['date', 'cost'], strict=False, verbose=False)
-	out = capsys.readouterr()
-	assert (out.out + out.err).count('Header mismatch') == 1
-	assert 'c' in TSVZ.readTabularFile(p, header='', verbose=False)
+	for header, verbose, says in (['date', 'cost'], False, 'Header mismatch'), (['id', 'val'], True, 'First line'):
+		_touch(p, _member(suffix, b'#id\tval\na\t1'))
+		TSVZ.appendTabularFile(p, ['c', '3'], header=header, strict=False, verbose=verbose)
+		out = capsys.readouterr()
+		assert (out.out + out.err).count(says) == 1
+		assert 'c' in TSVZ.readTabularFile(p, header='', verbose=False)
 
 
-@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz'])
-def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_member_in_two_pieces(tmp_path, monkeypatch, suffix):
-	# (a look that met half a member lost the last whole end: it never counted to three, and the append waited for as long as that program wrote)
+@pytest.mark.parametrize('suffix, value', [('tsv.gz', b'1'), ('tsvz.gz', b'1'), ('tsv.xz', b'1'), ('tsv.bz2', b'1'), ('tsv.bz2', b'%x' % random.Random(5).getrandbits(1 << 18))],
+						 ids=['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsv.bz2', 'tsv.bz2 of 32 KB'])
+def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_member_in_two_pieces(tmp_path, monkeypatch, suffix, value):
+	# (a look that met half a member lost the last whole end: it never counted to three, and the append waited for as long as that program wrote. So it did beside bz2 blocks of over 4 KB,
+	# whose first 4 KB say nothing of their text)
 	p, made, rest, real = str(tmp_path / ('q.' + suffix)), [], [], time.sleep
 	_touch(p, _member(suffix, b'a\t1\nb\t2'))
 
@@ -40905,7 +40911,7 @@ def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_mem
 			else:
 				made.append('late%d' % len(made))
 				assert len(made) < 40, 'it goes on waiting'
-				whole = _member(suffix, b'\n%s\t1' % made[-1].encode())
+				whole = _member(suffix, b'\n%s\t%s' % (made[-1].encode(), value))
 				_append_external(p, whole[:len(whole) // 2])
 				rest.append(whole[len(whole) // 2:])
 		real(seconds)
