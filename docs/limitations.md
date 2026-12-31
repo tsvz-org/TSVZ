@@ -1081,6 +1081,20 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: a kill ends a write between two pages, and nobody can tell where a writer goes on.
 - Revisit when: somebody loses a job so.
 
+### A job list that is written with `>` while workers take from it loses jobs
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: a program that writes a list with `>` (`find ... > jobs.tsv &`) goes on where it was as each `pop`, `popitem` or `delete` rewrites the file: zero bytes stand within a line, and that line reads as another job.
+  A job is lost, or one that nobody wrote is given, at many of the pops made while it writes. In every version so far.
+- The way out: write the list with `>>`, or under another name and `mv` it there.
+- Why: a program without `O_APPEND` writes at a place of its own, which a rewrite of the file does not move.
+- Revisit when: somebody loses a job so.
+
+### An append to a new store that gets no lock leaves an empty file
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: on an NFS mount without its lock service `tsvz append new.tsv k v` fails with `No locks available`, exit status 1, and an empty `new.tsv` is there. It reads as an empty store.
+- Why: the file is made before it can be locked. To remove it again could take a row that another host has just written into it.
+- Revisit when: somebody is misled by such a file.
+
 ### A delete made while a popped row is put back is undone
 - Kind: known limitation
 - What the operator sees: a `pop` or `popitem` whose answer cannot be sent, or whose row the command cannot print, puts the row
