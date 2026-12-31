@@ -7012,9 +7012,11 @@ def _specAppendRecords(fileName, records, reporter, teeLogger=None, header=(), c
 			__teePrintOrNot(f"No lines to append to {fileName}",teeLogger=teeLogger)
 		return True
 	payload = _encodeText(''.join(record + '\n' for record in records), 'utf-8', errors)
+	mismatched = []
 
 	def checked(f):  # (under the lock: another file can have been put in this one's place as a block was waited for)
-		_specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger, f)
+		if not mismatched and not _specCheckHeader(fileName, header, delimiter, strict, verbose, teeLogger, f):
+			mismatched.append(True)  # (strict=False: said once, not at each look, of which a copy over the store can make hundreds)
 		return payload
 	_awaitBlock(fileName)
 	_, active = _storeParts(fileName, reporter)

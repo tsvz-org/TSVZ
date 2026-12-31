@@ -40877,3 +40877,14 @@ def test_what_a_program_that_holds_the_file_loses_rows_by_is_said_at_once(tmp_pa
 		finally:
 			held.release_file_obj(f)
 			held.close()
+
+
+@pytest.mark.parametrize('suffix', ['tsvz', 'tsvz.gz'])
+def test_another_header_is_said_once_by_an_append_that_is_not_strict(tmp_path, capsys, suffix):
+	# (at each look at a store that ends within a line: 288 times beside a copy of 3 s over it)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'#id\tval\na\t1'))
+	TSVZ.appendTabularFile(p, ['c', '3'], header=['date', 'cost'], strict=False, verbose=False)
+	out = capsys.readouterr()
+	assert (out.out + out.err).count('Header mismatch') == 1
+	assert 'c' in TSVZ.readTabularFile(p, header='', verbose=False)
