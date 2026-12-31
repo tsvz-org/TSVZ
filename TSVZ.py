@@ -48,10 +48,10 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.36'
+version = '5.37'
 __version__ = version
 author = 'pan@zopyr.us'
-COMMIT_DATE = '2026-12-30'
+COMMIT_DATE = '2026-12-31'
 
 DEFAULT_DELIMITER = '\t'
 DEFAULTS_INDICATOR_KEY = '#_defaults_#'
