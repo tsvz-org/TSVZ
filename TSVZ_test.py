@@ -40441,7 +40441,7 @@ def test_a_close_that_a_ctrl_c_ends_leaves_a_write_under_way_to_the_end_of_the_p
 	_touch(p, b'a\t1\n')
 	writer = TSVZ._ServeStore(p, delimiter='\t').writer
 
-	def stops():
+	def stops(timeout=None):
 		raise KeyboardInterrupt
 	with monkeypatch.context() as m:
 		m.setattr(writer.thread, 'join', stops)
@@ -40450,6 +40450,20 @@ def test_a_close_that_a_ctrl_c_ends_leaves_a_write_under_way_to_the_end_of_the_p
 	assert writer in TSVZ._SERVE_OPEN_WRITERS
 	writer.close()
 	assert writer not in TSVZ._SERVE_OPEN_WRITERS and not writer.thread.is_alive()
+
+
+@pytest.mark.skipif(not hasattr(threading.Thread(), '_tstate_lock'), reason='Python 3.13 on keeps no lock for join()')
+def test_a_close_ends_where_a_ctrl_c_in_a_join_left_the_threads_lock_held(tmp_path):
+	# (before Python 3.9.8 and 3.10.0 a Ctrl-C within join() can leave it held: the close at the command's exit waited for ever, in 1 of 4,000 commands on 3.6 that got one as the lock came free, 5.36 in 9)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	writer = TSVZ._ServeStore(p, delimiter='\t').writer
+	writer.submit(b'b\t2\n', False)
+	held = threading.Lock()
+	held.acquire()
+	writer.thread._tstate_lock = held  # (as a cut join leaves it: held, whether the thread runs or not)
+	_within(20, lambda: writer.close() or True)
+	assert _bytes(p) == b'a\t1\nb\t2\n' and writer not in TSVZ._SERVE_OPEN_WRITERS
 
 
 @pytest.mark.skipif(not hasattr(signal, 'setitimer'), reason='a signal in the wait')

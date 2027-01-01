@@ -11635,7 +11635,7 @@ class _ServeWriter(object):
 		# client's close, the join raises: a wait for its own end would never end)
 		while self.thread is not threading.current_thread() and self.thread.is_alive() and not self.ended.wait(0.1):
 			pass
-		self.thread.join()
+		self.thread.join(1)  # (ended is the last that the thread does: a Ctrl-C within a join, before Python 3.9.8 and 3.10.0, leaves its lock held for good, and join() at the exit waited for ever)
 		_SERVE_OPEN_WRITERS.discard(self)  # (not before: a Ctrl-C in that wait leaves the write under way to the end of the program)
 		self.store = None  # no cycle: a closed store's rows are freed now, not by the collector at exit
 
