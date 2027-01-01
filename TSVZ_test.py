@@ -38480,6 +38480,7 @@ def test_an_nfs_client_that_refuses_o_direct_writes_as_before(tmp_path, monkeypa
 		if cmd == fcntl.F_SETFL and args[0] & os.O_DIRECT:
 			raise OSError(errno.EINVAL, 'Invalid argument')
 		return real(fd, cmd, *args)
+	monkeypatch.setattr(TSVZ, '_DIRECT', os.O_DIRECT)  # (else the fixture's flag, which this client takes)
 	monkeypatch.setattr(TSVZ, '_SERVED', {})
 	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
 	monkeypatch.setattr(fcntl, 'fcntl', control)
