@@ -28536,7 +28536,8 @@ def _the_next_open_fails(monkeypatch, codec, mode):
 
 	def once(real, ours):
 		def call(*args, **kwargs):
-			if not failed and ours(sys._getframe(1).f_code):
+			frame = sys._getframe(1)
+			if not failed and ours((frame.f_back if frame.f_code is TSVZ._openToRead.__code__ else frame).f_code):
 				failed.append(1)
 				raise OSError(errno.EMFILE, 'Too many open files')
 			return real(*args, **kwargs)
