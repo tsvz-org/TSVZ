@@ -20,7 +20,6 @@ import codecs
 import contextlib
 import errno
 import functools
-import importlib
 import io
 import itertools
 import operator
@@ -36,7 +35,7 @@ import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
-# (binascii, importlib and struct are imported here, not where they are used: after a chroot() a program finds no library)
+# (binascii and struct are imported here, not where they are used: after a chroot() a program finds no library)
 RESOURCE_LIB_AVAILABLE = True
 try:
 	import resource
@@ -70,8 +69,11 @@ _CODECS = {
 
 
 def _codecModule(codec):
-	"""The module for ``codec`` (a suffix or a name): gzip, bz2, lzma or compression.zstd."""
-	return importlib.import_module(_CODECS[_CODEC_NAMES.get(codec, codec)][0])
+	"""The module for ``codec`` (a suffix or a name): gzip, bz2, lzma or compression.zstd. By __import__, which asks for no lock for one that is loaded (importlib.import_module does, up to
+	Python 3.10: _codecSupported)."""
+	name = _CODECS[_CODEC_NAMES.get(codec, codec)][0]
+	__import__(name)
+	return sys.modules[name]
 
 def _openStreams(codec, f):
 	"""The text of ``codec``'s members in the open binary file ``f`` (at offset 0), as a binary reader that is
@@ -3008,6 +3010,8 @@ def _codecSupported(codec):
 	if name not in _CODEC_SUPPORT:
 		try:
 			_newDecompressor(codec)
+			_codecModule(codec)  # (the one that compresses as well, here, where who asks for a write looks first (_awaitBlock): a Ctrl-C can leave Python's import lock with the main thread for
+			# good (in importlib's own clean-up, which passes over it), and the writer thread, which imported gzip then, waited for it for ever, the file locked)
 			_CODEC_SUPPORT[name] = True
 		except ImportError:
 			_CODEC_SUPPORT[name] = False

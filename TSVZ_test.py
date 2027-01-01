@@ -39528,6 +39528,35 @@ def test_one_ctrl_c_ends_a_command_that_waits_for_another_programs_lock_and_noth
 	assert _bytes(p) == before
 
 
+#: ARGV: TSVZ's directory, then a command line of tsvz: run, the main thread takes Python's import lock as it hands the writer thread its job, and never gives it back.
+_KEEPS_THE_IMPORT_LOCK = r"""
+import _imp, os, sys
+sys.path.insert(0, sys.argv[1])
+import TSVZ
+real = TSVZ._ServeWriter.submit
+
+def submit(self, *args):
+	_imp.acquire_lock()
+	os.write(1, b'kept\n')
+	return real(self, *args)
+TSVZ._ServeWriter.submit = submit
+sys.argv[1:] = sys.argv[2:]
+TSVZ.__main__()
+"""
+
+
+@pytest.mark.parametrize('name', ['s.tsv.gz', 's.tsvz.gz', 's.tsv.bz2', 's.tsv.xz'])
+@pytest.mark.parametrize('command', [['append', 'k', 'v'], ['delete', 'a']], ids=['append', 'delete'])
+def test_the_thread_that_writes_for_a_command_asks_for_no_import_lock(tmp_path, name, command):
+	# (a Ctrl-C in importlib's clean-up is passed over and leaves the import lock with the main thread: the writer thread imported gzip under the file's lock, and both stood for ever, in 4 of 15,000
+	# commands that got one at a random moment; 5.36 in 6. Up to Python 3.10 importlib.import_module asks for it for a module that is loaded too)
+	p = str(tmp_path / name)
+	_touch(p, _member(name, b'a\t1\nb\t2\n'))
+	child = subprocess.run([sys.executable, '-c', _KEEPS_THE_IMPORT_LOCK, HERE, command[0], p] + command[1:], stdout=subprocess.PIPE, timeout=60)
+	assert (child.returncode, child.stdout) == (0, b'kept\n')
+	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == ({'a', 'b', 'k'} if command[0] == 'append' else {'b'})
+
+
 @pytest.mark.parametrize('name', ['s.tsv', 's.tsv.gz', 's.tsvz', 's.tsvz.gz'])
 def test_a_set_whose_waiter_left_while_another_program_held_the_file_is_not_written_and_the_next_one_is(tmp_path, monkeypatch, name):
 	p = str(tmp_path / name)
