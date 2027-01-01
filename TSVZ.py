@@ -999,47 +999,71 @@ def _served(fd):
 	return kind if kind in ('nfs', 'nfs4', 'cifs', 'smb3') else None
 
 
-def _pastCache(fd, look):
-	"""``look()`` at the open file on NFS with O_DIRECT set on it: the client then asks the server at each look at the end, whatever it knows, and reads nothing out of its pages. The file's position
-	stays as it was.
+#: The descriptors that are read past the pages of an NFS client (_readsPast): fd -> (the flags that it had before, those that it has, the mount's device number, the thread).
+_PAST, _DIRECT = {}, getattr(os, 'O_DIRECT', 0)
 
-	As it takes a lock the client forgets the length. But the answer to another program's open() or stat(), which the server gave before, can come behind the lock: the length in it then counts, an append
-	goes over the rows that another host has added since, and a page that is read by it holds zero bytes in their place. From a look like this one on no older answer counts."""
+
+def _readsPast(fd, device):
+	"""Have the open file on NFS, which this thread has just locked, read past the pages that its client keeps, until the lock is let go of (_endPast), and ask for its end.
+
+	Such a page can be one that was read by the length from before another host's append, with zero bytes for the rest, and the client takes it for right: a `popitem` moved them up in the place of
+	jobs. Nor does the client drop one for a lock that it grants by itself, as while the server has left the file to it (NFSv4). And as it takes a lock it forgets the length, but the answer to another
+	program's open() or stat(), which the server gave before, can come behind the lock: an append then went over the rows that another host had added since. With O_DIRECT set each look at the end
+	asks the server, and no older answer counts any more."""
 	flags, at = fcntl.fcntl(fd, fcntl.F_GETFL), os.lseek(fd, 0, os.SEEK_CUR)
+	_PAST[fd] = flags, flags & ~os.O_APPEND | _DIRECT, device, threading.get_ident()  # (not beside O_APPEND, which NFS refuses)
 	with _unlessStopped():
-		fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_APPEND | os.O_DIRECT)  # (not beside O_APPEND, which NFS refuses; refused, the look is a plain one)
+		fcntl.fcntl(fd, fcntl.F_SETFL, _PAST[fd][1])
+	os.lseek(fd, 0, os.SEEK_END)
+	os.lseek(fd, at, os.SEEK_SET)
+
+
+def _endPast(fd):
+	"""Undo _readsPast: as the lock is let go of, where nothing more is read under it, or where the program that uses TSVZ gets the file."""
+	past = _PAST.pop(fd, None)
+	if past:
+		with _unlessStopped():
+			fcntl.fcntl(fd, fcntl.F_SETFL, past[0])
+
+
+def _byPages(fd, act):
+	"""``act()`` with the file open as before _readsPast: for a write, which would go to the server's disk a page at a time with O_DIRECT, and for a look that is to see the programs of this host alone."""
+	past = _PAST.get(fd)
+	if past is None:
+		return act()
+	fcntl.fcntl(fd, fcntl.F_SETFL, past[0])
 	try:
-		return look()
+		return act()
 	finally:
-		fcntl.fcntl(fd, fcntl.F_SETFL, flags)
-		os.lseek(fd, at, os.SEEK_SET)
+		fcntl.fcntl(fd, fcntl.F_SETFL, past[1])
+
+
+def _openToRead(path):
+	"""``path``, open to be read: past the client's pages too where this thread has a file of that NFS mount locked (_readsPast)."""
+	f = open(path, 'rb')
+	if (os.fstat(f.fileno()).st_dev, threading.get_ident()) in [past[2:] for past in list(_PAST.values())]:
+		with _unlessStopped():
+			fcntl.fcntl(f, fcntl.F_SETFL, fcntl.fcntl(f, fcntl.F_GETFL) | _DIRECT)
+	return f
 
 
 def _endsLine(f, size):
-	"""Whether the open, locked file ``f``, ``size`` bytes long, ends with a line end. On NFS an end that is none is read once more, past the client's page: that can be one of an older length (_pastCache)."""
-	fd = f.fileno()
+	"""Whether the first ``size`` bytes of the open file ``f`` end with a line end. (Under its lock on NFS that byte is read from the server, _readsPast, behind a write of this process too.)"""
 	f.seek(size - 1)
-	ends = f.read(1) == b'\n'
-	if not ends and _SERVED.get(os.fstat(fd).st_dev) in _NFS:
-		with _unlessStopped():
-			ends = _pastCache(fd, lambda: os.pread(fd, 1, size - 1)) == b'\n'
-	return ends
+	return f.read(1) == b'\n'
 
 
-def _sizeNow(fd, served):
-	"""How long the open, locked file is; where it is ``served`` (_served), as its server has it. An SMB client asks at a look at the end. An NFS client goes by what it knows for 3 s and more, but asks
-	where a lock is taken: the one that is held is taken once more. (Not on SMB, where the server can take a second one for another's.)"""
-	if served in ('nfs', 'nfs4'):
-		with _unlessStopped():
-			if not _ofdLock(fd, fcntl.F_WRLCK, 1, 1, wait=False):
-				fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 1)
-	return os.lseek(fd, 0, os.SEEK_END)
+def _sizeNow(fd, asks=True):
+	"""How long the open, locked file is: as its server has it, which a client of NFS (_readsPast) or SMB asks at a look at the end; or, not ``asks``, as this host sees it (on SMB that asks too)."""
+	def look():
+		return os.lseek(fd, 0, os.SEEK_END)
+	return look() if asks else _byPages(fd, look)
 
 
 def _writeAt(fd, at, data):
 	"""Write ``data`` at the offset ``at`` of the file (unbuffered)."""
 	os.lseek(fd, at, os.SEEK_SET)
-	_writeAll(fd, data)
+	_byPages(fd, lambda: _writeAll(fd, data))
 
 
 def _writeAtEnd(fd, end, data, codec=None):
@@ -1051,7 +1075,7 @@ def _writeAtEnd(fd, end, data, codec=None):
 		if flags is None:
 			end = os.fstat(fd).st_size
 		else:
-			fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_APPEND)
+			fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~_DIRECT | os.O_APPEND)
 		os.lseek(fd, end, os.SEEK_SET)
 		made = os.write(fd, data)
 		begun = os.lseek(fd, 0, os.SEEK_CUR) - made
@@ -1069,14 +1093,14 @@ def _writeAtEnd(fd, end, data, codec=None):
 	return begun, begun + len(data)
 
 
-def _writePlace(fd, end, place, codec, most, served, path=None):
+def _writePlace(fd, end, place, codec, most, path=None):
 	"""_writeAtEnd where a server keeps the file. An NFS client appends where it last saw the end, over what another host has put there since. So the last page of ``place`` goes in
 	first, up to the end of one (such a client writes whole pages): what others append from then on comes behind it, and what had come before, ``most`` bytes at the most, stands in front, where
 	the zero bytes begin. More than that, which the place would go over, is an error, which names ``path``, and what had come stays."""
 	last, begun = (end + len(place) - 1) // _PAGE * _PAGE, None
 
 	def begins():
-		_sizeNow(fd, served)
+		_sizeNow(fd)
 		there = _readAt(fd, end, min(most + 10, last - end))  # (a compressed member ends with up to 9 zero bytes)
 		if len(there.rstrip(b'\0')) > most:  # (too much: all of it is looked for, so that the cut below keeps it)
 			there = _readAt(fd, end, last - end)
@@ -1091,7 +1115,7 @@ def _writePlace(fd, end, place, codec, most, served, path=None):
 			raise OSError(errno.EAGAIN, '{}: a program that takes no lock appended more than the rewrite has room for, so it is not made: run it again (some of what was appended can be lost)'.format(path or 'the file'))
 		_writeAt(fd, begun, place[:last - begun])
 	except BaseException:
-		if _sizeNow(fd, served) > last:  # (else nothing of it is there, and what came is not to be taken for it. A write that is refused can lengthen a file on NFS all the same)
+		if _sizeNow(fd) > last:  # (else nothing of it is there, and what came is not to be taken for it. A write that is refused can lengthen a file on NFS all the same)
 			with _unlessStopped():
 				_cutBehind(fd, last + _PAGE, begins() if begun is None else begun, codec)
 		raise
@@ -1301,7 +1325,7 @@ def _cutBehind(fd, end, stop, codec=None, beside=False):
 				_writeAt(fd, 0, _readAt(fd, 0, 1))
 		# (A read waits for an append at work too, in an NFS client from Linux 4.8 on, but not as well: 8 of 900 scrubs lost a row with it, none with the write. Where the write takes
 		# milliseconds, though, the next row of a program that does not pause came within it each time, and no look was empty for minutes.)
-		size = _sizeNow(fd, served if asks else None)
+		size = _sizeNow(fd, asks)
 		if size < stop:  # (another program has begun the file anew meanwhile, `awk ... > store`: what is there is its own, and a cut would put zero bytes behind it)
 			return True
 		if ready and size <= end and not ((asks or slow) and _readAt(fd, end, 1)):
@@ -1405,7 +1429,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 	if keep is not None and not keep(fd):
 		return False, size, os.fstat(fd).st_size > size
 	came, served = False, _served(fd)
-	end = _sizeNow(fd, served)
+	end = _sizeNow(fd)
 	if at == size == end and (codec or not at or _readAt(fd, at - 1, 1) == b'\n'):
 		past = size  # (where the line ends of a piece end, which are there before it is)
 		try:
@@ -1480,8 +1504,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 			try:
 				if twice:
 					_lookForRoom(fd, path, [copy, memoryview(place)[len(copy):]], text, jobList)
-				here = os.lseek(fd, 0, os.SEEK_END) > end  # (what shows before the server is asked again, this host has appended)
-				behind += _readAt(fd, stays, _sizeNow(fd, served) - stays)  # (the last look: some 30 us before the write)
+				here = _sizeNow(fd, False) > end  # (what shows before the server is asked again, this host has appended)
+				behind += _readAt(fd, stays, _sizeNow(fd) - stays)  # (the last look: some 30 us before the write)
 				stays = past = began + len(behind)
 				if seen is not None and stays > max(seen, size) and (torn or not behind.endswith(b'\n')):  # (size: with the line end that it got above)
 					return None
@@ -1494,8 +1518,8 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 					# Appended: a row that a program with no lock adds since that look then stands in front of this write, not under it. (In one write, of lines that end where
 					# a page does: a kill cuts it there, and a shell's next `>>` begins a line.)
 					# (O_APPEND also where a server keeps the file and a program on this host appends to it, whose rows it is sure of, a block of any length)
-					if served and not here and os.lseek(fd, 0, os.SEEK_END) == end:
-						stays, past = _writePlace(fd, end, place, codec, room - len(copy), served, path)
+					if served and not here and _sizeNow(fd, False) == end:
+						stays, past = _writePlace(fd, end, place, codec, room - len(copy), path)
 					else:
 						stays, past = _writeAtEnd(fd, end, place, codec)
 					place = None
@@ -1523,7 +1547,7 @@ def _writeText(fd, size, pieces, codec=None, delimiter=b'\t', says=b'', headed=F
 							_lookForRoom(fd, None, [memoryview(text)[pages:]], b'')
 						# A longer text goes over the old one in one write too, from its start: with its end written behind the old one first, from the middle of a row
 						# on, a kill there left a row that nobody wrote. That end goes over what has been appended since the last look: one more, right in front of it.
-						more = _readAt(fd, stays, _sizeNow(fd, served) - stays)
+						more = _readAt(fd, stays, _sizeNow(fd) - stays)
 						if seen is not None and more and not more.endswith(b'\n'):
 							return None
 						behind, late, text, stays = behind + more, late + more, text + more, stays + len(more)
@@ -2483,6 +2507,7 @@ def _locksAfterFork():
 	_tellers.clear()
 	held = list(_HELD.items())
 	_HELD.clear()
+	_PAST.clear()
 	inherited = [fd for fd, (kind, _, _, ref) in held if kind != 'lockf' and ref() is not None and not ref().closed]
 	if inherited:
 		null = os.open(os.devnull, os.O_RDONLY)
@@ -2555,7 +2580,8 @@ def _lockFile(f, mode=_REWRITE):
 	On Linux the lock belongs to the open file description, in byte ranges
 	(spec §18.6): READ byte 0 shared, passing through the gate (byte 2, held
 	shared only until byte 0 is), APPEND byte 1, REWRITE byte 1, then the gate,
-	then the whole file (on NFS but for its last possible byte, _NEARLY_ALL). Appends never wait for readers; a rewrite waits for
+	then the whole file (on NFS but for its last possible byte, _NEARLY_ALL; and a
+	writer reads the file from the server then, _readsPast). Appends never wait for readers; a rewrite waits for
 	both, and while it waits no new append or read starts, so the reads in
 	flight finish and overlapping reads cannot hold it off (Linux grants new
 	shared locks while an exclusive one waits). On other
@@ -2586,6 +2612,7 @@ def _lockFile(f, mode=_REWRITE):
 	st = os.fstat(fd)
 	entry = [kind, _fileIdentity(st), threading.get_ident(), weakref.ref(f)]
 	_HELD[fd] = entry  # before the lock call: a fork from now on finds it (an entry left by a file closed unlocked goes)
+	_PAST.pop(fd, None)
 
 	def take(wait):
 		now = 0 if wait else fcntl.LOCK_NB
@@ -2598,9 +2625,10 @@ def _lockFile(f, mode=_REWRITE):
 				else:
 					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1, wait)
 					if ok and nfs:  # (nobody appends from here on: as long as the file is now, it is until the lock is let go of)
-						_pastCache(fd, lambda: os.lseek(fd, 0, os.SEEK_END))
-					ok = ok and (mode == _APPEND or (  # (the last of them has an NFS client drop its pages, now that it knows the length)
-						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and _ofdLock(f, fcntl.F_WRLCK, 0, _NEARLY_ALL if nfs else 0, wait)))
+						_readsPast(fd, st.st_dev)
+					ok = ok and (mode == _APPEND or (
+						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and (  # (all of it where a server refuses such a length, EINVAL: lockf would wait for this lock's own byte 1 for ever)
+							nfs and _ofdLock(f, fcntl.F_WRLCK, 0, _NEARLY_ALL, wait) or _ofdLock(f, fcntl.F_WRLCK, wait=wait))))
 			elif kind == 'flock':
 				try:
 					fcntl.flock(fd, (fcntl.LOCK_SH if mode == _READ else fcntl.LOCK_EX) | now)
@@ -2616,9 +2644,9 @@ def _lockFile(f, mode=_REWRITE):
 				raise
 			ok = False
 		if not ok and mode != _READ:
-			fcntl.lockf(f, fcntl.LOCK_EX | now)
+			fcntl.lockf(f, fcntl.LOCK_EX | now, _NEARLY_ALL if nfs else 0)
 			if nfs:
-				_pastCache(fd, lambda: os.lseek(fd, 0, os.SEEK_END))
+				_readsPast(fd, st.st_dev)
 			entry[0], ok = 'lockf', True
 		return ok
 	try:
@@ -2645,6 +2673,7 @@ def _lockFile(f, mode=_REWRITE):
 	except BaseException as e:
 		if _HELD.get(fd) is entry:
 			del _HELD[fd]
+		_endPast(fd)
 		if kind == 'ofd':
 			try:
 				_ofdLock(f, fcntl.F_UNLCK)  # a Ctrl-C in a later step: the bytes taken before it (byte 1, the gate)
@@ -2722,6 +2751,7 @@ def _unlockFile(f, kind=None):
 	try:
 		if os.name == 'posix':
 			fd = f.fileno()
+			_endPast(fd)
 			entry = _HELD.pop(fd, None)
 			if entry is not None:
 				kind = entry[0]
@@ -2940,12 +2970,12 @@ def _writeOrCut(f, data):
 	put there meanwhile. An error raises, what was written of ``data`` cut off again."""
 	fd, start = f.fileno(), f.seek(0, os.SEEK_END)
 	try:
-		_writeAll(fd, data)
+		_byPages(fd, lambda: _writeAll(fd, data))
 	except BaseException:
 		try:
 			end = os.lseek(fd, 0, os.SEEK_CUR)  # behind what there is of data: a write that failed outright did not move it
 			if end > start and os.fstat(fd).st_size <= end:  # nothing written after its own bytes
-				there = _readAt(fd, start, end - start)  # (a program's block can stand in front of them: it stays)
+				there = _byPages(fd, lambda: _readAt(fd, start, end - start))  # (a program's block can stand in front of them: it stays)
 				os.ftruncate(fd, start + next(at for at in range(len(there)) if data.startswith(there[at:])))
 		except Exception:
 			pass  # the error raised says the append failed
@@ -3046,6 +3076,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 			_fsync(f.fileno())  # all of it was written, and is read: a sync that fails leaves it
 	finally:
 		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program)
+			_endPast(f.fileno())  # (nothing more is read under this lock)
 			f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
 	return start if codec else start + len(prefix)
 
@@ -5915,7 +5946,7 @@ def _iterPartLines(info, reporter, label=''):
 	"""
 	try:
 		info.stamp = _specStamp(os.stat(info.path))  # just before the open: a change while it is read shows
-		f = open(info.path, 'rb')
+		f = _openToRead(info.path)
 	except OSError as e:
 		info.unreadable = True
 		reporter.failure(e, 'skipped unreadable part {} ({})'.format(info.path, e), info.last)
@@ -6294,7 +6325,7 @@ def _specUnsteady(parts, infos):
 		appended = stamp is not None and not info.stopped and stamp[0] == info.stamp[0] and stamp[1] > info.stamp[1]
 		if appended and info.seen:
 			try:
-				with open(info.path, 'rb') as f:
+				with _openToRead(info.path) as f:
 					appended = _readAfter(f, info.seen, False) is not None
 			except OSError:
 				appended = False
@@ -6854,9 +6885,11 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
-					if expect is not None and stamp != expect:
+					if expect is not None and (stamp != expect or known and f.fileno() in _PAST):  # (on NFS a page that was read wrong shows in no stamp)
 						found = _readAfter(f, known)
 						if found is None:
+							if f.fileno() in _PAST:
+								os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # (the next read, which is without the lock, goes to the server)
 							return None
 						size, rest = found[1][1], found[0]
 					if begun is not None and stamp != begun and (size <= begun[1] or rest and (
@@ -10590,6 +10623,7 @@ memoryOnly:{self.memoryOnly}
 				file = openFileAsCompressed(self._fileName, mode=modes, encoding=self.encoding, teeLogger=self.teeLogger)
 			_lockFile(file, mode=mode)
 			locked = file
+			_endPast(file.fileno())  # (the program reads and writes it by itself)
 			file._tsvzRaw = None  # (None: this file itself holds the lock; release_file_obj() reads it with no call)
 			if 'w' in modes:
 				file.truncate(0)
@@ -11827,6 +11861,7 @@ class _ServeStore(object):
 		self.stopped = False
 		self.parts = self.state = None  # not read yet
 		self.mine = None  # the active part's _specStamp while only this store's own appends came after what was read of it (_append)
+		self.past = False  # whether all that was read of it was read, or compared since, under its lock on NFS (_readsPast)
 		self.given = _formatHeader(header, teeLogger=teeLogger, delimiter=self.delimiter) if header else ['']
 		self.header = self.given  # a loose file's: the header in effect, as _legacyHeader last found it
 		self.mismatch = None  # the line 1 last warned of (_legacyHeader)
@@ -11858,6 +11893,7 @@ class _ServeStore(object):
 				self._loadSpec(reporter, log)
 			else:
 				self._loadLegacy(reporter, log, f)
+			self.past = f is not None and f.fileno() in _PAST
 			self.unreadable = reporter.incomplete()
 			self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
 		except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
@@ -11990,6 +12026,8 @@ class _ServeStore(object):
 	def _current(self, log, f=None):
 		"""Follow what was appended to the files since they were last read; False when they changed in any other way. ``f``: the
 		active part, open and locked by the caller, to read it through."""
+		# (What was read by an NFS client's pages can be wrong behind a right stamp. Not under a lockf lock, which a read of the other parts by their names would let go of.)
+		doubt = f is not None and f.fileno() in _PAST and not self.past and _HELD[f.fileno()][0] != 'lockf'
 		dirMtime = _dirMtimeNs(self.path)
 		if dirMtime != self.dirMtime or self.dirRacy or not self.parts:  # (none: its name can be a link to what was away, 5.29)
 			look = _Reporter(self.path)  # (never flushed)
@@ -12003,7 +12041,7 @@ class _ServeStore(object):
 				stamp = _specStamp(os.stat(path))
 			except OSError:
 				return False
-			if stamp != self.stamps.get(path) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
+			if (stamp != self.stamps.get(path) or doubt) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
 				return False
 		return True
 
@@ -12015,6 +12053,7 @@ class _ServeStore(object):
 			# (no stamp: a read that may be torn, _loadSpec, is made again. A loose file's line 1 is read by a reload, which tells
 			# whether it is the header, also once it is whole)
 			return False
+		past = f is not None and f.fileno() in _PAST
 		try:
 			if f is not None:
 				raw = self._rest(f, stamp)
@@ -12054,7 +12093,7 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		self.known = known
+		self.known, self.past = known, past
 		self.mine = stamp
 		self.stamps[path] = stamp
 		self.parts = parts
@@ -12068,7 +12107,7 @@ class _ServeStore(object):
 		that a row was appended to; but not where only this store's own appends came since (``mine``)."""
 		if os.fstat(f.fileno()).st_ino != stamp[0]:
 			return None
-		if stamp == self.mine:
+		if stamp == self.mine and (self.past or f.fileno() not in _PAST):
 			f.seek(self.known[1])
 			rest = f.read()
 			if _specStamp(os.fstat(f.fileno())) == stamp:
