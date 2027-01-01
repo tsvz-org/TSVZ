@@ -1461,14 +1461,14 @@ def test_no_read_starts_while_a_rewrite_waits_for_one_in_flight(tmp_path, monkey
 def test_a_scrub_opens_the_file_once_per_attempt_under_the_read_lock(tmp_path, monkeypatch):
 	p = _tsv(tmp_path, 20)
 	opens = []
-	real = TSVZ.openFileAsCompressed
+	real = TSVZ._openToRead
 
 	def counting(fileName, *args, **kwargs):
 		opens.append((fileName, len(TSVZ._HELD)))
 		return real(fileName, *args, **kwargs)
-	monkeypatch.setattr(TSVZ, 'openFileAsCompressed', counting)
+	monkeypatch.setattr(TSVZ, '_openToRead', counting)
 	assert len(TSVZ.scrubTabularFile(p, header='id\tv')) == 20
-	assert opens == [(p, 1)], opens
+	assert [(name, held) for name, held in opens if held] == [(p, 1)], opens  # (without the lock: the look whether the file holds anything)
 
 
 @pytest.mark.parametrize('writer', WRITERS)
