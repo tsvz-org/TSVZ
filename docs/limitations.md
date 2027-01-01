@@ -800,7 +800,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     `d\tX\nd\n#_defaults_#\tP\nd\tY\n`); left are that line wider or narrower than line 1 (as here), another key's line,
     or a defaults line first that stops the search (a reset, or a first value that comes later).
   - No row is lost to any reader in these shapes but the old line-1 row that the widening by a rewrite asked for takes
-    (README, "Upgrading to 5.8", item 3).
+    ([upgrading.md](upgrading.md#upgrading-to-58-from-57), item 3).
 - Why: no layout serves both readers. A reader given H counts from the line after line 1, so only a one-cell line keeps
   its count there, and any one-cell keyed line is a row to a reader at one column: 3.39's strict reader, which drops
   `b\t1` there, would show `b`. Where the command deletes it reads line 1 as a row, so 5.08 kept 3.39's strict reader's
@@ -831,7 +831,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   reopened store, `TSVZedLite` and every loose `readTabularFile` given the header list `a, d`. No row or cell changes, and
   5.11 writes the same bytes. From 5.14 another key's row first stands in where the deleted line had one cell (past
   defaults lines and resets too), and line 1's key is looked for past defaults lines whose first value is in their second
-  cell, or in their third where line 1 has two cells (README, "Upgrading to 5.14 from 5.13"). The bytes shown are the
+  cell, or in their third where line 1 has two cells ([upgrading.md](upgrading.md#upgrading-to-514-from-513)). The bytes shown are the
   command's and `TSVZedLite`'s; from 5.14 a `TSVZed` delete and commit also compacts away the stand-in key's later line
   without a value (`d\tX\na\nd\t1\t2\n`), which every reader reads as it reads the command's output. Three shapes are
   left, with the same effect (5.12 and 5.13 choose the same stand-in in each):
@@ -1076,7 +1076,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   A job written in two writes that part within its name (`find`, awk or Python through a buffer; bash's `printf '\njob'` writes the name in one) can be lost, and its pieces are jobs. Seldom, a job written in one write is lost or cut too: one at the end
   of a 4 KiB page of the file (as one longer than a page always is), or one that comes as a `TSVZed`'s rewrite makes its list longer.
   In a `.tsv`-family file of two columns or more that is not compressed, a `TSVZed`'s own rewrite that is killed while another program is within a row can lose that row, leave half of its value, or take the key's older value along: about as often
-  as in 5.36, and far less often where the program writes the line end first.
+  as in 5.36.
 - The way out: `tsvz append`.
 - Why: a kill ends a write between two pages, and nobody can tell where a writer goes on.
 - Revisit when: somebody loses a job so.
@@ -1202,7 +1202,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program's signal handler (SIGUSR1, SIGALRM) sets or reads a row through the `TSVZClient` that the signal
   interrupted, and that request never returns: always through `tsvz serve`; without a server, inside a `clear()` or a delete in a file of
   one column, and in a `.tsv` file inside a request's own reads (on macOS more often). Where it does return, a row can rarely be given twice
-  (38 of 12,377, with a signal every 1.7 ms). 5.21 the same.
+  (38 of 12,377, with a signal every 1.7 ms). 5.21 the same. From 5.38 on (proposed, not approved yet), where a `set` without a server waits for a compressed block and the handler sets the same key, the older value can end up last (30 of 30; 5.36 5 of 30).
 - The way out: set a flag in the handler, and make the request in the program's loop.
 - Why: without a server each request would need a thread of its own, a thread switch for every read, and a Ctrl-C would no longer stop a
   long read; through a server the handler would need a connection of its own.
@@ -1214,7 +1214,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Kind: known limitation
 - What the operator sees: on Windows, or on a file system that takes `lockf` locks only, a `pop`, `popitem` or `setdefault` in a `.tsvz` store looks
   again for as long as another program rewrites the store faster than it can be read. It has no bound, and a `tsvz serve` on such a file system
-  answers nobody else meanwhile. 5.21 answered at once, and could give the row twice. (In a `.tsv`-family file it ends from 5.37 on.)
+  answers nobody else meanwhile. 5.21 answered at once, and could give the row twice. (In a `.tsv`-family file it ends from 5.37 on, but in a job list not before the last line has its end, or has stood still for 10 ms: see "A last line without its end" in the entry on a program that takes no lock.)
 - Why: such a store is read by the names of its parts, and under such a lock its file cannot be opened again, so what changed is read without the
   lock. An error after some time would need a number that nothing gives.
 - Revisit when: someone meets it.
@@ -1287,27 +1287,30 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   | **NFS: a block of 450 KB of the host that scrubs, right as the rewrite of a store of 400 KB begins: worse than 5.34** | as 5.35 | 20 of 20 | 0 of 20 |
   | NFS: blocks of 4 to 450 KB of that host, at random times | as 5.35 | 0 of 400 | 2 of 400 |
 
-  - **With the line end in front** (5.37, proposed, not approved yet): several workers that take jobs from one list beside a shell that adds each with the line end in front (`printf '\njob' >>`) can lose or join some (46 of 17,858 on CentOS 7, 9 of 9,000 and
-    9 of 54,000 elsewhere; up to 5.36 none, as its `pop`s mostly stood still until the shell paused, 368 jobs taken in that time on CentOS 7): add jobs with `tsvz append`.
+  - **A last line without its end in a job list** (as in 5.36; proposed, not approved yet): a `popitem`, `pop` or `delete` (a `TSVZed`'s own rewrite and `clear()` too), in a list that is not compressed, waits until that line has its end, or nothing has come for 10 ms, and takes it for a job then. So beside a program that pauses within a job a worker is given a piece of it:
+    `find`, `grep -rl` and `awk` write blocks of 4 or 8 KiB that end within a line (beside 20 of them, 1 s apart, one worker was given 20 pieces, with 5.36 too). And a `popitem` waits for as long as a script adds jobs with the line end first and never pauses (`printf '\njob' >>`; one of 5.36 stood for 86 s), and so does a `TSVZed`'s rewrite; a Ctrl-C ends a command's wait.
+    What `>>` adds behind such a line before a `pop` has come is joined to it (`c`, then `echo d >>`: one job `cd`), as in any text file. The way out: `tsvz append`, or a line end behind each job (`echo "$job" >> jobs.tsv`). To undo, the user says: "a popitem leaves a last line without its end to its program".
   - **In the moment of the cut** (on CentOS 7 0.1 ms for 8 KB, 1 ms for 10 MB, 3.8 ms at the longest; 5.36) a program that opens the store without waiting (GNU `tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. (Of 10,000 `tar`s one after another
     beside a loop of `popitem`s 63 failed, 30 of them so, with 5.35 42.) A signal handler of the program that rewrites, which opens the same store in that moment, waits up to 45 s, and others with it: open no store in a signal handler.
   - **The wait.** Where rows came since the file was read, and the program keeps the file open, it is cut in a pause between them (5.35): once none has come for a quarter to a half of the longest pause so far, or
     of the shorter of the last two where rows come singly (5.36), 2 to 4 ms at the most. Others wait for the lock as long: up to 1 s beside 10,000 rows a second, 1 to 2 s beside a program that never pauses, at times much longer (3 s beside 16 such programs, in 5.34 1.5 s; more than 10 s beside threads
     that compute, as in 5.34), and some 2 s longer beside another host's rows on NFS, or on a slow FUSE mount beside a program whose pauses are shorter than some five looks at the end of the
     file (of 1 ms each: 200 rows a second; in 5.35 beside 50, with the same few lost rows).
-  - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. A `scrub` asks the
+  - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. (Beside some 165 jobs a second that a script on the server added, a client that ran one `tsvz popitem` of 5.36 after another lost 98 jobs in 505, and 36 lines came that nobody wrote: two rounds of 45 s, NFSv4.1.) A `scrub` asks the
     server where the file ends before it writes there and before it cuts (5.35; not before the cut where its own host appends too, or after 2 s).
+  - **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang,** for 30 s and more, or until that machine restarts (then a Ctrl-C does not end them, and a shell's `>>` to the list hangs too), or end with `Bad file descriptor`: in every version, as the kernel there fails to give back
+    what the server had left to it (`nfs4_lock_delegation_recall`; proposed, not approved yet). The way out: mount it as NFSv3 (`vers=3`), on which none hung.
   - **A block on a share.** Where `>>`, from any host, appends more than the rewrite has room for (some 12 KB, more for a large store) just as it begins to write, the rewrite fails, exit 1, and the old text stays (5.35):
     run it again. Of a block longer than the store by some 20 KB or more about a page is lost then (of a compressed file the member that held it), and a line made of the front of one row and the
     end of another can be left, a row that nobody wrote.
   - **A compressed `.tsv`-family file,** where the program writes a block in several pieces (`gzip` on a Mac always, on CentOS 7 one of more than about 30 KB of rows): that whole block is lost. A `pop`, `popitem` or `delete` of `tsvz`, a `TSVZClient` or a `TSVZedLite` in a
     list of one column (a `TSVZed`'s own from 5.37 only) leaves a block that is not all there yet behind the text (5.36), and loses it only where a piece of it comes in the instant of the cut.
     A `tsvz` command, `appendTabularFile()` and a `TSVZClient` wait, before they open the file, take a lock or ask a server, until a block that is under way is whole, or nothing has come for 1 s (5.37; beside `gzip -c` of 1 to 12 MB
-    of rows all 120 such blocks stayed whole, up to 5.36 1 of 120). A `TSVZed`'s own rewrite leaves such a block there too, unless nothing has come for 2 s (5.37).
+    of rows on CentOS 7 all 600 such blocks stayed whole, in 5.36 18 of 600), and from 5.38 on also where its text stops within a row, as that of `pbzip2`, and of `bgzip` before htslib 1.17, does at each block's end (beside such a program 12 appends of 5.36 lost 12 rows and left 24 that nobody wrote, now none; with rows of a few bytes one can still come within a row: 28 of 1,500 appends at 8 bytes a row, 3 at 20, none of 500 at 50). Deferred: a `pop` or `popitem` of a compressed list of one column that comes between the two members of a row that such a program cut gives its front (in 5.36 too). A `TSVZed`'s own rewrite leaves such a block there too, unless nothing has come for 2 s (5.37).
     A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait, and breaks such a block, as up to 5.36: a `TSVZed` holds rows that it has taken, which a kill in the wait would lose, and a `TSVZedLite` is made for
-    one writer. A program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does any block on a share whose server's clock is 2 s or more behind, where an append waits 10 ms only. So does one that goes into a numbered part of a `.tsvz` store (`s.tsvz.2.gz`), which is not looked at. So does any on a kernel that has `lockf` locks alone (CentOS 7.0 to 7.4), where nobody waits. So does one that begins a block while an append is made:
+    one writer. (A `TSVZed` that writes within 2 s after such a program was killed puts its row behind the cut block: `tsvz` reads it, `gzip -dc` stops in front of it, and `tsvz verify` exits 1, until a `TSVZed` writes the file again 2 s or more later, or a `tsvz scrub`.) A program that pauses longer within a block still loses it (`slow-program | gzip -c >> store`). So does any block on a share whose server's clock is 2 s or more behind, where an append waits 10 ms only. So does one that goes into a numbered part of a `.tsvz` store (`s.tsvz.2.gz`), which is not looked at. So does any in a `.lzma` file, for which nobody waits (5.38). So does any on a kernel that has `lockf` locks alone (CentOS 7.0 to 7.4), where nobody waits. So does one that begins a block while an append is made:
     beside a program that writes blocks of 400 rows all the time, some 3 ms apart, one program's appends broke 153 of 674 and 160 of 629 blocks (5.36: 305 of 618 and 379 of 613), four programs' 416 of 725 and 428 of 674 (5.36: 614 of 767 and 433 of 677). The way out: `... | tsvz append s.gz -`. And where blocks of more than about 1 MB compressed follow each other without a pause of 1 s (a loop of
-    `gzip -c big >> store`), or a program goes on writing one, an append waits for as long as that goes on, holding nothing: it says so after 5 to 10 s, and `timeout` or a Ctrl-C ends it.
+    `gzip -c big >> store`), or a program goes on writing one, or blocks whose end nothing shows (text without any line end, zero bytes behind each block, the older lzma format in an `.xz` file), an append waits for as long as that goes on, holding nothing: it says so after 5 to 10 s, and `timeout` or a Ctrl-C ends it.
   - **A program that is within a line** at each of three tries, and goes on with it within 10 ms, as a local `cp` does: the scrub gives up, exit 1 (`kept changing`), nothing written. (A line that stands still
     longer is taken for a whole one, as one edited by hand is.)
   - **A copy over the store** can be lost, or mixed with old rows. One that stands still meanwhile, or stands at a line's end, goes on behind the cut: mostly that leaves empty lines or zero bytes, which a read passes
@@ -1511,3 +1514,26 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB on an NFS share held the lock for 4 s, in 5.34 too; in pieces of what the mount writes with one call 0.2 s.
 - Revisit when: somebody finds such a line.
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
+
+### On NFS a row can be lost where two hosts write to one store at the same moment
+- Kind: deferred
+- What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. Rare: of the rows that four loops of `tsvz set` on a file server wrote beside four on a client
+  5.36 lost 1 of 44,932, 5.38 none of 54,916; of the jobs that `tsvz append` added there while two `popitem`s on a client took from the list none was lost (0 of 93,246 with the two versions). tsvz-rs up to 0.2.16 loses more; each host that writes needs 0.2.17.
+- Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it is, and writes over the other host's row.
+- The way out: let one host write to the store.
+- Revisit when: 5.39, which is to ask the server in a way that no older answer can undo.
+- Noted: 2027-01-01.
+
+### Six narrow cases beside a compressed block, or of a header
+- Kind: deferred
+- What the operator sees: (1) `appendTabularFile(..., header=)` to a `.tsv.gz` whose first block another program is just writing raises at once, and writes nothing. (2) `tsvz append --x-header ... --x-strict` looks at the header before it takes the lock: where another program writes another header just then, the row goes under that one. (3) Where a compressed file's last row has no end and an empty block stands behind it (`printf 'a\t1' | bgzip -c >> s.tsv.gz`), the next append is joined to that row. (4) A `delete` in a new compressed file whose first block is just being written does nothing, exit status 0. (5) A write through a `TSVZClient` that is already closed waits for a block under way before it raises (5.36 raises at once). (6) Where hundreds of clients of one `tsvz serve` wait for the same block, some do not get through to it again at once: they say so, and work on the files from then on; no row is missing.
+- Why: found by the last readings of 5.38; the first four are as in 5.36.
+- Revisit when: the next version.
+- Noted: 2026-12-31, with 5.38.
+
+### A popitem killed in a warning can lose its job
+- Kind: deferred
+- What the operator sees: a list of one column that is compressed and has a damaged block, and a standard error that is a pipe nobody reads with a few hundred bytes of room left (240 to 360 in a run: room for the first warning, not for the one about the kept bytes): a `tsvz popitem` killed as it stands there (a `timeout`) has taken the job and printed nothing. 5.36 kept it.
+- Why: the warning is said once the lock is let go of, after the rewrite and before the job is printed.
+- Revisit when: the next version: a fix, or a known limitation to be asked.
+- Noted: 2026-12-31, with 5.38.

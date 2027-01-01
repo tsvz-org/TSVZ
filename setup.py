@@ -1,3 +1,5 @@
+import re
+
 import setuptools
 from setuptools import setup
 from TSVZ import version
@@ -43,7 +45,8 @@ setup(
     },
     classifiers=classifiers,
     python_requires='>=3.6',
-    long_description=open('README.md', encoding='utf-8').read(),
+    # PyPI's page shows README too, where a link to another file of the repository leads nowhere: there it gets the address on GitHub.
+    long_description=re.sub(r'\]\((?!#|https?:)', '](https://github.com/tsvz-org/TSVZ/blob/main/', open('README.md', encoding='utf-8').read()),
     long_description_content_type='text/markdown',
     **license_metadata
 )

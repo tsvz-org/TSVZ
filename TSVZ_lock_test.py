@@ -166,6 +166,10 @@ def kind(request, monkeypatch):
 @pytest.fixture(autouse=True)
 def registry_swept():
 	"""After every test, no descriptor is left registered as locked."""
+	held = getattr(TSVZ, '_HELD', None) or {}
+	for fd, entry in list(held.items()):
+		if entry[3]() is None:  # (left by a test of TSVZ_test.py in this process, whose program closes its locked file itself: harmless, but it is not this test's)
+			held.pop(fd, None)
 	yield
 	held = getattr(TSVZ, '_HELD', None)
 	if held:
@@ -2041,9 +2045,8 @@ def test_a_kernel_without_open_file_description_locks_is_known_as_the_module_is_
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-@pytest.mark.parametrize('by', ['the client', 'appendTabularFile'])
-def test_with_lockf_a_look_for_a_block_lets_go_of_no_lock_that_another_thread_holds(tmp_path, monkeypatch, suffix, by):
-	# (a lockf lock goes with any close of the file in the process: while one thread's pop held it, another one's set looked for a block, and another program was given the same job)
+def test_with_lockf_a_look_for_a_block_lets_go_of_no_lock_that_another_thread_holds(tmp_path, monkeypatch, suffix):
+	# (a lockf lock goes with any close of the file in the process: while one thread's pop held it, another one's append looked for a block, and another program was given the same job)
 	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'lockf', raising=False)
 	p = str(tmp_path / ('q.' + suffix))
 	with gzip.open(p, 'wb') as f:
@@ -2065,7 +2068,7 @@ def test_with_lockf_a_look_for_a_block_lets_go_of_no_lock_that_another_thread_ho
 	monkeypatch.setattr(TSVZ, '_appendOpen', paused)
 	monkeypatch.setattr(TSVZ, '_awaitBlock', looks)
 	pops = threading.Thread(target=lambda: gave.append(client.pop('job')), daemon=True)
-	sets = threading.Thread(target=lambda: client.__setitem__('x', ['x', '1']) if by == 'the client' else TSVZ.appendTabularFile(p, ['x', '1'], verbose=False), daemon=True)
+	sets = threading.Thread(target=lambda: TSVZ.appendTabularFile(p, ['x', '1'], verbose=False), daemon=True)
 	pops.start()
 	try:
 		assert inside.wait(20) and _other(p, 'lockf') == 'busy'

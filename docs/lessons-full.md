@@ -696,7 +696,7 @@ entries go last, in the same commit as the change:
   that a handler's `clear()` took no longer raises `KeyError`, and `popitem()` and `move_to_end()` raise nothing else there
   (but for a move to the beginning that a handler keeps changing the store under: `RecursionError`).
   The `verbose` messages of a set and a delete are fewer, and come after the change. On Python 3.14 a set and a delete cost
-  more (README, "Upgrading to 5.20").
+  more (docs/upgrading.md, "Upgrading to 5.20").
 - Why we had to change: memory and the queue changed one after the other under a lock. A caught Ctrl-C between the two left
   the key apart from the file. A signal handler that used the store there had to be let through the lock its own thread
   held, so the change made itself again afterwards (5.15): it wrote lines twice, lost a new key's place, and could itself be
@@ -1566,8 +1566,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 TSVZ 5.37: a pop reads its list through the file that it holds
 - Changed: a `pop` or `popitem` from a `.tsv`-family file that has changed since the store's last look reads it through the open file that its rewrite holds and changes, up to the end that the rewrite measured. It opened
-  the file again by its name, read up to a length that was handed over, and asked a second time, once the lines were read, whether the answer was still the same. The wait for a last line that has no end is over once another
-  line has begun behind it.
+  the file again by its name, read up to a length that was handed over, and asked a second time, once the lines were read, whether the answer was still the same.
 - Why we had to change: a job that the one view showed and the other lacked was given and stayed, or was not found, and the pop began again for as long as jobs came. 5.36 made the two agree with a length, a second question and
   a condition on the kind of the lock (under a `lockf` lock the file cannot be opened again, so there a pop waited until the list held still).
 - Original design was wrong because: the store and the rewrite were two parts that each knew how to read the file; the lock made sure that nobody wrote between them, but only for programs that take it.
@@ -1597,3 +1596,26 @@ entries go last, in the same commit as the change:
   copy behind that, joined with what had come since, each needed rules of its own (the room for the copy, what goes behind the text, what a job in two writes becomes), and each reading of them found new states where a job was lost or made up.
 - Original design was wrong because: the one line that no copy holds was handled as a part of the copy, with rules for a writer that goes on. It only has to stay where it is until the write that takes its page's place holds it.
 - Lesson: what is not in the copy has to give way to itself: hide only what stands in front of the page that it lies in, then write that page, whole, before the text in front of it, and copy no line that another program may still be writing.
+
+## 2026-12-31 TSVZ 5.38: a job list's last line without its end is taken as in 5.36 again
+- Changed: nothing beside 5.36: a `popitem`, `pop` or `delete` from a plain job list waits until that line has its end or has stood still for 10 ms, and takes it for a job then. On the way from 5.36 to 5.38 this rule was changed five times, and none of the five
+  is in 5.38. (5.37 had the first, and was not released.)
+- Why we had to change: each form was made for one script and broke another.
+  1. The wait ends once the next job has come: for `printf '\njob' >>`, beside which a `popitem` stood still for 86 s. With that script on another host of an NFS share it lost 1,389 jobs beside 717 `popitem`s, 5.36 149 beside 492.
+  2. No wait, and the line is left to a program that has the list open: for `find >>`, beside which workers are given pieces of jobs. A script that opens the list anew for each piece of a job had the front of it taken: 216 of 3,000, with the first form 4.
+  3. Left too where the list has changed within the last 0.03 s: for that script. Where the system cannot say who has the list open (a share, a Mac), the file's age alone decided, and the pieces beside `find` and `awk` were as many as before.
+  4. A job once the list is a minute old, whoever has it open: for the speed and the order of a finished list. Blocks of `find` more than a minute apart came in pieces again.
+  5. Left however old the list is, but where the system says that nobody has it open: for `find >>` on a share. A list written by `'\n'.join(jobs)`, and a worker that puts a failed job back with `echo "$job" >>`: the two were joined, both lost, in 12 of 12 lists
+     on a share, and on a local disk in 33 of 96, as with the fourth form. With 5.36 in none.
+- Original design was wrong because: it was not. A program that pauses within a job and a finished list without its last line end leave the same bytes, and want opposite answers, so no rule that looks at the file serves both. Each form was tried against the script
+  that it was made for and those that had failed before, not against the scripts that work with the released version.
+- Lesson: before the first change of a rule that has to guess what another program means, write the table: the scripts that people run in the rows, the rules in the columns, the released version in the first; and run each cell, on a local disk and on a share, with the
+  script on another host too. What is worse than the released version in a row that works today is not built. Where two rows leave the same bytes and want different answers, the released rule stays, and the scripts get a way to say what they mean (`tsvz append`).
+- Lesson: a wait can keep more apart than it was made for: this one also kept the list's rewrite to the pauses of the other host, which writes where it last saw the end of the file. Run a shorter one where the wait was long.
+
+## 2026-12-31 TSVZ 5.38: what is said under a file's lock is said behind it
+- Changed: a message of a thread that holds a store's file lock is kept until that thread has let go of it. All of them pass one function (`_say`), so none of the 30 places that say something had to change.
+- Why we had to change: a program whose standard error is a pipe that is full and that nobody reads stands in its print for ever, and with it the lock that every other program waits for.
+- Original design was wrong because: a print was taken for a step that ends.
+- Lesson: no lock that others wait for is held over a write to somebody who may not read. Mend it in the one function that all of them pass, not at each place. Only the library's own locks: what a program holds by get_file_obj() can be held for ever, and what was said under it was never said.
+
