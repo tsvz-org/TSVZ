@@ -34709,10 +34709,11 @@ def test_a_read_says_that_line_1_was_in_the_damage_and_what_to_do(tmp_path, caps
 
 
 @pytest.mark.parametrize('suffix', _MEMBER_SUFFIXES)
-def test_a_row_appended_behind_a_damaged_first_member_is_as_wide_as_the_rows_there(tmp_path, suffix):
+def test_a_row_appended_behind_a_damaged_first_member_is_as_wide_as_the_rows_there(tmp_path, monkeypatch, suffix):
 	# (its width came from what the damaged member decodes to, up to a hundred cells and more. Where it is the first row then, a strict reader that is given no
 	# header takes its count, and left out what was set after it)
-	p, first = str(tmp_path / ('s.' + suffix)), _member(suffix, b'key\tval\tmore\n' + b''.join(b'k%d\tv%d\tw\n' % (i, i) for i in range(20)))
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 0.01)  # (an append waits that long behind a member that is cut: 1 s each, some 240 times)
+	p, first =str(tmp_path / ('s.' + suffix)), _member(suffix, b'key\tval\tmore\n' + b''.join(b'k%d\tv%d\tw\n' % (i, i) for i in range(20)))
 	comment = _member(suffix, b'# key\tval\tmore\n')  # (a member of its own in front of the damaged one, as creating the file writes it)
 	for at in range(12, len(first), 5):
 		for bad in first[:at], first[:at] + bytes(len(first) - at), comment + first[:at], comment + first[:at] + bytes(len(first) - at):
@@ -41010,18 +41011,20 @@ def test_a_scrub_takes_a_line_that_a_program_which_is_gone_left_as_before(tmp_pa
 
 @pytest.mark.parametrize('ext', ['.tsvz', '.tsv'])
 def test_a_scrub_beside_a_program_that_writes_in_blocks_makes_no_line(tmp_path, ext):
-	# (a real one, which pauses within a line for longer than a scrub looks)
+	# (a real one, which pauses within a line for longer than a scrub looks. It sets one key anew every few rows, so that each scrub has something to write)
 	p, n = str(tmp_path / ('s' + ext)), 400
 	_touch(p, b'a\t1\n' * 9)
 	rows = [b'w%04d\tval-%04d\n' % (i, i) for i in range(n)]
-	code = ("import os, sys, time\nfd, text = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND), b''.join(b'w%04d\\tval-%04d\\n' % (i, i) for i in range({}))\n"
+	code = ("import os, sys, time\nfd = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND)\n"
+			"text = b''.join(b'w%04d\\tval-%04d\\n' % (i, i) + (b'a\\t%d\\n' % i if i % 5 == 4 else b'') for i in range({}))\n"
 			"for at in range(0, len(text), 400):\n\tos.write(fd, text[at:at + 400])\n\ttime.sleep(0.05)\n").format(n)
 	with subprocess.Popen([sys.executable, '-c', code, p]) as q:
 		while q.poll() is None:
 			TSVZ.scrubTabularFile(p, verbose=False)
 			time.sleep(0.005)
 	assert q.returncode == 0
-	assert sorted(line for line in _bytes(p).splitlines(True) if line not in (b'a\t1\n', b'#_version_#\t1\n')) == rows
+	assert sorted(line for line in _bytes(p).splitlines(True) if not re.fullmatch(rb'a\t\d+\n|#_version_#\t1\n', line)) == rows
+	assert TSVZ.readTabularFile(p, header='', verbose=False)['a'] == ['a', str(n - 1)]
 
 
 def test_a_scrub_of_a_list_of_one_column_takes_its_last_line_as_before(tmp_path, kept_open):
