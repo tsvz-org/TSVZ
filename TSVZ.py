@@ -1594,13 +1594,11 @@ class _UpTo(object):
 			yield line
 
 
-def _settled(f, codec=None, pause=False):
+def _settled(f, codec=None):
 	"""How far the open file ``f`` goes. Where it is compressed in ``codec``: to its end, or, where it ends within a member that a program may go on with (_atRest), to
 	where that begins (_UpTo.wholeMembers). Else its size once its last line has its end, or has stood
-	still for _HOLD_STILL (then a program or an editor left it so): a program that takes no lock may be writing it just now, and half a line is another row. Where more
-	has come by then, the end of the last whole line, which that one can be: a program that writes the line end in front of each row never leaves one behind the last.
-	``pause`` (a pop from a job list): not that, but on until it has its end or stands still, as in 5.36. To go on beside such a program lost jobs: on an NFS share beside another host's 1,389 in 717
-	`popitem`s, with the pause 149 in 492."""
+	still for _HOLD_STILL (then a program or an editor left it so): a program that takes no lock may be writing it just now, and half a line is another row. (Beside one that writes
+	the line end in front of each row, this waits until it pauses. Going on with the last whole line lost jobs: on an NFS share beside another host's 1,389 in 717 `popitem`s, so 149 in 492.)"""
 	size = f.seek(0, os.SEEK_END)
 	if codec:
 		if size and _codecSupported(codec) and _lastByte(f, codec, size) is None and not _atRest(f, size):
@@ -1613,11 +1611,10 @@ def _settled(f, codec=None, pause=False):
 		if f.read(1) == b'\n':
 			break
 		time.sleep(_HOLD_STILL)
-		f.seek(size)
-		more = f.read()
-		if not more and f.seek(0, os.SEEK_END) == size:
+		now = f.seek(0, os.SEEK_END)
+		if now == size:
 			break
-		size = size + more.rfind(b'\n') + 1 if b'\n' in more and not pause else f.seek(0, os.SEEK_END)
+		size = now
 	return size
 
 
@@ -6779,7 +6776,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 							return None  # (a program that takes no lock was writing it just now)
 						torn = size - read
 					if expect is None and not codec:
-						size = _settled(f, pause=jobList)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
+						size = _settled(f)  # (a line that is just being written shows page by page: its rest would be a line that nobody wrote)
 					if build:
 						upTo = _UpTo(f, size)  # (a row that comes after that look is no part of it: _writeText keeps it behind the text)
 						content = build(upTo)

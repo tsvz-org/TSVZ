@@ -39749,14 +39749,19 @@ def test_a_forked_child_that_waits_long_for_a_lock_says_so_too(tmp_path):
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsv.bz2', 'tsv.xz'])
 @pytest.mark.parametrize('columns', [1, 2])
-@pytest.mark.parametrize('how', ['delete', 'rewrite', 'mapToFile'])
+@pytest.mark.parametrize('how', ['delete', 'rewrite', 'mapToFile', 'clear'])
 def test_a_stores_rewrite_ends_beside_a_program_that_is_always_part_way_through_a_write(tmp_path, monkeypatch, suffix, columns, how):
-	# (how far the file goes is fixed at one look. A wait until the program is done need not end: its last line has no end yet, or its last member is not all there, at every look)
+	# (how far a compressed file goes is fixed at one look: a wait until the program is done need not end, as its last member is not all there at any look. In a plain one the last line has to have its
+	# end, or to stand still, as in 5.36: gone on with at once beside such a program, jobs were lost in the cut)
 	p, end = str(tmp_path / ('q.' + suffix)), b'\n' if columns == 1 else b'\tv\n'
 	_touch(p, _member(suffix, b''.join(b'j%d' % i + end for i in range(1, 4))))
 	t, made, rest, real, waits = _stopped(p, header='', verbose=False), [], [b''], time.sleep, []
 
 	def goes_on():
+		if suffix == 'tsv' and len(made) == 6:
+			_append_external(p, rest[0])
+			rest[0] = b''
+			return
 		made.append('late%d' % len(made))
 		member = _member(suffix, made[-1].encode() + end)
 		at = len(member) // 2
@@ -39774,13 +39779,17 @@ def test_a_stores_rewrite_ends_beside_a_program_that_is_always_part_way_through_
 	if how == 'delete':
 		del t['j2']
 		assert t._hardMapToFile(sync=True, commit=True)
+	elif how == 'clear':
+		t.clear()
 	else:
 		t['j2'] = ['j2'] if columns == 1 else ['j2', 'new']
 		t.rewrite(force=True) if how == 'rewrite' else t.mapToFile()
 	monkeypatch.undo()
 	_append_external(p, rest[0])
 	t.close()
-	assert waits and sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted((['j1', 'j3'] if how == 'delete' else ['j1', 'j2', 'j3']) + made) and _kept_copies(p) == []
+	assert len(waits) >= (6 if suffix == 'tsv' else 1)
+	stays = {'delete': ['j1', 'j3'] + made, 'clear': [] if suffix == 'tsv' else made[-1:]}.get(how, ['j1', 'j2', 'j3'] + made)  # (a clear empties what is there at its look)
+	assert sorted(TSVZ.readTabularFile(p, header='', verbose=False)) == sorted(stays) and _kept_copies(p) == []
 
 
 

@@ -1566,8 +1566,7 @@ entries go last, in the same commit as the change:
 
 ## 2026-12-30 TSVZ 5.37: a pop reads its list through the file that it holds
 - Changed: a `pop` or `popitem` from a `.tsv`-family file that has changed since the store's last look reads it through the open file that its rewrite holds and changes, up to the end that the rewrite measured. It opened
-  the file again by its name, read up to a length that was handed over, and asked a second time, once the lines were read, whether the answer was still the same. A `TSVZed`'s own rewrite
-  waits for a last line without its end only until another line has begun behind it.
+  the file again by its name, read up to a length that was handed over, and asked a second time, once the lines were read, whether the answer was still the same.
 - Why we had to change: a job that the one view showed and the other lacked was given and stayed, or was not found, and the pop began again for as long as jobs came. 5.36 made the two agree with a length, a second question and
   a condition on the kind of the lock (under a `lockf` lock the file cannot be opened again, so there a pop waited until the list held still).
 - Original design was wrong because: the store and the rewrite were two parts that each knew how to read the file; the lock made sure that nobody wrote between them, but only for programs that take it.
