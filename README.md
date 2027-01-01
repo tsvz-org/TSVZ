@@ -578,18 +578,18 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 **Upgrade if**
 - **programs append to a compressed file with `gzip -c >>` while others write to it:** a write of 5.36 that came between two pieces of a long block broke it, and the block's rows were gone, exit status 0. On CentOS 7 18 of 600 such blocks stayed whole, now all 600. `pbzip2`, and `bgzip` before 1.17, end their blocks within a row: beside blocks cut like that 12 appends of 5.36 lost 12 rows and left 24 that nobody wrote, now none;
-- **scripts are stopped with a Ctrl-C:** one now ends a `tsvz` command that waits for another program at once, exit status 130, and nothing is written. An `append` or a `set` of 5.36 waited on for the lock, and then wrote its row.
+- **scripts are stopped with a Ctrl-C:** one now ends a `tsvz` command that waits for another program at once, exit status 130, and nothing is written. An `append` or a `set` of 5.36 waited on for the lock, and then wrote its row. (Where a `tsvz serve` runs, a write that it was sent is still made, as before.)
 
 Without either there is little to gain. Job lists in particular work as in 5.36.
 
 **Two things are worse than in 5.36,** the second one rare:
-- **A write to a compressed file can wait for as long as others go on writing blocks into it** (`cat big.gz >> store`). Killed meanwhile it has written nothing; a `TSVZClient`'s `timeout` does not end this wait. Right behind a block of more than about 1 MB compressed, or a text less than 2 s old that stops within a row (`printf 'a\t1' | gzip > s.tsv.gz`), it takes up to 1 s longer.
+- **A write to a compressed file can wait for as long as others go on writing blocks into it** (`cat big.gz >> store`). Killed meanwhile it has written nothing; a `TSVZClient`'s `timeout` does not end this wait. Though nothing is under way, a write also takes up to 1 s longer to a store changed less than 2 s ago whose last block is over about 1 MB compressed (a `gzip -c` of it just written, or a copy), or whose text stops within a row (`printf 'a\t1' | gzip > s.tsv.gz`).
 - A `tsvz popitem` from a damaged compressed list that is killed while it stands in a warning that nobody reads [has taken its job](docs/limitations.md#a-popitem-killed-in-a-warning-can-lose-its-job) without printing it.
 
 **What a script would notice:**
 - **A write to a compressed file waits, before it takes a lock, until a block that is under way is whole and ends a row,** or nothing has come for 1 s. A `pop` from a compressed list of one column does not wait, and takes its job from in front of the block. A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait either, and [can break a block](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up) as before. `... | tsvz append STORE -` in place of `... | gzip -c >> STORE` breaks none.
 - **Who waits for a lock or a block says so** after 5 to 10 s, once, on standard error (not with `-q`).
-- A `popitem` still waits while a script adds jobs with the line end first and never pauses (`printf '\njob' >>`), but a Ctrl-C ends it at once; 5.36 went on for 0.8 to 7 s. How to add jobs is told [above](#serving-a-store), under "Job lists".
+- A `popitem` still waits while a script adds jobs with the line end first and never pauses (`printf '\njob' >>`), but a Ctrl-C ends it at once; 5.36 went on for 0.8 to 7 s. A `TSVZed`'s own rewrite waits so too, as in 5.36. How to add jobs is told [above](#serving-a-store), under "Job lists".
 - A write refused with `No locks available` (an NFSv3 mount without its lock service) says what ends that: `systemctl start rpc-statd`, or the mount option `nolock` where one host alone writes.
 - A program that stands in a warning, as nobody reads its standard error, no longer keeps a store locked (not on Windows).
 - The upgrade notes of 5.29 and older are in [docs/upgrading.md](docs/upgrading.md).
