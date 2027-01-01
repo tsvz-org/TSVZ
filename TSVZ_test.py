@@ -41029,3 +41029,41 @@ def test_a_scrub_of_a_list_of_one_column_takes_its_last_line_as_before(tmp_path,
 	_touch(p, b'j1\nj2\nj1\nj3')
 	TSVZ.scrubTabularFile(p, verbose=False)
 	assert _bytes(p).endswith(b'\nj3\n')
+
+
+class _Order(io.StringIO):
+	"""A standard error or output that notes which of them was written to."""
+
+	def __init__(self, name, order):
+		super().__init__()
+		self.name, self.order = name, order
+
+	def write(self, text):
+		self.order.append(self.name)
+		return super().write(text)
+
+
+@pytest.mark.parametrize('operation', [['popitem'], ['popitem', 'first'], ['pop', 'b']], ids=' '.join)
+@pytest.mark.parametrize('name, text', [('jobs.tsv.gz', gzip.compress(b'a\n') + gzip.compress(b'c\nd\n')[:-9] + b'123456789' + gzip.compress(b'b\n')), ('s.tsvz', b'a\t1\nb\t2\nhalf')], ids=['a damaged list', 'a last line without its end'])
+def test_a_pop_prints_its_row_before_it_says_anything(tmp_path, monkeypatch, name, text, operation):
+	# (a standard error that nobody reads held it up with the job taken out, and killed there it had told nobody which one)
+	p, order = str(tmp_path / name), []
+	_touch(p, text)
+	out, err = _Order('out', order), _Order('err', order)
+	monkeypatch.setattr(sys, 'stderr', err)
+	assert TSVZ._cliMain([operation[0], p] + operation[1:], stdin=io.StringIO(), stdout=out, stderr=err) == 0
+	assert order[0] == 'out' and 'err' in order and 'warning' in err.getvalue()
+	assert out.getvalue().rstrip('\n').split('\t')[0] == ('a' if 'first' in operation else 'b')
+	assert sys.stderr is err
+	assert TSVZ._cliMain(['pop', p, 'none'], stdin=io.StringIO(), stdout=out, stderr=err) == 3
+
+
+def test_a_command_started_without_a_standard_error_still_has_none_in_a_pop(tmp_path, monkeypatch):
+	# (descriptor 2 is then some file of the command's: the store, which the word of a long wait went into)
+	p, seen, real = str(tmp_path / 's.tsvz'), [], TSVZ._cliEngineOp
+	_touch(p, b'a\t1\nhalf')
+	monkeypatch.setattr(sys, 'stderr', None)
+	monkeypatch.setattr(TSVZ, '_cliEngineOp', lambda *args: seen.append(sys.stderr) or real(*args))
+	out = io.StringIO()
+	assert TSVZ._cliMain(['popitem', p], stdin=io.StringIO(), stdout=out) == 0
+	assert seen == [None] and out.getvalue() == 'a\t1\n'

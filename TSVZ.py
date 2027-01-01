@@ -14478,6 +14478,23 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk):
 	return _cliEmitTaken(args, delimiter, logger, stdout, response, connection)
 
 
+@contextlib.contextmanager
+def _rowFirst(operation, logger):
+	"""What a ``pop`` or a ``popitem`` has to say waits until its row is printed: a standard error that is full and that nobody reads holds the command up, and one that is killed
+	there (`timeout`) had taken its job and told nobody. (Who waits long still says so at once: _tellOfWaits.)"""
+	if operation not in ('pop', 'popitem'):
+		yield
+		return
+	stream, logger.stream = logger.stream, io.StringIO()
+	try:
+		with contextlib.redirect_stdout(logger.stream), contextlib.redirect_stderr(sys.stderr and logger.stream):  # (None stays None: _tellOfWaits)
+			yield
+	finally:
+		logger.stream, said = stream, logger.stream.getvalue()
+		if said:
+			logger.teelog(said[:-1], 'error')
+
+
 def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 	"""Run one ``tsvz`` command line (spec §20) and return its exit status (§20.6).
 
@@ -14539,10 +14556,11 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 			bulk = _cliBulk(args, delimiter, logger, stdin)
 			_awaitBlock(args.store, args.operation, delimiter)
 			connection = _cliHandler(args, delimiter, logger)
-			if connection is not None:
-				with contextlib.closing(connection):
-					return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
-			return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
+			with _rowFirst(args.operation, logger):
+				if connection is not None:
+					with contextlib.closing(connection):
+						return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
+				return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
 	except _CliUsageError as e:
 		_cliWrite(stderr, 'tsvz: {}\n{}\n'.format(e, _CLI_USAGE))
 		return 2
