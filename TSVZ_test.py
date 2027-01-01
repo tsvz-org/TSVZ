@@ -41818,3 +41818,130 @@ def test_a_store_that_wrote_its_row_once_more_has_the_programs_rows_too(tmp_path
 	t.close()
 	got = TSVZ.readTabularFile(p, header='', verbose=False)
 	assert [got.get(key) for key in ('a', 'w1', 'mine', 'w3', 'mine2')] == [['a', '1'], ['w1', '1'], ['mine', '7'], ['w3', '3'], ['mine2', '8']]
+
+
+# --------------------------------------------------------------------------
+# 5.39: an append where an NFS client finds out late that there is no room
+# --------------------------------------------------------------------------
+class _FullShare(_Share):
+	"""A _Share with no room: a write goes through, and the sync behind it fails with ``code``, ``front`` bytes of it on the server. The client sends those once more at the next sync (seen in the trace
+	of a Rocky 8 client); where the file was cut before that, they are zero bytes behind the cut. ``times``: so many syncs fail. The unlock and the close say nothing (CentOS 7)."""
+
+	def __init__(self, p, code=errno.ENOSPC, front=0, times=99, **how):
+		super(_FullShare, self).__init__(p, **how)
+		self.code, self.front, self.times, self.owed, self.size_, self.syncs = code, front, times, 0, os.path.getsize(p), 0
+
+	def __enter__(self):
+		super(_FullShare, self).__enter__()
+		cut, sync = os.ftruncate, os.fsync
+
+		def ftruncate(fd, size):
+			cut(fd, size)
+			if self.owed and os.path.samestat(self.real['fstat'](fd), os.stat(self.p)):
+				_append_external(self.p, b'\0' * self.owed)
+				self.owed = 0
+
+		def fsync(fd):
+			if not os.path.samestat(self.real['fstat'](fd), os.stat(self.p)):
+				return sync(fd)
+			self.syncs += 1
+			if self.owed:  # (they are there now)
+				self.owed = 0
+			elif os.path.getsize(self.p) > self.size_ and self.times:
+				self.times -= 1
+				cut(fd, self.size_ + self.front)
+				self.owed = self.front
+				raise OSError(self.code, os.strerror(self.code))
+		self.patch.setattr(os, 'ftruncate', ftruncate)
+		self.patch.setattr(os, 'fsync', fsync)
+		return self
+
+
+@_needs_ofd
+@pytest.mark.parametrize('front', [0, 2], ids=['none of it', 'a front of it'])
+@pytest.mark.parametrize('code', [errno.ENOSPC, errno.EDQUOT, errno.EIO])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('request_', [['append', 'c', '3'], ['append', '-'], ['set', 'c', '3'], ['setdefault', 'c', '3'], ['delete', 'a'], ['pop', 'a'], ['popitem'], ['popitem', 'first']], ids=' '.join)
+def test_a_row_that_a_full_nfs_share_does_not_take_is_not_told_as_written(tmp_path, suffix, request_, code, front):
+	# (exit status 0 on CentOS 7, the row cut or not there at all. Later kernels: 1, and the front of the row stayed)
+	p = str(tmp_path / ('s.' + suffix))
+	old = _member(suffix, b'a\t1\nb\t2\n')
+	_touch(p, old)
+	with _FullShare(p, code, front) as share:
+		status, out, err = _run(request_[0], p, *request_[1:], stdin='c\t3\nd\t4\n')
+	assert (status, out) == (1, '') and os.strerror(code) in err and 'part of it' not in err
+	assert _bytes(p) == old and share.syncs
+
+
+@_needs_ofd
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_an_append_on_nfs_goes_through_though_the_kernel_tells_it_what_an_older_write_was_refused_for(tmp_path, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n'))
+	with _FullShare(p, front=2, times=1) as share:
+		assert _run('append', p, 'b', '2') == (0, '', '') and not share.times
+	assert _bytes(p) == _member(suffix, b'a\t1\n') + _member(suffix, b'b\t2\n')
+
+
+@_needs_ofd
+def test_an_append_that_cannot_be_cut_off_again_on_nfs_says_so(tmp_path):
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	with _FullShare(p) as share:
+		real = os.fsync
+
+		def sync(fd):
+			_append_external(p, b'w\t1\n')
+			share.seen = None
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		share.patch.setattr(os, 'fsync', sync)
+		status, out, err = _run('append', p, 'b', '2')
+		share.patch.setattr(os, 'fsync', real)
+	assert status == 1 and 'No space left on device (part of it can be in the file' in err
+	assert _bytes(p) in (b'a\t1\nb\t2\n' + b'w\t1\n' * n for n in (1, 2, 3))  # (the other program's rows stay)
+
+
+@_needs_ofd
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_a_store_on_a_full_nfs_share_leaves_no_piece_of_its_rows_and_writes_each_once_there_is_room(tmp_path, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	old = _member(suffix, b'a\t1\n')
+	_touch(p, old)
+	t = TSVZ.TSVZed(p, append_check_delay=0.001, verbose=False)
+	_stop(t)
+	with _FullShare(p, front=2) as share:
+		t['b'] = ['b', '2']
+		for i in range(3):
+			t.commitAppendToFile()
+			assert _bytes(p) == old
+		share.times = 0
+		t.commitAppendToFile()
+	t.close()
+	assert _bytes(p) == old + _member(suffix, b'b\t2\n')
+
+
+@_needs_ofd
+def test_a_ctrl_c_in_an_appends_sync_on_nfs_leaves_nothing_of_it_and_writes_it_no_second_time(tmp_path):
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	with _FullShare(p, times=0) as share:
+		syncs, real = [], os.fsync
+
+		def sync(fd):
+			syncs.append(fd)
+			if len(syncs) == 1:
+				raise KeyboardInterrupt
+			real(fd)
+		share.patch.setattr(os, 'fsync', sync)
+		with pytest.raises(KeyboardInterrupt):
+			TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
+	assert _bytes(p) == b'a\t1\n' and len(syncs) == 2
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_an_append_on_a_disk_of_the_hosts_own_is_not_synced(tmp_path, monkeypatch, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n'))
+	monkeypatch.setattr(TSVZ.os, 'fsync', lambda fd: pytest.fail('a sync'))
+	for command in ['append', p, 'b', '2'], ['setdefault', p, 'c', '3'], ['pop', p, 'a']:
+		assert _run(*command)[0] == 0
