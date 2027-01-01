@@ -41128,6 +41128,15 @@ def test_a_scrub_of_a_list_of_one_column_takes_its_last_line_as_before(tmp_path,
 	assert _bytes(p).endswith(b'\nj3\n')
 
 
+@pytest.mark.parametrize('text, header', [(b'id\tval', ['id', 'val']), (b'a\t1', '')], ids=['a header that is not verified', 'one row'])
+def test_a_scrub_of_a_tsv_file_with_no_line_but_that_one_gives_it_an_end_as_before(tmp_path, kept_open, text, header):
+	# (left to its program, the row kept no end, and the header was written again in front of itself)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, text)
+	TSVZ.scrubTabularFile(p, header=header, verifyHeader=False, verbose=False)
+	assert _bytes(p) == text + b'\n'
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='an open file cannot be removed there')
 @pytest.mark.parametrize('how', ['scrub', 'tsvz scrub'])
 def test_a_scrub_of_a_tsv_file_that_is_removed_as_it_is_read_looks_again_as_before(tmp_path, monkeypatch, how):
