@@ -1640,4 +1640,4 @@ entries go last, in the same commit as the change:
 - Why we had to change: where programs on the file server itself and on a client wrote to one store, rows that were told as written were gone: with 5.36 1 of 44,932; with tsvz-rs, which locked the whole file for an append too, 1 to 3 in 10,000, under zero bytes. Shown with the packets: an answer to another
   program's open() or stat(), which the server gave before its own append, came behind the lock, and the client took the file for as long as it was.
 - Original design was wrong because: it took a lock for a promise that what is read under it is the file as it is now. NFS promises that for the lock's own answer, not for one that is still on its way.
-- Lesson: as in docs/lessons.md. Two clients beside each other showed nothing in 91,372 rows; the file server as a writer did within minutes.
+- Lesson: as in docs/lessons.md. Two clients beside each other showed nothing in some 10,000 rows of each program; the file server as a writer did within minutes.
