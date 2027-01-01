@@ -2965,6 +2965,14 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
+def _ownBegin(there, data, served):
+	"""Where in ``there``, which ends with what a write that failed has left of ``data``, that begins; an error where it is not seen. On NFS (``served``) it is at the front, with zero bytes where the
+	server took only what comes behind them (a large append on a mount with `sync`). A function of its own for its loops: see _writeAll."""
+	if served and not all(had in (0, new) for had, new in zip(there, data)):
+		raise ValueError('not what was written')
+	return 0 if served else next(at for at in range(len(there)) if data.startswith(there[at:]))
+
+
 def _writeOrCut(f, data, again=True):
 	"""Write all of ``data`` at the end of the open file ``f``, past any buffer of it. Returns where it went: in append mode that is behind what a program that takes no lock
 	put there meanwhile. An error raises, what was written of ``data`` cut off again.
@@ -2991,9 +2999,7 @@ def _writeOrCut(f, data, again=True):
 			if start < end >= size:  # nothing written after its own bytes
 				if begun is None:
 					there = _readAt(fd, start, size - start)  # (a program's block can stand in front of them: it stays)
-					# (on NFS it is at ``start``, with zero bytes where the server took what comes behind them alone: a large append on a mount with `sync`)
-					ours = [all(had in (0, new) for had, new in zip(there, data))] if served else (data.startswith(there[at:]) for at in range(len(there)))
-					begun = start + next(at for at, its in enumerate(ours) if its)
+					begun = start + _ownBegin(there, data, served)
 				os.ftruncate(fd, begun)
 				cut = True
 		except Exception:

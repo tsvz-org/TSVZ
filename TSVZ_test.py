@@ -314,6 +314,16 @@ LEGACY_VALUES = ['a', 'b c', 'x<y', '#hash', '<sep>', '</sep/>', '<LF>', 'multi\
 				 'trail  ', ' lead', 'é ü 中', 'tab\there', 'comma,here', 'pipe|here', '']
 
 
+@pytest.fixture(autouse=True)
+def no_real_o_direct():
+	"""A test that takes a file on this disk for one on NFS reads it with another flag, which does nothing to a file: a disk takes an O_DIRECT read only into memory that is aligned as it asks, which
+	Python's buffers are by chance (EINVAL: two tests failed now and then). And what one test takes the disk for is not the next one's."""
+	with pytest.MonkeyPatch.context() as m:
+		m.setattr(TSVZ, '_SERVED', {})
+		m.setattr(TSVZ, '_DIRECT', getattr(os, 'O_NONBLOCK', 0))
+		yield
+
+
 def _touch(path, content=b''):
 	with open(path, 'wb') as f:
 		f.write(content)
@@ -38265,6 +38275,7 @@ class _Share(object):
 			self.patch.setattr(TSVZ, 'open', lambda name, mode='r', *args, **how: open(name, mode, *args, **how) if 'b' not in mode else {
 				'+' in mode: io.BufferedRandom, '+' not in mode: io.BufferedReader if 'r' in mode else io.BufferedWriter}[True](_ShareFile(name, mode.replace('b', ''), **how)), raising=False)
 		self.patch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+		self.patch.setattr(TSVZ, '_DIRECT', os.O_DIRECT)  # (control() makes another one of it)
 		self.patch.setattr(TSVZ, '_SERVED', {})
 		self.patch.setattr(TSVZ, '_tryRoom', lambda *args: None)
 		return self
