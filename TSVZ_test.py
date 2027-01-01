@@ -39859,7 +39859,7 @@ def test_an_append_that_waits_long_for_a_block_says_so_once(tmp_path, monkeypatc
 	p, late = str(tmp_path / 's.tsv.gz'), _member('gz', b'late\t1\n')
 	_touch(p, _member('gz', b'a\t1\n') + late[:12])
 	left = _goes_on_in_pieces(monkeypatch, p, [late[i:i + 1] for i in range(12, 12 + pieces)] + [late[12 + pieces:]])
-	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', 0.03 if pieces else 60)
+	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', 0.03 if pieces else 5)  # (its teller sleeps that long: longer than 20 s, and a test that runs later meets it)
 	monkeypatch.setattr(TSVZ, '_tellers', [])  # (one of an earlier test can still be there)
 	assert _run('append', p, 'mine', '1')[0] == 0 and left == []
 	said = [line for line in capfd.readouterr().err.splitlines() if 'compressed block' in line]
