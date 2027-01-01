@@ -22,6 +22,7 @@ import errno
 import functools
 import io
 import itertools
+import mmap
 import operator
 import os
 import re
@@ -35,7 +36,7 @@ import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
-# (binascii and struct are imported here, not where they are used: after a chroot() a program finds no library)
+# (binascii, mmap and struct are imported here, not where they are used: after a chroot() a program finds no library, and a thread that imports one under the lock of a file can wait for ever, _codecModule)
 RESOURCE_LIB_AVAILABLE = True
 try:
 	import resource
@@ -1009,7 +1010,6 @@ _PAST, _DIRECT = {}, getattr(os, 'O_DIRECT', 0)
 def _readApart(fd, length):
 	"""os.read() for a file that is read past the client's pages (_readsPast): into memory that nothing else uses and that a fork() shares. Into Python's own, such a read is not to run beside
 	a fork() in another thread (open(2), O_DIRECT): who writes to a page of it then, and any object may lie there, gets a copy, and what the server sends goes to the old page. Rows were lost so."""
-	import mmap  # (on NFS alone: no other start of TSVZ waits for it)
 	with mmap.mmap(-1, length) as there:
 		return there[:os.readv(fd, [there])]
 
