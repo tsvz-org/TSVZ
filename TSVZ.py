@@ -1246,11 +1246,12 @@ def _mayLease(fd):
 def _leftBehind(path):
 	"""Whether nobody goes on with the last line of the file, which has no end: no program has the file open for writing. Where the system does not say (a share, a Mac, another user's file),
 	whether nothing has come for a minute (_awaitBlock). Not to be asked while this process has the file open for writing."""
-	with open(path, 'rb') as f:
+	with contextlib.suppress(FileNotFoundError), open(path, 'rb') as f:
 		gone = _alone(f.fileno(), reads=True) if _mayLease(f.fileno()) else None
 		if gone:
 			_alone(f.fileno(), False)  # (not by the close: a child forked in between keeps the lease, and the scrub's own open waits for it)
 		return time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO if gone is None else gone
+	return True  # (removed since it was read: who asks looks for that next)
 
 
 #: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. How long nothing is to come to a compressed block before it counts as a killed

@@ -41128,6 +41128,25 @@ def test_a_scrub_of_a_list_of_one_column_takes_its_last_line_as_before(tmp_path,
 	assert _bytes(p).endswith(b'\nj3\n')
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='an open file cannot be removed there')
+@pytest.mark.parametrize('how', ['scrub', 'tsvz scrub'])
+def test_a_scrub_of_a_tsv_file_that_is_removed_as_it_is_read_looks_again_as_before(tmp_path, monkeypatch, how):
+	# (who left its last line was asked of the file, opened anew: it raised FileNotFoundError, where 5.38 found no file at its next look)
+	p, real = str(tmp_path / 's.tsv'), time.sleep
+	_touch(p, b'id\tval\na\t1\nb\t3')
+
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL and os.path.exists(p):
+			os.unlink(p)
+		real(seconds)
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
+	if how == 'scrub':
+		assert not TSVZ.scrubTabularFile(p, verbose=False)
+	else:
+		assert _run('scrub', p)[0] == 0
+	assert not os.path.exists(p)
+
+
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork')
 def test_a_child_forked_as_a_scrub_asks_who_has_the_file_open_does_not_hold_it_up(tmp_path, monkeypatch):
 	# (the lease that the look takes was given back by the close alone: a child forked in between kept it, and the scrub's own open waited for that child)
