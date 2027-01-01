@@ -14327,9 +14327,10 @@ def _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk):
 		if args.writeArgs is not None:
 			return _cliSetdefaultLookup(args, delimiter, logger, stdout, request)
 		written = ['--x-written'] if operation in ('set', 'append', 'delete') else []  # a failed write fails
-		response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
-		status = _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
-							   header=store.header if any(store.header) else None)
+		with _rowFirst(operation, logger):  # (not around the close(), which can take long: what a Ctrl-C leaves to say is said before it)
+			response = request('\t'.join(written + [_cliRequestLine(args)]), bulk)
+			status = _cliEmitTaken(args, delimiter, logger, stdout, response, _ServeLocal(store),
+								   header=store.header if any(store.header) else None)
 	except (KeyboardInterrupt, SystemExit):  # (_cliEmitTaken says nothing for this store)
 		if store.gave:  # (in its print, or in the few steps between that and the end of _atomic, which says it up to there)
 			logger.teelog(_CLI_TAKEN.format(args.store, delimiter.join(store.gave)), 'error')
@@ -14498,7 +14499,8 @@ def _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk):
 			return 1
 		logger.teelog('TSVZ warning: {}: lost the handler ({}); using the files directly'.format(args.store, e), 'warning')
 		return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
-	return _cliEmitTaken(args, delimiter, logger, stdout, response, connection)
+	with _rowFirst(args.operation, logger):
+		return _cliEmitTaken(args, delimiter, logger, stdout, response, connection)
 
 
 @contextlib.contextmanager
@@ -14579,11 +14581,10 @@ def _cliMain(argv, stdin=None, stdout=None, stderr=None):
 			bulk = _cliBulk(args, delimiter, logger, stdin)
 			_awaitBlock(args.store, args.operation, delimiter)
 			connection = _cliHandler(args, delimiter, logger)
-			with _rowFirst(args.operation, logger):
-				if connection is not None:
-					with contextlib.closing(connection):
-						return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
-				return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
+			if connection is not None:
+				with contextlib.closing(connection):
+					return _cliRouted(connection, args, delimiter, logger, stdin, stdout, bulk)
+			return _cliEngineOp(args, delimiter, logger, stdin, stdout, bulk)
 	except _CliUsageError as e:
 		_cliWrite(stderr, 'tsvz: {}\n{}\n'.format(e, _CLI_USAGE))
 		return 2

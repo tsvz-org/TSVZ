@@ -41069,6 +41069,31 @@ def test_a_command_started_without_a_standard_error_still_has_none_in_a_pop(tmp_
 	assert seen == [None] and out.getvalue() == 'a\t1\n'
 
 
+@pytest.mark.skipif(not hasattr(signal, 'pthread_kill'), reason='it sends itself a SIGINT')
+@pytest.mark.parametrize('name, text, step', [('jobs.tsv', b'j1\nj2\n', '_fsync'), ('s.tsvz', b'j1\t1\nj2\t2\n', '_writeAll')], ids=['a list, a slow sync', 'a .tsvz store, a slow write'])
+def test_a_ctrl_c_in_a_pop_says_which_job_was_taken_before_its_store_is_closed(tmp_path, monkeypatch, name, text, step):
+	# (the close waits for the write under way and its sync: `timeout -s INT -k` killed the command there, on a slow share, and nobody was told that the job was out of the list)
+	p, order, real, main = str(tmp_path / name), [], getattr(TSVZ, step), threading.main_thread().ident
+	_touch(p, text)
+
+	def slow(*args):  # (in the writer thread, while the command waits for it)
+		if not order:
+			order.append('slow')
+			signal.pthread_kill(main, signal.SIGINT)
+			time.sleep(0.5)
+		real(*args)
+		order.append('done')
+	monkeypatch.setattr(TSVZ, step, slow)
+	err = _Order('err', order)
+	monkeypatch.setattr(sys, 'stderr', err)
+	old = signal.signal(signal.SIGINT, signal.default_int_handler)  # (a suite started in the background hands it on as ignored)
+	try:
+		assert TSVZ._cliMain(['popitem', p], stdin=io.StringIO(), stdout=io.StringIO(), stderr=err) == 130
+	finally:
+		signal.signal(signal.SIGINT, old)
+	assert 'was not given' in err.getvalue() and order.index('err') < order.index('done'), order
+
+
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsv.bz2'])
 @pytest.mark.parametrize('by', ['command', 'client', 'appendTabularFile', 'TSVZed', 'TSVZedLite'])
 def test_an_append_behind_an_empty_block_is_not_joined_to_a_last_row_without_its_end(tmp_path, suffix, by):
