@@ -38419,6 +38419,19 @@ def test_a_last_line_that_an_nfs_clients_page_does_not_have_stays_however_old(tm
 
 
 @_needs_ofd
+def test_the_earlier_parts_of_a_store_on_nfs_are_compared_and_not_read_anew_under_the_lock(tmp_path, monkeypatch):
+	# (read whole they held the lock for some 0.1 s for each MB, at each pop)
+	p, real, read = str(tmp_path / 's.tsvz'), TSVZ._iterPartLines, []
+	_touch(p, b'i\t9\n')  # (the part behind it holds the store's state: this one is not read)
+	_touch(p + '.1', b'#_snapshot_#\nk\t1\nj\t2\n')
+	_touch(p + '.2', b'l\t3\n')
+	monkeypatch.setattr(TSVZ, '_iterPartLines', lambda info, *args: read.append(info.path) or real(info, *args))
+	with _Share(p):
+		assert _run('popitem', p, 'first')[:2] == (0, 'k\t1\n')
+	assert read == [p + '.1', p + '.2'] and _bytes(p + '.2') == b'l\t3\nk\n'
+
+
+@_needs_ofd
 def test_a_handler_on_nfs_compares_what_it_has_read_once(tmp_path, monkeypatch):
 	# (each comparison reads the whole store from the server, while the lock is held)
 	p, real, compared = str(tmp_path / 's.tsvz'), TSVZ._readAfter, []

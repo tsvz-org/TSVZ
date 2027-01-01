@@ -11977,6 +11977,7 @@ class _ServeStore(object):
 		self.tailSeen = info.tail if info is not None else b''
 		self.label = os.path.basename(self.parts[-1]) + ' ' if len(self.parts) > 1 else ''
 		self.known = info.known if info is not None else None  # as read: the part may be rewritten since
+		self.seen = {info.path: info.seen for info in load.infos}  # the same of each part, the line without an end that it can end in left out
 		self.mine = self.stamps.get(self.parts[-1]) if self.parts else None
 
 	def _loadLegacy(self, reporter, log, held=None):
@@ -12045,9 +12046,20 @@ class _ServeStore(object):
 				stamp = _specStamp(os.stat(path))
 			except OSError:
 				return False
-			if (stamp != self.stamps.get(path) or doubt) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
+			if (stamp != self.stamps.get(path) or doubt) and not (
+					self._follow(path, stamp, log, f) if path == self.parts[-1] else stamp == self.stamps.get(path) and self._unchanged(path)):
 				return False
 		return True
+
+	def _unchanged(self, path):
+		"""Whether the earlier part ``path`` still holds what was read of it, and no line more."""
+		seen = self.seen.get(path)
+		if not seen:  # (it was not read: a later part holds the store's state)
+			return True
+		with contextlib.suppress(OSError), _openToRead(path) as f:
+			found = _readAfter(f, seen)
+			return found is not None and b'\n' not in found[0]
+		return False
 
 	def _follow(self, path, stamp, log, f=None):
 		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
