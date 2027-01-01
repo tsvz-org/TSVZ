@@ -2821,6 +2821,17 @@ def _lastByte(f, codec, size, padding=b'\0'):
 	return last if decompressor.eof and not (decompressor.unused_data + tail[start:]).strip(padding) else None
 
 
+def _textsEnd(f, codec, end):
+	"""_lastByte of the first ``end`` bytes of ``f``, past empty members (as `bgzip` ends each of its outputs with, which tell nothing: the one in front does). b'\\n' where no text is there."""
+	last = _lastByte(f, codec, end) if end else b'\n'
+	while last == b'' and end > 0:
+		at = max(end - _LAST_MEMBER_MAX, 0)
+		f.seek(at)
+		end = at + f.read(end - at).rfind(_CODECS[_CODEC_NAMES[codec]][3])
+		last = _lastByte(f, codec, end) if end > 0 else b'\n'
+	return last
+
+
 def _raiseUndecoded(e):
 	"""Raise ``e``, which a decoder's call raised, where it is no word of the decoder on its bytes: no memory, or a signal handler's (a time limit's TimeoutError ends a wait)."""
 	_raiseNoMemory(e)
@@ -3019,18 +3030,11 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	if codec:
 		data = _compressBytes(codec, data, memberSize=memberSize)
 		# (one look, and no wait under the lock: who asks for the append has waited, _awaitBlock. A block that a program with no lock has begun since is broken, as up to 5.36)
-		end = f.seek(0, os.SEEK_END) if size and begun else 0
-		last = _lastByte(f, codec, end) if end else b'\n'
-		while last == b'' and end > 0:  # (an empty member, as `bgzip` ends each of its outputs with, tells nothing: the one in front of it does)
-			at = max(end - _LAST_MEMBER_MAX, 0)
-			f.seek(at)
-			end = at + f.read(end - at).rfind(_CODECS[_CODEC_NAMES[codec]][3])
-			last = _lastByte(f, codec, end) if end > 0 else b'\n'
-		if last != b'\n':
+		if _textsEnd(f, codec, f.seek(0, os.SEEK_END) if size and begun else 0) != b'\n':
 			prefix, data = b'\n', _compressBytes(codec, b'\n') + data
 	try:
 		start = _writeOrCut(f, data)
-		if start > size and not prefix and not (_lastByte(f, codec, start) == b'\n' if codec else _endsLine(f, start)):
+		if start > size and not prefix and not (_textsEnd(f, codec, start) == b'\n' if codec else _endsLine(f, start)):
 			# (the line end first: another such block can have come since. Behind a front of a member, of which _lastByte sees no end, they would be read as they are: once more too)
 			prefix, data = b'\n', (_compressBytes(codec, b'\n') if codec else b'\n') + data
 			start = _writeOrCut(f, data)

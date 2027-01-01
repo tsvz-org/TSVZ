@@ -41522,13 +41522,14 @@ def test_an_append_stays_though_a_block_that_ends_within_a_line_comes_right_befo
 	assert all(got[key] == [key, key[1]] for key in ('w1', 'w3', 'w5'))  # (of the program's the two rows that were cut alone)
 
 
-@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
-def test_an_append_is_written_once_behind_whole_lines_that_come_right_before_it(tmp_path, monkeypatch, suffix):
+@pytest.mark.parametrize('suffix, empty', [('tsv', False), ('tsvz', False), ('tsvz.gz', False), ('tsvz.gz', True), ('tsv.gz', True)])
+def test_an_append_is_written_once_behind_whole_lines_that_come_right_before_it(tmp_path, monkeypatch, suffix, empty):
 	p = str(tmp_path / ('s.' + suffix))
+	came = _member(suffix, b'w1\t1\n') + (_member(suffix, b'') if empty else b'')  # (`bgzip` ends each of its outputs with an empty member, which holds no line end)
 	_touch(p, _member(suffix, b'a\t1\n'))
-	wrote = _block_before_each_write(monkeypatch, p, _member(suffix, b'w1\t1\n'))
+	wrote = _block_before_each_write(monkeypatch, p, came)
 	assert _run('append', p, 'mine', '7')[0] == 0
-	assert wrote == [_member(suffix, b'mine\t7\n')] and _bytes(p) == b''.join(_member(suffix, row) for row in (b'a\t1\n', b'w1\t1\n', b'mine\t7\n'))
+	assert wrote == [_member(suffix, b'mine\t7\n')] and _bytes(p) == _member(suffix, b'a\t1\n') + came + _member(suffix, b'mine\t7\n')
 
 
 def test_jobs_that_were_appended_beside_such_a_block_are_given_once_each(tmp_path, monkeypatch):
