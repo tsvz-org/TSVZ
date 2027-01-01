@@ -2806,7 +2806,7 @@ _APPENDS = ('set', 'append', 'setdefault', 'delete', 'pop', 'popitem')
 def _awaitBlock(path, operation='append', delimiter='\t'):
 	"""Wait until the last member of the compressed file ``path`` is whole and ends a line (_lastByte), or is at rest (_atRest), where a program that takes no lock is writing it just now
 	(`gzip -c rows >> store`; `bgzip` and `pbzip2` cut their text into members at a count of bytes): an append between two of its pieces would break it, or the row that goes on in the next. Asked by path, right before the request itself, by a command, a TSVZClient and
-	appendTabularFile(), which hold nothing then, have the file not open and have told nobody that a row is taken: so a Ctrl-C or a time limit in here leaves everything as it
+	appendTabularFile(), which hold no lock of the file then, have the file not open and have told nobody that a row is taken: so a Ctrl-C or a time limit in here leaves everything as it
 	was, and a file that is put in the place of this one meanwhile is the one written to. Nobody else waits: a TSVZed and the writer of a `tsvz serve` hold rows that
 	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits.
 	Returns whether it waited: the caller's server can have stopped since."""
@@ -13462,23 +13462,14 @@ class TSVZClient(MutableMapping):
 				bulk = None if bulk is None else [self._encoded(text) for text in bulk]
 		options = (['--sync'] if write and self._sync else []) + (['--x-written'] if write else [])
 		line = '\t'.join(options + fields)
-		backend = self._backend
-		waited = _awaitBlock(self._fileName, fields[0], self.delimiter)  # (before the lock: other threads' requests go on)
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
-			with self._lock:  # one request at a time on the shared connection
-				if backend is not None and self._backend is None:  # (closed in that wait, or in the look for one, which another thread's close() did not see: this row is still to go)
-					once = TSVZClient.__new__(TSVZClient)
-					once.__dict__.update(self.__dict__, _backend=_UNCONNECTED)
-					once._afterFork()
-					with once:
-						return once._request(fields, write, bulk, retry)
-				# A Ctrl-C cut the last request: its reply may still come, and would answer this one. After a wait: the handler can have stopped meanwhile, and
-				# a pop, which is sent once, would then be told as one that may have been made.
-				if self._cut or waited and isinstance(self._backend, _ServeConnection):
-					self._cut = True  # (a connect that fails, or a Ctrl-C in it, leaves the next request to connect)
+			with self._lock:  # one request at a time on the shared connection (and the wait for a block under the same hold: a close() waits for what has begun)
+				if _awaitBlock(self._fileName, fields[0], self.delimiter) and isinstance(self._backend, _ServeConnection):
+					self._cut = True  # (the handler can have stopped in that wait, and a pop, which is sent once, would then be told as one that may have been made)
+				if self._cut:  # a Ctrl-C cut the last request: its reply may still come, and would answer this one
 					self._backend.close()
 					self._connect()
-					self._cut = False
+					self._cut = False  # (after the connect: one that fails leaves the next request to try again)
 				try:
 					for tries in (1, 2):
 						try:

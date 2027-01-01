@@ -39969,7 +39969,7 @@ def test_a_request_that_waits_for_a_block_is_not_made_yet_and_holds_up_no_other(
 	waits = _a_block_that_never_stands_still(monkeypatch)
 	if by != 'client without a server':
 		served(p)
-	client, asked, done = TSVZ.TSVZClient(p), [], []
+	client, other, asked, done = TSVZ.TSVZClient(p), TSVZ.TSVZClient(p), [], []
 	real = TSVZ._serveDispatch
 	monkeypatch.setattr(TSVZ, '_serveDispatch', lambda store, line, *args: asked.append(line) or real(store, line, *args))
 
@@ -39990,12 +39990,13 @@ def test_a_request_that_waits_for_a_block_is_not_made_yet_and_holds_up_no_other(
 	asks.start()
 	try:
 		assert waits.wait(20)
-		assert _within(20, lambda: client.get('a')) == ['a', '1']  # (another thread's, through the same client)
+		assert _within(20, lambda: other.get('a')) == ['a', '1']  # (the same client's other threads stand behind it, as behind each of its requests)
 		assert asks.is_alive() and asked == ['get\ta']
 	finally:
 		_append_external(p, late[12:])
 		asks.join(20)
 		client.close()
+		other.close()
 	assert not asks.is_alive() and (by == 'command' and done == [0] or done == {'pop': [['b', '2']], 'popitem': ['late']}.get(request_, []))
 	rows = set(TSVZ.readTabularFile(p, header='', verbose=False))
 	assert rows == ({'a', 'late'} if request_ in ('pop', 'delete') else {'a', 'b'} if request_ == 'popitem' else {'a', 'b', 'late', 'mine'})
@@ -40038,6 +40039,7 @@ def test_a_file_put_in_a_stores_place_beside_a_block_gets_the_rows_from_then_on(
 	_touch(new, _member(suffix, b'fresh\t1\n'))
 	waiting = by in ('command', 'client', 'appendTabularFile')
 	store = None if by in ('command', 'appendTabularFile') else TSVZ.TSVZClient(p) if by == 'client' else (_stopped if by == 'TSVZed' else TSVZ.TSVZedLite)(p, header='', verbose=False)
+	other = TSVZ.TSVZClient(p) if by == 'client' else store  # (a client makes one request at a time, its wait too)
 
 	def put(key):
 		if by == 'command':
@@ -40045,7 +40047,7 @@ def test_a_file_put_in_a_stores_place_beside_a_block_gets_the_rows_from_then_on(
 		elif by == 'appendTabularFile':
 			TSVZ.appendTabularFile(p, [key, '1'], header='', verbose=False)
 		else:
-			store[key] = [key, '1']
+			(store if key == 'before' else other)[key] = [key, '1']
 			if by == 'TSVZed':
 				store.commitAppendToFile()
 	waits = _a_block_that_never_stands_still(monkeypatch)
@@ -40068,6 +40070,7 @@ def test_a_file_put_in_a_stores_place_beside_a_block_gets_the_rows_from_then_on(
 	assert not before.is_alive()
 	if store is not None:
 		store.close()
+		other.close()
 	rows = set(TSVZ.readTabularFile(p, header='', verbose=False))
 	assert {'fresh', 'after'} <= rows and ('before' in rows or not waiting)
 
@@ -40621,43 +40624,48 @@ def test_a_request_that_waits_for_a_block_as_its_server_stops_is_made_on_the_fil
 	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'pop': {'b', 'late'}, 'popitem': {'a', 'b'}}.get(request_, {'a', 'b', 'late', 'mine'})
 
 
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+@pytest.mark.parametrize('ask', ['set', 'popitem', 'clear'])
 @pytest.mark.parametrize('by', ['a server', 'no server'])
-def test_a_client_that_another_thread_closes_as_a_set_of_it_waits_for_a_block_still_writes_the_row(tmp_path, monkeypatch, served, by):
-	# (AttributeError: 'NoneType' object has no attribute 'request', and the row was not written; up to 5.36 the close waited for it)
-	if by == 'a server':
-		if not hasattr(__import__('socket'), 'AF_UNIX'):
-			pytest.skip('Unix sockets')
-	p, late = str(tmp_path / 'q.tsv.gz'), _member('tsv.gz', b'late\t1\n')
-	_touch(p, _member('tsv.gz', b'a\t1\n') + late[:12])
-	waits = _a_block_that_never_stands_still(monkeypatch)
+def test_a_close_of_a_client_waits_for_what_another_thread_has_begun(tmp_path, monkeypatch, served, suffix, ask, by):
+	# (the wait for a block stood in front of the client's lock, and close() did not wait for it: a set raised AttributeError, or was never made where the program ended then; or a popitem was made after
+	# the close(), and its job was given to nobody, in 14 of 300 runs. 5.36 none of these)
+	if by == 'a server' and not hasattr(__import__('socket'), 'AF_UNIX'):
+		pytest.skip('Unix sockets')
+	p = str(tmp_path / ('q.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\nb\t2\n'))
 	if by == 'a server':
 		served(p)
-	client, done = TSVZ.TSVZClient(p), []
-	sets = threading.Thread(target=lambda: done.append(client.__setitem__('mine', ['mine', '1'])), daemon=True)
-	sets.start()
-	try:
-		assert waits.wait(20)
-		assert _within(20, lambda: client.close() or True) and sets.is_alive()
-	finally:
-		_append_external(p, late[12:])
-		sets.join(20)
-	assert done == [None] and list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'late', 'mine']
+	client, real, left = TSVZ.TSVZClient(p), TSVZ._awaitBlock, []
+	closes = threading.Thread(target=lambda: client.close() or left.append(list(TSVZ.readTabularFile(p, header='', verbose=False))), daemon=True)
+
+	def looks(*args):
+		if closes.ident is None:
+			closes.start()
+			closes.join(0.2)
+		return real(*args)
+	monkeypatch.setattr(TSVZ, '_awaitBlock', looks)
+	got = {'set': lambda: client.__setitem__('c', ['c', '3']), 'popitem': client.popitem, 'clear': client.clear}[ask]()
+	closes.join(20)
+	assert (got, left) == {'set': (None, [['a', 'b', 'c']]), 'popitem': (('b', ['b', '2']), [['a']]), 'clear': (None, [[]])}[ask]
 	with pytest.raises(AttributeError):  # (it stays closed)
 		client['a']
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
-def test_a_client_that_another_thread_closes_as_a_set_of_it_looks_for_a_block_still_writes_the_row(tmp_path, monkeypatch, suffix):
-	# (no block is under way at all: a close 0 to 0.6 ms after the set began, in the look, raised AttributeError and left the row unwritten, 104 of 1,500 on a .tsvz.gz; 5.36 none)
+def test_a_ctrl_c_in_a_clients_wait_for_a_block_leaves_the_client_to_its_other_threads(tmp_path, monkeypatch, suffix):
 	p = str(tmp_path / ('q.' + suffix))
 	_touch(p, _member(suffix, b'a\t1\n'))
-	client, real = TSVZ.TSVZClient(p), TSVZ._awaitBlock
-	monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: client.close() or real(*args))
-	client['mine'] = ['mine', '1']
+	client = TSVZ.TSVZClient(p)
+
+	def cut(*args):
+		raise KeyboardInterrupt
+	monkeypatch.setattr(TSVZ, '_awaitBlock', cut)
+	with pytest.raises(KeyboardInterrupt):
+		client['mine'] = ['mine', '1']
 	monkeypatch.undo()
-	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'mine']
-	with pytest.raises(AttributeError):  # (it stays closed)
-		client['a']
+	assert _within(20, lambda: client.get('a')) == ['a', '1'] and _within(20, lambda: client.close() or True)
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a']
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
