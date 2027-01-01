@@ -1,6 +1,6 @@
 # Upgrading: the notes of 5.0 to 5.29
 
-Those of the newer versions are in the [README](../README.md#upgrading-to-539-from-538), and so is [what 4.1 changed for programs written for 3.39](../README.md#breaking-changes-from-339).
+Those of the newer versions are in the [README](../README.md#upgrading-to-540-from-539), and so is [what 4.1 changed for programs written for 3.39](../README.md#breaking-changes-from-339).
 
 ## Upgrading to 5.29 from 5.28
 

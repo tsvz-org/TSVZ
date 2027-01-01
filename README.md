@@ -280,12 +280,14 @@ status stay the same.
   does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
   row can still be given twice and an append be lost.
 - **Job lists.** Scripts add jobs to a list that workers take from with `tsvz append`
-  (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost. A shell's
+  (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost, beside a program
+  that writes to the list with `>>` in blocks too (up to 5.39 some were). A shell's
   `>>` can lose one as a `pop` cuts the list. With `>>`, end each job with its line end,
   a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end yet can
   be taken for a job as soon as its program pauses, or be joined to the next job that is
   added. `find`, `grep -rl` and `awk` write in blocks that end within a line, so beside
-  `find ... >> jobs.tsv` workers are given pieces of jobs; `find ... | tsvz append jobs.tsv -`
+  `find ... >> jobs.tsv` workers are given pieces of jobs, now and then with a job of a
+  `tsvz append` joined to one (which is given by itself too); `find ... | tsvz append jobs.tsv -`
   gives none (the jobs are there once `find` has ended). Never write such a list with `>`: a
   program that writes so goes on where it was, and each `pop` meanwhile can break
   a job (write it under another name and `mv` it there).
@@ -571,6 +573,14 @@ a script gives: a count, a date, `date +%s` (5.31).
 Where a copy has taken rows so, do not remove it: it holds every row since. Stop the programs that write to the store, `gunzip` the copy where it is
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
+
+## Upgrading to 5.40 from 5.39
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+**Upgrade if programs write to a store with `prog >> store &` while `tsvz append` or others add rows to it.** Most programs write in blocks that end within a line. Where one came right before an append's write, the append's first row went on in that line and was gone, though the command said 0: beside 400 to 1,000 bytes every 10 to 50 ms 568 of 327,806 rows in a `.tsv` file (1 in 580) and 111 of 230,101 in a `.tsvz` store. So was a `set`, `setdefault` or `delete`; the job of a `pop` or `popitem` was given once more; and so it was with the writes of a `TSVZed`, a `TSVZClient` and a server. Now none was in as many.
+
+**What a script would notice:** such rows stand in the file twice then: the first time joined to the program's line, as before, and once more as lines of their own, behind an empty line. `tsvz` reads two equal lines as one; `awk` and `wc -l` count both. The program's own line [is still broken](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line).
 
 ## Upgrading to 5.39 from 5.38
 
