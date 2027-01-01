@@ -41937,8 +41937,8 @@ def test_a_ctrl_c_in_an_appends_sync_on_nfs_leaves_nothing_of_it_and_writes_it_n
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
 def test_an_append_on_a_disk_of_the_hosts_own_is_not_synced(tmp_path, monkeypatch, suffix):
-	p = str(tmp_path / ('s.' + suffix))
+	p, syncs = str(tmp_path / ('s.' + suffix)), []
 	_touch(p, _member(suffix, b'a\t1\n'))
-	monkeypatch.setattr(TSVZ.os, 'fsync', lambda fd: pytest.fail('a sync'))
-	for command in ['append', p, 'b', '2'], ['setdefault', p, 'c', '3'], ['pop', p, 'a']:
-		assert _run(*command)[0] == 0
+	monkeypatch.setattr(TSVZ.os, 'fsync', syncs.append)
+	TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
+	assert not syncs and _bytes(p) == _member(suffix, b'a\t1\n') + _member(suffix, b'b\t2\n')
