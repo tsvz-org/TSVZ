@@ -5188,7 +5188,7 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 	try:
 		with _readLock(fileName), _openToRead(fileName) as src:
 			hashed = _HashingReader(src) if codec and _codecSupported(codec) else None
-			with _openStreams(codec, hashed) if hashed else openFileAsCompressed(fileName, mode='rb', encoding=encoding, teeLogger=teeLogger) as file:
+			with _openStreams(codec, hashed) if hashed else openFileAsCompressed(fileName, mode='rb', encoding=encoding, teeLogger=teeLogger) if codec else src as file:
 				tap = _RawTap(file)
 				raw = tap.raw
 				start = _legacyReadHeader(tap, fileName, header, verifyHeader, verbose, teeLogger, strict, delimiter,

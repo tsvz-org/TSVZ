@@ -38612,6 +38612,19 @@ def test_a_file_that_a_program_has_from_get_file_obj_on_nfs_is_open_as_it_asked(
 
 
 @_needs_ofd
+def test_a_codec_that_this_python_lacks_is_seen_on_nfs_though_the_client_keeps_an_old_page(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsv.xz')
+	_touch(p, TSVZ._CODECS['xz'][3] + b'a\t1\n')
+
+	def lacks(codec):
+		raise ImportError(codec)
+	monkeypatch.setattr(TSVZ, '_codecModule', lacks)
+	monkeypatch.setattr(TSVZ, '_CODEC_SUPPORT', {'xz': False})
+	with _Share(p, page=0), pytest.raises(ImportError):  # (else its bytes were read as rows)
+		TSVZ.openFileAsCompressed(p)
+
+
+@_needs_ofd
 def test_a_read_of_a_store_on_nfs_asks_the_server_for_its_length_and_times_once_it_has_read(tmp_path):
 	# (a read of a .tsvz store takes no lock: where another host rewrites the file meanwhile, the times that the client keeps for 3 to 60 s said that nothing had changed)
 	p = str(tmp_path / 's.tsvz')
