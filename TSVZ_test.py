@@ -38176,6 +38176,7 @@ class _Share(object):
 		self.learns, self.had, self.old, self.blanks = learns, 0, old, learns or not old is page is None  # (had: how far its pages hold what the server has)
 		self.page, self.begun = old if page is None else page, page is not None  # (begun: it is this client's before the first lock too)
 		self.seen, self.asked, self.cut = None, [], None  # (asked: the numbers of the calls that learned the length; cut: that of the cut)
+		self.paged = []  # (who has read by the client's pages)
 		self.real = {name: getattr(os, name) for name in ('lseek', 'fstat', 'read', 'write', 'ftruncate')}
 
 	def row(self, data, here=False):
@@ -38249,7 +38250,11 @@ class _Share(object):
 			at = real['lseek'](fd, 0, os.SEEK_CUR)
 			if past(fd):
 				return real['read'](fd, length)
-			data = bytearray(real['read'](fd, max(min(length, self.size() - at), 0)))
+			self.paged.append(sys._getframe(2).f_code.co_name)
+			return page(real['read'](fd, max(min(length, self.size() - at), 0)), at)
+
+		def page(data, at):
+			data = bytearray(data)
 			had = self.had if self.page is None else self.page
 			blind = range(max(had - at, 0), min(-(-had // TSVZ._PAGE) * TSVZ._PAGE - at, len(data)))
 			if self.blanks and blind:
@@ -38279,12 +38284,19 @@ class _Share(object):
 		self.patch = pytest.MonkeyPatch()
 		for name, new in ('lseek', seek), ('fstat', stat), ('read', read), ('write', write), ('ftruncate', cut):
 			self.patch.setattr(os, name, new)
+		pread = os.pread
+		self.patch.setattr(os, 'pread', lambda fd, length, at: page(pread(fd, length, at), at) if self.begun and self.ours(fd, 'read') and not past(fd) else pread(fd, length, at))
 		self.patch.setattr(fcntl, 'fcntl', control)
 		self.patch.setattr(os, 'posix_fadvise', lambda *args: setattr(self, 'blanks', False))  # (it drops the pages)
 		self.patch.setattr(os, 'major', lambda device: 0)
 		if self.blanks and not self.learns:  # (what comes by the client's page matters there, so what Python's own files read does)
-			self.patch.setattr(TSVZ, 'open', lambda name, mode='r', *args, **how: open(name, mode, *args, **how) if 'b' not in mode else {
-				'+' in mode: io.BufferedRandom, '+' not in mode: io.BufferedReader if 'r' in mode else io.BufferedWriter}[True](_ShareFile(name, mode.replace('b', ''), **how)), raising=False)
+			def opens(name, mode='r', *args, **how):
+				if 'b' not in mode:
+					return open(name, mode, *args, **how)
+				if self.page is not None and self.begun and not self.calls.count('lock'):  # (the client asks for the length as a file is opened)
+					self.seen = None
+				return (io.BufferedRandom if '+' in mode else io.BufferedReader if 'r' in mode else io.BufferedWriter)(_ShareFile(name, mode.replace('b', ''), **how))
+			self.patch.setattr(TSVZ, 'open', opens, raising=False)
 		self.patch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
 		self.patch.setattr(TSVZ, '_DIRECT', os.O_DIRECT)  # (control() makes another one of it)
 		self.patch.setattr(TSVZ, '_SERVED', {})
@@ -38414,20 +38426,21 @@ def _onAShare(p, act, on):
 	_touch(p, b''.join(parts))
 	if store != p:
 		_touch(store, pack(b'z\t0\n'))
-	with _Share(p, page=len(parts[0])) if on else contextlib.suppress():
+	with _Share(p, page=len(parts[0])) if on else contextlib.suppress() as share:
 		got = act(store)
+	assert not (on and share.paged)
 	return got, codec.decompress(_bytes(p)) if codec else _bytes(p)
 
 
 @_needs_ofd
 @pytest.mark.parametrize('name', _KINDS)
 @pytest.mark.parametrize('request_', ['read', 'keys', 'len', 'get b', 'get d', 'has d', 'verify', 'pop d', 'pop c', 'popitem', 'popitem first', 'setdefault d 9', 'setdefault c 9', 'set e 9', 'append a 9',
-									  'delete b', 'scrub', 'clear'])
+									  'append e 9 --x-header id,v', 'delete b', 'scrub', 'clear'])
 def test_no_command_on_nfs_goes_by_what_the_client_keeps_of_a_file(tmp_path, name, request_):
 	# (up to 5.39 a `popitem` said that a list with jobs was empty, a `get` gave an older row, and a `scrub` of a compressed store dropped what another host had added)
-	request_ = request_.split()
-	if name == 'jobs.nsv' and request_[-1] == '9':
-		request_.pop()
+	if name == 'jobs.nsv':
+		request_ = request_.replace(' 9', '').replace('id,v', 'id')
+	request_ = [cell if '.csv' in name else cell.replace(',', '\t') for cell in request_.split()]
 	got = []
 	for on in False, True:
 		(tmp_path / str(on)).mkdir()
@@ -38610,6 +38623,64 @@ def test_a_file_that_a_program_has_from_get_file_obj_on_nfs_is_open_as_it_asked(
 		assert f.read() == b'a\t1\nb\t2\n' and not fcntl.fcntl(f, fcntl.F_GETFL) & os.O_NONBLOCK
 		store.release_file_obj(f)
 	assert _bytes(p) == b'a\t1\nb\t2\n'
+
+
+@_needs_ofd
+@pytest.mark.parametrize('name, request_', [('s.tsvz', 'scrub'), ('s.tsv', 'scrub'), ('s.tsvz', 'read'), ('s.tsvz.gz', 'read')])
+def test_a_row_that_comes_as_a_file_on_nfs_is_read_is_looked_for_at_the_server(tmp_path, name, request_):
+	p, pack, at = str(tmp_path / name), gzip.compress if name.endswith('.gz') else bytes, 0
+	while True:  # (the row comes at each call in turn)
+		_touch(p, pack(b'a\t1\na\t2\n'))
+		with _Share(p, lambda share: len(share.calls) == at and share.row(pack(b'late\t3\n')), page=4) as share:
+			assert _run(request_, p)[0] == 0
+		if at >= len(share.calls) or 'lock' in share.calls[:at]:  # (from there on a row of a program that takes no lock can be lost, docs/limitations.md)
+			break
+		assert not share.paged and TSVZ.readTabularFile(p, header='', verbose=False, strict=False) == {'a': ['a', '2'], 'late': ['late', '3']}, at
+		at += 1
+	assert at > 2
+
+
+@_needs_ofd
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz', 's.tsv.gz'])
+def test_a_store_that_is_open_on_nfs_reads_what_another_host_adds_from_the_server(tmp_path, name):
+	p, pack = str(tmp_path / name), gzip.compress if name.endswith('.gz') else bytes
+	_touch(p, pack(b'a\t1\n'))
+	with _Share(p, page=3) as share, TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
+		_append_external(p, pack(b'b\t2\n'))
+		until = time.monotonic() + 20
+		while 'b' not in t and time.monotonic() < until:
+			time.sleep(0.01)
+		assert dict(t) == {'a': ['a', '1'], 'b': ['b', '2']} and not share.paged
+
+
+@_needs_ofd
+def test_a_compressed_list_of_no_byte_is_opened_on_nfs_before_it_counts_as_empty(tmp_path, monkeypatch):
+	# (the length that the client keeps can be from before another host's first job. To open the file has it asked)
+	p, real, asked = str(tmp_path / 'jobs.tsv.gz'), os.stat, []
+	_touch(p, gzip.compress(b'j1\n'))
+
+	def old(path, *args, **how):
+		st = real(path, *args, **how)
+		if path != p or asked:
+			return st
+		st = types.SimpleNamespace(**{name: getattr(st, name) for name in dir(st) if name.startswith('st_')})
+		st.st_size = 0
+		return st
+	with _Share(p, page=1):
+		opens = TSVZ.open
+		monkeypatch.setattr(TSVZ, 'open', lambda path, *args, **how: path == p and asked.append(1) or opens(path, *args, **how))
+		monkeypatch.setattr(TSVZ, '_readLock', lambda path: contextlib.suppress())  # (it opens the file as well, but behind that look)
+		monkeypatch.setattr(os, 'stat', old)
+		assert _run('get', p, 'j1')[:2] == (0, 'j1\n')
+		monkeypatch.undo()
+
+
+@_needs_ofd
+def test_a_compressed_list_that_was_empty_as_an_nfs_client_read_it_is_not_empty_for_good(tmp_path):
+	p, nothing = str(tmp_path / 's.tsv.gz'), gzip.compress(b'')
+	_touch(p, nothing + gzip.compress(b'a\t1\n'))
+	with _Share(p, page=len(nothing)):
+		assert TSVZ.readTabularFile(p, header='', verbose=False, strict=False) == {'a': ['a', '1']}
 
 
 @_needs_ofd
