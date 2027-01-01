@@ -9056,6 +9056,12 @@ def kept_open(monkeypatch):
 	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: False)
 
 
+@pytest.fixture
+def nobody_else(monkeypatch):
+	"""Nobody else has the files open (TSVZ._leftBehind), also where the system cannot tell (a Mac, a share): a last line without its end is one that was left so."""
+	monkeypatch.setattr(TSVZ, '_leftBehind', lambda fd: True)
+
+
 def _append_external(p, line=b'ext\tB\n'):
 	with open(p, 'ab') as g:
 		g.write(line)
@@ -13550,6 +13556,7 @@ STRICT_SCRUB_DROPPED_LINE = [
 
 
 @pytest.mark.parametrize('text,header,defaults', STRICT_SCRUB_DROPPED_LINE)
+@pytest.mark.usefixtures('nobody_else')
 def test_strict_legacy_scrub_keeps_a_line_its_read_dropped_for_its_width(tmp_path, text, header, defaults):
 	# The strict read finds no live row, but a line it dropped for its width is not a deletion: writing the file as an
 	# empty store (5.2's all-deleted scrub) would lose it. 5.1 to 5.4 left such a file as it was; 5.5 compacts it and
@@ -33942,6 +33949,7 @@ def _reads_as(module, p, header, strict):
 
 @pytest.mark.parametrize('page', [512, 4096])
 @pytest.mark.parametrize('name', sorted(_CUT_REWRITES))
+@pytest.mark.usefixtures('nobody_else')
 def test_a_rewrite_that_is_cut_says_every_row(tmp_path, monkeypatch, capsys, name, page):
 	# The new text went over the old one: a row that had grown moved the rows behind it over their own only copy, and where the write was cut they were
 	# gone, in a .tsv and in a .tsvz file. At each end of a page, and between any two calls, the file now says each row as it was or as it is to be.
@@ -34179,6 +34187,7 @@ def test_a_rewrite_does_not_fill_the_disk_up_to_find_that_there_is_no_room(tmp_p
 @pytest.mark.parametrize('ext', ['.tsv', '.csv', '.tsvz'])
 @pytest.mark.parametrize('change', [TSVZ.scrubTabularFile, _made_anew], ids=['scrub', 'rewrite'])
 @pytest.mark.parametrize('ended', [True, False], ids=['', 'no-last-line-end'])
+@pytest.mark.usefixtures('nobody_else')
 def test_a_power_cut_that_takes_any_page_of_the_first_copy_loses_no_row(tmp_path, ext, change, ended):
 	# (the disk takes pages in any order. Where the file's first row was deleted and set again, its deletion line stays in the text, for the order: with
 	# the page that holds it and without the one of the later line, the key was gone)
@@ -34374,6 +34383,7 @@ def _as_it_waits(monkeypatch, *steps):
 
 
 @pytest.mark.parametrize('how', ['rewrite', 'mapToFile', 'hardMapToFile', 'clear', 'scrub'])
+@pytest.mark.usefixtures('nobody_else')
 def test_a_rewrite_waits_for_the_end_of_a_line_that_another_program_is_writing(tmp_path, monkeypatch, how):
 	# (it took the half as it stood: the row of its key had a part of its value or was deleted, and the rest was a line of its own)
 	p = str(tmp_path / 's.tsv')
@@ -34409,6 +34419,7 @@ def test_a_delete_in_a_file_of_one_column_waits_for_the_end_of_such_a_line(tmp_p
 
 
 @pytest.mark.parametrize('operation', ['scrub', 'clear'])
+@pytest.mark.usefixtures('nobody_else')
 def test_a_scrub_of_a_tsvz_file_waits_for_the_end_of_a_line_that_is_being_written(tmp_path, monkeypatch, operation):
 	# (the half was cut off as a line that was never committed, and the rest was a line of its own)
 	p, call = str(tmp_path / 's.tsvz'), {'scrub': TSVZ.scrubTabularFile, 'clear': TSVZ.clearTabularFile}[operation]
@@ -36807,6 +36818,7 @@ def test_a_scrub_whose_text_fits_the_file_size_limit_goes_through_where_what_sta
 		'import resource, sys',
 		'sys.path.insert(0, sys.argv[1])',
 		'import TSVZ',
+		'TSVZ._leftBehind = lambda fd: True',  # (also where the system cannot tell: nobody_else)
 		'resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[3]), resource.getrlimit(resource.RLIMIT_FSIZE)[1]))',
 		'TSVZ.scrubTabularFile(sys.argv[2], verbose=False)'])
 	done = subprocess.run([sys.executable, '-c', code, HERE, p, str(len(rows) + 1000)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
@@ -37371,6 +37383,7 @@ def test_a_copy_that_a_share_refuses_after_it_has_made_the_file_longer_cuts_off_
 
 
 @pytest.mark.parametrize('step', ['_fillIn', '_fsync'])
+@pytest.mark.usefixtures('nobody_else')
 def test_a_row_appended_behind_a_line_that_was_never_ended_stays_a_row_where_the_rewrite_fails(tmp_path, monkeypatch, step):
 	# (that piece is not put back: the row would go on it)
 	p, rows = str(tmp_path / 's.tsvz'), _both(_ROWS)
@@ -38615,7 +38628,7 @@ def test_a_write_over_the_old_text_that_would_go_over_a_line_still_under_way_is_
 		return data
 	monkeypatch.setattr(TSVZ, '_readAt', read)
 	with open(p, 'r+b') as f:
-		assert TSVZ._writeText(f.fileno(), len(begin), [b'a\t100\n'], wholeLines=True) is None
+		assert TSVZ._writeText(f.fileno(), len(begin), [b'a\t100\n'], seen=len(begin)) is None
 	assert _bytes(p) == begin + b'part'
 
 
@@ -38929,6 +38942,7 @@ def test_a_stores_own_append_behind_a_last_line_that_ends_in_zero_bytes_takes_no
 
 @pytest.mark.parametrize('error', [OSError(getattr(errno, name), name) for name in ('ENOSPC', 'EFBIG', 'EIO')], ids=['ENOSPC', 'EFBIG', 'EIO'])
 @pytest.mark.parametrize('call', ['scrubTabularFile', 'clearTabularFile'])
+@pytest.mark.usefixtures('nobody_else')
 def test_a_tsvz_store_of_one_unfinished_line_has_no_row_after_a_scrub_that_fails(tmp_path, monkeypatch, call, error):
 	# (nothing of it was ever committed. A scrub gave it its end, as a .tsv file's last line gets one, and where that scrub failed then it was a row)
 	p, plan = str(tmp_path / 's.tsvz'), [None]
@@ -40954,3 +40968,64 @@ def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_t
 	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
 	assert _run('popitem', p)[:2] == (0, 'j3\n')
 	assert _bytes(p) == lines[:-1]
+	assert _bytes(p) == lines[:-1]
+
+
+def _scrubs(p, how):
+	"""A scrub of ``p`` by the command or the function, or a clear."""
+	if how == 'tsvz scrub':
+		assert _run('scrub', p)[0] == 0
+	elif how == 'scrub':
+		TSVZ.scrubTabularFile(p, header=['id', 'val'], verbose=False)
+	else:
+		TSVZ.clearTabularFile(p, header=['id', 'val'], verbose=False)
+
+
+@pytest.mark.parametrize('front, rest', [(b'w1\tval-', b'0001\n'), (b'a', b'b\t7\nc\t8\n'), (b'w1\t' + b'x' * 9000, b'y\n')], ids=['within a cell', 'a key that is there', 'over two pages'])
+@pytest.mark.parametrize('ext, how', [('.tsvz', 'scrub'), ('.tsvz', 'tsvz scrub'), ('.tsvz', 'clear'), ('.tsv', 'scrub'), ('.tsv', 'tsvz scrub')])
+def test_a_scrub_leaves_the_line_that_a_program_is_within_to_that_program(tmp_path, kept_open, ext, how, front, rest):
+	# (`prog >> s.tsvz &`: a program writes in blocks where its output is no terminal, and each ends within a line. The front of it was dropped, or got an end, and the rest was a line that nobody wrote)
+	p, head = str(tmp_path / ('s' + ext)), b'#id\tval\n' if ext == '.tsvz' else b'id\tval\n'
+	_touch(p, head + b'a\t1\nb\t1\na\t2\n' + front)
+	_scrubs(p, how)
+	assert _bytes(p).endswith(b'\n' + front)
+	_append_external(p, rest)
+	rows = dict([] if how == 'clear' else [('a', ['a', '2']), ('b', ['b', '1'])])
+	rows.update((cells[0], cells) for cells in (line.decode().split('\t') for line in (front + rest).splitlines()))
+	assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == rows
+	assert _bytes(p).count(b'\n') == 1 + len(rows) + (ext == '.tsvz' and how != 'clear')  # (and the version)
+
+
+@pytest.mark.parametrize('ext', ['.tsvz', '.tsv'])
+def test_a_scrub_takes_a_line_that_a_program_which_is_gone_left_as_before(tmp_path, monkeypatch, ext):
+	p, tries, real = str(tmp_path / ('s' + ext)), [], TSVZ._specRewriteInPlace
+	_touch(p, b'z\t0\na\t1\na\t2\nb\t3')
+	if not _hasLeases(p):
+		pytest.skip('no leases here: it stays')
+	monkeypatch.setattr(TSVZ, '_specRewriteInPlace', lambda *args, **how: tries.append(1) or real(*args, **how))
+	TSVZ.scrubTabularFile(p, verbose=False)
+	assert tries == [1]  # (the line end that it gave that line itself is nothing that has come since)
+	assert _bytes(p) == (b'z\t0\na\t2\nb\t3\n' if ext == '.tsv' else b'#_version_#\t1\nz\t0\na\t2\n')
+
+
+@pytest.mark.parametrize('ext', ['.tsvz', '.tsv'])
+def test_a_scrub_beside_a_program_that_writes_in_blocks_makes_no_line(tmp_path, ext):
+	# (a real one, which pauses within a line for longer than a scrub looks)
+	p, n = str(tmp_path / ('s' + ext)), 400
+	_touch(p, b'a\t1\n' * 9)
+	rows = [b'w%04d\tval-%04d\n' % (i, i) for i in range(n)]
+	code = ("import os, sys, time\nfd, text = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND), b''.join(b'w%04d\\tval-%04d\\n' % (i, i) for i in range({}))\n"
+			"for at in range(0, len(text), 400):\n\tos.write(fd, text[at:at + 400])\n\ttime.sleep(0.05)\n").format(n)
+	with subprocess.Popen([sys.executable, '-c', code, p]) as q:
+		while q.poll() is None:
+			TSVZ.scrubTabularFile(p, verbose=False)
+			time.sleep(0.005)
+	assert q.returncode == 0
+	assert sorted(line for line in _bytes(p).splitlines(True) if line not in (b'a\t1\n', b'#_version_#\t1\n')) == rows
+
+
+def test_a_scrub_of_a_list_of_one_column_takes_its_last_line_as_before(tmp_path, kept_open):
+	p = str(tmp_path / 'jobs.tsv')
+	_touch(p, b'j1\nj2\nj1\nj3')
+	TSVZ.scrubTabularFile(p, verbose=False)
+	assert _bytes(p).endswith(b'\nj3\n')
