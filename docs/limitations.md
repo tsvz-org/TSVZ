@@ -1516,18 +1516,21 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
 
 ### A strict append looks at the header before it takes the lock
-- Kind: deferred
+- Kind: known limitation (proposed, not approved yet)
 - What the operator sees: `tsvz append --x-header ... --x-strict`: where another program writes another header just then, the row goes under that one.
-- Why: found by the last readings of 5.38; as old as that part.
-- Revisit when: the next version.
+- The way out: give every program that writes the store the same header.
+- Why: as old as that part (found by the last readings of 5.38). A second look under the lock was built for 5.39 and taken out again: 16 lines that read a compressed file's first block with the file locked, for a case that nobody has met.
+- Revisit when: somebody meets it.
+- Approved: not yet. To undo, the user says: "look at the header again under the lock".
 - Noted: 2026-12-31, with 5.38.
 
 ### An append or a TSVZed's rewrite beside a program that writes in blocks breaks its line
-- Kind: deferred
+- Kind: known limitation (proposed, not approved yet)
 - What the operator sees: a program writes to the store in blocks that end within a line (`prog >> store &`: most programs, where their output is no terminal), and pauses there for 10 ms or more. A `tsvz append`, `set`, `setdefault`, `delete`, `pop` or `popitem`, or a store's own
   append, that comes then cuts that front of a line off (`.tsvz`) or gives it an end (`.tsv`); so do a `TSVZed`'s `rewrite()` and a `clear` of a `.tsv` file. The rest becomes a line that nobody wrote, and the row is gone.
   Beside 1,000 bytes every 40 ms 188 of 381 sets in a `.tsvz` store did so, 80 of 81 in a `.tsv` file, and 78 of 91 rewrites. (A `scrub`, and a `clear` of a `.tsvz` store, leave such a line to its program from 5.39 on: not in a `.tsv` list of one column, nor a `.tsv` file with no line but that one.)
 - The way out: `prog | tsvz append store -`, or a program that writes line by line (`stdbuf -oL prog >> store`, `grep --line-buffered`, `print(..., flush=True)`).
 - Why: an append has no other place for its row than behind that front, and a `TSVZed` has taken the front for a row already, as every reader of a `.tsv` file does.
-- Revisit when: the next version: a fix, or a known limitation to be asked.
+- Revisit when: somebody loses a row so, or needs it otherwise.
+- Approved: not yet. To undo, the user says: "an append waits for that line's end".
 - Noted: 2026-12-31, with 5.39.
