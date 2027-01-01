@@ -807,14 +807,13 @@ def _fileKnown(fd, end=None):
 	return _fileIdentity(st), size, digest
 
 
-def _readAfter(f, known, rest=True, asRead=False):
+def _readAfter(f, known, rest=True):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
 	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
 	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. (Not where they end in a zero byte, as a loss of
 	power can leave a line: with its end it is a damaged one, which was read as a row or a deletion without.) None when
 	``known`` is None, or the file is not one that begins with them: another file (an
-	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'').
-	``asRead``: the file was not written to since a scrub read it, and its last line may have no end: ``known`` has one there, in the place of zero bytes (_legacyRawLine, _linesKnown)."""
+	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'')."""
 	if known is None:
 		return None
 	identity, size, digest = known
@@ -823,13 +822,11 @@ def _readAfter(f, known, rest=True, asRead=False):
 	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else None)
 	f.seek(0)
 	last = b''
-	while reader.size < size - asRead:
-		chunk = reader.read(min(1 << 20, size - asRead - reader.size))
+	while reader.size < size:
+		chunk = reader.read(min(1 << 20, size - reader.size))
 		if not chunk:
 			return None  # shorter now
 		last = chunk[-1:]
-	if asRead:
-		last = reader._took(f.read(1).strip(b'\0') or b'\n')
 	if reader.digest.digest() != digest.digest():
 		return None
 	rest = reader.read() if rest else b''
@@ -1002,11 +999,11 @@ def _served(fd):
 	return kind if kind in ('nfs', 'nfs4', 'cifs', 'smb3') else None
 
 
-#: The descriptors that are read past the pages of an NFS client (_readsPast): fd -> (the flags that it had before, those that it has, the mount's device number, the thread).
+#: The descriptors that are read past the pages of an NFS client until their lock is let go of (_readsPast): fd -> (the flags that it had before, those that it has).
 _PAST, _DIRECT = {}, getattr(os, 'O_DIRECT', 0)
 
 
-def _readsPast(fd, device):
+def _readsPast(fd):
 	"""Have the open file on NFS, which this thread has just locked, read past the pages that its client keeps, until the lock is let go of (_endPast), and ask for its end.
 
 	Such a page can be one that was read by the length from before another host's append, with zero bytes for the rest, and the client takes it for right: a `popitem` moved them up in the place of
@@ -1014,7 +1011,7 @@ def _readsPast(fd, device):
 	program's open() or stat(), which the server gave before, can come behind the lock: an append then went over the rows that another host had added since. With O_DIRECT set each look at the end
 	asks the server, and no older answer counts any more."""
 	flags, at = fcntl.fcntl(fd, fcntl.F_GETFL), os.lseek(fd, 0, os.SEEK_CUR)
-	_PAST[fd] = flags, flags & ~os.O_APPEND | _DIRECT, device, threading.get_ident()  # (not beside O_APPEND, which NFS refuses)
+	_PAST[fd] = flags, flags & ~os.O_APPEND | _DIRECT  # (not beside O_APPEND, which NFS refuses)
 	with _unlessStopped():
 		fcntl.fcntl(fd, fcntl.F_SETFL, _PAST[fd][1])
 	os.lseek(fd, 0, os.SEEK_END)
@@ -1045,12 +1042,26 @@ def _byPages(fd, act):
 				raise
 
 
-def _openToRead(path):
-	"""``path``, open to be read: past the client's pages too where this thread has a file of that NFS mount locked (_readsPast)."""
+def _onNfs(fd, device=None):
+	"""Whether the open file, on the device of that number (looked up where it is not given), is on an NFS mount of Linux."""
+	if not _DIRECT:
+		return False
+	if device is None:
+		device = os.fstat(fd).st_dev
+	if os.major(device):  # (a disk: a network mount's is 0, as tmpfs's, btrfs's and an overlay's)
+		return False
+	if device not in _SERVED:
+		_SERVED[device] = _mountType(fd)
+	return _SERVED[device] in _NFS
+
+
+def _openToRead(path, device=None):
+	"""``path``, open to be read, as every read of a store opens it: on NFS past the client's pages, one of which can be wrong behind a right length and time (_readsPast), for as long as the client
+	likes. So what was read without the lock is right under it where the file's _specStamp, which the server gives there, is the same. ``device``: its number, where the caller knows it."""
 	f = open(path, 'rb')
-	if _PAST and (os.fstat(f.fileno()).st_dev, threading.get_ident()) in [past[2:] for past in list(_PAST.values())]:
+	if _onNfs(f.fileno(), device):
 		with _unlessStopped():
-			fcntl.fcntl(f, fcntl.F_SETFL, fcntl.fcntl(f, fcntl.F_GETFL) | _DIRECT)
+			fcntl.fcntl(f, fcntl.F_SETFL, _DIRECT)
 	return f
 
 
@@ -1720,7 +1731,7 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 	if codec:
 		try:
 			if not any(c in mode for c in 'wax+'):  # a read: member by member, each once its check passes
-				raw = open(fileName, 'rb')
+				raw = _openToRead(fileName)
 				try:
 					_codecModule(codec)
 				except BaseException:
@@ -1736,7 +1747,7 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 			if 'r' not in mode:
 				raise
 			if '+' not in mode:
-				with open(fileName, 'rb') as raw:
+				with _openToRead(fileName) as raw:
 					if raw.read(6).startswith(_CODECS[codec][3]):
 						_requireCodec(codec)  # (compressed bytes are no rows)
 			__teePrintOrNot(f"Failed to open {fileName} with {codec}, trying bin",teeLogger=teeLogger)
@@ -1745,8 +1756,8 @@ def openFileAsCompressed(fileName,mode = 'rb',encoding = 'utf8',teeLogger = None
 		return open(fileName, mode, encoding=encoding)
 	if 'b' not in mode:
 		mode += 'b'
-	return open(fileName, mode)
-	
+	return _openToRead(fileName) if mode == 'rb' else open(fileName, mode)
+
 def get_terminal_size():
 	'''
 	Get the terminal size: stdout's terminal, else stdin's (tsvz read f | less), else COLUMNS and LINES, else 240x50.
@@ -2632,7 +2643,7 @@ def _lockFile(f, mode=_REWRITE):
 				else:
 					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1, wait)
 					if ok and nfs:  # (nobody appends from here on: as long as the file is now, it is until the lock is let go of)
-						_readsPast(fd, st.st_dev)
+						_readsPast(fd)
 					ok = ok and (mode == _APPEND or (
 						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and (  # (all of it where a server refuses such a length, EINVAL: lockf would wait for this lock's own byte 1 for ever)
 							nfs and _ofdLock(f, fcntl.F_WRLCK, 0, _NEARLY_ALL, wait) or _ofdLock(f, fcntl.F_WRLCK, wait=wait))))
@@ -2653,7 +2664,7 @@ def _lockFile(f, mode=_REWRITE):
 		if not ok and mode != _READ:
 			fcntl.lockf(f, fcntl.LOCK_EX | now, _NEARLY_ALL if nfs else 0)
 			if nfs:
-				_readsPast(fd, st.st_dev)
+				_readsPast(fd)
 			entry[0], ok = 'lockf', True
 		return ok
 	try:
@@ -2717,7 +2728,8 @@ def _readLock(path):
 	locked = False
 	try:
 		try:
-			if _fileIdentity(os.fstat(f.fileno())) not in _heldHere():
+			held = _heldHere()
+			if not held or _fileIdentity(os.fstat(f.fileno())) not in held:
 				locked = _lockFile(f, _READ)
 		except OSError:
 			pass  # a read never fails because its lock did
@@ -2825,7 +2837,7 @@ def _holdsNothing(f, codec, size):
 
 def _fileHoldsNothing(fileName):
 	"""_holdsNothing for the file ``fileName``, which exists."""
-	with open(fileName, 'rb') as f:
+	with _openToRead(fileName) as f:
 		return _holdsNothing(f, _fileCodec(fileName), os.fstat(f.fileno()).st_size)
 
 
@@ -2918,7 +2930,7 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 		# (_codecSupported first: it loads what the writer thread is not to import. lockf: this look would let go of the lock that another thread holds on the file, as it closes it.
 		# .lzma: `lzma -c >>` writes the older format, in which nothing tells, from the end, where a member begins: beside such a program this never ended)
 		return False
-	with _unlessStopped(TimeoutError), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
+	with _unlessStopped(TimeoutError), _openToRead(path) as f:  # (what cannot be read here fails at the write, which says so)
 		if time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO:  # (to look at the end of one member of many MB, and to see it at rest, took 14 ms at each request)
 			return False
 		size = f.seek(0, os.SEEK_END)
@@ -4150,7 +4162,7 @@ def _legacyFirstLine(fileName, encoding, teeLogger):
 			return ''
 		codec = _fileCodec(fileName)
 		if codec and _codecSupported(codec):  # (else read as openFileAsCompressed falls back to reading it)
-			with open(fileName, 'rb') as f:
+			with _openToRead(fileName) as f:
 				return _firstLineIn(f, codec).decode(encoding=encoding,errors='replace')
 		with openFileAsCompressed(fileName, mode ='rb',encoding=encoding,teeLogger=teeLogger) as file:
 			return file.readline().decode(encoding=encoding,errors='replace')
@@ -5021,7 +5033,7 @@ def _legacyWidthNow(fileName, header, verifyHeader, encoding, delimiter):
 	"""_legacyFileWidth of the legacy file as it is now, under the READ lock; -1 too where it could not be read that far. That says
 	nothing of the width (on Windows a read fails while another program appends): _legacyDropKeys then looks through the locked file."""
 	try:
-		with _readLock(fileName), open(fileName, 'rb') as f:
+		with _readLock(fileName), _openToRead(fileName) as f:
 			if not os.fstat(f.fileno()).st_size:
 				return -1  # (a link to /dev/zero too, whose first line never ends)
 			return _legacyFileWidth(map(_legacyRawLine, _firstLines(f, _fileCodec(fileName))), header, bool(any(header) and verifyHeader),
@@ -5174,7 +5186,7 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 	raw, width, known, damaged, openLine = [], correctColumnNum, None, False, False
 	codec = _fileCodec(fileName)
 	try:
-		with _readLock(fileName), open(fileName, 'rb') as src:
+		with _readLock(fileName), _openToRead(fileName) as src:
 			hashed = _HashingReader(src) if codec and _codecSupported(codec) else None
 			with _openStreams(codec, hashed) if hashed else openFileAsCompressed(fileName, mode='rb', encoding=encoding, teeLogger=teeLogger) as file:
 				tap = _RawTap(file)
@@ -5983,8 +5995,9 @@ def _iterPartLines(info, reporter, label=''):
 	is reported and skipped. ``label`` prefixes locations in reports.
 	"""
 	try:
-		info.stamp = _specStamp(os.stat(info.path))  # just before the open: a change while it is read shows
-		f = _openToRead(info.path)
+		st = os.stat(info.path)  # just before the open: a change while it is read shows
+		info.stamp = _specStamp(st)
+		f = _openToRead(info.path, st.st_dev)
 	except OSError as e:
 		info.unreadable = True
 		reporter.failure(e, 'skipped unreadable part {} ({})'.format(info.path, e), info.last)
@@ -6037,6 +6050,8 @@ def _iterPartLines(info, reporter, label=''):
 				rest = data[start:]
 				if start and not info.codec:
 					digest.update(memoryview(data)[:start])
+			if _SERVED.get(st.st_dev) in _NFS:
+				f.seek(0, os.SEEK_END)  # (has the server asked for the file's length and times: what the client keeps of them can be from before a rewrite that this read met, _specUnsteady)
 		except OSError as e:
 			info.unreadable = True
 			reporter.failure(e, 'stopped reading part {} ({})'.format(info.path, e), info.last)
@@ -6905,7 +6920,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	if expect is not None and _specFileStamp(path) != expect:
 		# (looked at before the lock too: where nobody comes in between, it is held for the write alone, not while what was read is compared)
 		# (what the open below says too, or a Windows lock; no other: a signal handler's TimeoutError is an OSError)
-		with contextlib.suppress(FileNotFoundError, PermissionError), open(path, 'rb') as f:
+		with contextlib.suppress(FileNotFoundError, PermissionError), _openToRead(path) as f:
 			now, found = _specStamp(os.fstat(f.fileno())), _readAfter(f, known)
 			if found is None:
 				return None
@@ -6923,14 +6938,11 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
-					if expect is not None and (stamp != expect or known and f.fileno() in _PAST):  # (on NFS a page that was read wrong shows in no stamp)
-						found = _readAfter(f, known, asRead=stamp == begun and not codec)
+					if expect is not None and stamp != expect:
+						found = _readAfter(f, known)
 						if found is None:
-							if f.fileno() in _PAST:
-								os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # (the next read, which is without the lock, goes to the server)
 							return None
-						if stamp != begun or b'\n' in found[0]:  # (else nothing came, and what follows is the line that had no end as it was read: see below)
-							size, rest = found[1][1], found[0]
+						size, rest = found[1][1], found[0]
 					if begun is not None and stamp != begun and (size <= begun[1] or rest and (
 							_decodeMembers(codec, rest)[1] if codec else not rest.endswith(b'\n'))):
 						# No append did that, or one that is not done: a copy over the file (`cp`, `scp`) is under way, which writes the bytes that are
@@ -7024,7 +7036,7 @@ def _specFirstLines(path, held=None):
 	if codec and not _codecSupported(codec):
 		raise _StartUnreadable()
 	try:
-		f = held or open(path, 'rb')
+		f = held or _openToRead(path)
 	except OSError:
 		raise _StartUnreadable()
 	with contextlib.suppress() if held else f:
@@ -8232,7 +8244,7 @@ class TSVZed(OrderedDict):
 					encoding=self.encoding, strict=self.strict, delimiter=self.delimiter, errors=self.errors):
 				self._readFrom(None, True)  # missing and not made: empty, until a commit makes it
 			else:
-				with _readLock(self._fileName), open(self._fileName, 'rb') as f:  # never held while _readLocked waits
+				with _readLock(self._fileName), _openToRead(self._fileName) as f:  # never held while _readLocked waits
 					cut = self._readFrom(f, False)
 				if cut:
 					self._readLocked(lambda f: self._readFrom(f, True))
@@ -9607,8 +9619,7 @@ memoryOnly:{self.memoryOnly}
 					size = seen.size
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(seen) else False  # (any other change is written over)
-					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not attempt and f.fileno() in _PAST and (
-							_readAfter(seen, self._known) or [True])[0]))):  # (on NFS a page that was read wrong shows in no stamp)
+					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
 						self._syncFrom(seen, True)
 					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
@@ -9681,7 +9692,7 @@ memoryOnly:{self.memoryOnly}
 		damage is read again under the write lock, once the READ lock is let go of (_readLocked)."""
 		def sync():
 			_refuseNoFile(self._fileName)  # (a FIFO that has taken the file's name: the open would wait on it for good, and close() too)
-			with _readLock(self._fileName), open(self._fileName, 'rb') as f:
+			with _readLock(self._fileName), _openToRead(self._fileName) as f:
 				cut = self._syncFrom(f, False)
 			if cut:
 				self._readLocked(lambda f: self._syncFrom(f, True))
@@ -10663,7 +10674,9 @@ memoryOnly:{self.memoryOnly}
 				file = openFileAsCompressed(self._fileName, mode=modes, encoding=self.encoding, teeLogger=self.teeLogger)
 			_lockFile(file, mode=mode)
 			locked = file
-			_endPast(file.fileno())  # (the program reads and writes it by itself)
+			_endPast(file.fileno())  # (the program reads and writes it by itself: on NFS by the client's pages)
+			if reads and _onNfs(file.fileno()):
+				fcntl.fcntl(file.fileno(), fcntl.F_SETFL, 0)
 			file._tsvzRaw = None  # (None: this file itself holds the lock; release_file_obj() reads it with no call)
 			if 'w' in modes:
 				file.truncate(0)
@@ -11205,7 +11218,8 @@ class TSVZedLite(MutableMapping):
 		"""Hold the file ``path`` open to read rows at their offsets: the one held where it still is that one (a copy() shares
 		it); else that one is closed once the
 		other is open (another program's mv or editor, another part begun). None for a compressed file, whose rows are in
-		memory. What a row set in it is padded to is asked of it anew."""
+		memory. What a row set in it is padded to is asked of it anew. On NFS what the client has kept of it is dropped: its rows are read by the client's pages, as this is
+		the only writer (past them each get would wait for the server)."""
 		self._wide = _storeWide(self)
 		held = self.fileObj
 		if _isCompressedFile(path):
@@ -11213,9 +11227,11 @@ class TSVZedLite(MutableMapping):
 		elif held is None or held.closed or not os.path.samestat(os.stat(path), os.fstat(held.fileno())):
 			self.fileObj = open(path, 'r+b')
 		else:
-			return
+			held = None
 		if held is not None:
 			self._letGoOf(held)
+		if self.fileObj is not None and _onNfs(self.fileObj.fileno()):
+			os.posix_fadvise(self.fileObj.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 	def positions(self):
 		return self.indexes.values()
@@ -11901,7 +11917,6 @@ class _ServeStore(object):
 		self.stopped = False
 		self.parts = self.state = None  # not read yet
 		self.mine = None  # the active part's _specStamp while only this store's own appends came after what was read of it (_append)
-		self.past = False  # whether all that was read of it was read, or compared since, under its lock on NFS (_readsPast)
 		self.given = _formatHeader(header, teeLogger=teeLogger, delimiter=self.delimiter) if header else ['']
 		self.header = self.given  # a loose file's: the header in effect, as _legacyHeader last found it
 		self.mismatch = None  # the line 1 last warned of (_legacyHeader)
@@ -11933,7 +11948,6 @@ class _ServeStore(object):
 				self._loadSpec(reporter, log)
 			else:
 				self._loadLegacy(reporter, log, f)
-			self.past = f is not None and f.fileno() in _PAST
 			self.unreadable = reporter.incomplete()
 			self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
 		except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
@@ -12013,7 +12027,6 @@ class _ServeStore(object):
 		self.tailSeen = info.tail if info is not None else b''
 		self.label = os.path.basename(self.parts[-1]) + ' ' if len(self.parts) > 1 else ''
 		self.known = info.known if info is not None else None  # as read: the part may be rewritten since
-		self.seen = {info.path: info.seen for info in load.infos}  # the same of each part, the line without an end that it can end in left out
 		self.mine = self.stamps.get(self.parts[-1]) if self.parts else None
 
 	def _loadLegacy(self, reporter, log, held=None):
@@ -12030,9 +12043,9 @@ class _ServeStore(object):
 				codec = _fileCodec(self.path)
 				# A compressed file of no byte is no list to read (on a Python without its codec a read of it said that it tries it as it is). It is opened all the same: one that
 				# may not be read fails, as a plain one does.
-				empty = codec and self.stamps[self.path] and not self.stamps[self.path][1]
+				empty = codec and self.stamps[self.path] and not self.stamps[self.path][1] and _fileHoldsNothing(self.path)  # (that opens it, for which an NFS client asks its server)
 				# The bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
-				with contextlib.suppress() if held else _readLock(self.path), contextlib.suppress() if held else open(self.path, 'rb') as src, contextlib.closing(
+				with contextlib.suppress() if held else _readLock(self.path), contextlib.suppress() if held else _openToRead(self.path) as src, contextlib.closing(
 						io.BytesIO() if empty else _HashingReader(held or src) if not codec else _openStreams(codec, _HashingReader(held or src)) if _codecSupported(codec) else
 						openFileAsCompressed(self.path, mode='rb', teeLogger=self.teeLogger)) as f:
 					if any(self.given):
@@ -12067,8 +12080,6 @@ class _ServeStore(object):
 	def _current(self, log, f=None):
 		"""Follow what was appended to the files since they were last read; False when they changed in any other way. ``f``: the
 		active part, open and locked by the caller, to read it through."""
-		# (What was read by an NFS client's pages can be wrong behind a right stamp. Not under a lockf lock, which a read of the other parts by their names would let go of.)
-		doubt = f is not None and f.fileno() in _PAST and not self.past and _HELD[f.fileno()][0] != 'lockf'
 		dirMtime = _dirMtimeNs(self.path)
 		if dirMtime != self.dirMtime or self.dirRacy or not self.parts:  # (none: its name can be a link to what was away, 5.29)
 			look = _Reporter(self.path)  # (never flushed)
@@ -12082,20 +12093,9 @@ class _ServeStore(object):
 				stamp = _specStamp(os.stat(path))
 			except OSError:
 				return False
-			if (stamp != self.stamps.get(path) or doubt) and not (
-					self._follow(path, stamp, log, f) if path == self.parts[-1] else stamp == self.stamps.get(path) and self._unchanged(path)):
+			if stamp != self.stamps.get(path) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
 				return False
 		return True
-
-	def _unchanged(self, path):
-		"""Whether the earlier part ``path`` still holds what was read of it, and no line more."""
-		seen = self.seen.get(path)
-		if not seen:  # (it was not read: a later part holds the store's state)
-			return True
-		with contextlib.suppress(OSError), _openToRead(path) as f:
-			found = _readAfter(f, seen)
-			return found is not None and b'\n' not in found[0]
-		return False
 
 	def _follow(self, path, stamp, log, f=None):
 		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
@@ -12105,12 +12105,11 @@ class _ServeStore(object):
 			# (no stamp: a read that may be torn, _loadSpec, is made again. A loose file's line 1 is read by a reload, which tells
 			# whether it is the header, also once it is whole)
 			return False
-		past = f is not None and f.fileno() in _PAST
 		try:
 			if f is not None:
 				raw = self._rest(f, stamp)
 			else:  # A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
-				with (contextlib.suppress() if self.spec else _readLock(path)), open(path, 'rb') as f:
+				with (contextlib.suppress() if self.spec else _readLock(path)), _openToRead(path) as f:
 					raw = self._rest(f, stamp)
 		except OSError:
 			return False
@@ -12145,7 +12144,7 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		self.known, self.past = known, past
+		self.known = known
 		self.mine = stamp
 		self.stamps[path] = stamp
 		self.parts = parts
@@ -12159,7 +12158,7 @@ class _ServeStore(object):
 		that a row was appended to; but not where only this store's own appends came since (``mine``)."""
 		if os.fstat(f.fileno()).st_ino != stamp[0]:
 			return None
-		if stamp == self.mine and (self.past or f.fileno() not in _PAST):
+		if stamp == self.mine:
 			f.seek(self.known[1])
 			rest = f.read()
 			if _specStamp(os.fstat(f.fileno())) == stamp:
