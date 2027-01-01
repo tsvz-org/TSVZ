@@ -1621,7 +1621,7 @@ entries go last, in the same commit as the change:
 
 
 ## 2026-12-31 TSVZ 5.39: a scrub leaves the line that a program is within to that program
-- Changed: where a plain file ends within a line as a `scrub` reads it (or a `clear` a `.tsvz` store), that front stays as it is, behind what is written, unless nobody else has the file open (a lease tells, on a disk of the machine's own; on a share and a Mac it counts as left once nothing has come for a minute, as what a killed job left would else meet the next job's `>>`). It was dropped from a `.tsvz`
+- Changed: where a plain file ends within a line as a `scrub` reads it (or a `clear` a `.tsvz` store), that front stays as it is, behind what is written, unless nobody else has the file open (a lease tells, on a disk of the machine's own; on a share, on a Mac and in another user's file it counts as left once nothing has come for a minute, as what a killed job left would else meet the next job's `>>`). It was dropped from a `.tsvz`
   store and got an end in a `.tsv` file. In a list of one column, whose last line is a job, and in a `.tsv` file with no other line, it still gets one.
 - Why we had to change: beside a program that wrote 1,000 bytes every 40 ms, 192 rows were gone after some 300 scrubs of a `.tsvz` store (84 of them gave up), and 105 lines that nobody wrote were in a `.tsv` file; now none. tsvz-rs had the same fault up to 0.2.15.
 - Original design was wrong because: a line without its end that stands still for 10 ms was taken for one that a killed program or an editor left. Most programs write in blocks where their output is no terminal, and pause within a line.

@@ -1210,14 +1210,15 @@ def _alone(fd, stays=True):
 
 
 def _mayLease(fd):
-	"""Whether a lease (_alone) is asked for: on a disk of this host's own, on a system that has them, and not where the program handles SIGURG, _alone's signal, itself: it would be
-	called each time somebody waits."""
-	return _mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN)
+	"""Whether a lease (_alone) is asked for: on a disk of this host's own, on a system that has them, of a file of this user's (the kernel gives none of another's), and not where the program
+	handles SIGURG, _alone's signal, itself: it would be called each time somebody waits."""
+	return (_mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and os.geteuid() in (0, os.fstat(fd).st_uid)
+			and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN))
 
 
 def _leftBehind(fd):
-	"""Whether nobody else has the open file open: a last line that has no end is then one that a program which is gone left. False too where that cannot be told (another user's
-	file); on a share and a Mac once nothing has come for a minute (_awaitBlock), or what a killed job left would stay, and the first row that the next one's `>>` adds go on with it."""
+	"""Whether nobody else has the open file open: a last line that has no end is then one that a program which is gone left. Where that cannot be told (a share, a Mac, another user's file),
+	whether nothing has come for a minute (_awaitBlock): or what a killed job left would stay, and the first row that the next one's `>>` adds go on with it."""
 	if not _mayLease(fd):
 		return time.time() - os.fstat(fd).st_mtime >= _LONG_AGO
 	gone = _alone(fd)
@@ -6821,8 +6822,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if _isSpecPath(path) and _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
 						line = _readAt(f.fileno(), read, size - read)
-						# (zero bytes alone: a loss of power left them. At the end of a line they can be a program's own, .nsvz's delimiter)
-						if not line.strip(b'\0') or _isSpecPath(path) and _leftBehind(f.fileno()):
+						# (zero bytes at its end: a loss of power left them. Where they are the delimiter, .nsvz's, only zero bytes alone: a program's block can end behind a cell)
+						if not line.strip(b'\0') or line.endswith(b'\0') and (delimiter or get_delimiter(file_name=path).encode()) != b'\0' or _isSpecPath(path) and _leftBehind(f.fileno()):
 							torn = size - read  # (never committed, and nobody goes on with it)
 						else:
 							size, stamp = read, None  # (a program that writes in blocks, `prog >> s.tsvz &`, can be within it, and goes on with it behind the text)
