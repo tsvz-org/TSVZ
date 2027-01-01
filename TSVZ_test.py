@@ -40868,6 +40868,7 @@ def test_a_ctrl_c_as_a_client_connects_anew_after_a_wait_leaves_it_to_the_next_r
 	served(p)
 	with TSVZ.TSVZClient(p) as c:
 		monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: True)
+		monkeypatch.setattr(TSVZ._ServeConnection, 'gone', lambda connection: True)
 
 		def cut(client):
 			raise KeyboardInterrupt
@@ -40968,7 +40969,6 @@ def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_t
 	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
 	assert _run('popitem', p)[:2] == (0, 'j3\n')
 	assert _bytes(p) == lines[:-1]
-	assert _bytes(p) == lines[:-1]
 
 
 def _scrubs(p, how):
@@ -41067,3 +41067,150 @@ def test_a_command_started_without_a_standard_error_still_has_none_in_a_pop(tmp_
 	out = io.StringIO()
 	assert TSVZ._cliMain(['popitem', p], stdin=io.StringIO(), stdout=out) == 0
 	assert seen == [None] and out.getvalue() == 'a\t1\n'
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.xz', 'tsv.bz2'])
+@pytest.mark.parametrize('by', ['command', 'client', 'appendTabularFile', 'TSVZed', 'TSVZedLite'])
+def test_an_append_behind_an_empty_block_is_not_joined_to_a_last_row_without_its_end(tmp_path, suffix, by):
+	# (`printf 'k\tv\na\t1' | bgzip -c >> s.tsv.gz` ends with an empty block: the next append changed the row a, and its own was gone)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'k\tv\na\t1') + _member(suffix, b''))
+	for key in 'bc':
+		if by == 'command':
+			assert _run('append', p, key, '2')[0] == 0
+		elif by == 'client':
+			with TSVZ.TSVZClient(p) as c:
+				c[key] = [key, '2']
+		elif by == 'appendTabularFile':
+			TSVZ.appendTabularFile(p, [key, '2'], header='', verbose=False)
+		else:
+			with (TSVZ.TSVZed if by == 'TSVZed' else TSVZ.TSVZedLite)(p, header='', verbose=False) as z:
+				z[key] = [key, '2']
+	assert dict(TSVZ.readTabularFile(p, header='', verbose=False)) == {'k': ['k', 'v'], 'a': ['a', '1'], 'b': ['b', '2'], 'c': ['c', '2']}
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_an_append_to_a_file_of_empty_blocks_alone_begins_it_with_its_row(tmp_path, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'') * 2)
+	TSVZ.appendTabularFile(p, ['b', '2'], header='', verbose=False)
+	assert b''.join(_text_of(p)) == b'b\t2\n'
+
+
+def _text_of(p):
+	with gzip.open(p, 'rb') as f:
+		return list(f)
+
+
+@pytest.mark.parametrize('request_', ['delete', 'pop', 'popitem'])
+@pytest.mark.parametrize('by', ['command', 'client'])
+@pytest.mark.parametrize('text', [b'7\t1\n8\t2\n', b'7\n8\n'], ids=['two columns', 'a list'])
+def test_a_deletion_waits_for_the_first_block_of_a_new_store(tmp_path, monkeypatch, request_, by, text):
+	# (`gzip -c rows > s.tsv.gz` under way: the delete exited 0 at once, and the key was there when the block was whole; a pop found nothing)
+	p = str(tmp_path / 's.tsv.gz')
+	whole = gzip.compress(text)
+	_touch(p, whole[:14])
+	waits, done = _a_block_that_never_stands_still(monkeypatch), []
+
+	def ask():
+		if by == 'command':
+			done.append(_run(request_, p, *[] if request_ == 'popitem' else ['8'])[0])
+		else:
+			with TSVZ.TSVZClient(p) as c:
+				done.append({'delete': lambda: c.__delitem__('8'), 'pop': lambda: c.pop('8'), 'popitem': c.popitem}[request_]() and 0)
+	asks = threading.Thread(target=ask, daemon=True)
+	asks.start()
+	try:
+		assert waits.wait(20)
+	finally:
+		_append_external(p, whole[14:])
+		asks.join(20)
+	assert done in ([0], [None]) and list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['7']
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+@pytest.mark.parametrize('strict', [False, True])
+def test_an_append_with_a_header_waits_for_the_first_block_of_a_new_store(tmp_path, monkeypatch, suffix, strict):
+	# (it raised _DamagedStream at once, as line 1 is in that block, and nothing was written)
+	p, whole = str(tmp_path / ('s.' + suffix)), _member(suffix, (b'#' if 'tsvz' in suffix else b'') + b'id\tval\na\t1\n')
+	_touch(p, whole[:14])
+	waits, done = _a_block_that_never_stands_still(monkeypatch), []
+	asks = threading.Thread(target=lambda: done.append(TSVZ.appendTabularFile(p, ['b', '2'], header=['id', 'val'], strict=strict, verbose=False)), daemon=True)
+	asks.start()
+	try:
+		assert waits.wait(20)
+	finally:
+		_append_external(p, whole[14:])
+		asks.join(20)
+	assert done == [None] and dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == {'a': ['a', '1'], 'b': ['b', '2']}
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz', 'tsvz.gz'])
+@pytest.mark.parametrize('operation', [['append', 'c', '3'], ['set', 'c', '3'], ['setdefault', 'c', '3']], ids=lambda operation: operation[0])
+def test_a_strict_command_looks_at_the_header_of_the_file_that_it_writes_to(tmp_path, monkeypatch, suffix, operation):
+	# (--x-header --x-strict: another program wrote another header between that look and the lock, and the row went under it, exit 0)
+	p, new = str(tmp_path / ('s.' + suffix)), str(tmp_path / ('new.' + suffix))
+	mark, real = b'#' if 'tsvz' in suffix else b'', TSVZ._lockFile
+	_touch(p, _member(suffix, mark + b'id\tval\na\t1\n'))
+	argv = [operation[0], p] + operation[1:] + ['--x-header', 'id\tval', '--x-strict']
+	assert _run(*argv)[0] == 0
+	other = _member(suffix, mark + b'date\tcost\nb\t2\n')
+	_touch(new, other)
+
+	def lock(f, mode=TSVZ._REWRITE):
+		if mode == TSVZ._APPEND and os.path.exists(new):
+			with open(p, 'r+b') as g:  # (in place: this is the file that is open)
+				g.write(other)
+				g.truncate()
+			os.unlink(new)
+		return real(f, mode=mode)
+	monkeypatch.setattr(TSVZ, '_lockFile', lock)
+	argv[2] = 'd'
+	status, _, err = _run(*argv)
+	assert not os.path.exists(new) and status == 1 and 'Header mismatch' in err
+	assert _bytes(p) == other
+	argv[argv.index('--x-header') + 1] = 'date\tcost'
+	assert _run(*argv)[0] == 0
+	assert set(TSVZ.readTabularFile(p, header=['date', 'cost'], verbose=False)) == {'b', 'd'}
+
+
+def test_a_write_through_a_closed_client_raises_at_once_beside_a_block(tmp_path, monkeypatch):
+	p = str(tmp_path / 's.tsv.gz')
+	_touch(p, gzip.compress(b'a\t1\n') + gzip.compress(b'b\t2\n')[:14])
+	client = TSVZ.TSVZClient(p)
+	client.close()
+	monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: pytest.fail('it looks for a block'))
+	with pytest.raises(AttributeError):
+		client['c'] = ['c', '3']
+
+
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+@pytest.mark.parametrize('timeout', [None, 30])
+def test_a_client_that_waited_for_a_block_keeps_its_connection_where_the_server_runs(tmp_path, monkeypatch, served, timeout):
+	# (400 clients that waited for one block all connected anew as it ended: some did not get through, and worked on the files for the rest of their lives)
+	p = str(tmp_path / 's.tsv.gz')
+	_touch(p, gzip.compress(b'a\t1\n'))
+	served(p)
+	with TSVZ.TSVZClient(p, timeout=timeout) as c:
+		monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: True)
+		monkeypatch.setattr(TSVZ.TSVZClient, '_connect', lambda client: pytest.fail('it connects anew'))
+		c['b'] = ['b', '2']
+		assert c.popitem() == ('b', ['b', '2']) and c.get('a') == ['a', '1']
+		monkeypatch.undo()
+
+
+@pytest.mark.skipif(not hasattr(__import__('socket'), 'AF_UNIX'), reason='Unix sockets')
+def test_a_client_whose_last_request_was_cut_goes_on_after_a_wait_for_a_block(tmp_path, monkeypatch, served):
+	# (its connection is closed already: a look at that one raises)
+	p = str(tmp_path / 's.tsv.gz')
+	_touch(p, gzip.compress(b'a\t1\nb\t2\n'))
+	served(p)
+	with TSVZ.TSVZClient(p) as c:
+		def cut(*args):
+			raise KeyboardInterrupt
+		with monkeypatch.context() as m:
+			m.setattr(TSVZ._ServeConnection, 'request', cut)
+			with pytest.raises(KeyboardInterrupt):
+				c.get('a')
+		monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: True)
+		assert c.popitem() == ('b', ['b', '2'])

@@ -2836,8 +2836,8 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 		if seen in (b'', b'\n'):
 			return False
 		if operation in ('delete', 'pop', 'popitem') and not _isSpecPath(path) and _legacyFileWidth(
-				map(_legacyRawLine, _firstLines(f, codec)), (), False, 'utf8', delimiter) <= 1:
-			return False  # (a list of one column, out of which the key's lines are taken: such a block stays where it is, _dropKeys)
+				map(_legacyRawLine, _firstLines(f, codec)), (), False, 'utf8', delimiter) == 1:
+			return False  # (a list of one column, out of which the key's lines are taken: such a block stays where it is, _dropKeys. -1: no line yet, its first block is under way)
 		try:
 			_waitBegins(f.fileno(), path, _AT_BLOCK)
 			_untilWhole(f, codec, size, seen)
@@ -2959,7 +2959,8 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	if codec:
 		data = _compressBytes(codec, data, memberSize=memberSize)
 		# (one look, and no wait under the lock: who asks for the append has waited, _awaitBlock. A block that a program with no lock has begun since is broken, as up to 5.36)
-		if size and begun and _lastByte(f, codec, f.seek(0, os.SEEK_END)) not in (b'', b'\n'):
+		last = _lastByte(f, codec, f.seek(0, os.SEEK_END)) if size and begun else b'\n'
+		if last != b'\n' and (last != b'' or not _holdsNothing(f, codec, size)):  # (b'': an empty member, as `bgzip` ends each of its outputs with, tells nothing of the line in front of it)
 			data = _compressBytes(codec, b'\n') + data
 	fd = f.fileno()
 	start = f.seek(0, os.SEEK_END)
@@ -3901,6 +3902,7 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 		return
 	headerLine = None
 	if any(header):
+		_awaitBlock(fileName)  # (here too: line 1 can be in it)
 		# An existing empty file gets the header first, as one created here does (_appendOpen, which looks under the
 		# file lock and encodes it only then: a header that cannot be encoded refuses only an append that writes it,
 		# before anything is written). Also when the file was missing above: another process may have made it, empty,
@@ -12459,6 +12461,8 @@ class _ServeStore(object):
 		"""Append ``payload`` (_specAppendTo) to the active part. ``mine`` goes on naming it where nobody came between the last
 		look, or the last of these, and this one."""
 		reporter = _Reporter(self.path, self.teeLogger)
+		if self.strict and any(self.given):
+			payload = functools.partial(self._underHeader, payload)
 		try:
 			if self.spec:
 				active = _storeParts(self.path)[1]
@@ -12478,6 +12482,20 @@ class _ServeStore(object):
 				self.mine = done[2] if done[1] == self.mine else None
 		finally:
 			reporter.flush()
+
+	def _underHeader(self, payload, f):
+		"""``payload`` once the header is looked at again through the open file, which is locked now: another program can have written another one since the look before, and a
+		strict store raises for that."""
+		if self.spec:
+			_specCheckHeader(self.path, self.given, self.delimiter, True, False, self.teeLogger, f)
+		else:
+			f.seek(0)
+			codec = _fileCodec(self.path)
+			line = b''
+			with contextlib.suppress(_DamagedStream):  # (the append says what it can)
+				line = _firstLineIn(f, codec) if codec else f.readline()
+			self._legacyHeader(line.decode('utf8', errors='replace') if line else None, self.teeLogger)
+		return payload(f) if callable(payload) else payload
 
 	def _fsync(self):
 		path = _storeParts(self.path)[1] if self.spec else self.path
@@ -12958,6 +12976,14 @@ class _ServeConnection(object):
 				raise _ServeUnreachable('the process behind {} runs as uid {}, not as the owner of the pointer '
 										'file'.format(path, uid))
 		return sock
+
+	def gone(self):
+		"""Whether the handler has closed this connection, on which no request is under way. (Not select.select(), which takes no descriptor over 1023. To connect anew each time was too
+		much for a handler with hundreds of clients, that all do so as the block that they waited for ends.)"""
+		import selectors
+		with selectors.DefaultSelector() as selector:
+			selector.register(self.sock, selectors.EVENT_READ)
+			return bool(selector.select(0))
 
 	def request(self, line, bulk=None):
 		"""Send one request, followed by ``bulk`` record lines and ``#`` when given; return the parsed response."""
@@ -13492,8 +13518,9 @@ class TSVZClient(MutableMapping):
 		line = '\t'.join(options + fields)
 		try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 			with self._lock:  # one request at a time on the shared connection (and the wait for a block under the same hold: a close() waits for what has begun)
-				if _awaitBlock(self._fileName, fields[0], self.delimiter) and isinstance(self._backend, _ServeConnection):
-					self._cut = True  # (the handler can have stopped in that wait, and a pop, which is sent once, would then be told as one that may have been made)
+				# (not for a closed client, whose request raises below)
+				if self._backend is not None and _awaitBlock(self._fileName, fields[0], self.delimiter) and not self._cut and isinstance(self._backend, _ServeConnection) and self._backend.gone():
+					self._cut = True  # (the handler has stopped in that wait, and a pop, which is sent once, would then be told as one that may have been made)
 				if self._cut:  # a Ctrl-C cut the last request: its reply may still come, and would answer this one
 					self._backend.close()
 					self._connect()
