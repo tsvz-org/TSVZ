@@ -166,6 +166,10 @@ def kind(request, monkeypatch):
 @pytest.fixture(autouse=True)
 def registry_swept():
 	"""After every test, no descriptor is left registered as locked."""
+	held = getattr(TSVZ, '_HELD', None) or {}
+	for fd, entry in list(held.items()):
+		if entry[3]() is None:  # (left by a test of TSVZ_test.py in this process, whose program closes its locked file itself: harmless, but it is not this test's)
+			held.pop(fd, None)
 	yield
 	held = getattr(TSVZ, '_HELD', None)
 	if held:
