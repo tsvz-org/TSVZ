@@ -2943,8 +2943,10 @@ def _writeOrCut(f, data):
 		_writeAll(fd, data)
 	except BaseException:
 		try:
-			if os.fstat(fd).st_size <= start + len(data):  # only its own bytes: nothing written after them
-				os.ftruncate(fd, start)
+			end = os.lseek(fd, 0, os.SEEK_CUR)  # behind what there is of data: a write that failed outright did not move it
+			if end > start and os.fstat(fd).st_size <= end:  # nothing written after its own bytes
+				there = _readAt(fd, start, end - start)  # (a program's block can stand in front of them: it stays)
+				os.ftruncate(fd, start + next(at for at in range(len(there)) if data.startswith(there[at:])))
 		except Exception:
 			pass  # the error raised says the append failed
 		raise

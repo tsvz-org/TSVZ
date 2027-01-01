@@ -41549,6 +41549,24 @@ def test_an_append_that_wrote_its_row_once_more_does_not_take_the_programs_rows_
 	assert TSVZ._specAppendPayload(p, b'mine\t7\n', TSVZ._Reporter(p))[1] == () and len(wrote) == 2
 
 
+@pytest.mark.parametrize('written', [0, 3], ids=['none of it', 'a front of it'])
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz.gz'])
+def test_an_append_that_finds_no_room_cuts_off_its_own_bytes_alone(tmp_path, monkeypatch, suffix, written):
+	# (a block that had come right before the write was cut off with them)
+	p, came = str(tmp_path / ('s.' + suffix)), _member(suffix, b'w1\t1\n')
+	_touch(p, _member(suffix, b'a\t1\n'))
+
+	def full(fd, data):
+		_append_external(p, came)
+		if written:
+			os.write(fd, data[:written])
+		raise OSError(errno.ENOSPC, 'No space left on device')
+	monkeypatch.setattr(TSVZ, '_writeAll', full)
+	status, out, err = _run('append', p, '-', stdin='mine\t7\nmore\t8\n')
+	assert status == 1 and 'No space left on device' in err
+	assert _bytes(p) == _member(suffix, b'a\t1\n') + came
+
+
 def test_jobs_that_were_appended_beside_such_a_block_are_given_once_each(tmp_path, monkeypatch):
 	# (they stand in the list twice then, and a pop takes each line of its job)
 	p, jobs = str(tmp_path / 'jobs.tsv'), ['j1', 'j2', 'j3']
