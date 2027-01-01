@@ -1619,3 +1619,27 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a print was taken for a step that ends.
 - Lesson: no lock that others wait for is held over a write to somebody who may not read. Mend it in the one function that all of them pass, not at each place. Only the library's own locks: what a program holds by get_file_obj() can be held for ever, and what was said under it was never said.
 
+
+## 2026-12-31 TSVZ 5.39: a scrub leaves the line that a program is within to that program
+- Changed: where a plain file ends within a line as a `scrub` reads it (or a `clear` a `.tsvz` store), that front stays as it is, behind what is written, unless nobody else has the file open (a lease tells, on a disk of the machine's own; on a share, on a Mac and in another user's file it counts as left once nothing has come for a minute, as what a killed job left would else meet the next job's `>>`). It was dropped from a `.tsvz`
+  store and got an end in a `.tsv` file. In a list of one column, whose last line is a job, and in a `.tsv` file with no other line, it still gets one.
+- Why we had to change: beside a program that wrote 1,000 bytes every 40 ms, 192 rows were gone after some 300 scrubs of a `.tsvz` store (84 of them gave up), and 105 lines that nobody wrote were in a `.tsv` file; now none. tsvz-rs had the same fault up to 0.2.15.
+- Original design was wrong because: a line without its end that stands still for 10 ms was taken for one that a killed program or an editor left. Most programs write in blocks where their output is no terminal, and pause within a line.
+- Not changed: an append has no place for its row but behind that front, so it still cuts it off or ends it. And the same wait for a compressed job list was built and taken out again: it was worse beside a script that works today.
+- Lesson: what may still be going on is not yours to clear away: leave it at the end, where its writer goes on with it. What only reads the same either way (a file that keeps its last line without an end) is no reason to touch it.
+
+
+## 2027-01-01 TSVZ 5.39: who only reads a file does not go on with its last line
+- Changed: a scrub (or a `clear` of a `.tsvz` store) now takes a left-over line unless a program has the file open for writing (a read lease, which Linux gives exactly then; on a share, on a Mac, in another user's file and for a root without `CAP_LEASE` the minute decides). It asked before whether anybody had the file open (a write lease).
+- Why we had to change: beside a `tail -f` a killed job's line stayed at any age, and the next `>>` was joined to it (19 of 20 such rows lost; 5.38 none). A root in a container kept one for good in another user's file.
+- Original design was wrong because: what was asked first, "does anybody have it open", was the wrong question. Only who can write the file can go on with the line, and a refusal that says nothing about that (`EACCES`) was taken for a program that holds it.
+- Lesson: before you ask the system, say what you decide by the answer, and ask for exactly that; where it will not say, count that as not told, never as an answer.
+
+## 2027-01-01 TSVZ 5.39: on NFS a lock does not make what the client keeps right
+- Changed: on an NFS mount whoever has taken a store's lock reads the file past the client's pages (O_DIRECT, `_readsPast`) until the lock is let go of, also where it is opened by its name meanwhile, and writes by them as before (`_byPages`). What a `pop`, a `setdefault` or a `scrub` had read before the lock is compared once under it (but not where a compressed store read as damaged, nor where there is nothing to write: docs/limitations.md). A rewrite locks every
+  byte but the last one that a file can have, in place of the whole file: that meets every lock of older versions and of tsvz-rs as before. A file that a program has from `get_file_obj()` is read and written as the program asks.
+- Why we had to change: where programs on the file server itself and on a client wrote to one store, rows that were told as written were gone (5.36: 1 of 44,932; tsvz-rs 0.2.16, which locked the whole file for an append too, 1 to 3 in 10,000, under zero bytes), and two hosts were given the same row (5.38: 1 of 55,727) or both set a key.
+  Shown by traces of the client's kernel: an answer to another program's open() or stat(), which the server gave before its own append, came behind the lock and counted, so an append went over that row; a page that was read by such a length had zero bytes for the row, and stayed; and while the server has left the file to the client (an NFSv4 delegation) the client grants
+  a lock by itself and drops no page for it, so taking the lock twice, or looking at the length behind it (the first two forms of this cure, which lost 2 of 10,373 jobs in tsvz-rs), did not help.
+- Original design was wrong because: it took a lock for a promise that what is read under it is the file as it is now. NFS promises that only for what is asked of the server after the lock.
+- Lesson: as in docs/lessons.md. Two clients beside each other showed little: tsvz-rs 0.2.16 lost 44 of 16,793 jobs, 0.2.17 gave 1 of 9,368 rows twice, TSVZ 5.38 neither. The file server as a writer showed it within minutes, and the last of the three ways only after 10,000 jobs.

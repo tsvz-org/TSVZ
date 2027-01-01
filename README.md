@@ -280,12 +280,14 @@ status stay the same.
   does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
   row can still be given twice and an append be lost.
 - **Job lists.** Scripts add jobs to a list that workers take from with `tsvz append`
-  (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost. A shell's
+  (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost, beside a program
+  that writes to the list with `>>` in blocks too (up to 5.38 some were). A shell's
   `>>` can lose one as a `pop` cuts the list. With `>>`, end each job with its line end,
   a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end yet can
   be taken for a job as soon as its program pauses, or be joined to the next job that is
   added. `find`, `grep -rl` and `awk` write in blocks that end within a line, so beside
-  `find ... >> jobs.tsv` workers are given pieces of jobs; `find ... | tsvz append jobs.tsv -`
+  `find ... >> jobs.tsv` workers are given pieces of jobs, now and then with a job of a
+  `tsvz append` joined to one (which is given by itself too); `find ... | tsvz append jobs.tsv -`
   gives none (the jobs are there once `find` has ended). Never write such a list with `>`: a
   program that writes so goes on where it was, and each `pop` meanwhile can break
   a job (write it under another name and `mv` it there).
@@ -572,6 +574,22 @@ Where a copy has taken rows so, do not remove it: it holds every row since. Stop
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
 
+## Upgrading to 5.39 from 5.38
+
+**Upgrade if programs on several hosts write to a store on NFS, if an NFS share with stores on it can run full, or if a program appends to a store with `prog >> store &` while you `scrub` it or add rows to it with `tsvz`.** Each host that writes needs 5.39 (tsvz-rs: 0.2.18), and a running `tsvz serve` needs a restart. The file formats are unchanged.
+
+Most programs write in blocks where their output is no terminal, and a block ends within a line. A scrub of 5.38 that met such a front of a line dropped it (`.tsvz`) or gave it an end (`.tsv`), and its rest became a line that nobody wrote: beside 1,000 bytes every 40 ms nearly each scrub lost a row so, now none (on a very busy machine a block that comes in the very moment of the cut [can still be lost](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up), as before). An `append`, `set`, `setdefault`, `delete`, `pop` or `popitem`, a `clear` of a `.tsv` file and a `TSVZed`'s `rewrite()` of one [still cut or end such a line](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line). `prog | tsvz append store -` breaks none.
+
+**What a script would notice:**
+- **On NFS programs on several hosts can write to one store, the file server among them:** under its lock `tsvz` now reads a file from the server, not from what the client keeps of it (a `TSVZed`'s `mapToFile()` and `hardMapToFile()` write its memory over the file there as before). In 5.38 two `popitem`s on two hosts were given the same row (1 of 55,727 in two-column files). Now none was lost, given twice or set twice by two `setdefault`s (CentOS 7 and Rocky 8, NFSv3 and v4.1). What a shell's `>>` appends there can be lost as before, and a `scrub` of a compressed store [can leave out rows that another host has just added](docs/limitations.md#on-nfs-a-scrub-of-a-compressed-store-can-leave-out-rows-that-another-host-has-just-added-and-a-pop-can-miss-a-job). Mount the share as NFSv3 (`vers=3`): on NFSv4.1 such programs [can hang](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up), in every version. A `pop` from a store of 100 MB holds the lock some 0.5 s there (5.38: 0.15).
+- **On an NFS share with no room left, or over a quota there, a row that is not stored is no longer told as written.** On CentOS 7 `tsvz append`, `set`, `setdefault` and `delete`, and a `pop` or `popitem` that appends its deletion, exited 0 there though the row was cut or missing: a popped row was given and stayed in the store. Later kernels (Rocky 8, Debian 12) exited 1, but the front of the row stayed in the file. Now they exit 1 (`No space left on device`, `Disk quota exceeded`) and the file stays as it was; the library's calls raise (a `TSVZed` keeps its rows and tries again, as before). So a script that went on there stops now. A `TSVZedLite` on a `.tsv` file [still learns of it only as it is closed](docs/limitations.md#on-nfs-a-tsvzedlite-on-a-tsv-file-learns-only-at-its-close-that-there-was-no-room).
+- **Worse than in 5.38:** after a scrub, or a `clear` of a `.tsvz` store, the file can still end within a line: on a disk of the machine's own while a program has it open for writing (a `TSVZedLite` does: its own `clear()` leaves such a line at any age), and elsewhere (a share, a Mac, Windows, another file system, another user's file) where it was written to less than a minute ago (by the server's clock on a share). Where that line's program was killed, the next `>>` goes on with it: its first row is lost, and the cut line's key reads a value that nobody wrote, where 5.38 had dropped the line (`.tsvz`) or ended it (`.tsv`). `tsvz append` there first cuts the line off or ends it. A scrub of a `.tsvz` that is itself killed between its write and its cut leaves such a front as a line, which 5.38 did not. Scrubs that follow each other closely beside such a program also give up (exit 1, nothing written) a little more often.
+- **A `tsvz append` beside a program that writes in blocks no longer loses its own row.** Where a block that ends within a line came right before its write, the row went on in that line and was gone, though the command said 0: beside 400 to 1,000 bytes every 10 to 50 ms 1 in 580 rows in a `.tsv` file, now none. So it was with `set`, `setdefault` and `delete`, with the writes of a `TSVZed`, a `TSVZClient` and a server, and with `pop` and `popitem`, whose job was given once more.
+- Such rows stand in the file twice then: joined to the program's line, as before, and once more as lines of their own behind an empty line. `tsvz` reads two equal lines as one; `awk` and `wc -l` count both. The program's own line [is still broken](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line).
+- `tsvz pop` and `popitem` print their row before what they have to say of the store (with `2>&1` it now comes first). In 5.38 one that was killed as it stood in a warning that nobody reads had taken its job and printed nothing.
+- An append behind `printf 'a\t1' | bgzip >> s.tsv.gz` (a last row without its end, and an empty block) is no longer joined to that row.
+- A `delete` or `pop` in a new compressed `.tsv`-family file, and `appendTabularFile(..., header=)` to one, wait for its first block (not in `.lzma`): the one did nothing, the other raised.
+
 ## Upgrading to 5.38 from 5.36
 
 5.37 was not released; its changes are in 5.38. The file formats are unchanged. Restart a running `tsvz serve`.
@@ -584,7 +602,7 @@ Without either there is little to gain. Job lists in particular work as in 5.36.
 
 **Three things are worse than in 5.36,** the last two rare:
 - **A write to a compressed file can wait for as long as others go on writing blocks into it** (`cat big.gz >> store`). Killed meanwhile it has written nothing; a `TSVZClient`'s `timeout` does not end this wait, and what its other threads ask of it, a `close()` too, waits with it, as for a lock. Though nothing is under way, a write also takes up to 1 s longer to a store changed less than 2 s ago whose last block is over about 1 MB compressed (a `gzip -c` of it just written, or a copy), or whose text stops within a row (`printf 'a\t1' | gzip > s.tsv.gz`) or is cut short, as a killed program leaves it.
-- A `tsvz popitem` from a damaged compressed list that is killed while it stands in a warning that nobody reads [has taken its job](docs/limitations.md#a-popitem-killed-in-a-warning-can-lose-its-job) without printing it.
+- A `tsvz popitem` from a damaged compressed list that is killed while it stands in a warning that nobody reads has taken its job without printing it (fixed in 5.39).
 - A `TSVZed` that writes to a `.tsv.gz`, `.bz2` or `.xz` file within 2 s after a program was killed within a block there puts its row behind the cut block: `tsvz` reads it, `gzip -dc` stops in front of it, and `tsvz verify` exits 1, until a `TSVZed` writes the file again 2 s or more later, or a `tsvz scrub`. 5.36 built the file anew at once.
 
 **What a script would notice:**
@@ -915,7 +933,7 @@ Conformance testing).
 
 - §17.5: a numbered part opened directly is read alone, with a warning.
 - §14.5: the defaults-on-missing read applies to `t[key]` only.
-- §18.6: `.tsv`-family readers hold the access lock shared only while they read (byte 0, through the gate at byte 2; a `TSVZed` checks what it read before by identity, size and bytes), appends take the append lock (byte 1), and rewrites take it, the gate, then the whole file; on systems other than Linux both are one whole-file `flock`. What remains a deviation: `.tsvz` part readers take no lock (they read again until the parts keep still); where only `lockf` works, writers use it and readers do not lock; Windows readers do not lock; and one-shot appends, the making of a file, scrubs, clears and `.tsvz` part writes also take an in-process lock per path (`_pathLock`), which a `TSVZed`'s own writes do not. See [docs/limitations.md](docs/limitations.md).
+- §18.6: `.tsv`-family readers hold the access lock shared only while they read (byte 0, through the gate at byte 2; a `TSVZed` checks what it read before by identity, size and bytes), appends take the append lock (byte 1), and rewrites take it, the gate, then the whole file (on NFS from Linux all but the last byte that one can have: under a lock on the whole file its client writes whole old pages); on systems other than Linux both are one whole-file `flock`. What remains a deviation: `.tsvz` part readers take no lock (they read again until the parts keep still); where only `lockf` works, writers use it and readers do not lock; Windows readers do not lock; and one-shot appends, the making of a file, scrubs, clears and `.tsvz` part writes also take an in-process lock per path (`_pathLock`), which a `TSVZed`'s own writes do not. See [docs/limitations.md](docs/limitations.md).
 - §19.4: a scrub whose rows would read differently under the final markers writes them with stripping and fill-empty off, then restores the final markers after the rows.
 - §20.7: `-q` also silences informational messages ("Created …"); only errors remain.
 - §20.2: `scrub` of a multi-part store, and `clear` of one part of one, are refused with exit 1; `read`, `get` and `parts` of a numbered part read that part alone, with a warning.

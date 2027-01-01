@@ -1661,8 +1661,8 @@ def test_it_gets_through_where_only_lockf_locks_work(tmp_path, monkeypatch, oper
 	p = _busy(tmp_path, suffix)
 	reads, real, held = _overtaken(monkeypatch, lambda i: TSVZ.appendLinesTabularFile(p, [['o', 'x']], header='id\tv', verifyHeader=False)), TSVZ._readAfter, []
 
-	def after(*args):
-		result = real(*args)
+	def after(*args, **kwargs):
+		result = real(*args, **kwargs)
 		held.append(_other(p, 'lockf'))
 		if len(held) == 1:
 			TSVZ.appendLinesTabularFile(p, [['q', 'x']], header='id\tv', verifyHeader=False)
@@ -1760,8 +1760,8 @@ def test_a_line_that_another_program_begins_after_the_look_before_the_lock_is_no
 			f.write(data)
 	reads, real, looks = _overtaken(monkeypatch, lambda i: write([b'o\tx\n', b'\tx\n'][i]), times=2), TSVZ._readAfter, []
 
-	def after(*args):
-		result = real(*args)
+	def after(*args, **kwargs):
+		result = real(*args, **kwargs)
 		looks.append(1)
 		if len(looks) == 1:
 			write(b'p')
