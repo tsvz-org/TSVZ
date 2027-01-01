@@ -1518,7 +1518,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### On NFS a row can be lost where two hosts write to one store at the same moment
 - Kind: deferred
 - What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. Rare: of the rows that four loops of `tsvz set` on a file server wrote beside four on a client
-  5.36 lost 1 of 44,932, 5.38 none of 54,916; of the jobs that `tsvz append` added there while two `popitem`s on a client took from the list none was lost (0 of 83,575 with the two versions). tsvz-rs up to 0.2.16 loses more; each host that writes needs 0.2.17.
+  5.36 lost 1 of 44,932, 5.38 none of 54,916; of the jobs that `tsvz append` added there while two `popitem`s on a client took from the list none was lost (0 of 93,246 with the two versions). tsvz-rs up to 0.2.16 loses more; each host that writes needs 0.2.17.
 - Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it is, and writes over the other host's row.
 - The way out: let one host write to the store.
 - Revisit when: 5.39, which is to ask the server in a way that no older answer can undo.
