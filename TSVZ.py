@@ -2828,8 +2828,10 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits.
 	Returns whether it waited: the caller's server can have stopped since."""
 	codec = operation in _APPENDS and _fileCodec(path)
-	if not codec or not _codecSupported(codec) or _LOCK_KIND == 'lockf' or not os.path.isfile(path):
-		return False  # (_codecSupported first: it loads what the writer thread is not to import. lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
+	if not codec or not _codecSupported(codec) or _LOCK_KIND == 'lockf' or path.lower().endswith('.lzma') or not os.path.isfile(path):
+		# (_codecSupported first: it loads what the writer thread is not to import. lockf: this look would let go of the lock that another thread holds on the file, as it closes it.
+		# .lzma: `lzma -c >>` writes the older format, in which nothing tells, from the end, where a member begins: beside such a program this never ended)
+		return False
 	with _unlessStopped(TimeoutError), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
 		if time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO:  # (to look at the end of one member of many MB, and to see it at rest, took 14 ms at each request)
 			return False

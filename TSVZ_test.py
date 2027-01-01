@@ -40546,6 +40546,7 @@ def test_a_job_that_a_shell_adds_after_the_first_pop_is_not_joined_to_a_last_lin
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'j1\nj2\nj3')
 	if where == 'a share':
+		_as_on_linux_where_a_share_is_stood_in(monkeypatch)
 		monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
 	given = _run(command[0], p, *command[1:])[1].split()
 	_append_external(p, b'again\n')
@@ -40699,6 +40700,17 @@ def test_a_client_looks_for_no_block_in_a_store_that_nothing_was_written_to_for_
 			assert c.setdefault('a', '2') == ['a', '1'] and bool(looks) == seen
 			del looks[:]
 			assert c.pop('b', None) is None and bool(looks) == seen
+
+
+@pytest.mark.parametrize('name', ['q.tsvz.lzma', 'q.tsv.LZMA'])
+def test_an_append_to_an_lzma_file_waits_for_no_block(tmp_path, monkeypatch, name):
+	# (`lzma -c >>` writes the older format, whose members no look from the end finds: a `set` beside one every 100 ms never ended, 5.36's took 0.2 s)
+	import lzma
+	p, block = str(tmp_path / name), lzma.compress(b'a\t1\n', format=lzma.FORMAT_ALONE)
+	_touch(p, block)
+	monkeypatch.setattr(TSVZ, '_untilWhole', lambda *args: pytest.fail('it waits'))
+	assert _run('set', p, 'b', '2')[0] == 0
+	assert _run('keys', p)[1].split() == ['a', 'b']
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.bz2', 'tsv.xz'])
