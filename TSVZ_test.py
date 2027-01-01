@@ -41994,6 +41994,17 @@ def test_an_append_on_nfs_goes_through_though_the_kernel_tells_it_what_an_older_
 
 
 @_needs_ofd
+def test_the_cut_on_a_full_nfs_share_makes_the_file_no_longer(tmp_path):
+	# (the server can hold less than this client had when it wrote, as of a row that another program of this host had appended: the cut where its own row began put zero bytes there)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\nx\t9\n')
+	with _FullShare(p) as share:
+		share.size_ = 4  # (what the server has)
+		assert _run('append', p, 'b', '2')[0] == 1
+	assert _bytes(p) == b'a\t1\n'
+
+
+@_needs_ofd
 def test_an_append_that_cannot_be_cut_off_again_on_nfs_says_so(tmp_path):
 	p = str(tmp_path / 's.tsvz')
 	_touch(p, b'a\t1\n')

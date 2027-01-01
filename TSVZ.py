@@ -3004,7 +3004,7 @@ def _writeOrCut(f, data, again=True):
 				if begun is None:
 					there = _readAt(fd, start, size - start)  # (a program's block can stand in front of them: it stays)
 					begun = start + _ownBegin(there, data, served)
-				os.ftruncate(fd, begun)
+				os.ftruncate(fd, min(begun, size))  # (a server that holds less than where ours began: the file gets no longer)
 				cut = True
 		except Exception:
 			pass  # the error raised says the append failed
