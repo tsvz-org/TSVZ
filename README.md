@@ -279,9 +279,14 @@ status stay the same.
   or `TSVZedLite`'s own `pop`, `popitem` and `setdefault`, a file system that
   does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
   row can still be given twice and an append be lost.
-  Scripts add jobs to a list that workers take from with `tsvz append`
+- **Job lists.** Scripts add jobs to a list that workers take from with `tsvz append`
   (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost. A shell's
-  `>>` can lose one as a `pop` cuts the list. Never write such a list with `>`: a
+  `>>` can lose one as a `pop` cuts the list. With `>>`, end each job with its line end,
+  a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end yet can
+  be taken for a job as soon as its program pauses, or be joined to the next job that is
+  added. `find`, `grep -rl` and `awk` write in blocks that end within a line, so beside
+  `find ... >> jobs.tsv` workers are given pieces of jobs; `find ... | tsvz append jobs.tsv -`
+  gives none (the jobs are there once `find` has ended). Never write such a list with `>`: a
   program that writes so goes on where it was, and each `pop` meanwhile can break
   a job (write it under another name and `mv` it there).
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
@@ -572,21 +577,19 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 5.37 was not released; its changes are in 5.38. The file formats are unchanged. Restart a running `tsvz serve`.
 
 **Upgrade if**
-- **a script adds jobs to a list with `find`, `grep -rl` or `awk` and `>>` while a worker takes from it that does not empty it:** they write blocks of 4 KiB, most of which end within a job, and 5.36 gave out the pieces. Beside 40 such blocks 40 jobs were lost so in each of 19 runs. With 5.38 none was in 16 of them, and in three a whole block, some 60 jobs, which came in the very moment of a rewrite. A worker that empties the list is still given pieces, as in 5.36 (a block a second on CentOS 7: 8 of 487 jobs lost with either), and what `>>` adds from another host of a share can be lost in any version. `find ... | tsvz append jobs.tsv -` loses none, in any version (the jobs are there once `find` has ended);
-- **programs append to a compressed file with `gzip -c >>` while others write to it:** a write of 5.36 that came between two pieces of a long block broke it, and the block's rows were gone, exit status 0. On CentOS 7 18 of 600 such blocks stayed whole, now all 600;
-- **scripts are stopped with a Ctrl-C:** one now ends every `tsvz` command that waits for a lock, exit status 130, and nothing is written. An `append` or a `set` of 5.36 waited on, and then wrote its row.
+- **programs append to a compressed file with `gzip -c >>` while others write to it:** a write of 5.36 that came between two pieces of a long block broke it, and the block's rows were gone, exit status 0. On CentOS 7 18 of 600 such blocks stayed whole, now all 600. `pbzip2`, and `bgzip` before 1.17, end their blocks within a row: beside blocks cut like that 12 appends of 5.36 lost 12 rows and left 24 that nobody wrote, now none;
+- **scripts are stopped with a Ctrl-C:** one now ends a `tsvz` command that waits for another program at once, exit status 130, and nothing is written. An `append` or a `set` of 5.36 waited on for the lock, and then wrote its row.
 
-**Worse than in 5.36:**
-- **Several workers that take jobs from one list beside a script that adds each with the line end in front (`printf '\njob' >>`) can lose some, or be given two joined in one:** 58 of 27,447 on CentOS 7, 10 of 4,035 elsewhere. With 5.36 next to none was lost, as its `popitem`s mostly stood still until the script paused, one for 86 s (495 jobs taken in the same runs on CentOS 7).
-  With the script on another host of an NFS share even one worker loses jobs, with 5.38 more in the same time: 173 beside 1,240 `popitem`s, with 5.36 98 beside 505. **Let scripts add jobs with `tsvz append`** (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost.
+Without either there is little to gain. Job lists in particular work as in 5.36.
+
+**Two things are worse than in 5.36,** the second one rare:
 - **A write to a compressed file can wait for as long as others go on writing blocks into it** (`cat big.gz >> store`). Killed meanwhile it has written nothing; a `TSVZClient`'s `timeout` does not end this wait. Right behind a block of more than about 1 MB compressed, or a text less than 2 s old that stops within a row (`printf 'a\t1' | gzip > s.tsv.gz`), it takes up to 1 s longer.
-- **From a list whose last line has no end (`printf 'a\nb\nc' > jobs.tsv`) jobs can come more slowly, and that line last:** always on a network share, on a Mac, on Windows and in another user's list, elsewhere beside a program that has the list open (another worker, a `tail -f`) and right after it was written. `popitem` gives b, a, c there (5.36: c, b, a), and writes the list anew each time: of 2,000 jobs one `TSVZClient` took 49 a second in a stand-in for a share (5.36: 189), one beside a `tail -f` 54 (141), four on a local disk 59 (91), commands up to a third fewer than before; of 20,000 there one client half as many. A job that is added with `>>` meanwhile is joined to that line (`c`, then `echo d >>`: one job `cd`), as in any file without a last line end; 5.36 had mostly taken it by then. `echo >> jobs.tsv` right after the list is written ends all three.
+- A `tsvz popitem` from a damaged compressed list that is killed while it stands in a warning that nobody reads [has taken its job](docs/limitations.md#a-popitem-killed-in-a-warning-can-lose-its-job) without printing it.
 
 **What a script would notice:**
-- **A `popitem`, `pop` or `delete` leaves a last line without its end to the program that writes it, as long as the list holds another job.** It is a job at once only where the system says that nobody has the list open (Linux, a disk of its own) and it has not changed for 0.03 s; else it comes last. A `TSVZed` does not look, and a worker that empties the list can still be given a piece: `tsvz append` ends that too, or a program that writes line by line (`stdbuf -oL find`, `grep --line-buffered`).
-- **A write to a compressed file waits, before it takes a lock, until a block that is under way is whole and ends a row,** or nothing has come for 1 s. `pbzip2`, and `bgzip` before 1.17, cut their text at a count of bytes: beside such a program 12 appends of 5.36 lost 12 rows, now none is lost. A `pop` from a compressed list of one column does not wait, and takes its job from in front of the block.
-  A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait either, and [can break a block](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up) as before. `... | tsvz append STORE -` in place of `... | gzip -c >> STORE` breaks none.
-- Who waits for a lock or a block says so after 5 to 10 s, once, on standard error (not with `-q`).
+- **A write to a compressed file waits, before it takes a lock, until a block that is under way is whole and ends a row,** or nothing has come for 1 s. A `pop` from a compressed list of one column does not wait, and takes its job from in front of the block. A program that keeps a `TSVZed` or a `TSVZedLite` open does not wait either, and [can break a block](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up) as before. `... | tsvz append STORE -` in place of `... | gzip -c >> STORE` breaks none.
+- **Who waits for a lock or a block says so** after 5 to 10 s, once, on standard error (not with `-q`).
+- A `popitem` still waits while a script adds jobs with the line end first and never pauses (`printf '\njob' >>`), but a Ctrl-C ends it at once; 5.36 went on for 0.8 to 7 s. How to add jobs is told [above](#serving-a-store), under "Job lists".
 - A write refused with `No locks available` (an NFSv3 mount without its lock service) says what ends that: `systemctl start rpc-statd`, or the mount option `nolock` where one host alone writes.
 - A program that stands in a warning, as nobody reads its standard error, no longer keeps a store locked (not on Windows).
 - The upgrade notes of 5.29 and older are in [docs/upgrading.md](docs/upgrading.md).
