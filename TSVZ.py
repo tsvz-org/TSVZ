@@ -3904,7 +3904,6 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 		return
 	headerLine = None
 	if any(header):
-		_awaitBlock(fileName)  # (here too: line 1 can be in it)
 		# An existing empty file gets the header first, as one created here does (_appendOpen, which looks under the
 		# file lock and encodes it only then: a header that cannot be encoded refuses only an append that writes it,
 		# before anything is written). Also when the file was missing above: another process may have made it, empty,
@@ -3913,8 +3912,12 @@ def appendLinesTabularFile(fileName,linesToAppend,teeLogger = None,header = '',c
 		if formatted is None and _fileHoldsNothing(fileName):
 			formatted = _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeader, verbose, encoding,
 											 strict, delimiter, errors, rows, assume=header)
-	payload, count = formatted or _legacyFormatPayload(fileName, linesToAppend, teeLogger, header, verifyHeader, verbose,
-													   encoding, strict, delimiter, errors, rows)
+	make = functools.partial(_legacyFormatPayload, fileName, linesToAppend, teeLogger, header, verifyHeader, verbose, encoding, strict, delimiter, errors, rows)
+	try:
+		payload, count = formatted or make()
+	except _DamagedStream:  # (line 1 can be in a block that another program is writing just now)
+		_awaitBlock(fileName)
+		payload, count = make()
 
 	def checked(f):  # (once more under the lock: another file can have been put in the place of the one looked at, as a block was waited for)
 		codec = _fileCodec(fileName)

@@ -41236,3 +41236,14 @@ def test_a_scrub_of_a_tsv_file_waits_within_such_a_line_once(tmp_path, kept_open
 	TSVZ.scrubTabularFile(p, header=['id', 'val'], verbose=False)
 	assert sleeps == [TSVZ._HOLD_STILL]
 	assert _bytes(p) == b'id\tval\na\t2\nb\t3'
+
+
+def test_an_append_with_a_header_waits_once_behind_a_block_that_was_cut(tmp_path, monkeypatch):
+	# (line 1 stands in front of it: to wait for that line too took 2 s in place of 1)
+	p, waits, real = str(tmp_path / 's.tsv.gz'), [], TSVZ._awaitBlock
+	_touch(p, gzip.compress(b'id\tval\na\t1\n') + gzip.compress(b'b\t2\n')[:-9])
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 0.01)
+	monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: waits.append(real(*args)) or waits[-1])
+	TSVZ.appendTabularFile(p, ['c', '3'], header=['id', 'val'], verbose=False)
+	assert waits == [True]
+	assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == {'a': ['a', '1'], 'c': ['c', '3']}
