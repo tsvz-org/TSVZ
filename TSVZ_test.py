@@ -314,12 +314,18 @@ LEGACY_VALUES = ['a', 'b c', 'x<y', '#hash', '<sep>', '</sep/>', '<LF>', 'multi\
 				 'trail  ', ' lead', 'é ü 中', 'tab\there', 'comma,here', 'pipe|here', '']
 
 
+@pytest.fixture(scope='session')
+def the_disk(tmp_path_factory):
+	with open(str(tmp_path_factory.getbasetemp() / 'disk'), 'wb') as f:
+		return {os.fstat(f.fileno()).st_dev: TSVZ._mountType(f.fileno())}
+
+
 @pytest.fixture(autouse=True)
-def no_real_o_direct():
+def no_real_o_direct(the_disk):
 	"""A test that takes a file on this disk for one on NFS reads it with another flag, which does nothing to a file: a disk takes an O_DIRECT read only into memory that is aligned as it asks, which
-	Python's buffers are by chance (EINVAL: two tests failed now and then). And what one test takes the disk for is not the next one's."""
+	Python's buffers are by chance (EINVAL: two tests failed now and then). And what one test takes the disk for (_SERVED) is not the next one's."""
 	with pytest.MonkeyPatch.context() as m:
-		m.setattr(TSVZ, '_SERVED', {})
+		m.setattr(TSVZ, '_SERVED', dict(the_disk))
 		m.setattr(TSVZ, '_DIRECT', getattr(os, 'O_NONBLOCK', 0))
 		yield
 
