@@ -41532,6 +41532,23 @@ def test_an_append_is_written_once_behind_whole_lines_that_come_right_before_it(
 	assert wrote == [_member(suffix, b'mine\t7\n')] and _bytes(p) == _member(suffix, b'a\t1\n') + came + _member(suffix, b'mine\t7\n')
 
 
+def test_an_empty_member_behind_a_block_that_ends_within_a_line_is_no_line_end(tmp_path, monkeypatch):
+	# (`bgzip` ends each of its outputs with one: taken for a line end, the row went on in the block's last line and was gone)
+	p = str(tmp_path / 's.tsv.gz')
+	_touch(p, _member('tsv.gz', b'a\t1\n'))
+	wrote = _block_before_each_write(monkeypatch, p, _member('tsv.gz', b'w1\t1\nw2\tva') + _member('tsv.gz', b''))
+	assert _run('append', p, 'mine', '7')[0] == 0
+	assert len(wrote) == 2 and TSVZ.readTabularFile(p, header='', verbose=False)['mine'] == ['mine', '7']
+
+
+def test_an_append_that_wrote_its_row_once_more_does_not_take_the_programs_rows_for_known(tmp_path, monkeypatch):
+	# (the stamp from before the write would tell the caller that the file holds nothing but what it knew and wrote)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	wrote = _block_before_each_write(monkeypatch, p, b'w1\t1\nw2\tva')
+	assert TSVZ._specAppendPayload(p, b'mine\t7\n', TSVZ._Reporter(p))[1] == () and len(wrote) == 2
+
+
 def test_jobs_that_were_appended_beside_such_a_block_are_given_once_each(tmp_path, monkeypatch):
 	# (they stand in the list twice then, and a pop takes each line of its job)
 	p, jobs = str(tmp_path / 'jobs.tsv'), ['j1', 'j2', 'j3']
