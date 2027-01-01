@@ -999,13 +999,40 @@ def _served(fd):
 	return kind if kind in ('nfs', 'nfs4', 'cifs', 'smb3') else None
 
 
+def _pastCache(fd, look):
+	"""``look()`` at the open file on NFS with O_DIRECT set on it: the client then asks the server at each look at the end, whatever it knows, and reads nothing out of its pages. The file's position
+	stays as it was.
+
+	As it takes a lock the client forgets the length. But the answer to another program's open() or stat(), which the server gave before, can come behind the lock: the length in it then counts, an append
+	goes over the rows that another host has added since, and a page that is read by it holds zero bytes in their place. From a look like this one on no older answer counts."""
+	flags, at = fcntl.fcntl(fd, fcntl.F_GETFL), os.lseek(fd, 0, os.SEEK_CUR)
+	with _unlessStopped():
+		fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_APPEND | os.O_DIRECT)  # (not beside O_APPEND, which NFS refuses; refused, the look is a plain one)
+	try:
+		return look()
+	finally:
+		fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+		os.lseek(fd, at, os.SEEK_SET)
+
+
+def _endsLine(f, size):
+	"""Whether the open, locked file ``f``, ``size`` bytes long, ends with a line end. On NFS an end that is none is read once more, past the client's page: that can be one of an older length (_pastCache)."""
+	fd = f.fileno()
+	f.seek(size - 1)
+	ends = f.read(1) == b'\n'
+	if not ends and _SERVED.get(os.fstat(fd).st_dev) in _NFS:
+		with _unlessStopped():
+			ends = _pastCache(fd, lambda: os.pread(fd, 1, size - 1)) == b'\n'
+	return ends
+
+
 def _sizeNow(fd, served):
 	"""How long the open, locked file is; where it is ``served`` (_served), as its server has it. An SMB client asks at a look at the end. An NFS client goes by what it knows for 3 s and more, but asks
 	where a lock is taken: the one that is held is taken once more. (Not on SMB, where the server can take a second one for another's.)"""
 	if served in ('nfs', 'nfs4'):
 		with _unlessStopped():
-			if not _ofdLock(fd, fcntl.F_WRLCK, wait=False):
-				fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+			if not _ofdLock(fd, fcntl.F_WRLCK, 1, 1, wait=False):
+				fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 1)
 	return os.lseek(fd, 0, os.SEEK_END)
 
 
@@ -2394,6 +2421,10 @@ _READ, _APPEND, _REWRITE = 'read', 'append', 'rewrite'
 #: on Windows (msvcrt, writers only). A writer whose lock is refused falls back to lockf for that descriptor.
 _LOCK_KIND = ('ofd' if sys.platform.startswith('linux') else 'flock') if os.name == 'posix' else None
 
+#: The mounts of an NFS client; and how much of a file there a rewrite locks: all but the last byte that one can have. Under a lock on the whole file such a client writes whole pages, over what
+#: another host has put there since it looked.
+_NFS, _NEARLY_ALL = ('nfs', 'nfs4'), (1 << 63) - 1
+
 #: The Linux open file description lock commands: (wait, no wait).
 _OFD_COMMANDS = ((getattr(fcntl, 'F_OFD_SETLKW', 38), getattr(fcntl, 'F_OFD_SETLK', 37))
 				 if os.name == 'posix' and sys.platform.startswith('linux') else None)
@@ -2472,7 +2503,7 @@ _BUSY = (errno.EAGAIN, errno.EACCES)
 #: Seconds after which who waits for a file's lock (or for a compressed block, _awaitBlock) says so, once: 1 to 3 s are usual beside a program that appends without a
 #: pause (docs/limitations.md, "A program that takes no lock ...": the wait).
 _LOCK_TOLD = 5
-_SERVED = {}  # device number -> whether a server keeps the files there (_lockFile)
+_SERVED = {}  # device number -> the type of the mount (_lockFile)
 
 
 #: What a wait is for, and what may hold it up (_tellOfWaits).
@@ -2562,8 +2593,11 @@ def _lockFile(f, mode=_REWRITE):
 					if ok:
 						_ofdLock(f, fcntl.F_UNLCK, 2, 1)  # through the gate
 				else:
-					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1, wait) and (mode == _APPEND or (
-						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and _ofdLock(f, fcntl.F_WRLCK, wait=wait)))
+					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1, wait)
+					if ok and nfs:  # (nobody appends from here on: as long as the file is now, it is until the lock is let go of)
+						_pastCache(fd, lambda: os.lseek(fd, 0, os.SEEK_END))
+					ok = ok and (mode == _APPEND or (  # (the last of them has an NFS client drop its pages, now that it knows the length)
+						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and _ofdLock(f, fcntl.F_WRLCK, 0, _NEARLY_ALL if nfs else 0, wait)))
 			elif kind == 'flock':
 				try:
 					fcntl.flock(fd, (fcntl.LOCK_SH if mode == _READ else fcntl.LOCK_EX) | now)
@@ -2580,12 +2614,15 @@ def _lockFile(f, mode=_REWRITE):
 			ok = False
 		if not ok and mode != _READ:
 			fcntl.lockf(f, fcntl.LOCK_EX | now)
+			if nfs:
+				_pastCache(fd, lambda: os.lseek(fd, 0, os.SEEK_END))
 			entry[0], ok = 'lockf', True
 		return ok
 	try:
 		if st.st_dev not in _SERVED:
-			_SERVED[st.st_dev] = _mountType(fd) in _KEPT_BY_SERVERS
-		busy = _SERVED[st.st_dev]  # (there also a call that does not wait can wait for the server)
+			_SERVED[st.st_dev] = _mountType(fd)
+		busy = _SERVED[st.st_dev] in _KEPT_BY_SERVERS  # (there also a call that does not wait can wait for the server)
+		nfs = _SERVED[st.st_dev] in _NFS
 		if not busy:
 			try:
 				ok = take(False)
@@ -2933,8 +2970,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	size = f.seek(0, os.SEEK_END)
 	prefix = b''
 	if size and payload and not codec:
-		f.seek(size - 1)
-		if f.read(1) != b'\n':
+		if not _endsLine(f, size):
 			if tailPolicy == 'newline':
 				prefix = b'\n'
 				if reporter is not None:

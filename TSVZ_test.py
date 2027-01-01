@@ -38146,12 +38146,13 @@ class _Share(object):
 	a write behind that length goes out as a whole page, with zero bytes for what it has not seen. ``comes(self)`` is called before each call for the file from the first write lock on (``now``, its name;
 	``calls``: those of the ones before it), and may raise what the call fails with.
 	``row``: another host appends. ``learns``: an fstat says the length that the server has, and what a read finds between the old one and the end of that page is zero bytes until the next lock
-	(seen in six traces of a CentOS 7 client: the page that it had stayed)."""
+	(seen in six traces of a CentOS 7 client: the page that it had stayed). ``old``: a length that the file had before another host's last append. It comes behind each lock, as the answer to another
+	program's question does, and counts, until the end is asked for with O_DIRECT set; the page that is read by it stays until the next lock."""
 
-	def __init__(self, p, comes=lambda share: None, learns=False):
+	def __init__(self, p, comes=lambda share: None, learns=False, old=None):
 		st = os.stat(p)
 		self.p, self.file, self.comes, self.calls, self.busy = p, (st.st_dev, st.st_ino), comes, [], False
-		self.learns, self.had = learns, 0  # (had: how far its pages hold what the server has)
+		self.learns, self.had, self.old, self.direct, self.blanks = learns, 0, old, False, learns or old is not None  # (had: how far its pages hold what the server has)
 		self.seen, self.appends, self.asked, self.cut = None, False, [], None  # (asked: the numbers of the calls that learned the length; cut: that of the cut)
 		self.real = {name: getattr(os, name) for name in ('lseek', 'fstat', 'read', 'write', 'ftruncate')}
 
@@ -38190,14 +38191,17 @@ class _Share(object):
 		def control(fd, cmd, *args):
 			number = fd if isinstance(fd, int) else fd.fileno()
 			if cmd == fcntl.F_SETFL and self.calls and self.ours(number, 'flags'):
-				self.appends = bool(args[0] & os.O_APPEND)
+				self.appends, self.direct = bool(args[0] & os.O_APPEND), bool(args[0] & os.O_DIRECT)
 				return 0
 			if cmd in (37, 38) and args[0][0] == fcntl.F_WRLCK and self.ours(number, 'lock'):  # (F_OFD_SETLK, F_OFD_SETLKW)
-				self.seen = None
+				self.seen = self.had = self.old
 			return call(fd, cmd, *args)
 
 		def seek(fd, at, whence):
 			if whence == os.SEEK_END and self.ours(fd, 'end'):
+				if self.direct and self.old is not None:
+					self.seen, self.old = real['fstat'](fd).st_size, None
+					self.asked.append(len(self.calls))
 				return real['lseek'](fd, self.size() + at, os.SEEK_SET)
 			return real['lseek'](fd, at, whence)
 
@@ -38216,7 +38220,7 @@ class _Share(object):
 			at = real['lseek'](fd, 0, os.SEEK_CUR)
 			data = bytearray(real['read'](fd, max(min(length, self.size() - at), 0)))
 			blind = range(max(self.had - at, 0), min(-(-self.had // TSVZ._PAGE) * TSVZ._PAGE - at, len(data)))
-			if self.learns and blind:
+			if self.blanks and blind:
 				data[blind.start:blind.stop] = b'\0' * len(blind)
 			return bytes(data)
 
@@ -38224,9 +38228,13 @@ class _Share(object):
 			if not self.ours(fd, 'write'):
 				return real['write'](fd, data)
 			size = self.size()
-			at = size if self.appends else real['lseek'](fd, 0, os.SEEK_CUR)
+			adds = call(fd, fcntl.F_GETFL) & os.O_APPEND  # (such a descriptor puts a pwrite behind the file, wherever it is to go: another one makes it)
+			at = size if self.appends or adds else real['lseek'](fd, 0, os.SEEK_CUR)
 			begin = max(at // TSVZ._PAGE * TSVZ._PAGE, size) if at > size else at
-			assert os.pwrite(fd, b'\0' * (at - begin) + bytes(data), begin) == at - begin + len(data)
+			to = os.open(self.p, os.O_WRONLY) if adds else fd
+			assert os.pwrite(to, b'\0' * (at - begin) + bytes(data), begin) == at - begin + len(data)
+			if adds:
+				os.close(to)
 			real['lseek'](fd, at + len(data), os.SEEK_SET)
 			self.seen, self.had = max(size, at + len(data)), max(self.had, at + len(data))
 			return len(data)
@@ -38240,6 +38248,7 @@ class _Share(object):
 			self.patch.setattr(os, name, new)
 		self.patch.setattr(fcntl, 'fcntl', control)
 		self.patch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+		self.patch.setattr(TSVZ, '_SERVED', {})
 		self.patch.setattr(TSVZ, '_tryRoom', lambda *args: None)
 		return self
 
@@ -38248,6 +38257,76 @@ class _Share(object):
 
 
 _needs_ofd = pytest.mark.skipif(TSVZ._LOCK_KIND != 'ofd', reason='a stand-in for a Linux client')
+
+
+@_needs_ofd
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz', '.tsvz.gz'])
+def test_an_append_goes_behind_every_row_though_an_older_length_comes_behind_its_lock(tmp_path, ext):
+	# (run on CentOS 7 over NFSv4.1 beside four programs on the server: 6 of its 60,222 rows were written over. By the packets the server had just answered another program's question, and then appended)
+	p, pack = str(tmp_path / ('s' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	_touch(p, pack(b'a\t1\nb\t1\n'))
+	old = os.path.getsize(p)
+	_append_external(p, pack(b'late\t1\n'))
+	with _Share(p, old=old) as share:
+		TSVZ.appendTabularFile(p, ['c', '2'], header='', verbose=False)
+	text = gzip.decompress(_bytes(p)) if ext.endswith('.gz') else _bytes(p)
+	assert text == b'a\t1\nb\t1\nlate\t1\nc\t2\n' and share.old is None
+
+
+@_needs_ofd
+@pytest.mark.parametrize('ext, command, given, left', [('.tsv', ['pop', 'a'], 'a', b'b\nlate\n'), ('.tsv', ['popitem'], 'late', b'a\nb\n'), ('.tsv', ['popitem', 'first'], 'a', b'b\nlate\n'),
+													   ('.tsv.gz', ['pop', 'a'], 'a', b'b\nlate\n')])
+def test_a_job_that_another_host_has_just_added_stays_though_an_older_length_comes_behind_a_pops_lock(tmp_path, ext, command, given, left):
+	# (in this stand-in 5.38 wrote over the job that came, or gave it and left it in the list as well)
+	p, pack = str(tmp_path / ('jobs' + ext)), gzip.compress if ext.endswith('.gz') else bytes
+	_touch(p, pack(b'a\nb\n'))
+	old = os.path.getsize(p)
+	_append_external(p, pack(b'late\n'))
+	with _Share(p, old=old) as share:
+		assert _run(command[0], p, *command[1:])[:2] == (0, given + '\n')
+	text = gzip.decompress(_bytes(p)) if ext.endswith('.gz') else _bytes(p)
+	assert text == left and share.old is None
+
+
+@_needs_ofd
+def test_a_last_page_of_an_older_length_gives_an_append_on_nfs_no_empty_line(tmp_path, monkeypatch):
+	# (zero bytes stand in it for the last line, as if that had no end: a strict store would have been cut behind two such looks)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\nlate\t1\n')
+
+	class Old(object):
+		def __init__(self, f):
+			self.f = f
+
+		def __getattr__(self, name):
+			return getattr(self.f, name)
+
+		def read(self, *args):
+			return bytes(len(self.f.read(*args)))
+	with open(p, 'a+b') as f:
+		size = os.path.getsize(p)
+		assert TSVZ._endsLine(f, size) and not TSVZ._endsLine(Old(f), size)
+		monkeypatch.setattr(TSVZ, '_SERVED', {os.fstat(f.fileno()).st_dev: 'nfs4'})
+		monkeypatch.setattr(TSVZ, '_pastCache', lambda fd, look: look())  # (O_DIRECT reads at any place on NFS alone)
+		assert TSVZ._endsLine(Old(f), size)
+		os.ftruncate(f.fileno(), size - 1)
+		assert not TSVZ._endsLine(f, size - 1)
+
+
+@_needs_ofd
+@pytest.mark.parametrize('kind, length', [('nfs', (1 << 63) - 1), ('nfs4', (1 << 63) - 1), ('ext4', 0), ('cifs', 0), ('afs', 0)])
+def test_a_rewrite_on_nfs_alone_leaves_the_last_byte_that_a_file_can_have_unlocked(tmp_path, monkeypatch, kind, length):
+	# (under a lock on the whole file an NFS client sends whole pages. AFS keeps any other lock on its own host)
+	p, taken, real = str(tmp_path / 's.tsv'), [], TSVZ._ofdLock
+	_touch(p, b'a\t1\n')
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: kind)
+	monkeypatch.setattr(TSVZ, '_ofdLock', lambda f, kind, start=0, length=0, wait=True: taken.append((kind, start, length)) or real(f, kind, start, length, wait))
+	with open(p, 'r+b') as f:
+		TSVZ._lockFile(f, TSVZ._REWRITE)
+		assert taken == [(TSVZ.fcntl.F_WRLCK, 1, 1), (TSVZ.fcntl.F_WRLCK, 2, 1), (TSVZ.fcntl.F_WRLCK, 0, length)]
+		TSVZ._unlockFile(f)
+		assert taken[-1] == (TSVZ.fcntl.F_UNLCK, 0, 0)
 
 
 @_needs_ofd
