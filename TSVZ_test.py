@@ -38620,7 +38620,7 @@ def test_a_codec_that_this_python_lacks_is_seen_on_nfs_though_the_client_keeps_a
 		raise ImportError(codec)
 	monkeypatch.setattr(TSVZ, '_codecModule', lacks)
 	monkeypatch.setattr(TSVZ, '_CODEC_SUPPORT', {'xz': False})
-	with _Share(p, page=0), pytest.raises(ImportError):  # (else its bytes were read as rows)
+	with _Share(p, page=1), pytest.raises(ImportError):  # (else its bytes were read as rows)
 		TSVZ.openFileAsCompressed(p)
 
 
