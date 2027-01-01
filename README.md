@@ -280,14 +280,15 @@ status stay the same.
   does not pass locks on to other hosts, and an SMB mount of a Linux client, where a
   row can still be given twice and an append be lost.
 - **Job lists.** Scripts add jobs to a list that workers take from with `tsvz append`
-  (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost, beside a `>>`
-  of whole lines too. A shell's `>>` can lose one as a `pop` cuts the list. With `>>`, end
-  each job with its line end, a list's last one too (`echo "$job" >> jobs.tsv`): a last
-  line that has no end yet can be taken for a job as soon as its program pauses, or be
-  joined to the next job that is added. `find`, `grep -rl` and `awk` write in blocks that
-  end within a line, so beside `find ... >> jobs.tsv` workers are given pieces of jobs, and
-  a `tsvz append` there can lose its own; `find ... | tsvz append jobs.tsv -` does neither
-  (the jobs are there once `find` has ended). Never write such a list with `>`: a
+  (`... | tsvz append jobs.tsv -`): it takes the lock, and none is lost, beside a program
+  that writes to the list with `>>` in blocks too (up to 5.38 some were). A shell's
+  `>>` can lose one as a `pop` cuts the list. With `>>`, end each job with its line end,
+  a list's last one too (`echo "$job" >> jobs.tsv`): a last line that has no end yet can
+  be taken for a job as soon as its program pauses, or be joined to the next job that is
+  added. `find`, `grep -rl` and `awk` write in blocks that end within a line, so beside
+  `find ... >> jobs.tsv` workers are given pieces of jobs, now and then with a job of a
+  `tsvz append` joined to one (which is given by itself too); `find ... | tsvz append jobs.tsv -`
+  gives none (the jobs are there once `find` has ended). Never write such a list with `>`: a
   program that writes so goes on where it was, and each `pop` meanwhile can break
   a job (write it under another name and `mv` it there).
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
@@ -577,10 +578,12 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 The file formats are unchanged. Restart a running `tsvz serve`.
 
-**Upgrade if you `scrub` a store while a program appends to it with `prog >> store &`.** Most programs write in blocks where their output is no terminal, and a block ends within a line. A scrub of 5.38 that met such a front of a line dropped it (`.tsvz`) or gave it an end (`.tsv`), and its rest became a line that nobody wrote: beside 1,000 bytes every 40 ms nearly each scrub lost a row so, now none (on a very busy machine a block that comes in the very moment of the cut [can still be lost](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up), as before). On a share, a Mac, Windows or a file system such as FAT or most FUSE, and in another user's file, that holds while the program pauses for less than a minute. In a `.tsv` list of one column, and a `.tsv` file with no line but that one, a scrub does as in 5.38. Over NFSv3 scrub from a client: on the file server's own disk a scrub does not see a client's program and takes its line, as in 5.38. An `append`, `set`, `setdefault`, `delete`, `pop` or `popitem`, a `clear` of a `.tsv` file and a `TSVZed`'s `rewrite()` of one [still cut or end such a line](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line). `prog | tsvz append store -` breaks none.
+**Upgrade if a program appends to a store with `prog >> store &` while you `scrub` it or add rows to it with `tsvz`.** Most programs write in blocks where their output is no terminal, and a block ends within a line. A scrub of 5.38 that met such a front of a line dropped it (`.tsvz`) or gave it an end (`.tsv`), and its rest became a line that nobody wrote: beside 1,000 bytes every 40 ms nearly each scrub lost a row so, now none (on a very busy machine a block that comes in the very moment of the cut [can still be lost](docs/limitations.md#a-program-that-takes-no-lock-can-lose-a-row-to-a-rewrite-or-a-scrub-or-make-a-scrub-give-up), as before). On a share, a Mac, Windows or a file system such as FAT or most FUSE, and in another user's file, that holds while the program pauses for less than a minute. In a `.tsv` list of one column, and a `.tsv` file with no line but that one, a scrub does as in 5.38. Over NFSv3 scrub from a client: on the file server's own disk a scrub does not see a client's program and takes its line, as in 5.38. An `append`, `set`, `setdefault`, `delete`, `pop` or `popitem`, a `clear` of a `.tsv` file and a `TSVZed`'s `rewrite()` of one [still cut or end such a line](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line). `prog | tsvz append store -` breaks none.
 
 **What a script would notice:**
 - **Worse than in 5.38:** after a scrub, or a `clear` of a `.tsvz` store, the file can still end within a line: on a disk of the machine's own while a program has it open for writing (a `TSVZedLite` does: its own `clear()` leaves such a line at any age), and elsewhere (a share, a Mac, Windows, another file system, another user's file) where it was written to less than a minute ago (by the server's clock on a share). Where that line's program was killed, the next `>>` goes on with it: its first row is lost, and the cut line's key reads a value that nobody wrote, where 5.38 had dropped the line (`.tsvz`) or ended it (`.tsv`). `tsvz append` there first cuts the line off or ends it. A scrub of a `.tsvz` that is itself killed between its write and its cut leaves such a front as a line, which 5.38 did not. Scrubs that follow each other closely beside such a program also give up (exit 1, nothing written) a little more often.
+- **A `tsvz append` beside a program that writes in blocks no longer loses its own row.** Where a block that ends within a line came right before its write, the row went on in that line and was gone, though the command said 0: beside 400 to 1,000 bytes every 10 to 50 ms 1 in 580 rows in a `.tsv` file and 1 in 2,000 in a `.tsvz` store, now none. So it was with `set`, `setdefault` and `delete`, with the writes of a `TSVZed`, a `TSVZClient` and a server, and with `pop` and `popitem`, whose job was given once more.
+- Such rows stand in the file twice then: joined to the program's line, as before, and once more as lines of their own behind an empty line. `tsvz` reads two equal lines as one; `awk` and `wc -l` count both. The program's own line [is still broken](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line).
 - `tsvz pop` and `popitem` print their row before what they have to say of the store (with `2>&1` it now comes first). In 5.38 one that was killed as it stood in a warning that nobody reads had taken its job and printed nothing.
 - An append behind `printf 'a\t1' | bgzip >> s.tsv.gz` (a last row without its end, and an empty block) is no longer joined to that row.
 - A `delete` or `pop` in a new compressed `.tsv`-family file, and `appendTabularFile(..., header=)` to one, wait for its first block (not in `.lzma`): the one did nothing, the other raised.
@@ -633,7 +636,7 @@ Without either there is little to gain. Job lists in particular work as in 5.36.
   four workers lost 3 in 40 `popitem`s on CentOS 7 (5.35 none in 4), from a `.gz` list 4 in 1,143 (1 in 496), on a Mac 26 in 30 (none in 7); `popitem` on an NFS server itself beside a client's loop lost 54 in 700 (5 in 684).
   On a very busy machine, beside jobs that came in bursts, four workers lost 557 in some 8,000 `popitem`s, with 5.35 219 (and 83 were given twice); on quieter ones 46 of some 27,000, with 5.35 59 (and 201 twice).
   With 1 ms and more between the rows one worker and four lost 5 jobs in all on CentOS 7 and got none twice; with 5.35 they lost 8 and got 273 twice.
-  **Where several workers share a list, let all scripts add jobs with `tsvz append`** (many at once: `... | tsvz append jobs.tsv -`): it takes the lock, and none is lost beside a `>>` of whole lines. On a share the cut is as in 5.35.
+  **Where several workers share a list, let all scripts add jobs with `tsvz append`** (many at once: `... | tsvz append jobs.tsv -`): it takes the lock, and none is lost. On a share the cut is as in 5.35.
   In the moment of the cut (0.1 ms for 8 KB, 1 ms for 10 MB) a program that opens the store without waiting (`tar`, `gzip -c STORE`, `xz -c STORE`) is told `Resource temporarily unavailable`: run it again. A signal handler of your program that opens the store just as that program cuts it waits up to 45 s.
 - **A row that `>>` appends while a `TSVZed`'s rewrite fails stays in the file** also where only the last sync fails. Where [the cut](docs/limitations.md#where-only-the-cut-of-a-stores-rewrite-fails-a-row-that--added-meanwhile-is-lost)
   fails it can still be lost.

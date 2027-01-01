@@ -2924,6 +2924,22 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
+def _writeOrCut(f, data):
+	"""Write all of ``data`` at the end of the open file ``f``, past any buffer of it. Returns where it went: in append mode that is behind what a program that takes no lock
+	put there meanwhile. An error raises, what was written of ``data`` cut off again."""
+	fd, start = f.fileno(), f.seek(0, os.SEEK_END)
+	try:
+		_writeAll(fd, data)
+	except BaseException:
+		try:
+			if os.fstat(fd).st_size <= start + len(data):  # only its own bytes: nothing written after them
+				os.ftruncate(fd, start)
+		except Exception:
+			pass  # the error raised says the append failed
+		raise
+	return max(start, os.lseek(fd, 0, os.SEEK_CUR) - len(data))  # (/dev/null has no end)
+
+
 #: Seconds between two looks at a file that ends within a line: a .tsvz part before an append (_specAppendTo), a .tsv file before that line
 #: is taken for a row (_lineWhole); or within a member (_atRest). A copy under way (`cp new.tsvz s.tsvz`) has written more by
 #: then: looks 10 ms apart took none of 600 for an end that a program left behind, 1 ms apart 10 of 200 (measured with tsvz-rs).
@@ -2956,6 +2972,9 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	  that would write it). An append to an empty file writes the header first, as creating the file does: a file a
 	  rewrite cut short (a full disk, a KeyboardInterrupt) or another process emptied is left empty, and rows
 	  there with no header would read with the first one taken for the header (a mismatch, the row lost).
+
+	Where a program that takes no lock (`prog >> store &`) came between that look and the write with a block that ends within a line, the payload's first row went on in
+	that line: told as written, and gone. So all of it goes in once more, behind a line end; two lines that say the same are one to a reader.
 
 	``wide``, for a legacy file (_RowsAsWide), makes the payload's rows as wide as the file's first lines say, looked at here
 	through ``f``: under the lock the append holds, no rewrite changes them.
@@ -3008,25 +3027,17 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 			end = at + f.read(end - at).rfind(_CODECS[_CODEC_NAMES[codec]][3])
 			last = _lastByte(f, codec, end) if end > 0 else b'\n'
 		if last != b'\n':
-			data = _compressBytes(codec, b'\n') + data
-	fd = f.fileno()
-	start = f.seek(0, os.SEEK_END)
+			prefix, data = b'\n', _compressBytes(codec, b'\n') + data
 	try:
-		try:
-			_writeAll(fd, data)
-		except BaseException:
-			try:
-				if os.fstat(fd).st_size <= start + len(data):  # only its own bytes: nothing written after them
-					os.ftruncate(fd, start)
-			except Exception:
-				pass  # the error raised says the append failed
-			raise
-		# (where it went: in append mode behind what a program that takes no lock put there since that look. /dev/null has no end)
-		start = max(start, os.lseek(fd, 0, os.SEEK_CUR) - len(data))
+		start = _writeOrCut(f, data)
+		if start > size and not prefix and not (_lastByte(f, codec, start) == b'\n' if codec else _endsLine(f, start)):
+			# (the line end first: another such block can have come since. Behind a front of a member, of which _lastByte sees no end, they would be read as they are: once more too)
+			prefix, data = b'\n', (_compressBytes(codec, b'\n') if codec else b'\n') + data
+			start = _writeOrCut(f, data)
 		if written is not None:
 			written.append(data)
 		if fsync:
-			_fsync(fd)  # all of it was written, and is read: a sync that fails leaves it
+			_fsync(f.fileno())  # all of it was written, and is read: a sync that fails leaves it
 	finally:
 		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program)
 			f.seek(0, os.SEEK_END)  # the offset ``f`` keeps is the file's again
