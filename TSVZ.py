@@ -2844,7 +2844,7 @@ def _untilWhole(f, codec, size, seen):
 	may stand behind the last member here: another program's rewrite, a pop's, puts its copy and a page of them behind a block that is under way, while it works. Such an
 	end counts once it is at rest. No longer than the file has its name: the one that is put in its place is the one written to."""
 	first, whole = 0, size if seen else None  # (whole: where the last member that was seen whole ended)
-	while size and seen not in (b'', b'\n') and first < _ENDS_FIRST and os.path.exists(f.name) and _fileIdentity(os.stat(f.name)) == _fileIdentity(os.fstat(f.fileno())):  # (exists: a file that is gone ends the wait, which is then told as one)
+	while size and seen not in (b'', b'\n') and first < _ENDS_FIRST and _fileIdentity(os.stat(f.name)) == _fileIdentity(os.fstat(f.fileno())):
 		since = time.monotonic()
 		while f.seek(0, os.SEEK_END) == size:
 			if _atRest(f, size) or time.monotonic() - since >= _CUT_WAIT and f.seek(0, os.SEEK_END) == size:  # (whatever its time says: a `touch` moves that too. Looked at once
