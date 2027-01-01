@@ -41214,3 +41214,15 @@ def test_a_client_whose_last_request_was_cut_goes_on_after_a_wait_for_a_block(tm
 				c.get('a')
 		monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: True)
 		assert c.popitem() == ('b', ['b', '2'])
+
+
+@pytest.mark.parametrize('ext', ['.tsvz', '.tsv'])
+def test_a_scrub_on_a_share_takes_a_line_that_nobody_has_gone_on_with_for_a_minute(tmp_path, monkeypatch, ext):
+	# (no lease tells there whether its program is gone: what a killed job had left stayed for good, and the first row of the next one, `prog >> store`, went on with it. 5.38 had cleared that away)
+	p, head = str(tmp_path / ('s' + ext)), b'#id\tval\n' if ext == '.tsvz' else b'id\tval\n'
+	monkeypatch.setattr(TSVZ, '_mayLease', lambda fd: False)
+	for age, left in (5, b'b\t10'), (3600, b'' if ext == '.tsvz' else b'b\t10\n'):
+		_touch(p, head + b'a\t1\nb\t1\nb\t10')
+		os.utime(p, (time.time() - age,) * 2)
+		_scrubs(p, 'scrub')
+		assert _bytes(p).split(b'a\t1\n')[1] == (b'b\t1\n' if left != b'b\t10\n' else b'') + left

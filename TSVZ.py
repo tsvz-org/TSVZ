@@ -1216,9 +1216,11 @@ def _mayLease(fd):
 
 
 def _leftBehind(fd):
-	"""Whether nobody else has the open file open: a last line that has no end is then one that a program which is gone left. False too where that cannot be told (a share, a
-	Mac, another user's file)."""
-	gone = _mayLease(fd) and _alone(fd)
+	"""Whether nobody else has the open file open: a last line that has no end is then one that a program which is gone left. False too where that cannot be told (another user's
+	file); on a share and a Mac once nothing has come for a minute (_awaitBlock), or what a killed job left would stay, and the first row that the next one's `>>` adds go on with it."""
+	if not _mayLease(fd):
+		return time.time() - os.fstat(fd).st_mtime >= _LONG_AGO
+	gone = _alone(fd)
 	if gone:
 		_alone(fd, False)
 	return gone
