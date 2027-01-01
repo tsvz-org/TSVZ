@@ -1195,36 +1195,33 @@ def _pieces(chunks, codec=None, memberSize=None):
 _LOCAL = frozenset(('xfs', 'ext4', 'ext3', 'ext2', 'btrfs', 'zfs', 'bcachefs', 'f2fs', 'tmpfs', 'overlay', 'fuse.fuse-overlayfs'))
 
 
-def _alone(fd, stays=True):
+def _alone(fd, stays=True, reads=False):
 	"""Take a lease of the open file (Linux: fcntl(2), F_SETLEASE). Returns whether that went: then no other program has it open, and who opens it, as a shell does for each `>>`, waits until the
-	lease is given back (``stays`` False), or the file closed."""
+	lease is given back (``stays`` False), or the file closed. None where the system does not say who has it open: of another user's file, or where it gives no leases.
+	``reads``: of a file open for reading alone: then no program has it open for writing, and who opens it so waits."""
 	try:
 		# (Whoever waits has the kernel send this process a signal: SIGIO, which ends a program, unless another is named. This one is passed over. Named each time: a lease that is given back sets it back.)
 		fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
-		fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK if stays else fcntl.F_UNLCK)
+		fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK if not stays else fcntl.F_RDLCK if reads else fcntl.F_WRLCK)
 		return stays
-	except OSError as e:  # (another has it open; it is another user's; the file system has none)
+	except OSError as e:
 		if e.errno is None:  # (_unlessStopped)
 			raise
-		return False
+		return False if e.errno == errno.EAGAIN else None
 
 
 def _mayLease(fd):
-	"""Whether a lease (_alone) is asked for: on a disk of this host's own, on a system that has them, of a file of this user's (the kernel gives none of another's), and not where the program
-	handles SIGURG, _alone's signal, itself: it would be called each time somebody waits."""
-	return (_mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and os.geteuid() in (0, os.fstat(fd).st_uid)
-			and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN))
+	"""Whether a lease (_alone) is asked for: on a disk of this host's own, on a system that has them, and not where the program handles SIGURG, _alone's signal, itself: it would be
+	called each time somebody waits."""
+	return _mountType(fd) in _LOCAL and hasattr(fcntl, 'F_SETSIG') and signal.getsignal(signal.SIGURG) in (signal.SIG_DFL, signal.SIG_IGN)
 
 
-def _leftBehind(fd):
-	"""Whether nobody else has the open file open: a last line that has no end is then one that a program which is gone left. Where that cannot be told (a share, a Mac, another user's file),
-	whether nothing has come for a minute (_awaitBlock): or what a killed job left would stay, and the first row that the next one's `>>` adds go on with it."""
-	if not _mayLease(fd):
-		return time.time() - os.fstat(fd).st_mtime >= _LONG_AGO
-	gone = _alone(fd)
-	if gone:
-		_alone(fd, False)
-	return gone
+def _leftBehind(path):
+	"""Whether nobody goes on with the last line of the file, which has no end: no program has the file open for writing. Where the system does not say (a share, a Mac, another user's file),
+	whether nothing has come for a minute (_awaitBlock). Not to be asked while this process has the file open for writing."""
+	with open(path, 'rb') as f:
+		gone = _alone(f.fileno(), reads=True) if _mayLease(f.fileno()) else None
+		return time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO if gone is None else gone
 
 
 #: How long the cut of a file looks for a good moment, in seconds, and then for any: others wait for it as long. How long nothing is to come to a compressed block before it counts as a killed
@@ -5072,12 +5069,9 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 							openLine = len(raw) > 1 and _legacyFileWidth(raw, header, bool(any(header) and verifyHeader), encoding, delimiter) != 1
 					elif end == tap.tell() and len(file.raw.damage) == file.raw.noted:  # (as _ServeStore._loadLegacy)
 						known = (None, None), hashed.size, hashed.digest
-		if openLine:
-			with open(fileName, 'rb') as src:
-				src.seek(max(src.seek(0, os.SEEK_END) - 1, 0))
-				if (src.read(1) != b'\0' or delimiter == '\0') and not _leftBehind(src.fileno()):  # (a zero byte at the end: a loss of power left it, as in _specRewriteInPlace, but as the delimiter)
-					raw.pop()
-					known = _linesKnown(raw)
+		if openLine and not _leftBehind(fileName):
+			raw.pop()
+			known = _linesKnown(raw)
 		damaged = reporter.has('damaged')
 	finally:
 		reporter.flush()
@@ -6768,7 +6762,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	state that the bytes read left it in, as for any row that is appended after a rewrite (spec §19.4; _legacyCompact keeps the lines
 	that a reader's column count comes from). The same goes for what a program that takes no lock appends during the rewrite. When it begins
 	otherwise, is no longer than it was, or ends within a line or a member, the file stays as it was and None is returned.
-	A line within which it ended as it was read stays behind the new content too; that of a .tsvz part goes where nobody else has the file open (_leftBehind).
+	A line within which it ended as it was read stays behind the new content too; that of a .tsvz part goes where nobody goes on with it (_leftBehind).
 	``build``, instead of ``content``: called with the open file, locked, to read it and return the
 	content (None: write nothing), so no other writer's change falls between the read
 	and the write. It reads as far as the file went at the last look before (_UpTo): what a program that takes no lock appends from then on stays, and is
@@ -6782,6 +6776,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 	read = known and known[1]
 	if not read:
 		known = None  # (nothing was read: every file begins with that, one that another program has begun since too)
+	gone = read is not None and not codec and _isSpecPath(path) and read < expect[1] and _leftBehind(path)  # (asked while the file is not open for writing here)
 	if expect is not None and _specFileStamp(path) != expect:
 		# (looked at before the lock too: where nobody comes in between, it is held for the write alone, not while what was read is compared)
 		# (what the open below says too, or a Windows lock; no other: a signal handler's TimeoutError is an OSError)
@@ -6821,9 +6816,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					elif read is not None and not codec and read < size:  # (it ends within a line that is not in ``content``)
 						if _isSpecPath(path) and _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
-						line = _readAt(f.fileno(), read, size - read)
-						# (zero bytes at its end: a loss of power left them. Where they are the delimiter, .nsvz's, only zero bytes alone: a program's block can end behind a cell)
-						if not line.strip(b'\0') or line.endswith(b'\0') and (delimiter or get_delimiter(file_name=path).encode()) != b'\0' or _isSpecPath(path) and _leftBehind(f.fileno()):
+						if gone or not _readAt(f.fileno(), read, size - read).strip(b'\0'):  # (zero bytes alone, as a loss of power leaves them, are no line)
 							torn = size - read  # (never committed, and nobody goes on with it)
 						else:
 							size, stamp = read, None  # (a program that writes in blocks, `prog >> s.tsvz &`, can be within it, and goes on with it behind the text)

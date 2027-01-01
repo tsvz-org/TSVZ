@@ -9053,13 +9053,13 @@ def test_tsvzed_legacy_own_writes_never_make_the_writer_rewrite_stress(tmp_path,
 @pytest.fixture
 def kept_open(monkeypatch):
 	"""Another program keeps each file open: no cut has it for itself (TSVZ._alone). For a test whose other program is this process, which would wait for itself."""
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: False)
+	monkeypatch.setattr(TSVZ, '_alone', lambda *args, **how: False)
 
 
 @pytest.fixture
 def nobody_else(monkeypatch):
-	"""Nobody else has the files open (TSVZ._leftBehind), also where the system cannot tell (a Mac, a share): a last line without its end is one that was left so."""
-	monkeypatch.setattr(TSVZ, '_leftBehind', lambda fd: True)
+	"""Nobody goes on with the files (TSVZ._leftBehind), also where the system cannot tell (a Mac, a share): a last line without its end is one that was left so."""
+	monkeypatch.setattr(TSVZ, '_leftBehind', lambda path: True)
 
 
 def _append_external(p, line=b'ext\tB\n'):
@@ -36819,7 +36819,7 @@ def test_a_scrub_whose_text_fits_the_file_size_limit_goes_through_where_what_sta
 		'import resource, sys',
 		'sys.path.insert(0, sys.argv[1])',
 		'import TSVZ',
-		'TSVZ._leftBehind = lambda fd: True',  # (also where the system cannot tell: nobody_else)
+		'TSVZ._leftBehind = lambda path: True',  # (also where the system cannot tell: nobody_else)
 		'resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[3]), resource.getrlimit(resource.RLIMIT_FSIZE)[1]))',
 		'TSVZ.scrubTabularFile(sys.argv[2], verbose=False)'])
 	done = subprocess.run([sys.executable, '-c', code, HERE, p, str(len(rows) + 1000)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
@@ -41268,7 +41268,14 @@ def test_a_scrub_takes_a_line_that_nobody_has_gone_on_with_for_a_minute(tmp_path
 	if where == 'on a share':
 		monkeypatch.setattr(TSVZ, '_mayLease', lambda fd: False)
 	else:
-		monkeypatch.setattr(os, 'geteuid', lambda uid=os.stat(str(tmp_path)).st_uid: uid + 1)
+		fcntl = pytest.importorskip('fcntl')
+		real = fcntl.fcntl
+
+		def refuses(fd, asks, *args):
+			if asks == getattr(fcntl, 'F_SETLEASE', None):
+				raise OSError(errno.EACCES, 'Permission denied')
+			return real(fd, asks, *args)
+		monkeypatch.setattr(fcntl, 'fcntl', refuses)
 	for age, left in (5, b'b\t10'), (3600, b'' if ext == '.tsvz' else b'b\t10\n'):
 		_touch(p, head + b'a\t1\nb\t1\nb\t10')
 		os.utime(p, (time.time() - age,) * 2)
@@ -41307,14 +41314,20 @@ def test_a_scrub_leaves_such_a_line_also_where_it_ends_with_a_zero_byte_as_delim
 		assert _bytes(p).endswith(b'\na\x002\n' + left)
 
 
-@pytest.mark.parametrize('where', ['on a share', 'beside tail -f'])
+@pytest.mark.parametrize('front', [b'b\t10', b'b\t10' + bytes(50)], ids=['a killed job', 'a loss of power'])
 @pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
-def test_a_scrub_takes_the_zero_bytes_that_a_loss_of_power_left_behind_a_line(tmp_path, monkeypatch, ext, where):
-	# (they stayed, and the next `>>` was joined to them: the new row was gone, in a .tsvz store where its marker line says skip. 5.38 had ended the line, or dropped it)
+def test_a_scrub_takes_a_line_that_was_left_behind_beside_a_program_that_reads_the_file(tmp_path, ext, front):
+	# (beside a `tail -f` it stayed at any age, and the next `>>` was joined to it: its first row was gone, and b had a value that nobody wrote. One that has the file open for writing can go on with it)
 	p, head = str(tmp_path / ('s' + ext)), b'#id\tval\n#_on_corruption_#\tskip\n' if ext == '.tsvz' else b'id\tval\n'
-	monkeypatch.setattr(TSVZ, '_mayLease' if where == 'on a share' else '_alone', lambda *args: False)
-	_touch(p, head + b'a\t1\na\t2\nw1\tval' + bytes(50))
-	TSVZ.scrubTabularFile(p, header=['id', 'val'], verbose=False)
-	_append_external(p, b'new\t9\n')
-	kept = {'a': ['a', '2'], 'new': ['new', '9']} if ext == '.tsvz' else {'a': ['a', '2'], 'w1': ['w1', 'val'], 'new': ['new', '9']}
-	assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == kept
+	_touch(p, head)
+	if not _hasLeases(p):
+		pytest.skip('no leases here: the minute decides')
+	for mode in 'rb', 'ab':
+		_touch(p, head + b'a\t1\na\t2\n' + front)
+		os.utime(p, (time.time() - 3600,) * 2)
+		with open(p, mode):
+			TSVZ.scrubTabularFile(p, header=['id', 'val'], verbose=False)
+		assert _bytes(p).endswith(front) is (mode == 'ab')
+		if mode == 'rb':
+			_append_external(p, b'new\t9\n')
+			assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == dict({'a': ['a', '2'], 'new': ['new', '9']}, **{} if ext == '.tsvz' else {'b': ['b', '10']})
