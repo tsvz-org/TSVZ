@@ -34400,14 +34400,12 @@ def test_a_rewrite_waits_for_the_end_of_a_line_that_another_program_is_writing(t
 		assert len(waits) > 2 and _bytes(p).endswith(b'made\tby hand\n')
 
 
-def test_a_delete_in_a_file_of_one_column_leaves_such_a_line_to_its_program(tmp_path, monkeypatch, kept_open):
-	# (up to 5.37 it waited for the end, 10 ms under the lock)
+def test_a_delete_in_a_file_of_one_column_waits_for_the_end_of_such_a_line(tmp_path, monkeypatch):
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'job1\njob2\njo')
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+	waits = _as_it_waits(monkeypatch, lambda: _append_external(p, b'b3\n'))
 	assert _run('delete', p, 'job1')[0] == 0
-	_append_external(p, b'b3\n')
-	assert _bytes(p) == b'job2\njob3\n'
+	assert waits and _bytes(p) == b'job2\njob3\n'
 
 
 @pytest.mark.parametrize('operation', ['scrub', 'clear'])
@@ -38273,7 +38271,7 @@ def test_a_job_that_a_share_shows_the_length_of_and_not_the_bytes_is_no_row_of_z
 	for at in itertools.count():
 		_touch(p, begin)
 		with _Share(p, lambda share: len(share.calls) == at and share.row(b'\nlate'), learns=True) as share:
-			given = _run('popitem', p)[1].split()
+			given = _run('popitem', p, 'first')[1].split()
 		left = _bytes(p).decode('latin1').split()
 		assert not [job for job in given + left if '\0' in job], (at, share.calls)
 		missing = {b.decode() for b in begin.split()} | ({'late'} if len(share.calls) > at else set())
@@ -39291,23 +39289,22 @@ def test_a_row_that_comes_as_a_damaged_store_commits_does_not_cost_what_others_a
 
 @pytest.mark.parametrize('kind', ['native', 'lockf'])
 @pytest.mark.parametrize('operation', [['popitem'], ['popitem', 'first'], ['pop', 'j2']], ids=['popitem', 'popitem-first', 'pop'])
-def test_a_pop_ends_beside_a_program_that_writes_the_line_end_first_without_a_pause(tmp_path, monkeypatch, operation, kind):
-	# (it waited for the last line of the list to get its end or to stand still, and there is always another one then: for as long as jobs came)
-	p, made, real, look = str(tmp_path / 'jobs.tsv'), ['j1', 'j2'], time.sleep, TSVZ._openLine
+def test_a_pop_beside_a_program_that_writes_the_line_end_first_waits_for_a_pause_of_it(tmp_path, monkeypatch, operation, kind):
+	# (the last line never has its end then. Taken from in front of it at once, jobs were lost in the cut: 58 of 27,447 with four workers, 1,389 in 717 popitems on a share beside another host)
+	p, made, real = str(tmp_path / 'jobs.tsv'), ['j1', 'j2'], time.sleep
 	_touch(p, b'j1\nj2')
 
-	def comes():
-		assert len(made) < 40, 'it goes on waiting'
-		made.append('late%d' % len(made))
-		_append_external(p, b'\n' + made[-1].encode())
+	def sleeps(seconds):
+		if seconds == TSVZ._HOLD_STILL and len(made) < 20:
+			made.append('late%d' % len(made))
+			_append_external(p, b'\n' + made[-1].encode())
+		real(seconds)
 	monkeypatch.setattr(TSVZ, '_LOCK_KIND', TSVZ._LOCK_KIND if kind == 'native' else 'lockf')
-	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (seconds == TSVZ._HOLD_STILL and comes(), real(seconds))[1])
-	monkeypatch.setattr(TSVZ, '_openLine', lambda f: (comes(), look(f), comes())[1])
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
 	status, out, err = _run(operation[0], p, *operation[1:])
 	monkeypatch.undo()
-	assert status == 0 and len(made) > 2, err
-	left = list(TSVZ.readTabularFile(p, header='', verbose=False))
-	assert sorted(left + [out.strip()]) == sorted(made)
+	assert (status, out) == (0, {'popitem': 'late19\n', 'popitemfirst': 'j1\n', 'popj2': 'j2\n'}[''.join(operation)]), err
+	assert sorted(_bytes(p).decode().split() + out.split()) == sorted(made)
 
 
 @pytest.mark.parametrize('name', ['jobs.tsv', 'jobs.tsv.gz'])
@@ -40164,24 +40161,22 @@ def test_a_command_ends_after_a_long_wait_where_nobody_reads_its_standard_error(
 
 @pytest.mark.parametrize('jobs', [3, 2000])  # (under a page, and over one)
 @pytest.mark.parametrize('error', [OSError(errno.EIO, 'EIO'), KeyboardInterrupt()], ids=['the sync', 'a Ctrl-C'])
-def test_a_pop_that_fails_behind_its_write_over_the_old_list_leaves_every_byte(tmp_path, monkeypatch, kept_open, jobs, error):
+def test_a_pop_that_fails_behind_its_write_over_the_old_list_leaves_every_byte(tmp_path, monkeypatch, jobs, error):
 	# (beside a job with no line end yet, that write is one byte longer: it was not put back, and a `#` stayed inside a job)
-	p, real_look, real_lay = str(tmp_path / 'jobs.tsv'), TSVZ._openLine, TSVZ._layOver
+	p, real_write, real_lay = str(tmp_path / 'jobs.tsv'), TSVZ._writeText, TSVZ._layOver
 	old = b''.join(b'job-%04d\n' % i for i in range(jobs))
 	_touch(p, old[:-1])
 	added = []
 
-	def looks(f):
-		if not added:
-			added.append(1)
-			_append_external(p, b'\nz')  # printf '\nz' >> jobs
-		return real_look(f)
+	def writes(*args, **kwargs):
+		added.append(1)
+		_append_external(p, b'\nz')  # printf '\nz' >> jobs
+		return real_write(*args, **kwargs)
 
 	def lay(*args):
 		real_lay(*args)
 		raise error
-	monkeypatch.setattr(TSVZ, '_openLine', looks)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
+	monkeypatch.setattr(TSVZ, '_writeText', writes)
 	monkeypatch.setattr(TSVZ, '_layOver', lay)
 	with pytest.raises(type(error)):
 		TSVZ._legacyDropKeys(p, ['job-0000'], [], True, 'utf8', '\t')
@@ -40217,7 +40212,7 @@ def test_a_job_that_is_moved_up_to_the_end_of_a_rewrite_is_a_line_of_its_own_bef
 @pytest.mark.parametrize('how', ['popitem', 'a store'])
 def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_with_the_line_end_in_front(tmp_path, monkeypatch, how):
 	# (that job has no line end yet: it was put aside, out of the copy, and a kill before the end lost it, or left it as `late#`)
-	p, real, look = str(tmp_path / 'jobs.tsv'), time.sleep, TSVZ._openLine
+	p, real = str(tmp_path / 'jobs.tsv'), time.sleep
 	names = ['_writeAt', '_writeAtEnd', '_fsync', '_cutBehind']
 	calls = {name: getattr(TSVZ, name) for name in names}
 	for stops in itertools.count(1):
@@ -40225,10 +40220,11 @@ def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_w
 		made, count, left = [], [], []
 		t = _stopped(p, header='', verbose=False) if how == 'a store' else None
 
-		def comes():
-			if len(made) < (2 if t is None else 8):  # (a store looks up to three times)
+		def sleeps(seconds):
+			if seconds == TSVZ._HOLD_STILL and len(made) < (2 if t is None else 8):  # (a store looks up to three times)
 				made.append('late%d' % len(made))
 				_append_external(p, b'\n' + made[-1].encode())
+			real(seconds)
 
 		def counted(name):
 			def call(*args, **kwargs):
@@ -40239,8 +40235,7 @@ def test_a_killed_rewrite_of_a_job_list_keeps_the_job_that_a_program_has_added_w
 			return call
 		if t is not None:
 			del t['j0']
-		monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (seconds == TSVZ._HOLD_STILL and comes(), real(seconds))[1])
-		monkeypatch.setattr(TSVZ, '_openLine', lambda f: (comes(), look(f))[1])
+		monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
 		for name in names:
 			monkeypatch.setattr(TSVZ, name, counted(name))
 		if t is None:
@@ -40445,123 +40440,28 @@ def test_an_empty_compressed_list_that_may_not_be_read_fails_as_a_plain_one_does
 		os.chmod(p, 0o600)
 
 
-@pytest.mark.parametrize('text, command, given, left, waited', [
-	# (the last line has no end yet: another program can be within it)
-	(b'j1\nj2\nj3', ['popitem'], 'j2\n', b'j1\nj3', 0),
-	(b'j1\nj2\nj3', ['popitem', 'first'], 'j1\n', b'j2\nj3', 0),
-	(b'j1\nj2\nj3', ['pop', 'j1'], 'j1\n', b'j2\nj3', 0),
-	(b'j1\nj2\nj3', ['delete', 'j2'], '', b'j1\nj3', 0),
-	(b'j1\nj2\nj3', ['pop', 'j9'], None, b'j1\nj2\nj3', 0),
-	# (it is named, or there is nothing else to take: it has to stand still twice 10 ms, and 10 ms more where it can be the front of a first row of two columns)
-	(b'j1\nj2\nj3', ['pop', 'j3'], 'j3\n', b'j1\nj2\n', 2),
-	(b'j1\nj3\nj2\nj3', ['pop', 'j3'], 'j3\n', b'j1\nj2\n', 2),
-	(b'j1\nj2\nj3', ['delete', 'j1', 'j3'], '', b'j2\n', 2),
-	(b'j1\nj2\nj2', ['popitem'], 'j2\n', b'j1\n', 2),
-	(b'j3', ['popitem'], 'j3\n', b'', 3),
-	(b'\nj3', ['popitem'], 'j3\n', b'\n', 3)])
-def test_a_last_line_without_its_end_is_left_to_a_program_that_has_the_list_open(tmp_path, monkeypatch, kept_open, text, command, given, left, waited):
-	p, waits, real = str(tmp_path / 'jobs.tsv'), [], time.sleep
-	_touch(p, text)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (waits.append(seconds), real(seconds))[1])
-	status, out, err = _run(command[0], p, *command[1:])
-	assert (status, out) == ((0, given) if given is not None else (3, '')), err
-	assert _bytes(p) == left and waits == [TSVZ._HOLD_STILL] * waited
-	_append_external(p, b'0\n')
-	assert _bytes(p) == left + b'0\n'
-
-
-@pytest.mark.parametrize('operation, given', [(['popitem'], 'job5\n'), (['pop', 'job'], None)])
-def test_the_only_job_of_a_list_is_given_once_the_program_that_writes_it_has_ended_it(tmp_path, monkeypatch, kept_open, operation, given):
-	# (its front was a job where the list held nothing else: 137 of 3,300 beside a program that writes each job in two writes, some 20 ms apart)
-	p, rest, real = str(tmp_path / 'jobs.tsv'), [b'5\n'], TSVZ._lockFile
-	_touch(p, b'job')
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-
-	def locks(f, mode=TSVZ._REWRITE):  # (the other write comes while the pop waits under the lock)
-		if mode == TSVZ._REWRITE:
-			sleep = time.sleep
-			monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (rest and _append_external(p, rest.pop()), sleep(seconds))[1])
-		return real(f, mode)
-	monkeypatch.setattr(TSVZ, '_lockFile', locks)
-	assert _run(operation[0], p, *operation[1:])[:2] == ((0, given) if given else (3, ''))
-	assert _bytes(p) == (b'' if given else b'job5\n')
-
-
-@pytest.mark.parametrize('command, given, left', [(['popitem'], 'j3\n', b'j1\nj2\n'), (['popitem', 'first'], 'j1\n', b'j2\nj3\n'), (['pop', 'j2'], 'j2\n', b'j1\nj3\n')])
-def test_a_last_line_without_its_end_is_a_job_where_nobody_else_has_the_list_open(tmp_path, monkeypatch, command, given, left):
-	# (it was waited for, 10 ms under the lock, and by then the next one had begun: beside `printf '\njob' >>` four workers took a fifth of the jobs that came)
+@pytest.mark.parametrize('where', ['somebody has it open', 'a share'])
+@pytest.mark.parametrize('command', [['popitem'], ['popitem', 'first'], ['pop', 'j2']], ids=['popitem', 'popitem-first', 'pop'])
+def test_a_job_that_a_shell_adds_after_the_first_pop_is_not_joined_to_a_last_line_without_its_end(tmp_path, monkeypatch, kept_open, command, where):
+	# ('\n'.join(jobs), and a worker that puts a failed job back with `echo "$job" >> jobs.tsv`. Forms of 5.38 that left that line to a program that could be within it gave the two as one)
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'j1\nj2\nj3')
-	os.utime(p, (time.time() - 5,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
-	monkeypatch.setattr(TSVZ, '_cutBehind', lambda fd, end, stop, codec=None, beside=False: os.ftruncate(fd, stop) or beside)
-	waits, real = [], TSVZ._settled
-	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or real(*args))
-	assert _run(command[0], p, *command[1:])[:2] == (0, given)
-	assert _bytes(p) == left and waits == [1, 1]  # (the file's time can be wrong)
-
-
-@pytest.mark.skipif(not hasattr(getattr(TSVZ, 'fcntl', None), 'F_SETSIG'), reason='leases')
-def test_a_popitem_asks_the_kernel_whether_somebody_else_has_the_list_open(tmp_path):
-	p = str(tmp_path / 'jobs.tsv')
-	_touch(p, b'j1\nj2\nj3')
-	with open(p, 'rb') as f:
-		if TSVZ._mountType(f.fileno()) not in TSVZ._LOCAL or not hasattr(TSVZ.fcntl, 'F_SETSIG') or os.fstat(f.fileno()).st_uid != os.geteuid():
-			pytest.skip('no lease on this file system')
-	with open(p, 'ab', buffering=0) as writer:
-		assert _run('popitem', p)[:2] == (0, 'j2\n')
-		writer.write(b'0')
-	os.utime(p, (time.time() - 5,) * 2)
-	assert _run('popitem', p)[:2] == (0, 'j30\n')
-	assert _bytes(p) == b'j1\n'
-
-
-@pytest.mark.skipif(not hasattr(getattr(TSVZ, 'fcntl', None), 'F_SETSIG'), reason='leases')
-@pytest.mark.parametrize('code', [errno.EAGAIN, errno.EINVAL, errno.EACCES], ids=['somebody has it open', 'the system gives none', 'another user has the file'])
-def test_a_last_line_without_its_end_is_left_where_no_lease_is_had_however_old_it_is(tmp_path, monkeypatch, code):
-	# (`find >> list` on a slow tree stands within a line for minutes. By the list's age, on a share, a worker that took a job every 0.3 s was given the pieces of 40 jobs beside 40 such blocks)
-	p, real = str(tmp_path / 'jobs.tsv'), TSVZ.fcntl.fcntl
-	_touch(p, b'j1\nj2\nj3')
-	os.utime(p, (time.time() - 5,) * 2)
-
-	def refuses(fd, command, *args):
-		if command == TSVZ.fcntl.F_SETLEASE:
-			raise OSError(code, os.strerror(code))
-		return real(fd, command, *args)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ.fcntl, 'fcntl', refuses)
-	waits, wait = [], TSVZ._settled
-	monkeypatch.setattr(TSVZ, '_settled', lambda *args: waits.append(1) or wait(*args))
-	assert _run('popitem', p)[:2] == (0, 'j2\n') and _bytes(p) == b'j1\nj3' and waits == []
-	assert _run('pop', p, 'j3')[:2] == (0, 'j3\n') and _bytes(p) == b'j1\n' and waits == [1, 1]
-
-
-@pytest.mark.parametrize('by', ['client', 'server'])
-def test_a_client_goes_on_giving_the_last_whole_job_and_then_the_open_one(tmp_path, monkeypatch, kept_open, served, by):
-	# (the view that a store keeps goes as far as the list did at the look before: with the open line, or without it)
-	if by == 'server' and not hasattr(__import__('socket'), 'AF_UNIX'):
-		pytest.skip('Unix sockets')
-	p = str(tmp_path / 'jobs.tsv')
-	_touch(p, b'j1\nj2\nj3\nj4')
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	if by == 'server':
-		served(p)
-	with TSVZ.TSVZClient(p) as c:
-		assert len(c) == 4 and [c.popitem()[0], c.popitem()[0]] == ['j3', 'j2']
-		assert list(c) == ['j1', 'j4']
-		_append_external(p, b'2')
-		assert [c.popitem()[0], c.popitem()[0], len(c)] == ['j1', 'j42', 0]
-		with pytest.raises(KeyError):
-			c.popitem()
+	if where == 'a share':
+		monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	given = _run(command[0], p, *command[1:])[1].split()
+	_append_external(p, b'again\n')
+	while True:
+		status, out, err = _run('popitem', p)
+		if status:
+			break
+		given += out.split()
+	assert sorted(given) == ['again', 'j1', 'j2', 'j3']
 
 
 def test_a_last_line_of_several_cells_is_one_of_the_list_though_it_has_no_end(tmp_path, monkeypatch, kept_open):
 	# (it was left, like the front of a job, until it stood alone in the file: that was then one of two columns, where each job that came was read as the deletion of a key)
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'a\nc\nd\nb\tx')
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
 	with TSVZ.TSVZClient(p) as c:
 		assert [c.popitem(last=False)[0] for _ in range(3)] == ['a', 'c', 'd']
 		assert _bytes(p) == b'b\nb\tx\n'
@@ -40569,38 +40469,6 @@ def test_a_last_line_of_several_cells_is_one_of_the_list_though_it_has_no_end(tm
 		assert [c.popitem(last=False)[0] for _ in range(3)] == ['b', 'e', 'f']
 	_touch(p, b'a\nb\tx')
 	assert _run('popitem', p)[:2] == (0, 'b\tx\n') and _bytes(p) == b'a\n'
-
-
-@pytest.mark.parametrize('ago', [0, 0.02, -0.02, 5, -5])
-def test_a_last_line_without_its_end_is_left_alone_right_after_a_change(tmp_path, monkeypatch, ago):
-	# (a script that opens the list for each piece, `printf job >> f; id -un >> f`, had its `job` taken as it stood. -5: a clock that was set back)
-	p = str(tmp_path / 'jobs.tsv')
-	_touch(p, b'j1\nj2\nj')
-	os.utime(p, (1000000000,) * 2)
-	monkeypatch.setattr(TSVZ, '_JUST_NOW', 0.03, raising=False)
-	real = TSVZ._openLine
-
-	def looks(f):  # (the clock, for this look alone)
-		with monkeypatch.context() as m:
-			m.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-			m.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
-			m.setattr(TSVZ.time, 'time', lambda: 1000000000 + ago)
-			return real(f)
-	monkeypatch.setattr(TSVZ, '_openLine', looks)
-	assert _run('popitem', p)[:2] == (0, 'j2\n' if abs(ago) < 1 else 'j\n')
-	assert _bytes(p) == (b'j1\nj' if abs(ago) < 1 else b'j1\nj2\n')
-
-
-def test_a_file_time_of_whole_seconds_does_not_make_the_front_of_a_job_an_old_line(tmp_path, monkeypatch):
-	# (each list looks old on ext3: beside a script that writes each job with two commands one client lost 135 of 3,000, with 5.37 none)
-	p, rest, real = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep
-	_touch(p, b'j1\nj2\nj')
-	os.utime(p, (time.time() - 5,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
-	monkeypatch.setattr(TSVZ.time, 'sleep', lambda seconds: (rest and _append_external(p, rest.pop()), real(seconds))[1])
-	assert _run('popitem', p)[:2] == (0, 'j3\n')
-	assert _bytes(p) == b'j1\nj2\n'
 
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'csv.xz', 'tsvz', 'tsvz.gz'])
@@ -40967,19 +40835,17 @@ def test_an_append_ends_beside_a_program_that_writes_the_line_end_first_each_mem
 	assert set(TSVZ.readTabularFile(p, header='', verbose=False)) == {'a', 'b', 'mine'} | set(made)
 
 
-@pytest.mark.parametrize('lines, ago, at', [(b'j1\nj2\nj', 5, 2), (b'j', 5, 3), (b'j', 0, 3)], ids=['others in front, an old list', 'the only line, an old list', 'the only line, just written'])
+@pytest.mark.parametrize('lines, ago, at', [(b'j1\nj2\nj', 5, 2), (b'j', 5, 2), (b'j', 0, 2)], ids=['others in front, an old list', 'the only line, an old list', 'the only line, just written'])
 def test_a_program_that_pauses_over_10_ms_within_a_job_does_not_have_its_front_taken(tmp_path, monkeypatch, lines, ago, at):
-	# (one wait of 10 ms. Up to 5.37 a pop waited so in its read and again in its rewrite: beside such writers on a share whose clock is off the one wait gave four times the fronts)
+	# (a pop waits so in its read and again in its rewrite: beside such writers on a share whose clock is off one wait gave four times the fronts)
 	p, rest, real, slept = str(tmp_path / 'jobs.tsv'), [b'3\n'], time.sleep, []
 	_touch(p, lines)
 	os.utime(p, (time.time() - ago,) * 2)
-	monkeypatch.setattr(TSVZ, '_leasable', lambda fd: True, raising=False)
-	monkeypatch.setattr(TSVZ, '_alone', lambda fd, stays=True: stays)
 
 	def sleeps(seconds):
 		if seconds == TSVZ._HOLD_STILL:
 			slept.append(1)
-			if len(slept) == at and rest:  # (in the second 10 ms of the pop's own wait: a list of one line is first waited for 10 ms as it is read)
+			if len(slept) == at and rest:  # (in the second 10 ms)
 				_append_external(p, rest.pop())
 		real(seconds)
 	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps)
