@@ -40531,6 +40531,7 @@ def test_a_job_that_a_shell_adds_after_the_first_pop_is_not_joined_to_a_last_lin
 	p = str(tmp_path / 'jobs.tsv')
 	_touch(p, b'j1\nj2\nj3')
 	if where == 'a share':
+		_as_on_linux_where_a_share_is_stood_in(monkeypatch)
 		monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
 	given = _run(command[0], p, *command[1:])[1].split()
 	_append_external(p, b'again\n')
