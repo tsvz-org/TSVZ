@@ -1130,14 +1130,19 @@ def _layOver(fd, text, delimiter):
 	reader takes the column count, that every reader passes over (a marker that none knows, spec §12.3: a comment could be taken for the header), up to the page in which
 	the text ends; then that page, with _behindText; then the text in front of it (_fillIn). That page takes the place of the old one at once: so the last line of what
 	others have appended, which has no end yet and is in no copy, is there at any time, but where it goes on from the page before or ends right at the end of one, or where the text is longer than what it goes
-	over, so that the line is hidden before that page is written (a TSVZed's rewrite that takes its list over the end of a page). (It is a whole job where a program writes the line end in front of
+	over, so that the line is hidden before that page is written (a TSVZed's rewrite that takes its list over the end of a page). Where the line in front does not end before that page (it is longer than a page,
+	or ends right at one's end), all goes in one write, as up to 5.36: laid over in part, a kill left a job that nobody wrote. (It is a whole job where a program writes the line end in front of
 	each: `printf '\\njob' >> list`.)"""
 	tail = _behindText(text)
 	end, last = len(text) + len(tail), max(len(text) - 1, 0) // _PAGE * _PAGE
 	if end > _PAGE:  # (else it goes in whole)
 		head = _HEAD.match(text, 0, _PAGE)
+		head = text[:head.end() if head else text.find(b'\n') + 1]
+		if 0 < last <= len(head):  # (the line in front does not end before the last page: see above)
+			_writeAt(fd, 0, text + tail)
+			return
 		hidden = last if end <= last + _PAGE else end  # (all, where the tail goes on into the next page)
-		_hide(fd, hidden, (text[:head.end() if head else text.find(b'\n') + 1] + b'#_rewriting_#' + delimiter)[:hidden], b'#')
+		_hide(fd, hidden, (head + b'#_rewriting_#' + delimiter)[:hidden], b'#')
 	_fillIn(fd, last, text[last:] + tail)
 	_fillIn(fd, 0, memoryview(text)[:last])
 

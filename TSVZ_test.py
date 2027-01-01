@@ -40321,6 +40321,33 @@ def test_a_job_that_a_pop_meets_without_its_end_is_one_job_wherever_the_pop_is_k
 		assert set(TSVZ.readTabularFile(p, header='', verbose=False)) - {'j0'} == want, n
 
 
+@pytest.mark.parametrize('late', [False, True], ids=['alone', 'beside a line without its end'])
+@pytest.mark.parametrize('jobs', [[b'job0', b'x' * 4095, b'other'], [b'a' * 905, b'b' * 5005]], ids=['the first ends with a page', 'the first is longer than a page'])
+def test_a_popitem_killed_between_two_writes_leaves_no_job_that_nobody_wrote_where_the_first_is_long(tmp_path, monkeypatch, jobs, late):
+	# (the line left in front of the page that is written first was laid over in part: a kill before the next write left a job that nobody wrote, pieces of two; 5.36 left none)
+	p, begin = str(tmp_path / 'jobs.tsv'), b''.join(job + b'\n' for job in jobs)
+	_touch(p, begin)
+	write, came = TSVZ._writeText, []
+
+	def writes(*args, **kwargs):
+		if late:
+			came.append(_append_external(p, b'lat'))  # (another program's, which has no end yet)
+		return write(*args, **kwargs)
+	monkeypatch.setattr(TSVZ, '_writeText', writes)
+	with _writes_of(p) as made:
+		assert _run('popitem', p, 'first')[:2] == (0, jobs[0].decode() + '\n')
+	monkeypatch.undo()
+	state, added = begin + b'lat' * late, {b'lat'} if late else set()
+	assert bool(came) == late
+	for n, done in enumerate(made):
+		if done[0] == 's':
+			continue
+		state = _after(state, done)
+		have = set(line for line in state.split(b'\n') if line and not line.startswith(b'#') and line.strip(b'\0 '))
+		assert have <= set(jobs) | added and set(jobs[1:]) | added <= have, n
+	assert _bytes(p) == b''.join(job + b'\n' for job in jobs[1:]) + b'lat' * late
+
+
 def test_a_pop_without_room_for_a_copy_leaves_no_mark_on_the_job_behind_it_where_it_is_killed(tmp_path, monkeypatch):
 	# (the `#` that hides the rest of the old text went right behind a job that has no line end yet)
 	p, begin = str(tmp_path / 'jobs.tsv'), b''.join(b'j%d\n' % i for i in range(300))
