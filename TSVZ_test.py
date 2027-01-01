@@ -38609,7 +38609,7 @@ def test_what_is_read_past_an_nfs_clients_pages_goes_into_memory_that_a_fork_sha
 	pack, real, heap, made, given = functools.partial(TSVZ._compressBytes, 'gz') if ext.endswith('.gz') else bytes, os.read, [], [], []
 
 	def past(f):
-		return fcntl.fcntl(f, fcntl.F_GETFL) & os.O_NONBLOCK and heap.append(f)
+		return fcntl.fcntl(f, fcntl.F_GETFL) & os.O_NONBLOCK and heap.append(1)  # (not ``f``: it would stay open, and locked)
 
 	class File(io.FileIO):
 		def readinto(self, into):
