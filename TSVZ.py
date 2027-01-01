@@ -6805,7 +6805,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					if rest:
 						size, stamp = known[1], None
 					elif read is not None and not codec and read < size:  # (it ends within a line that is not in ``content``)
-						if _settled(f) > size:
+						if _isSpecPath(path) and _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
 						line = _readAt(f.fileno(), read, size - read)
 						# (zero bytes at its end: a loss of power left them, no program writes them)

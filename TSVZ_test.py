@@ -41226,3 +41226,13 @@ def test_a_scrub_on_a_share_takes_a_line_that_nobody_has_gone_on_with_for_a_minu
 		os.utime(p, (time.time() - age,) * 2)
 		_scrubs(p, 'scrub')
 		assert _bytes(p).split(b'a\t1\n')[1] == (b'b\t1\n' if left != b'b\t10\n' else b'') + left
+
+
+def test_a_scrub_of_a_tsv_file_waits_within_such_a_line_once(tmp_path, kept_open, monkeypatch):
+	# (it waited for it again with the file locked, though what comes then stays behind the text all the same: beside 1,000 bytes every 40 ms half the scrubs gave up, in 5.38 one in seven)
+	p, sleeps = str(tmp_path / 's.tsv'), []
+	_touch(p, b'id\tval\na\t1\na\t2\nb\t3')
+	monkeypatch.setattr(TSVZ.time, 'sleep', sleeps.append)
+	TSVZ.scrubTabularFile(p, header=['id', 'val'], verbose=False)
+	assert sleeps == [TSVZ._HOLD_STILL]
+	assert _bytes(p) == b'id\tval\na\t2\nb\t3'
