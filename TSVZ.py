@@ -1248,6 +1248,8 @@ def _leftBehind(path):
 	whether nothing has come for a minute (_awaitBlock). Not to be asked while this process has the file open for writing."""
 	with open(path, 'rb') as f:
 		gone = _alone(f.fileno(), reads=True) if _mayLease(f.fileno()) else None
+		if gone:
+			_alone(f.fileno(), False)  # (not by the close: a child forked in between keeps the lease, and the scrub's own open waits for it)
 		return time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO if gone is None else gone
 
 

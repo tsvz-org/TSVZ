@@ -41128,6 +41128,35 @@ def test_a_scrub_of_a_list_of_one_column_takes_its_last_line_as_before(tmp_path,
 	assert _bytes(p).endswith(b'\nj3\n')
 
 
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork')
+def test_a_child_forked_as_a_scrub_asks_who_has_the_file_open_does_not_hold_it_up(tmp_path, monkeypatch):
+	# (the lease that the look takes was given back by the close alone: a child forked in between kept it, and the scrub's own open waited for that child)
+	p, real, (r, w), child = str(tmp_path / 's.tsv'), TSVZ._alone, os.pipe(), []
+	_touch(p, b'a\t1')
+
+	def alone(fd, stays=True, reads=False):
+		got = real(fd, stays, reads)
+		if reads and got:
+			child.append(os.fork())
+			if not child[-1]:
+				os.close(w)
+				os.read(r, 1)  # (until the test is done with it)
+				os._exit(0)
+		return got
+	try:
+		if not _hasLeases(p):
+			pytest.skip('no leases here: the minute decides')
+		monkeypatch.setattr(TSVZ, '_alone', alone)
+		assert TSVZ._leftBehind(p)
+		os.close(os.open(p, os.O_WRONLY | os.O_NONBLOCK))  # (BlockingIOError while the child holds a lease)
+	finally:
+		os.close(w)
+		for pid in child:
+			os.waitpid(pid, 0)
+		os.close(r)
+	assert len(child) == 1
+
+
 class _Order(io.StringIO):
 	"""A standard error or output that notes which of them was written to."""
 
