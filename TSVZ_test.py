@@ -38593,7 +38593,7 @@ def _a_change(p):
 
 def _a_store(p):
 	store = TSVZ._ServeStore(p)
-	_append_external(p, gzip.compress(b'late\tL\n') if p.endswith('.gz') else b'late\tL\n')
+	_append_external(p, TSVZ._compressBytes('gz', b'late\tL\n') if p.endswith('.gz') else b'late\tL\n')
 	return store.popitem(False, False, None), store.popitem(True, False, None)
 
 
@@ -38606,7 +38606,7 @@ def test_what_is_read_past_an_nfs_clients_pages_goes_into_memory_that_a_fork_sha
 	# (open(2): beside a fork() in another thread an O_DIRECT read into the heap gave wrong bytes, and rows were lost. Here each such read is made by a forked child: what it puts into memory
 	# that is not shared stays there)
 	import fcntl
-	pack, real, heap, made, given = gzip.compress if ext.endswith('.gz') else bytes, os.read, [], [], []
+	pack, real, heap, made, given = functools.partial(TSVZ._compressBytes, 'gz') if ext.endswith('.gz') else bytes, os.read, [], [], []
 
 	def past(f):
 		return fcntl.fcntl(f, fcntl.F_GETFL) & os.O_NONBLOCK and heap.append(f)
