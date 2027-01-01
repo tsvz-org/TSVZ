@@ -42029,7 +42029,8 @@ def test_a_store_on_a_full_nfs_share_leaves_no_piece_of_its_rows_and_writes_each
 
 
 @_needs_ofd
-def test_a_ctrl_c_in_an_appends_sync_on_nfs_leaves_nothing_of_it_and_writes_it_no_second_time(tmp_path):
+@pytest.mark.parametrize('stop', [KeyboardInterrupt, TimeoutError])  # (the latter as a signal handler raises it: with no number)
+def test_a_ctrl_c_in_an_appends_sync_on_nfs_leaves_nothing_of_it_and_writes_it_no_second_time(tmp_path, stop):
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'a\t1\n')
 	with _FullShare(p, times=0) as share:
@@ -42038,12 +42039,48 @@ def test_a_ctrl_c_in_an_appends_sync_on_nfs_leaves_nothing_of_it_and_writes_it_n
 		def sync(fd):
 			syncs.append(fd)
 			if len(syncs) == 1:
-				raise KeyboardInterrupt
+				raise stop
 			real(fd)
 		share.patch.setattr(os, 'fsync', sync)
-		with pytest.raises(KeyboardInterrupt):
+		with pytest.raises(stop):
 			TSVZ.appendTabularFile(p, ['b', '2'], verbose=False)
 	assert _bytes(p) == b'a\t1\n' and len(syncs) == 2
+
+
+@pytest.fixture
+def refusing(monkeypatch):
+	"""Each file is on NFS, and its server refuses what it is sent (a sync fails)."""
+	def refuse(*args):
+		raise OSError(errno.EIO, 'Input/output error')
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs')
+	monkeypatch.setattr(os, 'fsync', refuse)
+	return refuse
+
+
+@_needs_ofd
+def test_an_append_that_nfs_refuses_leaves_the_row_that_a_shell_put_in_front_of_it(tmp_path, monkeypatch, refusing):
+	p, real, rows = str(tmp_path / 's.tsvz'), TSVZ._writeAll, [b'w\t1\n']
+	_touch(p, b'a\t1\n')
+
+	def write(fd, data):
+		if rows:
+			_append_external(p, rows.pop())
+		real(fd, data)
+	monkeypatch.setattr(TSVZ, '_writeAll', write)
+	status, out, err = _run('append', p, 'b', '2')
+	assert status == 1 and 'part of it' not in err and _bytes(p) == b'a\t1\nw\t1\n'
+
+
+@_needs_ofd
+@pytest.mark.parametrize('request_', [['pop', 'job'], ['popitem']], ids=' '.join)
+def test_a_pop_whose_line_nfs_neither_syncs_nor_cuts_off_again_names_its_row(tmp_path, monkeypatch, refusing, request_):
+	# (a `soft` mount whose server went away behind the write: the job could be out of the file, and nobody learned which. 5.38 gave it where only the sync failed)
+	p = str(tmp_path / 'jobs.tsvz')
+	_touch(p, b'job\t7\n')
+	monkeypatch.setattr(os, 'ftruncate', refusing)
+	status, out, err = _run(request_[0], p, *request_[1:])
+	assert (status, out) == (1, '') and '(job\t7 was not given, but can be out of the file)' in err and _bytes(p) == b'job\t7\njob\n'
 
 
 @pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])

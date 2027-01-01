@@ -3011,7 +3011,7 @@ def _writeOrCut(f, data, again=True):
 		if not served or not isinstance(e, OSError) or e.errno is None:  # (None: a signal handler's)
 			raise
 		if not cut:
-			e.strerror = '{} (part of it can be in the file: it could not be cut off again)'.format(e.strerror)
+			e.uncut, e.strerror = True, '{} (part of it can be in the file: it could not be cut off again)'.format(e.strerror)
 		if not cut or not again:
 			raise
 		return _writeOrCut(f, data, False)
@@ -12521,7 +12521,9 @@ class _ServeStore(object):
 			except BaseException as e:  # (such as a Ctrl-C in the wait for the writer thread, which goes on)
 				# (its row is in nobody's hands then, whatever a signal handler raised: said now, as a second Ctrl-C would end that thread too, and to the store's
 				# logger, as no reply is going to carry it)
-				if drops and taken and not getattr(e, 'ofJob', False):
+				if drops and taken and getattr(e, 'uncut', False):  # (_writeOrCut)
+					e.strerror += ' ({} was not given, but can be out of the file)'.format(self.delimiter.join(taken))
+				elif drops and taken and not getattr(e, 'ofJob', False):
 					_warn('TSVZ error: {}: interrupted ({} was not given, but can be out of the file)'.format(self.path, self.delimiter.join(taken)), self.teeLogger, 'error')
 				raise
 		return answer

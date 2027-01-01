@@ -1373,7 +1373,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   row. A `TSVZedLite` can lose it the same way, and its error does not name it.
   Each new try while the cut or the last sync keeps failing takes out one more row, and with the cut the file more than doubles.
 - The way out: put the row that the error names back (`tsvz append`) where the file no longer has it and no other program has taken it since; or a list with a second column (`job1<TAB>-`): a `pop`
-  from it appends a line, and prints its row where only the sync fails.
+  from it appends a line, and prints its row where only the sync fails (on NFS, from 5.39 on, that line is cut off again: it exits 1, and the row stays).
 - Why: the error does not say whether all was written but for the last sync, or the write stopped half way. Three builds gave the row out with the error. One gave out a job that was still in the
   list, one exited 0 over a half-written list, and one (for 5.33) wrote the file into a known state after the failure, which could take out a row that a program with no lock had just appended and
   leave a piece of a line as a job.
@@ -1489,8 +1489,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 
 ### On NFS a TSVZedLite on a .tsv file learns only at its close that there was no room
 - Kind: known limitation (proposed, not approved yet)
-- What the operator sees: on an NFS share with no room left, or over a quota there, `lite['key'] = row` on a `.tsv` file goes through, and `close()` raises `No space left on device` or `Disk quota exceeded`. The rows set since the
-  room ran out are missing, and the front of one can stand in the file. A program that ends without a `close()` gets the error on stderr alone, and its exit status does not show it.
+- What the operator sees: on an NFS share with no room left, or over a quota there, `lite['key'] = row` and `del lite['key']` on a `.tsv` file go through, and `close()` raises `No space left on device` or `Disk quota exceeded`. What was
+  set or deleted since the room ran out is missing, and the front of a line can stand in the file. A program that ends without a `close()` gets the error on stderr alone, and its exit status does not show it.
 - The way out: `close()` the store, or use it in a `with` block, and take an error there for lost rows; or a `TSVZed`, `appendTabularFile()` or a `.tsvz` store, which ask the server at each write (and cut off what had no room).
 - Why: it holds the file open and takes no lock on it, so nothing but a sync would ask the server before the close: some 8 ms a row where a set takes 0.1 ms (CentOS 7, NFSv3 and v4.1).
 - Revisit when: somebody loses rows so.
