@@ -1634,3 +1634,10 @@ entries go last, in the same commit as the change:
 - Why we had to change: beside a `tail -f` a killed job's line stayed at any age, and the next `>>` was joined to it (19 of 20 such rows lost; 5.38 none). A root in a container kept one for good in another user's file.
 - Original design was wrong because: what was asked first, "does anybody have it open", was the wrong question. Only who can write the file can go on with the line, and a refusal that says nothing about that (`EACCES`) was taken for a program that holds it.
 - Lesson: before you ask the system, say what you decide by the answer, and ask for exactly that; where it will not say, count that as not told, never as an answer.
+
+## 2027-01-01 TSVZ 5.39: on NFS a lock leaves out the last byte that a file can have, and the length is asked for behind it
+- Changed: on an NFS mount a rewrite locks every byte but the last one that a file can have, in place of the whole file, and who has taken a lock looks at the file's end once past the client's cache (`_pastCache`). It meets every lock of older versions and of tsvz-rs as before.
+- Why we had to change: where programs on the file server itself and on a client wrote to one store, rows that were told as written were gone: with 5.36 1 of 44,932; with tsvz-rs, which locked the whole file for an append too, 1 to 3 in 10,000, under zero bytes. Shown with the packets: an answer to another
+  program's open() or stat(), which the server gave before its own append, came behind the lock, and the client took the file for as long as it was.
+- Original design was wrong because: it took a lock for a promise that what is read under it is the file as it is now. NFS promises that for the lock's own answer, not for one that is still on its way.
+- Lesson: as in docs/lessons.md. Two clients beside each other showed nothing in 91,372 rows; the file server as a writer did within minutes.

@@ -2552,7 +2552,7 @@ def _lockFile(f, mode=_REWRITE):
 	On Linux the lock belongs to the open file description, in byte ranges
 	(spec §18.6): READ byte 0 shared, passing through the gate (byte 2, held
 	shared only until byte 0 is), APPEND byte 1, REWRITE byte 1, then the gate,
-	then the whole file. Appends never wait for readers; a rewrite waits for
+	then the whole file (on NFS but for its last possible byte, _NEARLY_ALL). Appends never wait for readers; a rewrite waits for
 	both, and while it waits no new append or read starts, so the reads in
 	flight finish and overlapping reads cannot hold it off (Linux grants new
 	shared locks while an exclusive one waits). On other
