@@ -47,7 +47,7 @@ if os.name == 'nt':
 elif os.name == 'posix':
 	import fcntl
 
-version = '5.37'
+version = '5.38'
 __version__ = version
 author = 'pan@zopyr.us'
 COMMIT_DATE = '2026-12-31'
@@ -1131,7 +1131,7 @@ def _layOver(fd, text, delimiter):
 	the text ends; then that page, with _behindText; then the text in front of it (_fillIn). That page takes the place of the old one at once: so the last line of what
 	others have appended, which has no end yet and is in no copy, is there at any time, but where it goes on from the page before or ends right at the end of one, or where the text is longer than what it goes
 	over, so that the line is hidden before that page is written (a TSVZed's rewrite that takes its list over the end of a page). Where the line in front does not end before that page (it is longer than a page,
-	or ends right at one's end), all goes in one write, as up to 5.36: laid over in part, a kill left a job that nobody wrote. (It is a whole job where a program writes the line end in front of
+	or ends right at one's end), all goes in one write: laid over in part, a kill left a job that nobody wrote. (It is a whole job where a program writes the line end in front of
 	each: `printf '\\njob' >> list`.)"""
 	tail = _behindText(text)
 	end, last = len(text) + len(tail), max(len(text) - 1, 0) // _PAGE * _PAGE
@@ -2811,8 +2811,8 @@ def _awaitBlock(path, operation='append', delimiter='\t'):
 	they have taken, which a kill would lose, and others stand behind them; a TSVZedLite is made for one writer. No limit: _tellOfWaits says after _LOCK_TOLD that it waits.
 	Returns whether it waited: the caller's server can have stopped since."""
 	codec = operation in _APPENDS and _fileCodec(path)
-	if not codec or _LOCK_KIND == 'lockf' or not _codecSupported(codec) or not os.path.isfile(path):
-		return False  # (lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
+	if not codec or not _codecSupported(codec) or _LOCK_KIND == 'lockf' or not os.path.isfile(path):
+		return False  # (_codecSupported first: it loads what the writer thread is not to import. lockf: this look would let go of the lock that another thread holds on the file, as it closes it)
 	with _unlessStopped(TimeoutError), open(path, 'rb') as f:  # (what cannot be read here fails at the write, which says so)
 		if time.time() - os.fstat(f.fileno()).st_mtime >= _LONG_AGO:  # (to look at the end of one member of many MB, and to see it at rest, took 14 ms at each request)
 			return False
