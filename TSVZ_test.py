@@ -41255,3 +41255,14 @@ def test_a_scrub_leaves_such_a_line_also_where_it_ends_with_a_zero_byte_as_delim
 	_touch(p, b'#id\0val\na\x001\na\x002\nb\0')
 	TSVZ.scrubTabularFile(p, verbose=False)
 	assert _bytes(p).endswith(b'\na\x002\nb\0')
+
+
+@pytest.mark.parametrize('where', ['on a share', 'beside tail -f'])
+def test_a_scrub_takes_the_zero_bytes_that_a_loss_of_power_left_behind_a_line(tmp_path, monkeypatch, where):
+	# (they stayed, and the next `>>` was joined to them: the new row was gone. 5.38 had ended the line)
+	p = str(tmp_path / 's.tsv')
+	monkeypatch.setattr(TSVZ, '_mayLease' if where == 'on a share' else '_alone', lambda *args: False)
+	_touch(p, b'id\tval\na\t1\na\t2\nw1\tval' + bytes(50))
+	TSVZ.scrubTabularFile(p, header=['id', 'val'], verbose=False)
+	_append_external(p, b'new\t9\n')
+	assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == {'a': ['a', '2'], 'w1': ['w1', 'val'], 'new': ['new', '9']}

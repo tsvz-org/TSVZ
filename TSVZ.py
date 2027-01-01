@@ -5064,7 +5064,8 @@ def _legacyScrubRead(fileName, teeLogger, header, verifyHeader, verbose, taskDic
 						known = (None, None), hashed.size, hashed.digest
 		if openLine:
 			with open(fileName, 'rb') as src:
-				if not _leftBehind(src.fileno()):
+				src.seek(max(src.seek(0, os.SEEK_END) - 1, 0))
+				if (src.read(1) != b'\0' or delimiter == '\0') and not _leftBehind(src.fileno()):  # (a zero byte at the end: a loss of power left it, as in _specRewriteInPlace, but as the delimiter)
 					raw.pop()
 					known = _linesKnown(raw)
 		damaged = reporter.has('damaged')
