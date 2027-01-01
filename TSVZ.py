@@ -2987,10 +2987,13 @@ def _writeOrCut(f, data, again=True):
 			if served:
 				with _unlessStopped():  # (a server that has refused a write has the client send once more what it took of it: sent behind the cut, that was zero bytes in the file)
 					_fsync(fd)
-			if end > start and _sizeNow(fd) <= end:  # nothing written after its own bytes
+			size = _sizeNow(fd)
+			if start < end >= size:  # nothing written after its own bytes
 				if begun is None:
-					there = _byPages(fd, lambda: _readAt(fd, start, end - start))  # (a program's block can stand in front of them: it stays)
-					begun = start + next(at for at in range(max(len(there), 1)) if data.startswith(there[at:]))
+					there = _readAt(fd, start, size - start)  # (a program's block can stand in front of them: it stays)
+					# (on NFS it is at ``start``, with zero bytes where the server took what comes behind them alone: a large append on a mount with `sync`)
+					ours = [all(had in (0, new) for had, new in zip(there, data))] if served else (data.startswith(there[at:]) for at in range(len(there)))
+					begun = start + next(at for at, its in enumerate(ours) if its)
 				os.ftruncate(fd, begun)
 				cut = True
 		except Exception:

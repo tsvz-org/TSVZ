@@ -11753,31 +11753,12 @@ def test_a_link_loop_at_the_store_path_is_said(tmp_path):
 @pytest.mark.parametrize('suffix', ['.tsv', '.tsvz', '.tsvz.gz'])
 def test_a_new_file_that_finds_no_room_says_so_in_the_errors_cause(tmp_path, monkeypatch, suffix):
 	# (the message alone did: a program could not tell a full disk from a directory of that name)
-	p, real = str(tmp_path / ('new' + suffix)), open
-
-	class Full(object):
-		def __init__(self, file):
-			self.file = file
-
-		def __getattr__(self, name):
-			return getattr(self.file, name)
-
-		def __enter__(self):
-			return self
-
-		def __exit__(self, *args):
-			self.file.close()
-
-		def write(self, data):
-			raise OSError(errno.ENOSPC, 'No space left on device')
+	p = str(tmp_path / ('new' + suffix))
 
 	def full(*args, **kwargs):
 		raise OSError(errno.ENOSPC, 'No space left on device')
 	with monkeypatch.context() as m:
-		if suffix == '.tsv':
-			m.setattr(TSVZ, 'open', lambda path, mode='r', *args, **kwargs: (Full if 'x' in mode else lambda file: file)(real(path, mode, *args, **kwargs)), raising=False)
-		else:  # (a spec store writes its header as an append)
-			m.setattr(TSVZ, '_specAppendTo', full)
+		m.setattr(TSVZ, '_writeAll', full)
 		with pytest.raises(FileNotFoundError, match='Failed to create') as raised:
 			TSVZ.readTabularFile(p, header='id\tv', createIfNotExist=True, verbose=False)
 	assert raised.value.__cause__.errno == errno.ENOSPC
@@ -41871,6 +41852,22 @@ def test_a_row_that_a_full_nfs_share_does_not_take_is_not_told_as_written(tmp_pa
 		status, out, err = _run(request_[0], p, *request_[1:], stdin='c\t3\nd\t4\n')
 	assert (status, out) == (1, '') and os.strerror(code) in err and 'part of it' not in err
 	assert _bytes(p) == old and share.syncs
+
+
+@_needs_ofd
+@pytest.mark.parametrize('front, came', [(b'', b''), (b'new0\t', b''), (b'\0' * 9 + b'ww\nnew1', b''), (b'', b'w1\t1\n')], ids=['none of it', 'a front of it', 'behind zero bytes', 'a row of another program'])
+def test_a_write_that_a_full_nfs_share_refuses_outright_leaves_nothing_of_itself(tmp_path, front, came):
+	# (on a mount with `sync` the write itself fails, and says of nothing that it is there: 3 MB of zero bytes and rows stayed of an append of 42 MB, run on CentOS 7)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	with _FullShare(p, times=0) as share:
+		def full(fd, data):
+			_append_external(p, came or front)
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		share.patch.setattr(TSVZ, '_writeAll', full)
+		status, out, err = _run('append', p, '-', stdin='new0\twwwwww\nnew1\twwwwww\n')
+	assert status == 1 and ('(part of it can be in the file' in err) == bool(came)
+	assert _bytes(p) == b'a\t1\n' + came
 
 
 @_needs_ofd
