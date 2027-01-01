@@ -3696,9 +3696,10 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 			try:  # (a Ctrl-C that skipped the with statement's exit leaves no hold behind: see _SectionLock)
 				codec = _fileCodec(fileName)
 				data = _compressBytes(codec, headerBytes + b'\n') if codec else headerBytes + b'\n'  # before: no gap
-				# Not over a file another writer made since it was looked for ('xb'), nor a link (its target is made),
+				# Not over a file another writer made since it was looked for ('x+b'), nor a link (its target is made),
 				# and under the lock, as every writer writes: an append that took it first has written the header.
-				with lock, open(os.path.realpath(fileName), 'xb') as file:  # lockf excludes no thread
+				# ('+': _writeOrCut reads back what a refused write left, to cut it off)
+				with lock, open(os.path.realpath(fileName), 'x+b') as file:  # lockf excludes no thread
 					_lockFile(file, mode=_APPEND)
 					try:
 						if not os.fstat(file.fileno()).st_size:

@@ -11726,7 +11726,7 @@ def test_an_append_that_takes_the_lock_first_writes_the_only_header(tmp_path, mo
 	real = TSVZ._lockFile
 
 	def locking(f, *args, **kwargs):
-		if getattr(f, 'mode', '') == 'xb':  # the maker, between making the file and taking the lock
+		if getattr(f, 'mode', '') == 'xb+':  # the maker, between making the file and taking the lock
 			monkeypatch.setattr(TSVZ, '_lockFile', real)
 			TSVZ.appendTabularFile(p, ['a1', 'A'], header='key\tval', verbose=False)
 		return real(f, *args, **kwargs)
@@ -11771,13 +11771,14 @@ def test_a_new_file_that_finds_no_room_says_so_in_the_errors_cause(tmp_path, mon
 	# (the message alone did: a program could not tell a full disk from a directory of that name)
 	p = str(tmp_path / ('new' + suffix))
 
-	def full(*args, **kwargs):
+	def full(fd, data):
+		os.write(fd, data[:3])  # (a write that a server refuses outright can leave a front of it)
 		raise OSError(errno.ENOSPC, 'No space left on device')
 	with monkeypatch.context() as m:
 		m.setattr(TSVZ, '_writeAll', full)
 		with pytest.raises(FileNotFoundError, match='Failed to create') as raised:
 			TSVZ.readTabularFile(p, header='id\tv', createIfNotExist=True, verbose=False)
-	assert raised.value.__cause__.errno == errno.ENOSPC
+	assert raised.value.__cause__.errno == errno.ENOSPC and _bytes(p) == b''
 	if suffix != '.tsv':
 		return
 	os.mkdir(str(tmp_path / 'dir.tsv'))
@@ -11796,7 +11797,7 @@ def test_two_threads_making_one_file_under_lockf_write_one_header(tmp_path, monk
 	maker, appender = [], []
 
 	def locking(f, *args, **kwargs):
-		if getattr(f, 'mode', '') == 'xb':
+		if getattr(f, 'mode', '') == 'xb+':
 			maker.append(f.fileno())
 		return realLock(f, *args, **kwargs)
 
@@ -11825,7 +11826,7 @@ def test_a_file_made_new_is_unlocked_from_its_first_byte(tmp_path, monkeypatch):
 	seen = []
 
 	def unlocking(f):
-		if getattr(f, 'mode', '') == 'xb':
+		if getattr(f, 'mode', '') == 'xb+':
 			seen.append(f.tell())
 		return real(f)
 
