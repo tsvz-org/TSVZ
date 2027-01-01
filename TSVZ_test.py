@@ -38457,6 +38457,20 @@ def test_a_rewrite_on_nfs_keeps_a_row_that_was_changed_in_place(tmp_path):
 
 
 @_needs_ofd
+def test_a_number_that_a_file_on_nfs_had_says_nothing_of_the_next_file(tmp_path):
+	# (a Ctrl-C right behind the lock, before the unlock's own try, leaves the entry of a file that is closed then)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	with open(p, 'a+b') as f:
+		was = TSVZ.fcntl.fcntl(f, TSVZ.fcntl.F_GETFL)
+		TSVZ._PAST[f.fileno()] = os.O_RDWR, os.O_RDWR | os.O_NONBLOCK, 0, 0
+		TSVZ._lockFile(f, TSVZ._APPEND)
+		TSVZ._appendOpen(f, b'b\t2\n')
+		TSVZ._unlockFile(f)
+		assert TSVZ.fcntl.fcntl(f, TSVZ.fcntl.F_GETFL) == was and not TSVZ._PAST
+
+
+@_needs_ofd
 def test_an_nfs_client_that_refuses_o_direct_writes_as_before(tmp_path, monkeypatch):
 	# (the write was made, and then failed as the flag was to come back: exit 1, and the row was there)
 	import fcntl
@@ -40082,6 +40096,7 @@ def test_a_write_on_a_share_whose_server_does_not_answer_says_that_it_waits(tmp_
 		return real(f, kind, *args, **kwargs)
 	monkeypatch.setattr(TSVZ, '_SERVED', {})
 	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs')
+	monkeypatch.setattr(TSVZ, '_DIRECT', 0)  # (a disk of this host's takes no read of any length with it)
 	monkeypatch.setattr(TSVZ, '_ofdLock', slow)
 	monkeypatch.setattr(TSVZ, '_LOCK_TOLD', 0.1)
 	monkeypatch.setattr(TSVZ, '_tellers', [])
