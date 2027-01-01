@@ -40633,6 +40633,35 @@ def test_a_client_that_another_thread_closes_as_a_set_of_it_waits_for_a_block_st
 
 
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_a_client_that_another_thread_closes_as_a_set_of_it_looks_for_a_block_still_writes_the_row(tmp_path, monkeypatch, suffix):
+	# (no block is under way at all: a close 0 to 0.6 ms after the set began, in the look, raised AttributeError and left the row unwritten, 104 of 1,500 on a .tsvz.gz; 5.36 none)
+	p = str(tmp_path / ('q.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n'))
+	client, real = TSVZ.TSVZClient(p), TSVZ._awaitBlock
+	monkeypatch.setattr(TSVZ, '_awaitBlock', lambda *args: client.close() or real(*args))
+	client['mine'] = ['mine', '1']
+	monkeypatch.undo()
+	assert list(TSVZ.readTabularFile(p, header='', verbose=False)) == ['a', 'mine']
+	with pytest.raises(AttributeError):  # (it stays closed)
+		client['a']
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
+def test_a_wait_for_a_block_of_a_store_that_is_moved_away_says_that_it_waited(tmp_path, monkeypatch, suffix):
+	# (the stat of its name raised and was passed over: "did not wait", so a client whose server had stopped meanwhile did not connect anew, and a pop was told as one that may have been made)
+	p, late = str(tmp_path / ('q.' + suffix)), _member(suffix, b'late\t1\n')
+	_touch(p, _member(suffix, b'a\t1\n') + late[:12])
+
+	def at_rest(f, size):
+		os.replace(p, p + '.1')
+		_append_external(p + '.1', late[12:13])
+		return False
+	monkeypatch.setattr(TSVZ, '_atRest', at_rest)
+	monkeypatch.setattr(TSVZ, '_CUT_WAIT', 1000)
+	assert TSVZ._awaitBlock(p)
+
+
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz'])
 def test_a_client_looks_for_no_block_in_a_store_that_nothing_was_written_to_for_a_minute(tmp_path, monkeypatch, suffix):
 	# (a store that `gzip` made in one block of over 1 MB: 14 ms for each `setdefault` of a key that is there and each `pop` of one that is not, 5.36 0.2)
 	p, looks = str(tmp_path / ('q.' + suffix)), []
