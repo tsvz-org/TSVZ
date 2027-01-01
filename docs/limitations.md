@@ -1298,6 +1298,8 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     file (of 1 ms each: 200 rows a second; in 5.35 beside 50, with the same few lost rows).
   - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. (Beside some 165 jobs a second that a script on the server added, a client that ran one `tsvz popitem` of 5.36 after another lost 98 jobs in 505, and 36 lines came that nobody wrote: two rounds of 45 s, NFSv4.1.) A `scrub` asks the
     server where the file ends before it writes there and before it cuts (5.35; not before the cut where its own host appends too, or after 2 s).
+  - **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang,** for 30 s and more, or until that machine restarts (then a Ctrl-C does not end them, and a shell's `>>` to the list hangs too), or end with `Bad file descriptor`: in every version, as the kernel there fails to give back
+    what the server had left to it (`nfs4_lock_delegation_recall`; proposed, not approved yet). The way out: mount it as NFSv3 (`vers=3`), on which none hung.
   - **A block on a share.** Where `>>`, from any host, appends more than the rewrite has room for (some 12 KB, more for a large store) just as it begins to write, the rewrite fails, exit 1, and the old text stays (5.35):
     run it again. Of a block longer than the store by some 20 KB or more about a page is lost then (of a compressed file the member that held it), and a line made of the front of one row and the
     end of another can be left, a row that nobody wrote.
