@@ -1627,3 +1627,10 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a line without its end that stands still for 10 ms was taken for one that a killed program or an editor left. Most programs write in blocks where their output is no terminal, and pause within a line.
 - Not changed: an append has no place for its row but behind that front, so it still cuts it off or ends it. And the same wait for a compressed job list was built and taken out again: it was worse beside a script that works today.
 - Lesson: what may still be going on is not yours to clear away: leave it at the end, where its writer goes on with it. What only reads the same either way (a file that keeps its last line without an end) is no reason to touch it.
+
+
+## 2027-01-01 TSVZ 5.39: who only reads a file does not go on with its last line
+- Changed: a scrub (or a `clear` of a `.tsvz` store) now takes a left-over line unless a program has the file open for writing (a read lease, which Linux gives exactly then; on a share, on a Mac, in another user's file and for a root without `CAP_LEASE` the minute decides). It asked before whether anybody had the file open (a write lease).
+- Why we had to change: beside a `tail -f` a killed job's line stayed at any age, and the next `>>` was joined to it (19 of 20 such rows lost; 5.38 none). A root in a container kept one for good in another user's file.
+- Original design was wrong because: what was asked first, "does anybody have it open", was the wrong question. Only who can write the file can go on with the line, and a refusal that says nothing about that (`EACCES`) was taken for a program that holds it.
+- Lesson: before you ask the system, say what you decide by the answer, and ask for exactly that; where it will not say, count that as not told, never as an answer.
