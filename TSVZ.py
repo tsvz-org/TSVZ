@@ -1038,7 +1038,8 @@ def _byPages(fd, act):
 	try:
 		return act()
 	finally:
-		fcntl.fcntl(fd, fcntl.F_SETFL, past[1])
+		with _unlessStopped():  # (who refuses O_DIRECT refuses it here too, and the write is made by now)
+			fcntl.fcntl(fd, fcntl.F_SETFL, past[1])
 
 
 def _openToRead(path):

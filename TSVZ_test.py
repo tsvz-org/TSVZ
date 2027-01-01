@@ -38457,6 +38457,23 @@ def test_a_rewrite_on_nfs_keeps_a_row_that_was_changed_in_place(tmp_path):
 
 
 @_needs_ofd
+def test_an_nfs_client_that_refuses_o_direct_writes_as_before(tmp_path, monkeypatch):
+	# (the write was made, and then failed as the flag was to come back: exit 1, and the row was there)
+	import fcntl
+	p, real = str(tmp_path / 's.tsv'), fcntl.fcntl
+	_touch(p, b'a\t1\n')
+
+	def control(fd, cmd, *args):
+		if cmd == fcntl.F_SETFL and args[0] & os.O_DIRECT:
+			raise OSError(errno.EINVAL, 'Invalid argument')
+		return real(fd, cmd, *args)
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	monkeypatch.setattr(fcntl, 'fcntl', control)
+	assert _run('append', p, 'b', '2')[0] == 0 and _bytes(p) == b'a\t1\nb\t2\n'
+
+
+@_needs_ofd
 def test_a_handler_on_nfs_compares_what_it_has_read_once(tmp_path, monkeypatch):
 	# (each comparison reads the whole store from the server, while the lock is held)
 	p, real, compared = str(tmp_path / 's.tsvz'), TSVZ._readAfter, []
