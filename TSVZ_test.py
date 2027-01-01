@@ -38394,6 +38394,31 @@ def test_a_pop_on_nfs_reads_the_earlier_parts_of_a_store_again_under_the_lock(tm
 
 
 @_needs_ofd
+@pytest.mark.parametrize('name, request_, text, left', [
+	('s.tsv', 'scrub', b'h\t0\na\t1\na\t2\nb\t3', b'h\t0\na\t2\nb\t3\n'), ('s.tsv', 'scrub', b'h\t0\na\t1\na\t2\nb\t3\0\0', b'h\t0\na\t2\nb\t3\n'), ('jobs.tsv', 'scrub', b'j1\n\nj2', b'j1\nj2\n'),
+	('s.tsvz', 'scrub', b'a\t1\na\t2\nb\t', b'#_version_#\t1\na\t2\n'), ('s.tsvz', 'clear', b'a\t1\nb\t', b'')])
+def test_a_last_line_without_its_end_that_nobody_goes_on_with_goes_on_nfs_as_elsewhere(tmp_path, name, request_, text, left):
+	# (compared under the lock with what was read, a .tsv file was each time another one, exit 1, and a killed program's half line stayed in a store for good)
+	p = str(tmp_path / name)
+	_touch(p, text)
+	os.utime(p, (time.time() - 3600,) * 2)
+	with _Share(p):
+		code, said, err = _run(request_, p)
+	assert (code, _bytes(p)) == (0, left), err
+
+
+@_needs_ofd
+@pytest.mark.parametrize('name, text, left', [('s.tsv', b'h\t0\na\t1\na\t2\nb\t3', b'h\t0\na\t2\nb\t3\n'), ('s.tsvz', b'h\t0\na\t1\na\t2\nb\t3\n', b'#_version_#\t1\nh\t0\na\t2\nb\t3\n')])
+def test_a_last_line_that_an_nfs_clients_page_does_not_have_stays_however_old(tmp_path, name, text, left):
+	p = str(tmp_path / name)
+	_touch(p, text)
+	os.utime(p, (time.time() - 3600,) * 2)
+	with _Share(p, page=12):
+		assert _run('scrub', p)[0] == 0
+	assert _bytes(p) == left
+
+
+@_needs_ofd
 def test_a_handler_on_nfs_compares_what_it_has_read_once(tmp_path, monkeypatch):
 	# (each comparison reads the whole store from the server, while the lock is held)
 	p, real, compared = str(tmp_path / 's.tsvz'), TSVZ._readAfter, []

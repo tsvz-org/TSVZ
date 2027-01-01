@@ -807,13 +807,14 @@ def _fileKnown(fd, end=None):
 	return _fileIdentity(st), size, digest
 
 
-def _readAfter(f, known, rest=True):
+def _readAfter(f, known, rest=True, asRead=False):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
 	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
 	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. (Not where they end in a zero byte, as a loss of
 	power can leave a line: with its end it is a damaged one, which was read as a row or a deletion without.) None when
 	``known`` is None, or the file is not one that begins with them: another file (an
-	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'')."""
+	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'').
+	``asRead``: the file was not written to since a scrub read it, and its last line may have no end: ``known`` has one there, in the place of zero bytes (_legacyRawLine, _linesKnown)."""
 	if known is None:
 		return None
 	identity, size, digest = known
@@ -822,11 +823,13 @@ def _readAfter(f, known, rest=True):
 	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else None)
 	f.seek(0)
 	last = b''
-	while reader.size < size:
-		chunk = reader.read(min(1 << 20, size - reader.size))
+	while reader.size < size - asRead:
+		chunk = reader.read(min(1 << 20, size - asRead - reader.size))
 		if not chunk:
 			return None  # shorter now
 		last = chunk[-1:]
+	if asRead:
+		last = reader._took(f.read(1).strip(b'\0') or b'\n')
 	if reader.digest.digest() != digest.digest():
 		return None
 	rest = reader.read() if rest else b''
@@ -6886,12 +6889,13 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
 					if expect is not None and (stamp != expect or known and f.fileno() in _PAST):  # (on NFS a page that was read wrong shows in no stamp)
-						found = _readAfter(f, known)
+						found = _readAfter(f, known, asRead=stamp == begun and not codec)
 						if found is None:
 							if f.fileno() in _PAST:
 								os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # (the next read, which is without the lock, goes to the server)
 							return None
-						size, rest = found[1][1], found[0]
+						if stamp != begun or b'\n' in found[0]:  # (else nothing came, and what follows is the line that had no end as it was read: see below)
+							size, rest = found[1][1], found[0]
 					if begun is not None and stamp != begun and (size <= begun[1] or rest and (
 							_decodeMembers(codec, rest)[1] if codec else not rest.endswith(b'\n'))):
 						# No append did that, or one that is not done: a copy over the file (`cp`, `scp`) is under way, which writes the bytes that are
