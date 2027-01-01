@@ -41410,3 +41410,113 @@ def test_a_scrub_takes_a_line_that_was_left_behind_beside_a_program_that_reads_t
 		if mode == 'rb':
 			_append_external(p, b'new\t9\n')
 			assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == dict({'a': ['a', '2'], 'new': ['new', '9']}, **{} if ext == '.tsvz' else {'b': ['b', '10']})
+
+
+#: Each way to append, to a store that holds the keys a and b: what it does, the keys that are there then, and those that are not.
+_APPENDERS = {
+	'append': (lambda p: _run('append', p, 'mine', '7'), ['mine'], []),
+	'append -': (lambda p: _run('append', p, '-', stdin='mine\t6\nmore\t8\nmine\t7\n'), ['mine', 'more'], []),
+	'setdefault': (lambda p: _run('setdefault', p, 'mine', '7'), ['mine'], []),
+	'pop': (lambda p: _run('pop', p, 'a'), [], ['a']),
+	'popitem': (lambda p: _run('popitem', p), [], ['b']),
+	'delete': (lambda p: _run('delete', p, 'a'), [], ['a']),
+	'client': (lambda p: _setsOne(TSVZ.TSVZClient(p)), ['mine'], []),
+	'TSVZed': (lambda p: _setsOne(TSVZ.TSVZed(p, header='', verbose=False)), ['mine'], []),
+	'TSVZedLite': (lambda p: _setsOne(TSVZ.TSVZedLite(p, header='', verbose=False)), ['mine'], []),
+	'function': (lambda p: TSVZ.appendLinesTabularFile(p, [['mine', '7'], ['more', '8']], header='', verbose=False), ['mine', 'more'], [])}
+
+
+def _setsOne(store):
+	with store as t:
+		t['mine'] = ['mine', '7']
+		assert t['mine'] == ['mine', '7']
+
+
+def _block_before_each_write(monkeypatch, p, *blocks):
+	"""Before the first write into ``p`` a program that takes no lock appends the first of ``blocks``, before the next one the next. Returns what was written."""
+	blocks, real, wrote = list(blocks), TSVZ._writeAll, []
+
+	def write(fd, data):
+		if TSVZ._fileIdentity(os.fstat(fd)) == TSVZ._fileIdentity(os.stat(p)):
+			if blocks:
+				_append_external(p, blocks.pop(0))
+			wrote.append(bytes(data))
+		return real(fd, data)
+	monkeypatch.setattr(TSVZ, '_writeAll', write)
+	return wrote
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsv.gz', 'tsvz.gz', 'tsvz.xz', 'tsv.bz2'])
+@pytest.mark.parametrize('by', sorted(_APPENDERS))
+def test_an_append_stays_though_a_block_that_ends_within_a_line_comes_right_before_it(tmp_path, monkeypatch, by, suffix):
+	# (`prog >> store &` writes in blocks: the row went on in the block's last line, told as written, and was gone; of a pop it was the deletion, and the job was given once more)
+	if by == 'TSVZedLite' and suffix == 'tsv':
+		pytest.skip('it writes over what comes: it is the only writer of such a file')
+	p, (does, there, gone) = str(tmp_path / ('s.' + suffix)), _APPENDERS[by]
+	_touch(p, _member(suffix, b'a\t1\nb\t2\n'))
+	wrote = _block_before_each_write(monkeypatch, p, _member(suffix, b'w1\t1\nw2\tva'), _member(suffix, b'lue\nw3\t3\nw4\tva'))  # (and the next one as it writes once more)
+	done = does(p)
+	assert by in ('client', 'TSVZed', 'TSVZedLite', 'function') or done[0] == 0
+	monkeypatch.undo()
+	_append_external(p, _member(suffix, b'lue\nw5\t5\n'))
+	got = TSVZ.readTabularFile(p, header='', verbose=False)
+	assert len(wrote) == 2
+	assert set(there) <= set(got) and not set(gone) & set(got) and got.get('mine', ['mine', '7']) == ['mine', '7']
+	assert all(got[key] == [key, key[1]] for key in ('w1', 'w3', 'w5'))  # (of the program's the two rows that were cut alone)
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_an_append_is_written_once_behind_whole_lines_that_come_right_before_it(tmp_path, monkeypatch, suffix):
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'a\t1\n'))
+	wrote = _block_before_each_write(monkeypatch, p, _member(suffix, b'w1\t1\n'))
+	assert _run('append', p, 'mine', '7')[0] == 0
+	assert wrote == [_member(suffix, b'mine\t7\n')] and _bytes(p) == b''.join(_member(suffix, row) for row in (b'a\t1\n', b'w1\t1\n', b'mine\t7\n'))
+
+
+def test_jobs_that_were_appended_beside_such_a_block_are_given_once_each(tmp_path, monkeypatch):
+	# (they stand in the list twice then, and a pop takes each line of its job)
+	p, jobs = str(tmp_path / 'jobs.tsv'), ['j1', 'j2', 'j3']
+	_touch(p, b'j0\n')
+	wrote = _block_before_each_write(monkeypatch, p, b'w1\nw2-fr')
+	assert _run('append', p, '-', stdin='j1\nj2\nj3\n')[0] == 0
+	monkeypatch.undo()
+	_append_external(p, b'ont\n')
+	given = [_run('popitem', p)[1] for _ in range(8)]
+	assert len(wrote) == 2 and sorted(given) == sorted(['', *(job + '\n' for job in ['j0', *jobs, 'w1', 'w2-frj1', 'ont'])])  # (a line of its own for the program's cut job, as before)
+
+
+@pytest.mark.parametrize('suffix', ['tsv', 'tsvz', 'tsvz.gz'])
+def test_an_append_that_finds_no_room_as_it_writes_once_more_fails_and_leaves_no_half_row(tmp_path, monkeypatch, suffix):
+	p, front, rows = str(tmp_path / ('s.' + suffix)), _member(suffix, b'w1\t1\nw2\tva'), _member(suffix, b'mine\t7\nmore\t8\n')
+	_touch(p, _member(suffix, b'a\t1\n'))
+	wrote, real = _block_before_each_write(monkeypatch, p, front), TSVZ._writeAll
+
+	def full(fd, data):
+		if wrote:
+			os.write(fd, data[:len(data) - 3])
+			raise OSError(errno.ENOSPC, 'No space left on device')
+		return real(fd, data)
+	monkeypatch.setattr(TSVZ, '_writeAll', full)
+	status, out, err = _run('append', p, '-', stdin='mine\t7\nmore\t8\n')
+	assert status == 1 and 'No space left on device' in err
+	assert _bytes(p) == _member(suffix, b'a\t1\n') + front + rows
+
+
+@pytest.mark.parametrize('ext', ['.tsv', '.tsvz'])
+def test_a_store_that_wrote_its_row_once_more_has_the_programs_rows_too(tmp_path, monkeypatch, ext):
+	p = str(tmp_path / ('s' + ext))
+	_touch(p, b'a\t1\n')
+	t = _stopped(p, header='', verbose=False)
+	wrote = _block_before_each_write(monkeypatch, p, b'w1\t1\nw2\tva')
+	t['mine'] = ['mine', '7']
+	t.commitAppendToFile()
+	assert len(wrote) == 2
+	monkeypatch.undo()
+	_append_external(p, b'lue\nw3\t3\n')
+	t['mine2'] = ['mine2', '8']
+	t.commitAppendToFile()
+	t.rewrite(force=True)
+	t.close()
+	got = TSVZ.readTabularFile(p, header='', verbose=False)
+	assert [got.get(key) for key in ('a', 'w1', 'mine', 'w3', 'mine2')] == [['a', '1'], ['w1', '1'], ['mine', '7'], ['w3', '3'], ['mine2', '8']]
