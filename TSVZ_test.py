@@ -38432,6 +38432,31 @@ def test_the_earlier_parts_of_a_store_on_nfs_are_compared_and_not_read_anew_unde
 
 
 @_needs_ofd
+@pytest.mark.parametrize('name, text, does, left', [
+	('jobs.tsv', b'j1\nj2\nj3\n', lambda t: t.popitem(last=False), b'j2\nj3\n'), ('s.tsv', b'k\t1\nj\t2\nl\t3\n', lambda t: t.rewrite(force=True), b'k\t1\nj\t2\nl\t3\n'),
+	('s.tsv', b'h\t0\nk\t1\nj\t2\nk\n', lambda t: t.rewrite(force=True), b'h\t0\nj\t2\n')])
+def test_a_store_that_read_an_nfs_clients_page_keeps_what_another_host_added(tmp_path, name, text, does, left):
+	# (the last line was zero bytes there, behind a right length and time: a rewrite from memory dropped a job, or put a deleted row back)
+	p = str(tmp_path / name)
+	_touch(p, text)
+	with _Share(p, page=text.rstrip(b'\n').rfind(b'\n') + 1):
+		with TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
+			does(t)
+	assert _bytes(p) == left
+
+
+@_needs_ofd
+def test_a_rewrite_on_nfs_keeps_a_row_that_was_changed_in_place(tmp_path):
+	# (the file is compared first, and read into memory only where it is another one: that would take the change away)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'h\t0\nk\t1')
+	with _Share(p), TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
+		t['k'][1] = '5'
+		t.rewrite(force=True)
+	assert _bytes(p) == b'h\t0\nk\t1\nk\t5\n'
+
+
+@_needs_ofd
 def test_a_handler_on_nfs_compares_what_it_has_read_once(tmp_path, monkeypatch):
 	# (each comparison reads the whole store from the server, while the lock is held)
 	p, real, compared = str(tmp_path / 's.tsvz'), TSVZ._readAfter, []

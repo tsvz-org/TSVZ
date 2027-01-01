@@ -9572,7 +9572,8 @@ memoryOnly:{self.memoryOnly}
 					size = seen.size
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(seen) else False  # (any other change is written over)
-					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
+					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not attempt and f.fileno() in _PAST and (
+							_readAfter(seen, self._known) or [True])[0]))):  # (on NFS a page that was read wrong shows in no stamp)
 						self._syncFrom(seen, True)
 					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
