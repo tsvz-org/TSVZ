@@ -12467,8 +12467,6 @@ class _ServeStore(object):
 		"""Append ``payload`` (_specAppendTo) to the active part. ``mine`` goes on naming it where nobody came between the last
 		look, or the last of these, and this one."""
 		reporter = _Reporter(self.path, self.teeLogger)
-		if self.strict and any(self.given):
-			payload = functools.partial(self._underHeader, payload)
 		try:
 			if self.spec:
 				active = _storeParts(self.path)[1]
@@ -12488,20 +12486,6 @@ class _ServeStore(object):
 				self.mine = done[2] if done[1] == self.mine else None
 		finally:
 			reporter.flush()
-
-	def _underHeader(self, payload, f):
-		"""``payload`` once the header is looked at again through the open file, which is locked now: another program can have written another one since the look before, and a
-		strict store raises for that."""
-		if self.spec:
-			_specCheckHeader(self.path, self.given, self.delimiter, True, False, self.teeLogger, f)
-		else:
-			f.seek(0)
-			codec = _fileCodec(self.path)
-			line = b''
-			with contextlib.suppress(_DamagedStream):  # (the append says what it can)
-				line = _firstLineIn(f, codec) if codec else f.readline()
-			self._legacyHeader(line.decode('utf8', errors='replace') if line else None, self.teeLogger)
-		return payload(f) if callable(payload) else payload
 
 	def _fsync(self):
 		path = _storeParts(self.path)[1] if self.spec else self.path

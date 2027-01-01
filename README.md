@@ -583,7 +583,6 @@ The file formats are unchanged. Restart a running `tsvz serve`.
 - `tsvz pop` and `popitem` print their row before any warning. One that was killed as it stood in a warning that nobody reads had taken its job and printed nothing.
 - An append behind `printf 'a\t1' | bgzip >> s.tsv.gz` (a last row without its end, and an empty block) is no longer joined to that row.
 - A `delete` or `pop` in a new compressed file, and `appendTabularFile(..., header=)`, wait for its first block: the one did nothing, the other raised.
-- `--x-header ... --x-strict` refuses a row also where another program writes another header just before it.
 
 ## Upgrading to 5.38 from 5.36
 

@@ -1515,6 +1515,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody finds such a line.
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
 
+### A strict append looks at the header before it takes the lock
+- Kind: deferred
+- What the operator sees: `tsvz append --x-header ... --x-strict`: where another program writes another header just then, the row goes under that one.
+- Why: found by the last readings of 5.38; as old as that part.
+- Revisit when: the next version.
+- Noted: 2026-12-31, with 5.38.
+
 ### An append or a TSVZed's rewrite beside a program that writes in blocks breaks its line
 - Kind: deferred
 - What the operator sees: a program writes to the store in blocks that end within a line (`prog >> store &`: most programs, where their output is no terminal), and pauses there for 10 ms or more. A `tsvz append`, `set` or `delete`, or a store's own

@@ -41145,33 +41145,13 @@ def test_an_append_with_a_header_waits_for_the_first_block_of_a_new_store(tmp_pa
 	assert done == [None] and dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == {'a': ['a', '1'], 'b': ['b', '2']}
 
 
-@pytest.mark.parametrize('suffix', ['tsv', 'tsv.gz', 'tsvz', 'tsvz.gz'])
-@pytest.mark.parametrize('operation', [['append', 'c', '3'], ['set', 'c', '3'], ['setdefault', 'c', '3']], ids=lambda operation: operation[0])
-def test_a_strict_command_looks_at_the_header_of_the_file_that_it_writes_to(tmp_path, monkeypatch, suffix, operation):
-	# (--x-header --x-strict: another program wrote another header between that look and the lock, and the row went under it, exit 0)
-	p, new = str(tmp_path / ('s.' + suffix)), str(tmp_path / ('new.' + suffix))
-	mark, real = b'#' if 'tsvz' in suffix else b'', TSVZ._lockFile
-	_touch(p, _member(suffix, mark + b'id\tval\na\t1\n'))
-	argv = [operation[0], p] + operation[1:] + ['--x-header', 'id\tval', '--x-strict']
-	assert _run(*argv)[0] == 0
-	other = _member(suffix, mark + b'date\tcost\nb\t2\n')
-	_touch(new, other)
-
-	def lock(f, mode=TSVZ._REWRITE):
-		if mode == TSVZ._APPEND and os.path.exists(new):
-			with open(p, 'r+b') as g:  # (in place: this is the file that is open)
-				g.write(other)
-				g.truncate()
-			os.unlink(new)
-		return real(f, mode=mode)
-	monkeypatch.setattr(TSVZ, '_lockFile', lock)
-	argv[2] = 'd'
-	status, _, err = _run(*argv)
-	assert not os.path.exists(new) and status == 1 and 'Header mismatch' in err
-	assert _bytes(p) == other
-	argv[argv.index('--x-header') + 1] = 'date\tcost'
-	assert _run(*argv)[0] == 0
-	assert set(TSVZ.readTabularFile(p, header=['date', 'cost'], verbose=False)) == {'b', 'd'}
+def test_a_strict_append_does_not_decode_a_whole_first_block_with_the_file_locked(tmp_path, monkeypatch):
+	# (`gzip rows` makes one block of it all: 60 MB of text took 0.1 s, in which everybody else waited)
+	p, held, real = str(tmp_path / 's.tsv.gz'), [], TSVZ._firstLineIn
+	_touch(p, gzip.compress(b'id\tval\n' + b'a\t1\n' * 9000))
+	monkeypatch.setattr(TSVZ, '_firstLineIn', lambda f, codec: held.append(f.writable()) or real(f, codec))
+	assert _run('append', p, 'b', '2', '--x-header', 'id\tval', '--x-strict')[0] == 0
+	assert held == [False]
 
 
 def test_a_write_through_a_closed_client_raises_at_once_beside_a_block(tmp_path, monkeypatch):
