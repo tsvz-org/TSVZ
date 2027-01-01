@@ -40687,6 +40687,17 @@ def test_a_client_looks_for_no_block_in_a_store_that_nothing_was_written_to_for_
 			assert c.pop('b', None) is None and bool(looks) == seen
 
 
+@pytest.mark.parametrize('name', ['q.tsvz.lzma', 'q.tsv.LZMA'])
+def test_an_append_to_an_lzma_file_waits_for_no_block(tmp_path, monkeypatch, name):
+	# (`lzma -c >>` writes the older format, whose members no look from the end finds: a `set` beside one every 100 ms never ended, 5.36's took 0.2 s)
+	import lzma
+	p, block = str(tmp_path / name), lzma.compress(b'a\t1\n', format=lzma.FORMAT_ALONE)
+	_touch(p, block)
+	monkeypatch.setattr(TSVZ, '_untilWhole', lambda *args: pytest.fail('it waits'))
+	assert _run('set', p, 'b', '2')[0] == 0
+	assert _run('keys', p)[1].split() == ['a', 'b']
+
+
 @pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.bz2', 'tsv.xz'])
 @pytest.mark.parametrize('how', ['command', 'function', 'client'])
 def test_an_append_waits_for_the_rest_of_a_row_that_a_program_cuts_at_a_count_of_bytes(tmp_path, monkeypatch, suffix, how):
