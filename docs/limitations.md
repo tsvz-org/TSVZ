@@ -1487,6 +1487,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-28.
 
+### On NFS a TSVZedLite on a .tsv file learns only at its close that there was no room
+- Kind: known limitation (proposed, not approved yet)
+- What the operator sees: on an NFS share with no room left, or over a quota there, `lite['key'] = row` on a `.tsv` file goes through, and `close()` raises `No space left on device` or `Disk quota exceeded`. The rows set since the
+  room ran out are missing, and the front of one can stand in the file. A program that ends without a `close()` gets the error on stderr alone, and its exit status does not show it.
+- The way out: `close()` the store, or use it in a `with` block, and take an error there for lost rows; or a `TSVZed`, `appendTabularFile()` or a `.tsvz` store, which ask the server at each write (and cut off what had no room).
+- Why: it holds the file open and takes no lock on it, so nothing but a sync would ask the server before the close: some 8 ms a row where a set takes 0.1 ms (CentOS 7, NFSv3 and v4.1).
+- Revisit when: somebody loses rows so.
+- Approved: not yet. To undo, the user says: "a TSVZedLite syncs each row on NFS".
+- Noted: 2027-01-01, with 5.39.
+
 ### Where only the cut of a store's rewrite fails, a row that `>>` added meanwhile is lost
 - Kind: deferred
 - What the operator sees: a `TSVZed` rewrites its file, all of the new text is written, and then the cut behind it, or the write that moves up what others have appended, fails (an I/O error). A row that a shell's `>>` appended while that

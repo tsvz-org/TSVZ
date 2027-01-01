@@ -2969,21 +2969,52 @@ def _writeAll(fd, data):
 		view = view[os.write(fd, view):]
 
 
-def _writeOrCut(f, data):
+def _ownBegin(there, data, served):
+	"""Where in ``there``, which ends with what a write that failed has left of ``data``, that begins; an error where it is not seen. On NFS (``served``) it is at the front, with zero bytes where the
+	server took only what comes behind them (a large append on a mount with `sync`). A function of its own for its loops: see _writeAll."""
+	if served and not all(had in (0, new) for had, new in zip(there, data)):
+		raise ValueError('not what was written')
+	return 0 if served else next(at for at in range(len(there)) if data.startswith(there[at:]))
+
+
+def _writeOrCut(f, data, again=True):
 	"""Write all of ``data`` at the end of the open file ``f``, past any buffer of it. Returns where it went: in append mode that is behind what a program that takes no lock
-	put there meanwhile. An error raises, what was written of ``data`` cut off again."""
-	fd, start = f.fileno(), f.seek(0, os.SEEK_END)
+	put there meanwhile. An error raises, what was written of ``data`` cut off again.
+
+	Under its lock on NFS (_readsPast) it is synced too. The client takes a write into its pages, and learns only as they go to the server that there is no room. They go as the lock is let go of in
+	any case, but that says nothing of an error, and on CentOS 7 the close behind it does not either: a row was told as written that was not there. A later kernel also says here, once, what another
+	program's write was refused before: so what fails is written once more (``again``)."""
+	fd, start, begun = f.fileno(), f.seek(0, os.SEEK_END), None
+	served = fd in _PAST
 	try:
 		_byPages(fd, lambda: _writeAll(fd, data))
-	except BaseException:
+		if served:
+			begun = os.lseek(fd, 0, os.SEEK_CUR) - len(data)
+			_fsync(fd)
+	except BaseException as e:
+		cut = False
 		try:
-			end = os.lseek(fd, 0, os.SEEK_CUR)  # behind what there is of data: a write that failed outright did not move it
-			if end > start and os.fstat(fd).st_size <= end:  # nothing written after its own bytes
-				there = _byPages(fd, lambda: _readAt(fd, start, end - start))  # (a program's block can stand in front of them: it stays)
-				os.ftruncate(fd, start + next(at for at in range(len(there)) if data.startswith(there[at:])))
+			# (behind what there is of data: a write that failed outright did not move it, though on NFS some of it can be there)
+			end = start + len(data) if served and begun is None else os.lseek(fd, 0, os.SEEK_CUR)
+			if served:
+				with _unlessStopped():  # (a server that has refused a write has the client send once more what it took of it: sent behind the cut, that was zero bytes in the file)
+					_fsync(fd)
+			size = _sizeNow(fd)
+			if start < end >= size:  # nothing written after its own bytes
+				if begun is None:
+					there = _readAt(fd, start, size - start)  # (a program's block can stand in front of them: it stays)
+					begun = start + _ownBegin(there, data, served)
+				os.ftruncate(fd, begun)
+				cut = True
 		except Exception:
 			pass  # the error raised says the append failed
-		raise
+		if not served or not isinstance(e, OSError) or e.errno is None:  # (None: a signal handler's)
+			raise
+		if not cut:
+			e.strerror = '{} (part of it can be in the file: it could not be cut off again)'.format(e.strerror)
+		if not cut or not again:
+			raise
+		return _writeOrCut(f, data, False)
 	return max(start, os.lseek(fd, 0, os.SEEK_CUR) - len(data))  # (/dev/null has no end)
 
 
@@ -3032,7 +3063,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	made, whose close would write a member of its own. They are written with os.write, past any buffer of ``f``
 	(nothing is left in one for a close to write later), and synced with ``fsync``. An error raises; one in the
 	write first cuts off again what it wrote of them, so an append cut short (a full disk) leaves no torn row for
-	a reader, or a merge, to take for a row (a failed sync leaves what was all written). ``written``, a list, gets
+	a reader, or a merge, to take for a row (a failed sync leaves what was all written, but on NFS, _writeOrCut). ``written``, a list, gets
 	the bytes written once they all are, as they are on disk.
 	"""
 	f.flush()
@@ -3076,7 +3107,7 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 			start = _writeOrCut(f, data)
 		if written is not None:
 			written.append(data)
-		if fsync:
+		if fsync and f.fileno() not in _PAST:  # (there _writeOrCut did)
 			_fsync(f.fileno())  # all of it was written, and is read: a sync that fails leaves it
 	finally:
 		if not f.closed:  # (a TSVZedLite's, closed by a signal handler that ends the program)
@@ -3671,8 +3702,7 @@ def _verifyFileExistence(fileName,createIfNotExist = True,teeLogger = None,heade
 					_lockFile(file, mode=_APPEND)
 					try:
 						if not os.fstat(file.fileno()).st_size:
-							file.write(data)
-							file.flush()
+							_writeOrCut(file, data)
 					finally:
 						_seekRawStart(file)  # msvcrt unlocks from the raw position: the range it locked
 						_unlockFile(file)
