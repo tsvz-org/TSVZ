@@ -323,8 +323,10 @@ def the_disk(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def no_real_o_direct(the_disk):
 	"""A test that takes a file on this disk for one on NFS reads it with another flag, which does nothing to a file: a disk takes an O_DIRECT read only into memory that is aligned as it asks, which
-	Python's buffers are by chance (EINVAL: two tests failed now and then). And what one test takes the disk for (_SERVED) is not the next one's."""
+	Python's buffers are by chance (EINVAL: two tests failed now and then). And what one test takes the disk for (_SERVED) is not the next one's. The disk's number is one that a network mount can
+	have."""
 	with pytest.MonkeyPatch.context() as m:
+		m.setattr(os, 'major', lambda device: 0, raising=False)
 		m.setattr(TSVZ, '_SERVED', dict(the_disk))
 		m.setattr(TSVZ, '_DIRECT', getattr(os, 'O_NONBLOCK', 0))
 		yield
@@ -38278,6 +38280,7 @@ class _Share(object):
 			self.patch.setattr(os, name, new)
 		self.patch.setattr(fcntl, 'fcntl', control)
 		self.patch.setattr(os, 'posix_fadvise', lambda *args: setattr(self, 'blanks', False))  # (it drops the pages)
+		self.patch.setattr(os, 'major', lambda device: 0)
 		if self.blanks and not self.learns:  # (what comes by the client's page matters there, so what Python's own files read does)
 			self.patch.setattr(TSVZ, 'open', lambda name, mode='r', *args, **how: open(name, mode, *args, **how) if 'b' not in mode else {
 				'+' in mode: io.BufferedRandom, '+' not in mode: io.BufferedReader if 'r' in mode else io.BufferedWriter}[True](_ShareFile(name, mode.replace('b', ''), **how)), raising=False)
@@ -38341,11 +38344,11 @@ def test_what_an_nfs_client_keeps_of_a_file_decides_nothing_under_its_lock(tmp_p
 @pytest.mark.parametrize('name, request_, said, left', [
 	('s.tsvz', ['popitem', 'first'], 'j\t2\n', b'k\t1\nj\t2\nk\nj\n'), ('s.tsv', ['popitem', 'first'], 'j\t2\n', b'k\t1\nj\t2\nk\nj\n'), ('s.tsvz.1', ['popitem', 'first'], 'j\t2\n', b'k\t1\nj\t2\nk\nj\n'),
 	('s.tsvz', ['scrub'], '', b'#_version_#\t1\nj\t2\nl\t3\n')])
-def test_what_was_read_of_a_file_by_an_nfs_clients_page_before_the_lock_is_compared_under_it(tmp_path, name, request_, said, left):
+def test_what_is_read_of_a_file_on_nfs_before_the_lock_comes_from_the_server_too(tmp_path, name, request_, said, left):
 	# (a deletion that another host had appended was zero bytes there, behind a right length and time: the row was given a second time)
 	p, store, text = str(tmp_path / name), str(tmp_path / name).replace('.1', ''), b'k\t1\nj\t2\nk\n'
 	page = len(text) - 2
-	if request_ == ['scrub']:  # (rows behind that page: else the deletion is taken for one that came after the read, and stays)
+	if request_ == ['scrub']:  # (rows behind that page: else the deletion could be taken for one that came after the read, and stay)
 		text += b'#' * TSVZ._PAGE + b'\nl\t3\n'
 	_touch(p, text)
 	if store != p:
@@ -38383,7 +38386,7 @@ def test_a_server_that_takes_no_lock_but_on_the_last_byte_gets_one_on_all_of_the
 
 
 @_needs_ofd
-def test_a_pop_on_nfs_reads_the_earlier_parts_of_a_store_again_under_the_lock(tmp_path):
+def test_a_pop_on_nfs_reads_the_earlier_parts_of_a_store_from_the_server(tmp_path):
 	p, last, text = str(tmp_path / 's.tsvz'), str(tmp_path / 's.tsvz.1'), b'k\t1\nj\t2\nk\n'
 	_touch(p, text)
 	_touch(last, b'l\t3\n')
@@ -38392,67 +38395,67 @@ def test_a_pop_on_nfs_reads_the_earlier_parts_of_a_store_again_under_the_lock(tm
 	assert (_bytes(p), _bytes(last)) == (text, b'l\t3\nj\n')
 
 
-@_needs_ofd
-@pytest.mark.parametrize('name, request_, text, left', [
-	('s.tsv', 'scrub', b'h\t0\na\t1\na\t2\nb\t3', b'h\t0\na\t2\nb\t3\n'), ('s.tsv', 'scrub', b'h\t0\na\t1\na\t2\nb\t3\0\0', b'h\t0\na\t2\nb\t3\n'), ('jobs.tsv', 'scrub', b'j1\n\nj2', b'j1\nj2\n'),
-	('s.tsvz', 'scrub', b'a\t1\na\t2\nb\t', b'#_version_#\t1\na\t2\n'), ('s.tsvz', 'clear', b'a\t1\nb\t', b'')])
-def test_a_last_line_without_its_end_that_nobody_goes_on_with_goes_on_nfs_as_elsewhere(tmp_path, name, request_, text, left):
-	# (compared under the lock with what was read, a .tsv file was each time another one, exit 1, and a killed program's half line stayed in a store for good)
-	p = str(tmp_path / name)
-	_touch(p, text)
-	os.utime(p, (time.time() - 3600,) * 2)
-	with _Share(p):
-		code, said, err = _run(request_, p)
-	assert (code, _bytes(p)) == (0, left), err
+#: Rows that a client has, and those that another host has added since (_Share's ``page``): a key set again, one deleted, a long one, and the last job taken and two others come.
+_HAS, _CAME = b'a\t1\nb\t2\nc\t3\n', b'b\t5\nc\nlong\t%x\nd\t4\n' % random.Random(1).getrandbits(1 << 16)  # (compressed it goes over the end of a page too)
+#: Each kind of file: its name, and the parts of its store in front of it.
+_KINDS = ('s.tsv', 's.csv', 'jobs.nsv', 's.tsvz', 's.tsvz.1', 's.tsv.gz', 's.tsv.bz2', 's.tsv.xz', 's.tsvz.gz', 's.tsvz.bz2', 's.tsvz.1.xz')
+
+
+def _onAShare(p, act, on):
+	"""What ``act()`` gives and leaves with the file ``p``: on a share whose client has the page from before _CAME (``on``), or on a disk."""
+	import bz2
+	import lzma
+	store, codec = re.sub(r'\.1(?=$|\.)', '', p), {'gz': gzip, 'bz2': bz2, 'xz': lzma}.get(p.rpartition('.')[2])
+	pack = codec.compress if codec else bytes
+	texts = [text.replace(b'\t', b',') if '.csv' in p else re.sub(br'\t.*', b'', text).replace(b'c\nlong', b'long') if '.nsv' in p else text for text in (_HAS, _CAME)]
+	parts = [pack(text) for text in texts]
+	assert len(parts[0]) < TSVZ._PAGE
+	_touch(p, b''.join(parts))
+	if store != p:
+		_touch(store, pack(b'z\t0\n'))
+	with _Share(p, page=len(parts[0])) if on else contextlib.suppress():
+		got = act(store)
+	return got, codec.decompress(_bytes(p)) if codec else _bytes(p)
 
 
 @_needs_ofd
-@pytest.mark.parametrize('name, text, left', [('s.tsv', b'h\t0\na\t1\na\t2\nb\t3', b'h\t0\na\t2\nb\t3\n'), ('s.tsvz', b'h\t0\na\t1\na\t2\nb\t3\n', b'#_version_#\t1\nh\t0\na\t2\nb\t3\n')])
-def test_a_last_line_that_an_nfs_clients_page_does_not_have_stays_however_old(tmp_path, name, text, left):
-	p = str(tmp_path / name)
-	_touch(p, text)
-	os.utime(p, (time.time() - 3600,) * 2)
-	with _Share(p, page=12):
-		assert _run('scrub', p)[0] == 0
-	assert _bytes(p) == left
+@pytest.mark.parametrize('name', _KINDS)
+@pytest.mark.parametrize('request_', ['read', 'keys', 'len', 'get b', 'get d', 'has d', 'verify', 'pop d', 'pop c', 'popitem', 'popitem first', 'setdefault d 9', 'setdefault c 9', 'set e 9', 'append a 9',
+									  'delete b', 'scrub', 'clear'])
+def test_no_command_on_nfs_goes_by_what_the_client_keeps_of_a_file(tmp_path, name, request_):
+	# (up to 5.39 a `popitem` said that a list with jobs was empty, a `get` gave an older row, and a `scrub` of a compressed store dropped what another host had added)
+	request_ = request_.split()
+	if name == 'jobs.nsv' and request_[-1] == '9':
+		request_.pop()
+	got = []
+	for on in False, True:
+		(tmp_path / str(on)).mkdir()
+		got.append(_onAShare(str(tmp_path / str(on) / name), lambda store: _run(request_[0], store, *request_[1:])[:2], on))
+	assert got[0] == got[1]
 
 
 @_needs_ofd
-def test_the_earlier_parts_of_a_store_on_nfs_are_compared_and_not_read_anew_under_the_lock(tmp_path, monkeypatch):
-	# (read whole they held the lock for some 0.1 s for each MB, at each pop)
-	p, real, read = str(tmp_path / 's.tsvz'), TSVZ._iterPartLines, []
-	_touch(p, b'i\t9\n')  # (the part behind it holds the store's state: this one is not read)
-	_touch(p + '.1', b'#_snapshot_#\nk\t1\nj\t2\n')
-	_touch(p + '.2', b'l\t3\n')
-	monkeypatch.setattr(TSVZ, '_iterPartLines', lambda info, *args: read.append(info.path) or real(info, *args))
-	with _Share(p):
-		assert _run('popitem', p, 'first')[:2] == (0, 'k\t1\n')
-	assert read == [p + '.1', p + '.2'] and _bytes(p + '.2') == b'l\t3\nk\n'
+@pytest.mark.parametrize('name', _KINDS)
+@pytest.mark.parametrize('act', [
+	lambda p: dict(TSVZ.readTabularFile(p, header='', verbose=False, strict=False)), lambda p: TSVZ.readTabularFile(p, header='', verbose=False, strict=False, lastLineOnly=True),
+	lambda p: TSVZ.scrubTabularFile(p, header='', verbose=False, strict=False), lambda p: TSVZ.appendTabularFile(p, ['e', '9'], header='', verbose=False, strict=False),
+	lambda p: [_closed(store, lambda: [list(row) for row in store.values()]) for store in [TSVZ.TSVZed(p, header='', verbose=False, strict=False)]],
+	lambda p: [_closed(store, lambda: store.rewrite(force=True)) for store in [TSVZ.TSVZed(p, header='', verbose=False, strict=False)]],
+	lambda p: [_closed(store, lambda: [store.pop('b')[0], store.rewrite(force=True)]) for store in [TSVZ.TSVZed(p, header='', verbose=False, strict=False)]],
+	lambda p: [_closed(store, lambda: [list(store[key]) for key in store]) for store in [TSVZ.TSVZedLite(p, header='', verbose=False, strict=False)]],
+	lambda p: [_closed(store, lambda: [store.popitem(), list(store)]) for store in [TSVZ.TSVZClient(p)]],
+], ids=['read', 'last', 'scrub', 'append', 'TSVZed', 'rewrite', 'pop', 'Lite', 'client'])
+def test_no_call_of_the_library_on_nfs_goes_by_what_the_client_keeps_of_a_file(tmp_path, name, act):
+	got = []
+	for on in False, True:
+		(tmp_path / str(on)).mkdir()
+		got.append(_onAShare(str(tmp_path / str(on) / name), act, on))
+	assert got[0] == got[1]
 
 
-@_needs_ofd
-@pytest.mark.parametrize('name, text, does, left', [
-	('jobs.tsv', b'j1\nj2\nj3\n', lambda t: t.popitem(last=False), b'j2\nj3\n'), ('s.tsv', b'k\t1\nj\t2\nl\t3\n', lambda t: t.rewrite(force=True), b'k\t1\nj\t2\nl\t3\n'),
-	('s.tsv', b'h\t0\nk\t1\nj\t2\nk\n', lambda t: t.rewrite(force=True), b'h\t0\nj\t2\n')])
-def test_a_store_that_read_an_nfs_clients_page_keeps_what_another_host_added(tmp_path, name, text, does, left):
-	# (the last line was zero bytes there, behind a right length and time: a rewrite from memory dropped a job, or put a deleted row back)
-	p = str(tmp_path / name)
-	_touch(p, text)
-	with _Share(p, page=text.rstrip(b'\n').rfind(b'\n') + 1):
-		with TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
-			does(t)
-	assert _bytes(p) == left
-
-
-@_needs_ofd
-def test_a_rewrite_on_nfs_keeps_a_row_that_was_changed_in_place(tmp_path):
-	# (the file is compared first, and read into memory only where it is another one: that would take the change away)
-	p = str(tmp_path / 's.tsv')
-	_touch(p, b'h\t0\nk\t1')
-	with _Share(p), TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
-		t['k'][1] = '5'
-		t.rewrite(force=True)
-	assert _bytes(p) == b'h\t0\nk\t1\nk\t5\n'
+def _closed(store, act):
+	with store:
+		return act()
 
 
 @_needs_ofd
@@ -38462,7 +38465,7 @@ def test_a_number_that_a_file_on_nfs_had_says_nothing_of_the_next_file(tmp_path)
 	_touch(p, b'a\t1\n')
 	with open(p, 'a+b') as f:
 		was = TSVZ.fcntl.fcntl(f, TSVZ.fcntl.F_GETFL)
-		TSVZ._PAST[f.fileno()] = os.O_RDWR, os.O_RDWR | os.O_NONBLOCK, 0, 0
+		TSVZ._PAST[f.fileno()] = os.O_RDWR, os.O_RDWR | os.O_NONBLOCK
 		TSVZ._lockFile(f, TSVZ._APPEND)
 		TSVZ._appendOpen(f, b'b\t2\n')
 		TSVZ._unlockFile(f)
@@ -38488,22 +38491,15 @@ def test_an_nfs_client_that_refuses_o_direct_writes_as_before(tmp_path, monkeypa
 
 
 @_needs_ofd
-def test_a_handler_on_nfs_compares_what_it_has_read_once(tmp_path, monkeypatch):
-	# (each comparison reads the whole store from the server, while the lock is held)
-	p, real, compared = str(tmp_path / 's.tsvz'), TSVZ._readAfter, []
-	_touch(p, b''.join(b'k%d\t1\n' % i for i in range(500)))  # (so many that what it has appended itself is not followed without the lock first, _farBehind)
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsv', 's.tsvz.gz'])
+def test_what_was_read_on_nfs_is_not_read_again_under_the_lock_while_nobody_writes(tmp_path, monkeypatch, name):
+	# (the file's times and length, which the server gives there, say so: a `pop` from a store of 100 MB held the lock for 0.5 s to compare it)
+	p, real, compared = str(tmp_path / name), TSVZ._readAfter, []
+	_touch(p, (gzip.compress if name.endswith('.gz') else bytes)(b'k\t1\nj\t2\nl\t3\n'))
 	monkeypatch.setattr(TSVZ, '_readAfter', lambda *args: compared.append(1) or real(*args))
-	store = TSVZ._ServeStore(p)
 	with _Share(p):
-		given = [store.popitem(False, False, None) for i in range(3)]
-		assert len(compared) == 1
-		store = TSVZ._ServeStore(p, lazy=True)
-		with open(p, 'r+b') as f:  # (read whole under the lock it is not compared at all)
-			TSVZ._lockFile(f)
-			store.reload(None, f)
-			assert store._current(None, f) and len(compared) == 1
-			TSVZ._unlockFile(f)
-	assert given == [['k0', '1'], ['k1', '1'], ['k2', '1']] and _bytes(p).endswith(b'k499\t1\nk0\nk1\nk2\n')
+		assert _run('popitem', p, 'first')[:2] == (0, 'k\t1\n') and _run('scrub', p)[0] == 0
+	assert not compared
 
 
 @_needs_ofd
@@ -38574,8 +38570,8 @@ def test_a_file_on_nfs_is_read_past_its_clients_pages_while_it_is_locked_and_wri
 		assert (written, state(f)[0]) == ([begun[0]], direct)
 		TSVZ._unlockFile(f)
 		assert state(f)[0] == begun[0] and not TSVZ._PAST
-		with TSVZ._openToRead(p) as by_name:
-			assert state(by_name)[0] == 0
+		with TSVZ._openToRead(p) as by_name:  # (without the lock too)
+			assert state(by_name)[0] == direct
 
 
 @_needs_ofd
@@ -38609,7 +38605,20 @@ def test_a_file_that_a_program_has_from_get_file_obj_on_nfs_is_open_as_it_asked(
 		assert fcntl.fcntl(f, fcntl.F_GETFL) & (os.O_APPEND | os.O_NONBLOCK) == os.O_APPEND
 		f.write(b'b\t2\n')
 		store.release_file_obj(f)
+		f = store.get_file_obj('rb')
+		assert f.read() == b'a\t1\nb\t2\n' and not fcntl.fcntl(f, fcntl.F_GETFL) & os.O_NONBLOCK
+		store.release_file_obj(f)
 	assert _bytes(p) == b'a\t1\nb\t2\n'
+
+
+@_needs_ofd
+def test_a_read_of_a_store_on_nfs_asks_the_server_for_its_length_and_times_once_it_has_read(tmp_path):
+	# (a read of a .tsvz store takes no lock: where another host rewrites the file meanwhile, the times that the client keeps for 3 to 60 s said that nothing had changed)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	with _Share(p, page=0) as share:
+		assert _run('read', p)[:2] == (0, 'a\t1\n')
+	assert [call for call in share.calls if call != 'fstat'][-2:] == ['read', 'ask']
 
 
 @_needs_ofd
