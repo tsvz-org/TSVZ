@@ -1643,3 +1643,12 @@ entries go last, in the same commit as the change:
   a lock by itself and drops no page for it, so taking the lock twice, or looking at the length behind it (the first two forms of this cure, which lost 2 of 10,373 jobs in tsvz-rs), did not help.
 - Original design was wrong because: it took a lock for a promise that what is read under it is the file as it is now. NFS promises that only for what is asked of the server after the lock.
 - Lesson: as in docs/lessons.md. Two clients beside each other showed little: tsvz-rs 0.2.16 lost 44 of 16,793 jobs, 0.2.17 gave 1 of 9,368 rows twice, TSVZ 5.38 neither. The file server as a writer showed it within minutes, and the last of the three ways only after 10,000 jobs.
+
+## 2027-01-01 TSVZ 5.40: where one of two sources can be wrong, read the right one, in place of comparing them
+- Changed: on an NFS mount every read of a store goes past the client's pages (`_openToRead`, O_DIRECT), in front of the lock too, and the comparison under the lock went, with all that it kept for it (`past`, `seen`, `doubt`, `_unchanged`, `asRead`, a `TSVZed`'s own). What was read before the lock counts under it where the file's number,
+  length and times, which the server gives there, are what they were before that read, as on a disk; else the bytes are compared, as on a disk. Two things can still come between unseen, as on a disk: a rewrite and an append that leave the length as it was within one tick of the server's clock (1 to 10 ms, a second on ext3). A `TSVZedLite`,
+  made for one writer, has the client drop its pages as it opens the file, and then reads rows by them: past them each `lite[key]` would wait for the server.
+- Why we had to change: the comparison of 5.39 was not made where the read had ended in damage (a `scrub` of a compressed store left out another host's rows), nor where the answer was that there is nothing to write (a `popitem` said "empty" while jobs were there). Before those, a review found four more in the same place: a file whose last line has no end was never equal,
+  a killed program's half line stayed, a store of several parts was read whole under the lock, a `TSVZed` lost rows that were changed in place.
+- Original design was wrong because: it took the page for right until something showed otherwise, and nothing that the client says shows it.
+- Lesson: as in docs/lessons.md. What the comparison was there for, not to read from the server twice, cost more than it saved: an unchanged file is now read once, and not again under the lock.

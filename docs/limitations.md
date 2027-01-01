@@ -1487,17 +1487,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: the next version.
 - Noted: 2026-12-28.
 
-### On NFS a scrub of a compressed store can leave out rows that another host has just added, and a pop can miss a job
-- Kind: deferred
-- What the operator sees: an NFS client can keep a page of a store that it read just before another host appended: with zero bytes for the new rows, though the file's length and time are right. A `scrub` of a compressed store
-  (`.gz`, `.bz2`, `.xz`, `.zst`) that reads such a page takes the store's end for damaged. It says so, keeps the whole file as `<file>.damaged-<time>`, and writes the store without those rows, exit status 0. And a `pop`, `popitem` or
-  `setdefault`, in a store of any kind, that by such a page has nothing to write answers by it: exit status 3 though the job is there (it stays in the store), or the row as it was before the other host's change. All as up to 5.38, where
-  a scrub, a `TSVZed` and a `setdefault` lost rows of stores that are not compressed so too. Seen on a stand-in for such a client, not on a real share.
-- The way out: `scrub` a compressed store while no other host writes to it; rows that are gone are in the `.damaged-` copy. And let a worker that is told that a list is empty ask once more some seconds later before it ends.
-- Why: under the lock the store is compared with what was read before it, but not where that read as damaged, nor where there is nothing to write. The cure is to read past the client's pages before the lock too; then nothing is left to compare.
-- Revisit when: the next version.
-- Noted: 2027-01-01, with 5.39.
-
 ### On NFS a TSVZedLite on a .tsv file learns only at its close that there was no room
 - Kind: known limitation (proposed, not approved yet)
 - What the operator sees: on an NFS share with no room left, or over a quota there, `lite['key'] = row` and `del lite['key']` on a `.tsv` file go through, and `close()` raises `No space left on device` or `Disk quota exceeded`. What was
