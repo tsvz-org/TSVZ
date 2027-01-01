@@ -41247,3 +41247,11 @@ def test_an_append_with_a_header_waits_once_behind_a_block_that_was_cut(tmp_path
 	TSVZ.appendTabularFile(p, ['c', '3'], header=['id', 'val'], verbose=False)
 	assert waits == [True]
 	assert dict(TSVZ.readTabularFile(p, header=['id', 'val'], verbose=False)) == {'a': ['a', '1'], 'c': ['c', '3']}
+
+
+def test_a_scrub_leaves_such_a_line_also_where_it_ends_with_a_zero_byte_as_delimiter(tmp_path, kept_open):
+	# (zero bytes at the end were taken for what a loss of power leaves: a block of a .nsvz file's program ends so behind a cell)
+	p = str(tmp_path / 's.nsvz')
+	_touch(p, b'#id\0val\na\x001\na\x002\nb\0')
+	TSVZ.scrubTabularFile(p, verbose=False)
+	assert _bytes(p).endswith(b'\na\x002\nb\0')

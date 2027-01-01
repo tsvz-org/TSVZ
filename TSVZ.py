@@ -6811,8 +6811,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						if _isSpecPath(path) and _settled(f) > size:
 							return None  # (a program that takes no lock was writing it just now)
 						line = _readAt(f.fileno(), read, size - read)
-						# (zero bytes at its end: a loss of power left them, no program writes them)
-						if line.endswith(b'\0') or _leftBehind(f.fileno()) if _isSpecPath(path) else not line.strip(b'\0'):
+						# (zero bytes alone: a loss of power left them. At the end of a line they can be a program's own, .nsvz's delimiter)
+						if not line.strip(b'\0') or _isSpecPath(path) and _leftBehind(f.fileno()):
 							torn = size - read  # (never committed, and nobody goes on with it)
 						else:
 							size, stamp = read, None  # (a program that writes in blocks, `prog >> s.tsvz &`, can be within it, and goes on with it behind the text)
