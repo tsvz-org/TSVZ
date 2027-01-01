@@ -1298,8 +1298,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
     file (of 1 ms each: 200 rows a second; in 5.35 beside 50, with the same few lost rows).
   - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. (Beside some 165 jobs a second that a script on the server added, a client that ran one `tsvz popitem` of 5.36 after another lost 98 jobs in 505, and 36 lines came that nobody wrote: two rounds of 45 s, NFSv4.1.) A `scrub` asks the
     server where the file ends before it writes there and before it cuts (5.35; not before the cut where its own host appends too, or after 2 s).
-  - **On NFSv4.1 with CentOS 7 as the client several workers on one list can hang,** for 30 s and more, or until that machine restarts (then a Ctrl-C does not end them, and a shell's `>>` to the list hangs too), or end with `Bad file descriptor`: in every version, as the kernel there fails to give back
-    what the server had left to it (`nfs4_lock_delegation_recall`; proposed, not approved yet). The way out: mount it as NFSv3 (`vers=3`), on which none hung.
+  - **On NFSv4.1 programs on a client can hang where several of them write to one store or take from one list,** for some minutes or until that machine restarts (then a Ctrl-C does not end them, and a shell's `>>` to it hangs too; its lock can stay at the server, and hold up the other hosts), or end with
+    `Bad file descriptor`. Seen with CentOS 7 (3.10.0-1160) and Rocky 8 (4.18.0-553), in every version, beside a writer on the file server and between two clients: the client's kernel gives a file back that the server had left to it (a delegation), and waits for a lock of its own (proposed, not approved yet). The way out:
+    mount it as NFSv3 (`vers=3`), on which none hung. Or `sysctl fs.leases-enable=0` on a Linux server, before the share is mounted: then it leaves no file to a client, and none hung in 123 runs of a minute, where 6 of 127 did with leases. But every program of that host goes without leases then: a rewrite by `tsvz` on its
+    own disks cuts a file as on a share, and a file server that uses them (Samba) loses its oplocks.
   - **A block on a share.** Where `>>`, from any host, appends more than the rewrite has room for (some 12 KB, more for a large store) just as it begins to write, the rewrite fails, exit 1, and the old text stays (5.35):
     run it again. Of a block longer than the store by some 20 KB or more about a page is lost then (of a compressed file the member that held it), and a line made of the front of one row and the
     end of another can be left, a row that nobody wrote.
@@ -1514,15 +1516,6 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Why: each write waits for the server there. Page by page, which leaves no such line, a rewrite of 1 MB on an NFS share held the lock for 4 s, in 5.34 too; in pieces of what the mount writes with one call 0.2 s.
 - Revisit when: somebody finds such a line.
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
-
-### On NFS a row can be lost where two hosts write to one store at the same moment
-- Kind: deferred
-- What the operator sees: a row that `tsvz set` or `append` wrote on one host, and told as written, is gone without a word where another host wrote to the store within the same millisecond or so. Rare: of the rows that four loops of `tsvz set` on a file server wrote beside four on a client
-  5.36 lost 1 of 44,932, 5.38 none of 54,916; of the jobs that `tsvz append` added there while two `popitem`s on a client took from the list none was lost (0 of 93,246 with the two versions). tsvz-rs up to 0.2.16 loses more; each host that writes needs 0.2.17.
-- Why: an NFS client asks its server for the file's size as it gets the lock, but an older answer, to another program's look at the file, can come in behind that one. It then takes the file for shorter than it is, and writes over the other host's row.
-- The way out: let one host write to the store.
-- Revisit when: 5.39, which is to ask the server in a way that no older answer can undo.
-- Noted: 2027-01-01.
 
 ### A strict append looks at the header before it takes the lock
 - Kind: known limitation (proposed, not approved yet)
