@@ -1045,7 +1045,7 @@ def _byPages(fd, act):
 def _openToRead(path):
 	"""``path``, open to be read: past the client's pages too where this thread has a file of that NFS mount locked (_readsPast)."""
 	f = open(path, 'rb')
-	if (os.fstat(f.fileno()).st_dev, threading.get_ident()) in [past[2:] for past in list(_PAST.values())]:
+	if _PAST and (os.fstat(f.fileno()).st_dev, threading.get_ident()) in [past[2:] for past in list(_PAST.values())]:
 		with _unlessStopped():
 			fcntl.fcntl(f, fcntl.F_SETFL, fcntl.fcntl(f, fcntl.F_GETFL) | _DIRECT)
 	return f
