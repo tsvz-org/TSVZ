@@ -1202,7 +1202,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - What the operator sees: a program's signal handler (SIGUSR1, SIGALRM) sets or reads a row through the `TSVZClient` that the signal
   interrupted, and that request never returns: always through `tsvz serve`; without a server, inside a `clear()` or a delete in a file of
   one column, and in a `.tsv` file inside a request's own reads (on macOS more often). Where it does return, a row can rarely be given twice
-  (38 of 12,377, with a signal every 1.7 ms). 5.21 the same.
+  (38 of 12,377, with a signal every 1.7 ms). 5.21 the same. From 5.38 on (proposed, not approved yet), where a `set` without a server waits for a compressed block and the handler sets the same key, the older value can end up last (30 of 30; 5.36 5 of 30).
 - The way out: set a flag in the handler, and make the request in the program's loop.
 - Why: without a server each request would need a thread of its own, a thread switch for every read, and a Ctrl-C would no longer stop a
   long read; through a server the handler would need a connection of its own.
@@ -1515,10 +1515,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Revisit when: somebody finds such a line.
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
 
-### Four narrow cases beside a compressed block, or of a header, as in 5.36
+### Six narrow cases beside a compressed block, or of a header
 - Kind: deferred
-- What the operator sees: (1) `appendTabularFile(..., header=)` to a `.tsv.gz` whose first block another program is just writing raises at once, and writes nothing. (2) `tsvz append --x-header ... --x-strict` looks at the header before it takes the lock: where another program writes another header just then, the row goes under that one. (3) Where a compressed file's last row has no end and an empty block stands behind it (`printf 'a\t1' | bgzip -c >> s.tsv.gz`), the next append is joined to that row. (4) A `delete` in a new compressed file whose first block is just being written does nothing, exit status 0.
-- Why: found by the last readings of 5.38; each is as old as the part that it is in.
+- What the operator sees: (1) `appendTabularFile(..., header=)` to a `.tsv.gz` whose first block another program is just writing raises at once, and writes nothing. (2) `tsvz append --x-header ... --x-strict` looks at the header before it takes the lock: where another program writes another header just then, the row goes under that one. (3) Where a compressed file's last row has no end and an empty block stands behind it (`printf 'a\t1' | bgzip -c >> s.tsv.gz`), the next append is joined to that row. (4) A `delete` in a new compressed file whose first block is just being written does nothing, exit status 0. (5) A write through a `TSVZClient` that is already closed waits for a block under way before it raises (5.36 raises at once). (6) Where hundreds of clients of one `tsvz serve` wait for the same block, some do not get through to it again at once: they say so, and work on the files from then on; no row is missing.
+- Why: found by the last readings of 5.38; the first four are as in 5.36.
 - Revisit when: the next version.
 - Noted: 2026-12-31, with 5.38.
 
