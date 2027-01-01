@@ -1038,8 +1038,11 @@ def _byPages(fd, act):
 	try:
 		return act()
 	finally:
-		with _unlessStopped():  # (who refuses O_DIRECT refuses it here too, and the write is made by now)
+		try:  # (who refuses O_DIRECT refuses it here too, and the write is made by now)
 			fcntl.fcntl(fd, fcntl.F_SETFL, past[1])
+		except OSError as e:  # (_unlessStopped's rule, without its cost: a cut makes these looks in a loop, and on 3.6 they came late enough to change what it saw)
+			if e.errno is None:
+				raise
 
 
 def _openToRead(path):
