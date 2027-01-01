@@ -2961,8 +2961,14 @@ def _appendOpen(f, payload, codec=None, header=None, tailPolicy='newline', repor
 	if codec:
 		data = _compressBytes(codec, data, memberSize=memberSize)
 		# (one look, and no wait under the lock: who asks for the append has waited, _awaitBlock. A block that a program with no lock has begun since is broken, as up to 5.36)
-		last = _lastByte(f, codec, f.seek(0, os.SEEK_END)) if size and begun else b'\n'
-		if last != b'\n' and (last != b'' or not _holdsNothing(f, codec, size)):  # (b'': an empty member, as `bgzip` ends each of its outputs with, tells nothing of the line in front of it)
+		end = f.seek(0, os.SEEK_END) if size and begun else 0
+		last = _lastByte(f, codec, end) if end else b'\n'
+		while last == b'' and end > 0:  # (an empty member, as `bgzip` ends each of its outputs with, tells nothing: the one in front of it does)
+			at = max(end - _LAST_MEMBER_MAX, 0)
+			f.seek(at)
+			end = at + f.read(end - at).rfind(_CODECS[_CODEC_NAMES[codec]][3])
+			last = _lastByte(f, codec, end) if end > 0 else b'\n'
+		if last != b'\n':
 			data = _compressBytes(codec, b'\n') + data
 	fd = f.fileno()
 	start = f.seek(0, os.SEEK_END)

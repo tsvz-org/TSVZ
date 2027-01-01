@@ -41102,6 +41102,16 @@ def _text_of(p):
 		return list(f)
 
 
+@pytest.mark.parametrize('empties', [1, 3, 1500])
+@pytest.mark.parametrize('suffix', ['tsv.gz', 'tsvz.gz', 'tsv.bz2', 'tsv.xz'])
+def test_an_append_behind_an_empty_block_writes_no_empty_line_behind_a_row_that_has_its_end(tmp_path, suffix, empties):
+	# (every `bgzip >> s.tsv.gz` ends in an empty block: each append behind it put an empty line first, which `zcat jobs | while read j` took for a job)
+	p = str(tmp_path / ('s.' + suffix))
+	_touch(p, _member(suffix, b'k\tv\na\t1\n') + _member(suffix, b'') * empties)
+	assert _run('append', p, 'b', '2')[0] == 0
+	assert TSVZ._decodeMembers(suffix.rpartition('.')[2], _bytes(p))[0] == b'k\tv\na\t1\nb\t2\n'
+
+
 @pytest.mark.parametrize('request_', ['delete', 'pop', 'popitem'])
 @pytest.mark.parametrize('by', ['command', 'client'])
 @pytest.mark.parametrize('text', [b'7\t1\n8\t2\n', b'7\n8\n'], ids=['two columns', 'a list'])
