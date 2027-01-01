@@ -572,6 +572,19 @@ Where a copy has taken rows so, do not remove it: it holds every row since. Stop
 compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz`. (With several, join them in the order of their numbers first:
 `cat jobs.tsvz jobs.tsvz.1 jobs.tsvz.2 > jobs.new`, `mv jobs.new jobs.tsvz`, and remove the numbered ones.)
 
+## Upgrading to 5.39 from 5.38
+
+The file formats are unchanged. Restart a running `tsvz serve`.
+
+**Upgrade if you `scrub` a store while a program appends to it with `prog >> store &`.** Most programs write in blocks where their output is no terminal, and a block ends within a line. A scrub of 5.38 that met such a front of a line dropped it (`.tsvz`) or gave it an end (`.tsv`), and its rest became a line that nobody wrote: beside 1,000 bytes every 40 ms nearly each scrub lost a row so, now none. Only a scrub, and a `clear` of a `.tsvz` store: an `append` or `set`, and a `TSVZed`'s `rewrite()` of a `.tsv` file, [still cut or end such a line](docs/limitations.md#an-append-or-a-tsvzeds-rewrite-beside-a-program-that-writes-in-blocks-breaks-its-line). `prog | tsvz append store -` breaks none.
+
+**What a script would notice:**
+- After a scrub the file can still end within a line, where another program has the file open or that cannot be told (a share, a Mac). What a `>>` adds then goes on with that line. Without such a program, that line goes or gets its end, as before.
+- `tsvz pop` and `popitem` print their row before any warning. One that was killed as it stood in a warning that nobody reads had taken its job and printed nothing.
+- An append behind `printf 'a\t1' | bgzip >> s.tsv.gz` (a last row without its end, and an empty block) is no longer joined to that row.
+- A `delete` or `pop` in a new compressed file, and `appendTabularFile(..., header=)`, wait for its first block: the one did nothing, the other raised.
+- `--x-header ... --x-strict` refuses a row also where another program writes another header just before it.
+
 ## Upgrading to 5.38 from 5.36
 
 5.37 was not released; its changes are in 5.38. The file formats are unchanged. Restart a running `tsvz serve`.
@@ -584,7 +597,7 @@ Without either there is little to gain. Job lists in particular work as in 5.36.
 
 **Three things are worse than in 5.36,** the last two rare:
 - **A write to a compressed file can wait for as long as others go on writing blocks into it** (`cat big.gz >> store`). Killed meanwhile it has written nothing; a `TSVZClient`'s `timeout` does not end this wait, and what its other threads ask of it, a `close()` too, waits with it, as for a lock. Though nothing is under way, a write also takes up to 1 s longer to a store changed less than 2 s ago whose last block is over about 1 MB compressed (a `gzip -c` of it just written, or a copy), or whose text stops within a row (`printf 'a\t1' | gzip > s.tsv.gz`) or is cut short, as a killed program leaves it.
-- A `tsvz popitem` from a damaged compressed list that is killed while it stands in a warning that nobody reads [has taken its job](docs/limitations.md#a-popitem-killed-in-a-warning-can-lose-its-job) without printing it.
+- A `tsvz popitem` from a damaged compressed list that is killed while it stands in a warning that nobody reads has taken its job without printing it (fixed in 5.39).
 - A `TSVZed` that writes to a `.tsv.gz`, `.bz2` or `.xz` file within 2 s after a program was killed within a block there puts its row behind the cut block: `tsvz` reads it, `gzip -dc` stops in front of it, and `tsvz verify` exits 1, until a `TSVZed` writes the file again 2 s or more later, or a `tsvz scrub`. 5.36 built the file anew at once.
 
 **What a script would notice:**

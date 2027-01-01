@@ -1619,3 +1619,11 @@ entries go last, in the same commit as the change:
 - Original design was wrong because: a print was taken for a step that ends.
 - Lesson: no lock that others wait for is held over a write to somebody who may not read. Mend it in the one function that all of them pass, not at each place. Only the library's own locks: what a program holds by get_file_obj() can be held for ever, and what was said under it was never said.
 
+
+## 2026-12-31 TSVZ 5.39: a scrub leaves the line that a program is within to that program
+- Changed: where a plain file ends within a line as a `scrub` reads it (or a `clear` a `.tsvz` store), that front stays as it is, behind what is written, unless nobody else has the file open (a lease tells, on a disk of the machine's own). It was dropped from a `.tsvz`
+  store and got an end in a `.tsv` file. In a list of one column it still gets one: its last line is a job.
+- Why we had to change: beside a program that wrote 1,000 bytes every 40 ms, 192 rows were gone after some 300 scrubs of a `.tsvz` store (84 of them gave up), and 105 lines that nobody wrote were in a `.tsv` file; now none. tsvz-rs 0.2.16 had the same fault.
+- Original design was wrong because: a line without its end that stands still for 10 ms was taken for one that a killed program or an editor left. Most programs write in blocks where their output is no terminal, and pause within a line.
+- Not changed: an append has no place for its row but behind that front, so it still cuts it off or ends it. And the same wait for a compressed job list was built and taken out again: it was worse beside a script that works today.
+- Lesson: what may still be going on is not yours to clear away: leave it at the end, where its writer goes on with it. What only reads the same either way (a file that keeps its last line without an end) is no reason to touch it.
