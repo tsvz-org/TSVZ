@@ -1007,7 +1007,13 @@ _PAST, _DIRECT = {}, getattr(os, 'O_DIRECT', 0)
 def _readApart(fd, length):
 	"""os.read() for a file that is read past the client's pages (_readsPast): into memory that nothing else uses and that a fork() shares. Into Python's own, such a read is not to run beside
 	a fork() in another thread (open(2), O_DIRECT): who writes to a page of it then, and any object may lie there, gets a copy, and what the server sends goes to the old page. Rows were lost so."""
-	with mmap.mmap(-1, length) as there:
+	try:
+		there = mmap.mmap(-1, length)
+	except OSError as e:  # (ENOMEM, or EAGAIN: it says nothing of the file, as os.read()'s MemoryError does. As an OSError it passed for damage: mapToFile() wrote over what others had appended)
+		if e.errno is None:  # (a signal handler's: _unlessStopped)
+			raise
+		raise MemoryError(str(e))
+	with there:
 		return there[:os.readv(fd, [there])]
 
 
