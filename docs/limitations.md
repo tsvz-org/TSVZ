@@ -1556,10 +1556,11 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - A `tsvz serve`, a `TSVZClient` or a `TSVZed` can go on answering from before that write wherever it takes no lock ("missing", an old row), until the store is next written to, as in 5.39.
   - Where the step is not a whole second, a `pop` or `popitem` through a `tsvz serve` or a `TSVZClient` can give a job that another program has taken already, where that program has also scrubbed the store and added a
     row within the same step as the server's or client's own last `pop` (a store of two columns or more), as in 5.39.
-  - A plain `tsvz` command is concerned in two cases only. A `pop` or `popitem` of a compressed `.tsvz` store that a killed writer left ending within a line, or within a member, can give a job again until the next
-    write (on NFS 5.39 was right there). On a local disk whose times go in steps of a few ms, a command can miss a write over the store that comes within one step of the last one before it read, as in 5.39.
+  - A plain `tsvz` command is concerned in two cases only, both as in 5.39. Where a killed writer left the store ending within a line, or within a member, a `scrub` of a compressed one can leave out such a row and
+    bring back the one that was taken, and a `pop` or `popitem` of a `.tsvz` store that is not compressed can give a job again. And on a local disk whose times go in steps of a few ms, a command can miss a write over
+    the store that comes within one step of the last one before it read.
 - Why: TSVZ takes an equal file number, size and time for equal content wherever it takes no lock, and a server or a client also under a lock once it has compared the bytes there, as in 5.39. A `pop`, a `popitem`,
-  a `setdefault`, a `scrub` and a `TSVZed`'s `rewrite()` compare them under the lock on NFS and where the time is a whole second; of a compressed part that ends within a line or a member nothing is known to compare.
+  a `setdefault`, a `scrub` and a `TSVZed`'s `rewrite()` compare them under the lock on NFS and where the time is a whole second; of a compressed part that ends within a line or a member nothing is known to compare: a `pop` reads it anew there, a `scrub` does not yet.
   The cure for the rest (a look counts only once the file's last write is older than that step) is not designed yet: it needs the server's clock.
 - Revisit when: the next version.
 - Noted: 2027-01-02, with 5.40.

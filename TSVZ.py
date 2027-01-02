@@ -12155,8 +12155,9 @@ class _ServeStore(object):
 			except OSError:
 				return False
 			# (Under the lock the bytes are compared where the file's times do not tell, _timesTell: a `popitem` gave a job that another host had taken and scrubbed away. On NFS only once after a read
-			# without the lock. Not where nothing is known of a .tsvz part, which ends within a member or a line)
-			doubt = f is not None and path == self.parts[-1] and not _timesTell(f, st, self.past) and (self.known or not self.spec)
+			# without the lock. Where nothing is known of a .tsvz part, which ends within a member or a line, it is read anew under the locks that let it be, _atomic)
+			doubt = f is not None and path == self.parts[-1] and not _timesTell(f, st, self.past) and (
+				self.known or not self.spec or _HELD.get(f.fileno(), (None,))[0] in ('ofd', 'flock'))
 			if (doubt or stamp != self.stamps.get(path)) and (path != self.parts[-1] or not self._follow(path, stamp, log, f, doubt)):
 				if doubt:
 					self.parts = None  # (the look without the lock goes by the stamp and reads nothing again: a pop of a .tsvz store with a lockf lock, and on Windows, looked without an end)

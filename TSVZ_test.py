@@ -39147,7 +39147,8 @@ def test_a_write_over_a_store_judges_what_follows_as_it_is_under_the_lock(tmp_pa
 	('s.tsvz', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n'),
 	('s.tsvz', b'a\t1\nb\t2\nx', b'a\t1\nc\t3\nx'),
 	('s.tsvz.1', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n'),
-	('s.tsvz.gz', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n')], ids=['two', 'two no end', 'two gz', 'tsvz', 'tsvz tail', 'tsvz part', 'tsvz gz'])
+	('s.tsvz.gz', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n'),
+	('s.tsvz.gz', b'a\t1\nb\t2\nx', b'a\t1\nc\t3\nx')], ids=['two', 'two no end', 'two gz', 'tsvz', 'tsvz tail', 'tsvz part', 'tsvz gz', 'tsvz gz within a line'])
 def test_a_pop_where_the_files_times_are_in_whole_seconds_gives_no_row_that_another_host_has_taken(tmp_path, monkeypatch, times, name, text, now):
 	# (ext3: another host takes a row, scrubs, and adds one of the same length within the second of the last look, and inode, length and times are as they were. The row that it had taken was
 	# given again, and a `setdefault` of the new one's key wrote a row over it)
