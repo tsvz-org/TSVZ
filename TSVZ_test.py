@@ -36682,6 +36682,16 @@ def test_the_type_of_a_file_on_mergerfs_is_that_of_the_branch_that_has_it(monkey
 	assert found == kind
 
 
+def test_a_time_limit_that_a_signal_handler_raises_while_the_mount_is_looked_up_reaches_the_program(monkeypatch):
+	# (it passed for "no NFS", and that was kept for the life of the process: reads went by the client's pages again)
+	def stop(path, mode):
+		raise TimeoutError('time is up')
+	with monkeypatch.context() as m:
+		m.setattr(TSVZ, 'open', stop, raising=False)
+		with pytest.raises(TimeoutError):
+			TSVZ._mountType(7)
+
+
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='/proc/self/mountinfo')
 def test_the_type_of_a_real_files_mount_is_found(tmp_path):
 	# (against the device number, which leads to the mount of every file system but btrfs. Needs Linux 3.15, or CentOS 7.2)
@@ -39107,6 +39117,27 @@ def test_a_scrub_in_whole_seconds_of_a_file_whose_last_line_has_no_end_writes_it
 	assert _run('scrub', p)[0] == 0
 	monkeypatch.undo()
 	assert TSVZ.readTabularFile(p, header='', verbose=False, strict=False) == TSVZ.readTabularFile(want, header='', verbose=False, strict=False)
+
+
+def test_a_write_over_a_store_judges_what_follows_as_it_is_under_the_lock(tmp_path, monkeypatch, times):
+	# (a scrub looks before the lock at what was appended since it read. Rewritten to the same length within the same step since, that has the stamp of the look, and what the look saw was judged:
+	# a line that another program had not finished writing was moved)
+	p, text, lock = str(tmp_path / 's.tsv'), b'a\t1\na\t2\n', TSVZ._pathLock
+	_touch(p, text)
+	os.utime(p, ns=times)
+	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))  # (the change time is in whole seconds there too: here it is not)
+	expect, digest = TSVZ._specStamp(os.stat(p)), TSVZ._sha256()
+	digest.update(text)
+	_append_external(p, b'b\t3\n')
+	os.utime(p, ns=times)
+
+	def then(path):  # (between the look and the lock: the appended line is written again, to the same length, and is not at its end yet)
+		_touch(p, text + b'b\t3x')
+		os.utime(p, ns=times)
+		return lock(path)
+	monkeypatch.setattr(TSVZ, '_pathLock', then)
+	assert TSVZ._specRewriteInPlace(p, b'a\t2\n', expect=expect, known=((None, None), len(text), digest)) is None
+	assert _bytes(p) == text + b'b\t3x'
 
 
 @pytest.mark.parametrize('name, text, now', [

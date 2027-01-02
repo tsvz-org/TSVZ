@@ -984,7 +984,9 @@ def _mountType(fd):
 			return kind
 		with open(os.getxattr(fd, 'user.mergerfs.fullpath'), 'rb') as kept:  # (it joins several file systems, and says where on one of them the file is)
 			return _mountType(kept.fileno())
-	except (OSError, AttributeError):  # (no /proc, an older kernel, or a mount that this process does not see)
+	except (OSError, AttributeError) as e:  # (no /proc, an older kernel, or a mount that this process does not see)
+		if getattr(e, 'errno', 0) is None:  # (a signal handler's: _unlessStopped)
+			raise
 		return None
 
 
@@ -6991,7 +6993,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 						found = _readAfter(f, known, asRead=stamp == begun and not codec)
 						if found is None:
 							return None
-						if stamp != expect:
+						if stamp != begun or b'\n' in found[0]:  # (else nothing came, and what follows is the line that had no end as it was read: see below)
 							size, rest = found[1][1], found[0]
 					if begun is not None and stamp != begun and (size <= begun[1] or rest and (
 							_decodeMembers(codec, rest)[1] if codec else not rest.endswith(b'\n'))):
