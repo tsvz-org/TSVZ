@@ -38723,6 +38723,24 @@ def test_no_memory_for_a_read_on_nfs_is_a_memory_error_and_writes_over_no_row(tm
 
 
 @_needs_ofd
+@pytest.mark.parametrize('call', [lambda p: TSVZ.appendTabularFile(p, ['b', '2'], verbose=False), TSVZ.scrubTabularFile], ids=['append', 'scrub'])
+def test_a_signal_handlers_error_in_a_mapping_on_nfs_comes_out_as_it_is(tmp_path, monkeypatch, call):
+	# (it has no number, and is the program's own: as a MemoryError the program's `except TimeoutError` missed it)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\na\t2\n')
+
+	def limit(*args):
+		raise TimeoutError('limit')
+	monkeypatch.setattr(TSVZ, 'mmap', types.SimpleNamespace(mmap=limit))
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	monkeypatch.setattr(TSVZ, '_DIRECT', os.O_NONBLOCK)  # (a local disk takes no read of any length with O_DIRECT)
+	with pytest.raises(TimeoutError, match='limit'):
+		call(p)
+	assert _bytes(p) == b'a\t1\na\t2\n'
+
+
+@_needs_ofd
 @pytest.mark.parametrize('kind', ['ofd', 'lockf'])
 def test_a_file_on_nfs_that_a_program_lets_go_of_is_closed(tmp_path, monkeypatch, kind):
 	# (what reads it must not hold it: its lock would stay)
