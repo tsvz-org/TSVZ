@@ -38637,6 +38637,7 @@ def test_what_is_read_past_an_nfs_clients_pages_goes_into_memory_that_a_fork_sha
 		os.waitpid(pid, 0)
 		made.append(len(data))
 		return len(data)
+	apart, mapped = [], os.readv
 	for where in 'disk', 'nfs':
 		p = str(tmp_path / where / ('s' + ext))
 		os.mkdir(os.path.dirname(p))
@@ -38646,8 +38647,8 @@ def test_what_is_read_past_an_nfs_clients_pages_goes_into_memory_that_a_fork_sha
 			_touch(p, pack(b'late\tL\n'))
 		os.utime(p, (1, 1))  # (at rest: what a disk tells of an unfinished line by who has the file open, a share tells by its time)
 		with monkeypatch.context() as m:
-			if where == 'disk':
-				m.setattr(os, 'readv', lambda *args: pytest.fail('a disk is read as it ever was'))
+			if where == 'disk':  # (noted, not failed: what is no Exception ends a store's writer thread, and its caller waits for ever)
+				m.setattr(os, 'readv', lambda fd, buffers: apart.append(bool(TSVZ._PAST)) or mapped(fd, buffers))
 			else:
 				m.setattr(TSVZ, '_SERVED', {})
 				m.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
@@ -38659,6 +38660,7 @@ def test_what_is_read_past_an_nfs_clients_pages_goes_into_memory_that_a_fork_sha
 		given.append((said, [_bytes(os.path.join(at, name)) for at, _, names in os.walk(os.path.dirname(p)) for name in sorted(names)]))
 	assert not heap and given[0] == given[1]
 	assert made or (do, what) == (('scrub',), 'parts')  # (which writes a new file)
+	assert all(apart)  # (a disk is read as it ever was: no mapping where nothing is read past a client's pages. A run that takes every lock as on NFS reads it so too)
 
 
 @_needs_ofd
