@@ -588,6 +588,8 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 The file server then sends the store once for each row that comes (10 MB at 20 rows a second: 200 MB a second; 5.39: 11). So where many hosts write to a store all the time, keep it small (`scrub` it), or ask once for all: `client.items()`, not `client[key]` in a loop or `dict(client)`.
 
+On a file server whose file times go in steps of 10 ms (most go by 1 or 4 ms), where several hosts take and add jobs all the time, one in some 2,000 [can now be lost or given twice](docs/limitations.md#where-file-times-are-coarse-a-server-or-a-client-can-answer-from-memory-that-is-no-longer-the-file).
+
 **Upgrade if programs on several hosts use a store on NFS.** The file formats are unchanged. Restart a running `tsvz serve`.
 
 **What a script would notice:**
