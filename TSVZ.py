@@ -808,13 +808,14 @@ def _fileKnown(fd, end=None):
 	return _fileIdentity(st), size, digest
 
 
-def _readAfter(f, known, rest=True):
+def _readAfter(f, known, rest=True, asRead=False):
 	"""``(rest, known, endsLine)``: what the open binary file ``f`` holds after the bytes ``known`` (``(identity,
 	size, digest)``) says it holds, what is known of it once that is read, and whether what follows begins a line: those
 	bytes end one or are none, or it begins with their last line's end, as an append of TSVZ's own does. (Not where they end in a zero byte, as a loss of
 	power can leave a line: with its end it is a damaged one, which was read as a row or a deletion without.) None when
 	``known`` is None, or the file is not one that begins with them: another file (an
-	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'')."""
+	identity of None stands for any), shorter, or other bytes there. Without ``rest`` nothing of what follows is read (b'').
+	``asRead``: the file was not written to since a scrub read it, and its last line may have no end: ``known`` has one there, in the place of zero bytes (_legacyRawLine, _linesKnown)."""
 	if known is None:
 		return None
 	identity, size, digest = known
@@ -823,11 +824,13 @@ def _readAfter(f, known, rest=True):
 	reader = _HashingReader(f, _Crc32() if isinstance(digest, _Crc32) else None)
 	f.seek(0)
 	last = b''
-	while reader.size < size:
-		chunk = reader.read(min(1 << 20, size - reader.size))
+	while reader.size < size - asRead:
+		chunk = reader.read(min(1 << 20, size - asRead - reader.size))
 		if not chunk:
 			return None  # shorter now
 		last = chunk[-1:]
+	if asRead:
+		last = reader._took(f.read(1).strip(b'\0') or b'\n')
 	if reader.digest.digest() != digest.digest():
 		return None
 	rest = reader.read() if rest else b''
@@ -6977,9 +6980,8 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
-					if expect is not None and (stamp != expect or known and not st.st_mtime_ns % 10 ** 9 and (codec or known[1] <= size and _endsLine(f, known[1]))):
-						# (whole seconds say nothing of the rest of one, as in _writeFileStarted. Not where what was read ends within a line: ``known`` has an end there, which the file has not)
-						found = _readAfter(f, known)
+					if expect is not None and (stamp != expect or known and not st.st_mtime_ns % 10 ** 9):  # (whole seconds say nothing of the rest of one, as in _writeFileStarted)
+						found = _readAfter(f, known, asRead=stamp == begun and not codec)
 						if found is None:
 							return None
 						if stamp != expect:

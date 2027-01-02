@@ -39015,9 +39015,17 @@ def test_a_read_under_the_lock_of_a_compressed_list_of_no_byte_keeps_a_lockf_loc
 
 @pytest.mark.parametrize('name, text, now', [
 	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n'),
+	('jobs.tsv', b'job1\njob2\njob3', b'job2\njob3\njob4'),
+	('jobs.tsv', b'job1\njob2\njob3\x00\x00', b'job2\njob3\njob4\x00\x00'),
 	('jobs.tsv.gz', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n'),
 	('s.tsv', b'h\t0\na\t1\nb\t2\n', b'h\t0\nb\t2\nc\t3\n'),
-	('s.tsvz', b'a\t1\nb\t2\n', b'b\t2\nc\t3\n')])
+	('s.tsv', b'h\t0\na\t1\nb\t2', b'h\t0\nb\t2\nc\t3'),
+	('s.tsv', b'h\t0\na\t1\nb\t2\x00\x00', b'h\t0\nb\t2\nc\t3\x00\x00'),
+	('s.tsv.gz', b'h\t0\na\t1\nb\t2\n', b'h\t0\nb\t2\nc\t3\n'),
+	('s.tsvz', b'a\t1\nb\t2\n', b'b\t2\nc\t3\n'),
+	('s.tsvz', b'a\t1\nb\t2\nx', b'b\t2\nc\t3\nx'),
+	('s.tsvz.gz', b'a\t1\nb\t2\n', b'b\t2\nc\t3\n')],
+	ids=['list', 'list no end', 'list zeros', 'list gz', 'two', 'two no end', 'two zeros', 'two gz', 'tsvz', 'tsvz tail', 'tsvz gz'])
 def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_within_one(tmp_path, monkeypatch, name, text, now):
 	# (ext3: another host takes a row and adds one of the same length within the second in which the scrub has read, and inode, length and times are as they were. The new row was lost and
 	# the taken one was back)
@@ -39042,14 +39050,19 @@ def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_with
 	assert came and TSVZ.readTabularFile(p, header='', verbose=False, strict=False) == TSVZ.readTabularFile(want, header='', verbose=False, strict=False)
 
 
-@pytest.mark.parametrize('text, left', [(b'job1\njob2\njob3', b'job1\njob2\njob3\n'), (b'job1\njob2\x00\x00', b'job1\njob2\n')], ids=['no end', 'zero bytes'])
-def test_a_scrub_in_whole_seconds_of_a_list_whose_last_line_has_no_end_writes_it(tmp_path, monkeypatch, text, left):
-	# (what the read took has an end there that the file has not: to compare it said at each try that the file had changed, and the scrub wrote nothing)
-	p = str(tmp_path / 'jobs.tsv')
-	_touch(p, text)
+@pytest.mark.parametrize('name, text', [
+	('jobs.tsv', b'job1\njob2\njob3'), ('jobs.tsv', b'job1\njob2\x00\x00'), ('jobs.tsv', b'job1\n\x00\x00'), ('s.tsv', b'a\t1\nb\t2'), ('s.tsv', b'a\t1\nb\t2\x00\x00'),
+	('s.tsvz', b'a\t1\nb\t2\nx')], ids=['list no end', 'list zeros', 'list of zeros behind', 'two no end', 'two zeros', 'tsvz tail'])
+def test_a_scrub_in_whole_seconds_of_a_file_whose_last_line_has_no_end_writes_it(tmp_path, monkeypatch, name, text):
+	# (what the read took has an end there that the file has not: to compare the two as they are said at each try that the file had changed, and the scrub wrote nothing)
+	p, want = str(tmp_path / name), str(tmp_path / ('want.' + name))
+	for path in p, want:
+		_touch(path, text)
 	os.utime(p, (1700000000,) * 2)
 	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))
-	assert _run('scrub', p)[:1] == (0,) and _bytes(p) == left
+	assert _run('scrub', p)[0] == 0
+	monkeypatch.undo()
+	assert TSVZ.readTabularFile(p, header='', verbose=False, strict=False) == TSVZ.readTabularFile(want, header='', verbose=False, strict=False)
 
 
 @_needs_ofd
