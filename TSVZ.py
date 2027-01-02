@@ -1092,7 +1092,7 @@ def _onNfs(fd):
 
 def _openToRead(path):
 	"""``path``, open to be read, as every read of a store opens it: on NFS past the client's pages, one of which can be wrong behind a right length and time (_readsPast), for as long as the client
-	likes. So what was read without the lock is right under it where the file's _specStamp, which the server gives there, is the same."""
+	likes. So what was read without the lock was right then; what came since within one step of the server's clock shows in no _specStamp, and is compared under the lock (_timesTell)."""
 	f = open(path, 'rb')
 	if _onNfs(f.fileno()):
 		_readsApart(f)
@@ -6916,6 +6916,13 @@ def _specStamp(st):
 	return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _timesTell(f, st, past=False):
+	"""Whether the same length and times say of the file ``f``, open and locked, its os.fstat ``st``, that it holds what was read of it before. Not in whole seconds (ext3; ext4 with inodes of 128 bytes):
+	another program can take a job and add one of the same length within one, and the new job was lost, or the taken one given again. Nor on NFS: a server's clock can go in steps of 10 ms, which no client
+	is told, and some 1 in 1,000 jobs went so. ``past``: what is known was read, or compared, under the lock there."""
+	return bool(st.st_mtime_ns % 10 ** 9) and (past or f.fileno() not in _PAST)
+
+
 def _specFileStamp(path):
 	"""The ``_specStamp`` of the file ``path``, or None when it cannot be looked at."""
 	try:
@@ -6980,7 +6987,7 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
-					if expect is not None and (stamp != expect or known and not st.st_mtime_ns % 10 ** 9):  # (whole seconds say nothing of the rest of one, as in _writeFileStarted)
+					if expect is not None and (stamp != expect or known and not _timesTell(f, st)):
 						found = _readAfter(f, known, asRead=stamp == begun and not codec)
 						if found is None:
 							return None
@@ -9662,9 +9669,8 @@ memoryOnly:{self.memoryOnly}
 					size = seen.size
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(seen) else False  # (any other change is written over)
-					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not os.fstat(f.fileno()).st_mtime_ns % 10 ** 9 and (
+					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not _timesTell(f, os.fstat(f.fileno())) and (
 							_readAfter(seen, self._known) or [True])[0]))):
-						# (A time of whole seconds, as ext3 keeps it, says nothing of the rest of that second: a job taken and one of the same length added within it, and the new one was lost)
 						self._syncFrom(seen, True)
 					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
@@ -11962,6 +11968,7 @@ class _ServeStore(object):
 		self.stopped = False
 		self.parts = self.state = None  # not read yet
 		self.mine = None  # the active part's _specStamp while only this store's own appends came after what was read of it (_append)
+		self.past = False  # whether all that was read of it was read, or compared since, under its lock on NFS (_readsPast)
 		self.given = _formatHeader(header, teeLogger=teeLogger, delimiter=self.delimiter) if header else ['']
 		self.header = self.given  # a loose file's: the header in effect, as _legacyHeader last found it
 		self.mismatch = None  # the line 1 last warned of (_legacyHeader)
@@ -11993,6 +12000,7 @@ class _ServeStore(object):
 				self._loadSpec(reporter, log)
 			else:
 				self._loadLegacy(reporter, log, f)
+			self.past = f is not None and f.fileno() in _PAST
 			self.unreadable = reporter.incomplete()
 			self.stopped = reporter.has('stopped')  # a stop policy ended the read (spec §4.10)
 		except BaseException:  # (a strict header mismatch; a Ctrl-C the program catches): the next request reads again
@@ -12144,26 +12152,27 @@ class _ServeStore(object):
 				stamp = _specStamp(st)
 			except OSError:
 				return False
-			# (Under the lock the bytes are compared where the time is a whole second, as in _writeFileStarted: a `popitem` gave a job that another host had taken and scrubbed away. Not where nothing is
-			# known of a .tsvz part, which ends within a member or a line)
-			whole = f is not None and path == self.parts[-1] and not st.st_mtime_ns % 10 ** 9 and (self.known or not self.spec)
-			if (whole or stamp != self.stamps.get(path)) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
-				if whole:
+			# (Under the lock the bytes are compared where the file's times do not tell, _timesTell: a `popitem` gave a job that another host had taken and scrubbed away. On NFS only once after a read
+			# without the lock. Not where nothing is known of a .tsvz part, which ends within a member or a line)
+			doubt = f is not None and path == self.parts[-1] and not _timesTell(f, st, self.past) and (self.known or not self.spec)
+			if (doubt or stamp != self.stamps.get(path)) and (path != self.parts[-1] or not self._follow(path, stamp, log, f, doubt)):
+				if doubt:
 					self.parts = None  # (the look without the lock goes by the stamp and reads nothing again: a pop of a .tsvz store with a lockf lock, and on Windows, looked without an end)
 				return False
 		return True
 
-	def _follow(self, path, stamp, log, f=None):
+	def _follow(self, path, stamp, log, f=None, doubt=False):
 		"""Replay what was appended to the active part; False when it changed some other way, or, compressed, by a member that is
-		not whole (cut short, damaged or still being written)."""
+		not whole (cut short, damaged or still being written). ``doubt``: the same ``stamp`` does not say here that nothing changed (_timesTell)."""
 		codec = _parsePartName(path).codec
 		if self.known is None or self.stamps.get(path) is None or self.stopped or (not self.spec and self.lineNo <= 1 and any(self.given)):
 			# (no stamp: a read that may be torn, _loadSpec, is made again. A loose file's line 1 is read by a reload, which tells
 			# whether it is the header, also once it is whole)
 			return False
+		past = f is not None and f.fileno() in _PAST
 		try:
 			if f is not None:
-				raw = self._rest(f, stamp, not stamp[2] % 10 ** 9)  # (stamp[2]: the time, st_mtime_ns)
+				raw = self._rest(f, stamp, doubt)
 			else:  # A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
 				with (contextlib.suppress() if self.spec else _readLock(path)), _openToRead(path) as f:
 					raw = self._rest(f, stamp)
@@ -12200,22 +12209,22 @@ class _ServeStore(object):
 		finally:
 			reporter.flush()
 		self.offset += end
-		self.known = known
+		self.known, self.past = known, past
 		self.mine = stamp
 		self.stamps[path] = stamp
 		self.parts = parts
 		return True
 
-	def _rest(self, f, stamp, whole=False):
+	def _rest(self, f, stamp, doubt=False):
 		"""What the active part, open as ``f``, holds after the bytes read so far; None when it does not begin with them, or is not
 		the file that ``stamp`` is of, its _specStamp by name (another was put in its place).
 
 		They are all compared, as neither its inode, its size and times nor its last bytes tell an append from a rewrite in place
 		that a row was appended to; but not where only this store's own appends came since (``mine``), which an equal ``stamp`` says
-		only where its time is not ``whole`` seconds (asked so under the lock)."""
+		only without ``doubt`` (_follow)."""
 		if os.fstat(f.fileno()).st_ino != stamp[0]:
 			return None
-		if stamp == self.mine and not whole:
+		if stamp == self.mine and not doubt:
 			f.seek(self.known[1])
 			rest = f.read()
 			if _specStamp(os.fstat(f.fileno())) == stamp:

@@ -38518,15 +38518,47 @@ def test_an_nfs_client_that_refuses_o_direct_writes_as_before(tmp_path, monkeypa
 
 
 @_needs_ofd
-@pytest.mark.parametrize('name', ['s.tsvz', 's.tsv', 's.tsvz.gz'])
-def test_what_was_read_on_nfs_is_not_read_again_under_the_lock_while_nobody_writes(tmp_path, monkeypatch, name):
-	# (the file's times and length, which the server gives there, say so: a `pop` from a store of 100 MB held the lock for 0.5 s to compare it)
-	p, real, compared = str(tmp_path / name), TSVZ._readAfter, []
-	_touch(p, (gzip.compress if name.endswith('.gz') else bytes)(b'k\t1\nj\t2\nl\t3\n'))
-	monkeypatch.setattr(TSVZ, '_readAfter', lambda *args: compared.append(1) or real(*args))
+@pytest.mark.parametrize('name, request_, text, left', [
+	('s.tsv', 'scrub', b'h\t0\na\t1\na\t2\nb\t3', b'h\t0\na\t2\nb\t3\n'), ('s.tsv', 'scrub', b'h\t0\na\t1\na\t2\nb\t3\0\0', b'h\t0\na\t2\nb\t3\n'), ('jobs.tsv', 'scrub', b'j1\n\nj2', b'j1\nj2\n'),
+	('s.tsvz', 'scrub', b'a\t1\na\t2\nb\t', b'#_version_#\t1\na\t2\n'), ('s.tsvz', 'clear', b'a\t1\nb\t', b'')])
+def test_a_last_line_without_its_end_that_nobody_goes_on_with_goes_on_nfs_as_elsewhere(tmp_path, name, request_, text, left):
+	# (compared under the lock with what was read, a .tsv file was each time another one, exit 1, and a killed program's half line stayed in a store for good)
+	p = str(tmp_path / name)
+	_touch(p, text)
+	os.utime(p, (time.time() - 3600,) * 2)
 	with _Share(p):
-		assert _run('popitem', p, 'first')[:2] == (0, 'k\t1\n') and _run('scrub', p)[0] == 0
-	assert not compared
+		code, said, err = _run(request_, p)
+	assert (code, _bytes(p)) == (0, left), err
+
+
+@_needs_ofd
+def test_a_rewrite_on_nfs_keeps_a_row_that_was_changed_in_place(tmp_path):
+	# (the file is compared first, and read into memory only where it is another one: that would take the change away)
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'h\t0\nk\t1')
+	with _Share(p), TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
+		t['k'][1] = '5'
+		t.rewrite(force=True)
+	assert _bytes(p) == b'h\t0\nk\t1\nk\t5\n'
+
+
+@_needs_ofd
+def test_a_handler_on_nfs_compares_what_it_has_read_without_the_lock_once(tmp_path, monkeypatch):
+	# (each comparison reads the whole store from the server, while the lock is held)
+	p, real, compared = str(tmp_path / 's.tsvz'), TSVZ._readAfter, []
+	_touch(p, b''.join(b'k%d\t1\n' % i for i in range(500)))  # (so many that what it has appended itself is not followed without the lock first, _farBehind)
+	monkeypatch.setattr(TSVZ, '_readAfter', lambda *args: compared.append(1) or real(*args))
+	store = TSVZ._ServeStore(p)
+	with _Share(p):
+		given = [store.popitem(False, False, None) for i in range(3)]
+		assert len(compared) == 1
+		store = TSVZ._ServeStore(p, lazy=True)
+		with open(p, 'r+b') as f:  # (read whole under the lock it is not compared at all)
+			TSVZ._lockFile(f)
+			store.reload(None, f)
+			assert store._current(None, f) and len(compared) == 1
+			TSVZ._unlockFile(f)
+	assert given == [['k0', '1'], ['k1', '1'], ['k2', '1']] and _bytes(p).endswith(b'k499\t1\nk0\nk1\nk2\n')
 
 
 @_needs_ofd
@@ -39013,6 +39045,18 @@ def test_a_read_under_the_lock_of_a_compressed_list_of_no_byte_keeps_a_lockf_loc
 			TSVZ._unlockFile(f)
 
 
+@pytest.fixture(params=['whole seconds', pytest.param('steps of 10 ms on nfs', marks=_needs_ofd)])
+def times(request, monkeypatch):
+	"""The times (in ns) that a file has before and after another host's change of the same length, within one step of the clock. On a disk nothing but a whole second can be told from finer ones; on NFS,
+	whose server can keep them in steps of 10 ms, what was read without the lock is compared under it always."""
+	if request.param == 'whole seconds':
+		return (1700000000 * 10 ** 9,) * 2
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	monkeypatch.setattr(TSVZ, '_DIRECT', os.O_NONBLOCK)  # (a flag that does nothing to a file of a local disk)
+	return (1700000000 * 10 ** 9 + 10 ** 7,) * 2
+
+
 @pytest.mark.parametrize('name, text, now', [
 	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n'),
 	('jobs.tsv', b'job1\njob2\njob3', b'job2\njob3\njob4'),
@@ -39026,12 +39070,12 @@ def test_a_read_under_the_lock_of_a_compressed_list_of_no_byte_keeps_a_lockf_loc
 	('s.tsvz', b'a\t1\nb\t2\nx', b'b\t2\nc\t3\nx'),
 	('s.tsvz.gz', b'a\t1\nb\t2\n', b'b\t2\nc\t3\n')],
 	ids=['list', 'list no end', 'list zeros', 'list gz', 'two', 'two no end', 'two zeros', 'two gz', 'tsvz', 'tsvz tail', 'tsvz gz'])
-def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_within_one(tmp_path, monkeypatch, name, text, now):
+def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_within_one(tmp_path, monkeypatch, times, name, text, now):
 	# (ext3: another host takes a row and adds one of the same length within the second in which the scrub has read, and inode, length and times are as they were. The new row was lost and
 	# the taken one was back)
 	p, pack, came = str(tmp_path / name), gzip.compress if name.endswith('.gz') else bytes, []
 	_touch(p, pack(text))
-	os.utime(p, (1700000000,) * 2)
+	os.utime(p, ns=times)
 	assert len(pack(text)) == len(pack(now))
 	write = TSVZ._specRewriteInPlace
 
@@ -39039,7 +39083,7 @@ def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_with
 		if not came:
 			came.append(True)
 			_touch(p, pack(now))
-			os.utime(p, (1700000000,) * 2)
+			os.utime(p, ns=times)
 		return write(*args, **how)
 	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))  # (the change time is in whole seconds there too: here it is not)
 	monkeypatch.setattr(TSVZ, '_specRewriteInPlace', after)
@@ -39053,12 +39097,12 @@ def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_with
 @pytest.mark.parametrize('name, text', [
 	('jobs.tsv', b'job1\njob2\njob3'), ('jobs.tsv', b'job1\njob2\x00\x00'), ('jobs.tsv', b'job1\n\x00\x00'), ('s.tsv', b'a\t1\nb\t2'), ('s.tsv', b'a\t1\nb\t2\x00\x00'),
 	('s.tsvz', b'a\t1\nb\t2\nx')], ids=['list no end', 'list zeros', 'list of zeros behind', 'two no end', 'two zeros', 'tsvz tail'])
-def test_a_scrub_in_whole_seconds_of_a_file_whose_last_line_has_no_end_writes_it(tmp_path, monkeypatch, name, text):
+def test_a_scrub_in_whole_seconds_of_a_file_whose_last_line_has_no_end_writes_it(tmp_path, monkeypatch, times, name, text):
 	# (what the read took has an end there that the file has not: to compare the two as they are said at each try that the file had changed, and the scrub wrote nothing)
 	p, want = str(tmp_path / name), str(tmp_path / ('want.' + name))
 	for path in p, want:
 		_touch(path, text)
-	os.utime(p, (1700000000,) * 2)
+	os.utime(p, ns=times)
 	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))
 	assert _run('scrub', p)[0] == 0
 	monkeypatch.undo()
@@ -39073,25 +39117,44 @@ def test_a_scrub_in_whole_seconds_of_a_file_whose_last_line_has_no_end_writes_it
 	('s.tsvz', b'a\t1\nb\t2\nx', b'a\t1\nc\t3\nx'),
 	('s.tsvz.1', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n'),
 	('s.tsvz.gz', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n')], ids=['two', 'two no end', 'two gz', 'tsvz', 'tsvz tail', 'tsvz part', 'tsvz gz'])
-def test_a_pop_where_the_files_times_are_in_whole_seconds_gives_no_row_that_another_host_has_taken(tmp_path, monkeypatch, name, text, now):
+def test_a_pop_where_the_files_times_are_in_whole_seconds_gives_no_row_that_another_host_has_taken(tmp_path, monkeypatch, times, name, text, now):
 	# (ext3: another host takes a row, scrubs, and adds one of the same length within the second of the last look, and inode, length and times are as they were. The row that it had taken was
 	# given again, and a `setdefault` of the new one's key wrote a row over it)
 	p, pack = str(tmp_path / name), gzip.compress if name.endswith('.gz') else bytes
 	if name.endswith('.1'):
 		_touch(p[:-2], b'z\t0\n')
-		os.utime(p[:-2], (1700000000,) * 2)
+		os.utime(p[:-2], ns=times)
 	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))  # (the change time is in whole seconds there too: here it is not)
 	for act, gives in [(lambda store: store.popitem(True, False, None), ['c', '3']), (lambda store: store.pop('b', False, None), None),
 					   (lambda store: store.setdefault(['c', '9'], False, None), ['c', '3'])]:
 		_touch(p, pack(text))
-		os.utime(p, (1700000000,) * 2)
+		os.utime(p, ns=times)
 		store = TSVZ._ServeStore(p.replace('.1', ''))
 		try:
 			_touch(p, pack(now))
-			os.utime(p, (1700000000,) * 2)
+			os.utime(p, ns=times)
 			assert act(store) == gives
 		finally:
 			store.close()
+
+
+@pytest.mark.parametrize('name', ['s.tsv', 's.tsvz'])
+def test_a_pop_compares_what_was_followed_without_the_lock(tmp_path, monkeypatch, times, name):
+	p = str(tmp_path / name)
+	_touch(p, b'h\t0\na\t1\n')
+	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))
+	store = TSVZ._ServeStore(p)
+	try:
+		store.popitem(True, False, None)  # (on NFS all that is known was looked at under the lock now)
+		kept = _bytes(p)
+		_append_external(p, b'b\t2\n')
+		os.utime(p, ns=times)
+		assert store.length(None) == 2
+		_touch(p, kept + b'c\t3\n')
+		os.utime(p, ns=times)
+		assert store.popitem(True, False, None) == ['c', '3']
+	finally:
+		store.close()
 
 
 @pytest.mark.parametrize('name', ['s.tsv', 's.tsv.gz', 's.tsvz', 's.tsvz.1', 's.tsvz.gz'])
@@ -39120,13 +39183,13 @@ def test_a_pop_after_the_stores_own_append_in_whole_seconds_gives_no_row_that_an
 @pytest.mark.parametrize('name, text, now, gives', [
 	('s.tsvz.gz', b'a\t1\nb\t2\nx', None, ['b', '2']),
 	('s.tsvz', b'a\t1\nb\t2\n', b'a\t1\nc\t3\n', ['c', '3'])], ids=['ends within a line', 'rewritten'])
-def test_a_pop_in_whole_seconds_of_a_compressed_store_ends_under_a_lockf_lock(tmp_path, monkeypatch, name, text, now, gives):
+def test_a_pop_in_whole_seconds_of_a_compressed_store_ends_under_a_lockf_lock(tmp_path, monkeypatch, times, name, text, now, gives):
 	# (under that lock such a store is not read again by its name, and the pop looked again and again without an end: where nothing is known of the part that could be compared, and where the
 	# comparison failed and the look without the lock went by the stamp)
 	p, looks, sync = str(tmp_path / name), [], TSVZ._ServeStore.sync
 	pack = gzip.compress if name.endswith('.gz') else bytes
 	_touch(p, pack(text))
-	os.utime(p, (1700000000,) * 2)
+	os.utime(p, ns=times)
 	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))
 	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'lockf')
 	monkeypatch.setattr(TSVZ, '_HELD', {})
@@ -39140,7 +39203,7 @@ def test_a_pop_in_whole_seconds_of_a_compressed_store_ends_under_a_lockf_lock(tm
 	try:
 		if now:  # (another host has written over it, to the same length, within the same second)
 			_touch(p, pack(now))
-			os.utime(p, (1700000000,) * 2)
+			os.utime(p, ns=times)
 		assert store.popitem(True, False, None) == gives
 	finally:
 		store.close()
@@ -39162,14 +39225,14 @@ def test_a_read_of_a_store_on_nfs_asks_the_server_for_its_length_and_times_once_
 	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n', lambda t: t.rewrite(force=True), b'job2\njob3\njob4\n'),
 	('s.tsv', b'h\t0\na\t1\nb\t2\n', b'h\t0\nb\t2\nc\t3\n', lambda t: t.rewrite(force=True), b'h\t0\nb\t2\nc\t3\n'),
 	('s.tsv', b'h\t0\na\t1\n', b'h\t0\na\t1\n', lambda t: (t['a'].__setitem__(1, '5'), t.rewrite(force=True)), b'h\t0\na\t1\na\t5\n')])  # (a row that was changed in place stays)
-def test_a_rewrite_where_the_files_time_is_in_whole_seconds_keeps_what_came_within_one(tmp_path, name, text, now, does, left):
+def test_a_rewrite_where_the_files_time_is_in_whole_seconds_keeps_what_came_within_one(tmp_path, times, name, text, now, does, left):
 	# (ext3, and ext4 with inodes of 128 bytes: the server's too. The file has the length and the time that the store knows)
 	p = str(tmp_path / name)
 	_touch(p, text)
-	os.utime(p, (1700000000,) * 2)
+	os.utime(p, ns=times)
 	with TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
 		_touch(p, now)
-		os.utime(p, (1700000000,) * 2)
+		os.utime(p, ns=times)
 		does(t)
 	assert _bytes(p) == left
 

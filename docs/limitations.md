@@ -1552,13 +1552,10 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 ### Where file times are coarse a server or a client can answer from memory that is no longer the file
 - Kind: deferred
 - What the operator sees: another program writes the store over, to the same length, within one step of the server's file times.
-  - Times in whole seconds (ext3, ext4 with inodes of 128 bytes, a server with such a disk): a `tsvz serve`, a `TSVZClient` or a `TSVZed` can go on answering from before that write wherever it takes no lock
-    ("missing", an old row), until the store is next written to, as in 5.39. A `pop` or `popitem` of a compressed `.tsvz` store that a killed writer left ending within a line, or within a member, can give a
-    job again so.
-  - Times in steps of 10 ms: where several hosts take and add all the time, lists of one column lost 2 jobs and gave 2 twice of 4,760, and two columns gave 3 twice of 4,838 (5.39: none of 9,468; with steps
-    of 4 ms none of 62,677). Measured on a stand-in, not on a real share.
-- Why: 5.40 takes an equal file number, size and time for equal content. Where the time is a whole second a `pop`, a `popitem`, a `setdefault`, a `scrub` and a `TSVZed`'s `rewrite()` compare the bytes under the
-  lock; nothing else does, and nothing tells a step of 10 ms from a finer one. 5.39 compared them under the lock on NFS. The cure (a look counts only once the file's last write is older than that step) is not
-  designed yet: it needs the server's clock.
+  A `tsvz serve`, a `TSVZClient` or a `TSVZed` can then go on answering from before that write wherever it takes no lock ("missing", an old row), until the store is next written to, as in 5.39. That step is a whole
+  second on ext3, on ext4 with inodes of 128 bytes and on a server with such a disk, elsewhere 1 to 10 ms. A `pop` or `popitem` of a compressed `.tsvz` store that a killed writer left ending within a line, or within
+  a member, can give a job again so.
+- Why: where it takes no lock, TSVZ takes an equal file number, size and time for equal content. A `pop`, a `popitem`, a `setdefault`, a `scrub` and a `TSVZed`'s `rewrite()` compare the bytes under the lock, on NFS
+  and where the time is a whole second. The cure for the rest (a look counts only once the file's last write is older than that step) is not designed yet: it needs the server's clock.
 - Revisit when: the next version.
 - Noted: 2027-01-02, with 5.40.
