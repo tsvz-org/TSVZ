@@ -22,6 +22,7 @@ import errno
 import functools
 import io
 import itertools
+import mmap
 import operator
 import os
 import re
@@ -35,7 +36,7 @@ import sys
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from collections.abc import MutableMapping
-# (binascii and struct are imported here, not where they are used: after a chroot() a program finds no library)
+# (binascii, mmap and struct are imported here, not where they are used: after a chroot() a program finds no library, and a thread that imports one under the lock of a file can wait for ever, _codecModule)
 RESOURCE_LIB_AVAILABLE = True
 try:
 	import resource
@@ -799,7 +800,7 @@ def _fileKnown(fd, end=None):
 	size = 0
 	os.lseek(fd, 0, os.SEEK_SET)
 	while size < end:
-		chunk = os.read(fd, min(1 << 20, end - size))
+		chunk = _read(fd, min(1 << 20, end - size))
 		if not chunk:
 			break
 		digest.update(chunk)
@@ -1006,13 +1007,43 @@ def _served(fd):
 _PAST, _DIRECT = {}, getattr(os, 'O_DIRECT', 0)
 
 
-def _readsPast(fd, device):
+def _readApart(fd, length):
+	"""os.read() for a file that is read past the client's pages (_readsPast): into memory that nothing else uses and that a fork() shares. Into Python's own, such a read is not to run beside
+	a fork() in another thread (open(2), O_DIRECT): who writes to a page of it then, and any object may lie there, gets a copy, and what the server sends goes to the old page. Rows were lost so."""
+	try:
+		there = mmap.mmap(-1, length)
+	except OSError as e:  # (ENOMEM, or EAGAIN: it says nothing of the file, as os.read()'s MemoryError does. As an OSError it passed for damage: mapToFile() wrote over what others had appended)
+		raise MemoryError(str(e))
+	with there:
+		return there[:os.readv(fd, [there])]
+
+
+def _readsApart(f):
+	"""Have the open binary file ``f`` fill its buffer by _readApart from now on."""
+	fd = f.fileno()
+
+	def readinto(buffer):
+		data = _readApart(fd, len(buffer))
+		buffer[:len(data)] = data
+		return len(data)
+	f.raw.readinto, f.raw.readall = readinto, lambda: b''.join(iter(functools.partial(_readApart, fd, _CHUNK), b''))
+
+
+def _read(fd, length):
+	"""os.read(), or _readApart where the file is read past the client's pages."""
+	return _readApart(fd, length) if fd in _PAST else os.read(fd, length)
+
+
+def _readsPast(f, device):
 	"""Have the open file on NFS, which this thread has just locked, read past the pages that its client keeps, until the lock is let go of (_endPast), and ask for its end.
 
 	Such a page can be one that was read by the length from before another host's append, with zero bytes for the rest, and the client takes it for right: a `popitem` moved them up in the place of
 	jobs. Nor does the client drop one for a lock that it grants by itself, as while the server has left the file to it (NFSv4). And as it takes a lock it forgets the length, but the answer to another
 	program's open() or stat(), which the server gave before, can come behind the lock: an append then went over the rows that another host had added since. With O_DIRECT set each look at the end
 	asks the server, and no older answer counts any more."""
+	if hasattr(f, 'raw'):  # (a text file, which get_file_obj() gives, has none: nothing reads it here)
+		_readsApart(f)
+	fd = f.fileno()
 	flags, at = fcntl.fcntl(fd, fcntl.F_GETFL), os.lseek(fd, 0, os.SEEK_CUR)
 	_PAST[fd] = flags, flags & ~os.O_APPEND | _DIRECT, device, threading.get_ident()  # (not beside O_APPEND, which NFS refuses)
 	with _unlessStopped():
@@ -1049,6 +1080,7 @@ def _openToRead(path):
 	"""``path``, open to be read: past the client's pages too where this thread has a file of that NFS mount locked (_readsPast)."""
 	f = open(path, 'rb')
 	if _PAST and (os.fstat(f.fileno()).st_dev, threading.get_ident()) in [past[2:] for past in list(_PAST.values())]:
+		_readsApart(f)
 		with _unlessStopped():
 			fcntl.fcntl(f, fcntl.F_SETFL, fcntl.fcntl(f, fcntl.F_GETFL) | _DIRECT)
 	return f
@@ -1135,7 +1167,7 @@ def _readAt(fd, at, length):
 	if length > 0:
 		os.lseek(fd, at, os.SEEK_SET)
 	while length > 0:
-		chunk = os.read(fd, length)
+		chunk = _read(fd, length)
 		if not chunk:
 			break
 		chunks.append(chunk)
@@ -1224,6 +1256,8 @@ def _inPages(text, says):
 def _sameFirst(fd, codec, first):
 	"""Whether line 1 of the open file, compressed in ``codec``, is that of the member ``first``, whatever program compressed it."""
 	with open(fd, 'rb', closefd=False) as f:
+		if fd in _PAST:
+			_readsApart(f)
 		f.seek(0)
 		try:
 			return _firstLineIn(f, codec) == _decodeMembers(codec, first)[0]
@@ -2632,7 +2666,7 @@ def _lockFile(f, mode=_REWRITE):
 				else:
 					ok = _ofdLock(f, fcntl.F_WRLCK, 1, 1, wait)
 					if ok and nfs:  # (nobody appends from here on: as long as the file is now, it is until the lock is let go of)
-						_readsPast(fd, st.st_dev)
+						_readsPast(f, st.st_dev)
 					ok = ok and (mode == _APPEND or (
 						_ofdLock(f, fcntl.F_WRLCK, 2, 1, wait) and (  # (all of it where a server refuses such a length, EINVAL: lockf would wait for this lock's own byte 1 for ever)
 							nfs and _ofdLock(f, fcntl.F_WRLCK, 0, _NEARLY_ALL, wait) or _ofdLock(f, fcntl.F_WRLCK, wait=wait))))
@@ -2653,7 +2687,7 @@ def _lockFile(f, mode=_REWRITE):
 		if not ok and mode != _READ:
 			fcntl.lockf(f, fcntl.LOCK_EX | now, _NEARLY_ALL if nfs else 0)
 			if nfs:
-				_readsPast(fd, st.st_dev)
+				_readsPast(f, st.st_dev)
 			entry[0], ok = 'lockf', True
 		return ok
 	try:
@@ -6782,7 +6816,7 @@ def _specBackupPart(path, fd, teeLogger=None):
 			with contextlib.suppress(AttributeError, OSError):  # (only root may; Windows has none)
 				os.fchown(copy.fileno(), os.fstat(fd).st_uid, -1)
 			os.lseek(fd, 0, os.SEEK_SET)
-			copy.writelines(iter(functools.partial(os.read, fd, 1 << 20), b''))
+			copy.writelines(iter(functools.partial(_read, fd, 1 << 20), b''))
 			copy.flush()
 			_fsync(copy.fileno())
 	except BaseException:

@@ -38253,6 +38253,11 @@ class _Share(object):
 				data[blind.start:blind.stop] = b'\0' * len(blind)
 			return bytes(data)
 
+		def readv(fd, buffers):
+			data = read(fd, len(buffers[0]))
+			buffers[0][:len(data)] = data
+			return len(data)
+
 		def write(fd, data):
 			if not self.ours(fd, 'write'):
 				return real['write'](fd, data)
@@ -38274,7 +38279,7 @@ class _Share(object):
 				self.cut, self.seen, self.had = len(self.calls) - 1, size, min(self.had, size)
 			real['ftruncate'](fd, size)
 		self.patch = pytest.MonkeyPatch()
-		for name, new in ('lseek', seek), ('fstat', stat), ('read', read), ('write', write), ('ftruncate', cut):
+		for name, new in ('lseek', seek), ('fstat', stat), ('read', read), ('readv', readv), ('write', write), ('ftruncate', cut):
 			self.patch.setattr(os, name, new)
 		self.patch.setattr(fcntl, 'fcntl', control)
 		self.patch.setattr(os, 'posix_fadvise', lambda *args: setattr(self, 'blanks', False))  # (it drops the pages)
@@ -38578,6 +38583,172 @@ def test_a_file_on_nfs_is_read_past_its_clients_pages_while_it_is_locked_and_wri
 			assert state(by_name)[0] == 0
 
 
+def _a_change(p):
+	with TSVZ.TSVZed(p, verbose=False) as t:
+		t['new'] = ['new', '1']
+		t.commitAppendToFile()
+		t['newer'] = ['newer', '2']
+		t.mapToFile()
+
+
+def _a_store(p):
+	store = TSVZ._ServeStore(p)
+	_append_external(p, TSVZ._compressBytes('gz', b'late\tL\n') if p.endswith('.gz') else b'late\tL\n')
+	return store.popitem(False, False, None), store.popitem(True, False, None)
+
+
+@_needs_ofd
+@pytest.mark.parametrize('ext, what', [(ext, what) for ext in ('.tsv', '.tsvz', '.tsv.gz', '.tsvz.gz') for what in ('whole', 'damaged', 'parts') if what != 'parts' or 'z' in ext[:5]])
+@pytest.mark.parametrize('do', [('append', 'n', '1'), ('set', 'key7', 'w'), ('setdefault', 'n', '1'), ('delete', 'key7'), ('pop', 'key7'), ('popitem',), ('popitem', 'first'), ('scrub',), ('clear',),
+								_a_change, _a_store], ids=lambda do: getattr(do, '__name__', None) or ' '.join(do))
+@pytest.mark.filterwarnings('ignore::DeprecationWarning')  # fork() in a process with threads: here on purpose
+def test_what_is_read_past_an_nfs_clients_pages_goes_into_memory_that_a_fork_shares(tmp_path, monkeypatch, do, ext, what):
+	# (open(2): beside a fork() in another thread an O_DIRECT read into the heap gave wrong bytes, and rows were lost. Here each such read is made by a forked child: what it puts into memory
+	# that is not shared stays there)
+	import fcntl
+	pack, real, heap, made, given = functools.partial(TSVZ._compressBytes, 'gz') if ext.endswith('.gz') else bytes, os.read, [], [], []
+
+	def past(f):
+		return fcntl.fcntl(f, fcntl.F_GETFL) & os.O_NONBLOCK and heap.append(1)  # (not ``f``: it would stay open, and locked)
+
+	class File(io.FileIO):
+		def readinto(self, into):
+			return past(self) or super(File, self).readinto(into)
+
+		def readall(self):
+			return past(self) or super(File, self).readall()
+
+	def readv(fd, buffers):
+		data = real(fd, len(buffers[0]))
+		pid = os.fork()
+		if not pid:
+			buffers[0][:len(data)] = data
+			os._exit(0)
+		os.waitpid(pid, 0)
+		made.append(len(data))
+		return len(data)
+	for where in 'disk', 'nfs':
+		p = str(tmp_path / where / ('s' + ext))
+		os.mkdir(os.path.dirname(p))
+		_touch(p, pack(b'key\tv\n') + (pack(_ROWS)[:-20] if what == 'damaged' else b'') + pack(_ROWS) + (b'key1\tcut' if what == 'damaged' and pack is bytes else b''))
+		if what == 'parts':
+			os.rename(p, '{}.1{}'.format(p[:p.index('.tsvz') + 5], p[p.index('.tsvz') + 5:]))
+			_touch(p, pack(b'late\tL\n'))
+		os.utime(p, (1, 1))  # (at rest: what a disk tells of an unfinished line by who has the file open, a share tells by its time)
+		with monkeypatch.context() as m:
+			if where == 'disk':
+				m.setattr(os, 'readv', lambda *args: pytest.fail('a disk is read as it ever was'))
+			else:
+				m.setattr(TSVZ, '_SERVED', {})
+				m.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+				m.setattr(os, 'read', lambda fd, length: past(fd) or real(fd, length))
+				m.setattr(os, 'readv', readv)
+				m.setattr(TSVZ, 'open', lambda name, mode='r', *args, **how: open(name, mode, *args, **how) if 'b' not in mode else {
+					'+' in mode: io.BufferedRandom, '+' not in mode: io.BufferedReader if 'r' in mode else io.BufferedWriter}[True](File(name, mode.replace('b', ''), **how)), raising=False)
+			said = do(p) if callable(do) else _run(do[0], p, *do[1:])[:2]
+		given.append((said, [_bytes(os.path.join(at, name)) for at, _, names in os.walk(os.path.dirname(p)) for name in sorted(names)]))
+	assert not heap and given[0] == given[1]
+	assert made or (do, what) == (('scrub',), 'parts')  # (which writes a new file)
+
+
+@_needs_ofd
+def test_a_file_that_is_read_into_shared_memory_gives_what_it_holds_behind_a_ctrl_c_too(tmp_path, monkeypatch):
+	p, text, rng, real, due, cut = str(tmp_path / 's.tsv'), _ROWS * 40, random.Random(1), os.readv, [], []
+	_touch(p, text)
+
+	def readv(fd, buffers):
+		n = real(fd, buffers)
+		if due:  # (the file's place has moved by then, and the buffered file does not know it)
+			cut.append(n)
+			raise due.pop()
+		return n
+	monkeypatch.setattr(os, 'readv', readv)
+	monkeypatch.setattr(TSVZ, '_CHUNK', 5000)  # (the whole file takes several reads)
+	with open(p, 'r+b') as f, open(p, 'rb') as plain:
+		TSVZ._readsApart(f)
+		assert f.read() == text and f.read(1) == b'' == f.read()
+		for i in range(3000):
+			at, n = rng.randrange(len(text) + 20), rng.choice([0, 1, 50, 9000, 70000, -1])
+			how = rng.choice([lambda f: f.read(n), lambda f: f.readline(), lambda f: f.readinto(bytearray(n % 70000)), lambda f: list(itertools.islice(f, 40)), lambda f: f.peek(5)[:5]])
+			if i % 3 == 0:
+				due.append(KeyboardInterrupt())
+				with contextlib.suppress(KeyboardInterrupt):
+					how(f)
+				due.clear()
+			if i % 3 or i % 2:
+				f.seek(at)
+				plain.seek(at)
+			else:
+				f.seek(-7, os.SEEK_END)
+				plain.seek(-7, os.SEEK_END)
+			assert (how(f), f.tell()) == (how(plain), plain.tell())
+			assert (how(f), f.tell()) == (how(plain), plain.tell())
+	assert cut  # (else no read was interrupted, and nothing above says anything of that)
+
+
+@_needs_ofd
+@pytest.mark.parametrize('method', ['mapToFile', 'hardMapToFile'])
+@pytest.mark.parametrize('ext', ['.tsv', '.tsv.gz'])
+def test_no_memory_for_a_read_on_nfs_is_a_memory_error_and_writes_over_no_row(tmp_path, monkeypatch, capsys, ext, method):
+	# (mmap() says it as an OSError, which passed for damage: what another program had appended was written over. Each mapping that the rewrite makes fails, one a run)
+	pack = gzip.compress if ext.endswith('.gz') else bytes
+	p, real, due, lost, said = str(tmp_path / ('s' + ext)), TSVZ.mmap.mmap, [0], [], []
+
+	def mapping(*args):
+		due[0] -= 1
+		if not due[0]:  # (the first is what `ulimit -v` gives, the second what mlockall() does past its limit)
+			raise OSError(errno.ENOMEM if method == 'mapToFile' else errno.EAGAIN, 'no mapping')
+		return real(*args)
+	monkeypatch.setattr(TSVZ, 'mmap', types.SimpleNamespace(mmap=mapping))
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	monkeypatch.setattr(TSVZ, '_DIRECT', os.O_NONBLOCK)  # (a local disk takes no read of any length with O_DIRECT)
+	for k in itertools.count(1):
+		_touch(p, pack(b'key\tv\n'))
+		due[0] = 0
+		t = TSVZ.TSVZed(p, verbose=False, rewrite_interval=10 ** 6)
+		_stop(t)
+		_append_external(p, pack(b'other\tjob\n'))
+		due[0] = k
+		getattr(t, method)()
+		left, due[0], out = due[0], 0, capsys.readouterr().out
+		rows = TSVZ.readTabularFile(p, verifyHeader=False, verbose=False)  # (as a failed rewrite leaves the file)
+		t.close()
+		if left > 0:  # (it makes no more than k - 1)
+			break
+		lost += [] if 'key' in rows and 'other' in rows else [k]
+		said += [k] if 'MemoryError' in out else []
+	# (said: the look at the end, what was appended, and the read that takes it in; nothing is written by then)
+	assert not lost and said[:3] == [1, 2, 3], (lost, said)
+
+
+@_needs_ofd
+@pytest.mark.parametrize('kind', ['ofd', 'lockf'])
+def test_a_file_on_nfs_that_a_program_lets_go_of_is_closed(tmp_path, monkeypatch, kind):
+	# (what reads it must not hold it: its lock would stay)
+	reads, real = [], os.readv
+	monkeypatch.setattr(os, 'readv', lambda fd, buffers: reads.append(fd) or real(fd, buffers))
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', kind)
+	monkeypatch.setattr(TSVZ, '_HELD', {})  # (what was let go of stays noted here, and is not for the next test)
+	monkeypatch.setattr(TSVZ, '_PAST', {})
+	monkeypatch.setattr(TSVZ, '_SERVED', {})
+	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
+	p = str(tmp_path / 's.tsv')
+	_touch(p, b'a\t1\n')
+	gc.disable()
+	try:
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore', ResourceWarning)
+			f = open(p, 'r+b')
+			TSVZ._lockFile(f)
+			assert f.read(1) == b'a' and reads
+			raw = weakref.ref(f.raw)
+			del f
+		assert raw() is None
+	finally:
+		gc.enable()
+
+
 @_needs_ofd
 def test_an_append_on_nfs_reads_from_the_server_behind_its_own_write_too(tmp_path, monkeypatch):
 	# (what came between its look at the end and the write can have gone on in a line that the client's page does not have)
@@ -38597,7 +38768,8 @@ def test_an_append_on_nfs_reads_from_the_server_behind_its_own_write_too(tmp_pat
 
 
 @_needs_ofd
-def test_a_file_that_a_program_has_from_get_file_obj_on_nfs_is_open_as_it_asked(tmp_path, monkeypatch):
+@pytest.mark.parametrize('modes', ['ab', 'a'])
+def test_a_file_that_a_program_has_from_get_file_obj_on_nfs_is_open_as_it_asked(tmp_path, monkeypatch, modes):
 	import fcntl
 	monkeypatch.setattr(TSVZ, '_SERVED', {})
 	monkeypatch.setattr(TSVZ, '_mountType', lambda fd: 'nfs4')
@@ -38605,9 +38777,9 @@ def test_a_file_that_a_program_has_from_get_file_obj_on_nfs_is_open_as_it_asked(
 	p = str(tmp_path / 's.tsv')
 	_touch(p, b'a\t1\n')
 	with TSVZ.TSVZed(p, verbose=False) as store:
-		f = store.get_file_obj('ab')
+		f = store.get_file_obj(modes)
 		assert fcntl.fcntl(f, fcntl.F_GETFL) & (os.O_APPEND | os.O_NONBLOCK) == os.O_APPEND
-		f.write(b'b\t2\n')
+		f.write(b'b\t2\n' if 'b' in modes else 'b\t2\n')
 		store.release_file_obj(f)
 	assert _bytes(p) == b'a\t1\nb\t2\n'
 
