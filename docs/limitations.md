@@ -1549,13 +1549,17 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: chief's decision C2017, 2027-01-01, not the user's words. To undo, the user says: "an append waits for that line's end".
 - Noted: 2026-12-31, with 5.39.
 
-### Where file times are coarse a server or a client can answer from memory that is no longer the file
+### Coarse file times can mislead `tsvz serve`, a `TSVZClient` or a `TSVZed`, and a plain `tsvz` command hardly ever
 - Kind: deferred
-- What the operator sees: another program writes the store over, to the same length, within one step of the server's file times.
-  A `tsvz serve`, a `TSVZClient` or a `TSVZed` can then go on answering from before that write wherever it takes no lock ("missing", an old row), until the store is next written to, as in 5.39. That step is a whole
-  second on ext3, on ext4 with inodes of 128 bytes and on a server with such a disk, elsewhere 1 to 10 ms. A `pop` or `popitem` of a compressed `.tsvz` store that a killed writer left ending within a line, or within
-  a member, can give a job again so.
-- Why: where it takes no lock, TSVZ takes an equal file number, size and time for equal content. A `pop`, a `popitem`, a `setdefault`, a `scrub` and a `TSVZed`'s `rewrite()` compare the bytes under the lock, on NFS
-  and where the time is a whole second. The cure for the rest (a look counts only once the file's last write is older than that step) is not designed yet: it needs the server's clock.
+- What the operator sees: another program writes the store over, to the same length, within one step of the file's times (a whole second on ext3, on ext4 with inodes of 128 bytes and on a server with such a disk;
+  elsewhere 1 to 10 ms, 4 ms on a file server of Debian's kernel).
+  - A `tsvz serve`, a `TSVZClient` or a `TSVZed` can go on answering from before that write wherever it takes no lock ("missing", an old row), until the store is next written to, as in 5.39.
+  - Where the step is not a whole second, a `pop` or `popitem` through a `tsvz serve` or a `TSVZClient` can give a job that another program has taken already, where that program has also scrubbed the store and added a
+    row within the same step as the server's or client's own last `pop` (a store of two columns or more), as in 5.39.
+  - A plain `tsvz` command is concerned in two cases only. A `pop` or `popitem` of a compressed `.tsvz` store that a killed writer left ending within a line, or within a member, can give a job again until the next
+    write (on NFS 5.39 was right there). On a local disk whose times go in steps of a few ms, a command can miss a write over the store that comes within one step of the last one before it read, as in 5.39.
+- Why: TSVZ takes an equal file number, size and time for equal content wherever it takes no lock, and a server or a client also under a lock once it has compared the bytes there, as in 5.39. A `pop`, a `popitem`,
+  a `setdefault`, a `scrub` and a `TSVZed`'s `rewrite()` compare them under the lock on NFS and where the time is a whole second; of a compressed part that ends within a line or a member nothing is known to compare.
+  The cure for the rest (a look counts only once the file's last write is older than that step) is not designed yet: it needs the server's clock.
 - Revisit when: the next version.
 - Noted: 2027-01-02, with 5.40.
