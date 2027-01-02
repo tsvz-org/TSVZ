@@ -290,7 +290,9 @@ status stay the same.
   `tsvz append` joined to one (which is given by itself too); `find ... | tsvz append jobs.tsv -`
   gives none (the jobs are there once `find` has ended). Never write such a list with `>`: a
   program that writes so goes on where it was, and each `pop` meanwhile can break
-  a job (write it under another name and `mv` it there).
+  a job (write it under another name and `mv` it there). Take jobs with `tsvz popitem`
+  or a `TSVZClient`, not with a `TSVZed`'s `popitem`: that takes from memory without a
+  look at the file, so two programs can get one job, the more often the shorter the jobs.
 - **Bypassing it.** `--x-direct` makes a `tsvz` command use the files. Command
   lines with `--x-header`, `--x-defaults` or `--x-strict`, or another delimiter
   than the server's, use the files too. A server started with `--x-header H`
