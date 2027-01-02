@@ -39257,11 +39257,13 @@ def test_a_read_of_a_store_on_nfs_asks_the_server_for_its_length_and_times_once_
 	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n', lambda t: t.rewrite(force=True), b'job2\njob3\njob4\n'),
 	('s.tsv', b'h\t0\na\t1\nb\t2\n', b'h\t0\nb\t2\nc\t3\n', lambda t: t.rewrite(force=True), b'h\t0\nb\t2\nc\t3\n'),
 	('s.tsv', b'h\t0\na\t1\n', b'h\t0\na\t1\n', lambda t: (t['a'].__setitem__(1, '5'), t.rewrite(force=True)), b'h\t0\na\t1\na\t5\n')])  # (a row that was changed in place stays)
-def test_a_rewrite_where_the_files_time_is_in_whole_seconds_keeps_what_came_within_one(tmp_path, times, name, text, now, does, left):
+def test_a_rewrite_where_the_files_time_is_in_whole_seconds_keeps_what_came_within_one(tmp_path, monkeypatch, times, name, text, now, does, left):
 	# (ext3, and ext4 with inodes of 128 bytes: the server's too. The file has the length and the time that the store knows)
 	p = str(tmp_path / name)
 	_touch(p, text)
 	os.utime(p, ns=times)
+	# (the writer thread looks every few ms, and between the other program's steps, the file emptied, written, its time set back: it read it empty, and popitem() found no job)
+	monkeypatch.setattr(TSVZ.TSVZed, 'checkExternalChanges', lambda self: self)
 	with TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
 		_touch(p, now)
 		os.utime(p, ns=times)
