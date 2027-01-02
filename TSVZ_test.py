@@ -38168,7 +38168,8 @@ class _Share(object):
 	(seen in six traces of a CentOS 7 client: the page that it had stayed). ``old``: a length that the file had before another host's last append. It comes behind each lock, as the answer to another
 	program's question does, and counts, until the end is asked for with O_DIRECT set; what was appended since is zero bytes on the page for good, as where the server has left the file to this client
 	(no lock drops it then). With O_DIRECT set a look at the end asks the server, and a read goes to it. ``page``: how far the page holds what the server has from the beginning on, though the length
-	and the time that this host sees are right: another program of it had read it by an older length."""
+	and the time that this host sees are right: another program of it had read it by an older length. ``keep()``: a program of this user has the file open on this host, so an open() asks the
+	server for nothing (NFSv4, ``nocto``) and an fstat goes on saying what it says now, until the end is asked for with O_DIRECT set."""
 
 	def __init__(self, p, comes=lambda share: None, learns=False, old=None, page=None):
 		st = os.stat(p)
@@ -38176,8 +38177,13 @@ class _Share(object):
 		self.learns, self.had, self.old, self.blanks = learns, 0, old, learns or not old is page is None  # (had: how far its pages hold what the server has)
 		self.page, self.begun = old if page is None else page, page is not None  # (begun: it is this client's before the first lock too)
 		self.seen, self.asked, self.cut = None, [], None  # (asked: the numbers of the calls that learned the length; cut: that of the cut)
+		self.kept = None
 		self.paged = []  # (who has read by the client's pages)
 		self.real = {name: getattr(os, name) for name in ('lseek', 'fstat', 'read', 'write', 'ftruncate')}
+
+	def keep(self):
+		self.kept = os.stat(self.p)
+		self.seen = self.had = self.kept.st_size
 
 	def row(self, data, here=False):
 		"""``here``: a program on this host, whose rows it sees."""
@@ -38229,7 +38235,7 @@ class _Share(object):
 		def seek(fd, at, whence):
 			if whence == os.SEEK_END and self.ours(fd, 'ask' if past(fd) else 'end'):
 				if past(fd):
-					self.seen, self.old = real['fstat'](fd).st_size, None
+					self.seen, self.old, self.kept = real['fstat'](fd).st_size, None, None
 					self.had = self.seen if self.had is None else self.had
 					self.asked.append(len(self.calls))
 				return real['lseek'](fd, self.size() + at, os.SEEK_SET)
@@ -38238,6 +38244,8 @@ class _Share(object):
 		def stat(fd):
 			st = real['fstat'](fd)
 			if self.ours(fd, 'fstat'):
+				if self.kept:
+					return self.kept
 				st = types.SimpleNamespace(**{name: getattr(st, name) for name in dir(st) if name.startswith('st_')})
 				if self.learns:
 					self.seen = max(self.size(), st.st_size)
@@ -38298,7 +38306,7 @@ class _Share(object):
 			def opens(name, mode='r', *args, **how):
 				if 'b' not in mode:
 					return open(name, mode, *args, **how)
-				if self.page is not None and self.begun and not self.calls.count('lock'):  # (the client asks for the length as a file is opened)
+				if self.page is not None and self.begun and not self.calls.count('lock') and not self.kept:  # (the client asks for the length as a file is opened, but where keep() says no)
 					self.seen = None
 				return (io.BufferedRandom if '+' in mode else io.BufferedReader if 'r' in mode else io.BufferedWriter)(_ShareFile(name, mode.replace('b', ''), **how))
 			self.patch.setattr(TSVZ, 'open', opens, raising=False)
@@ -38868,18 +38876,22 @@ def test_a_compressed_list_of_no_byte_is_opened_on_nfs_before_it_counts_as_empty
 
 
 @_needs_ofd
+@pytest.mark.parametrize('kept', [False, True], ids=['', 'open'])
 @pytest.mark.parametrize('name', ['jobs.tsv', 's.tsvz', 's.tsvz.gz', 's.tsvz.1'])
-def test_a_handler_on_nfs_asks_the_server_whether_its_store_has_changed(tmp_path, monkeypatch, name):
-	# (by its name the file was as it had been for up to a minute, and a `popitem` through a server said that the list was empty)
+def test_a_handler_on_nfs_asks_the_server_whether_its_store_has_changed(tmp_path, monkeypatch, name, kept):
+	# (by its name the file was as it had been for up to a minute, and a `popitem` through a server said that the list was empty. ``open``: a program of this user has the file open too, and
+	# then an open() asks the server for nothing)
 	p, real, old, pack = str(tmp_path / name), os.stat, {}, gzip.compress if name.endswith('.gz') else bytes
 	_touch(p, pack(b'j0\n' if name == 'jobs.tsv' else b'j0\t1\n'))
 	if name.endswith('.1'):
 		_touch(p[:-2], b'i\t1\ni\n')
 	monkeypatch.setattr(os, 'stat', lambda path, *args, **how: old.get(path) or real(path, *args, **how))
-	with _Share(p, page=1):
+	with _Share(p, page=1) as share:
 		store = TSVZ._ServeStore(p.replace('.1', ''))
 		assert store.popitem(True, False, None)[0] == 'j0' and store.popitem(True, False, None) is None
 		old[p] = real(p)
+		if kept:
+			share.keep()
 		_append_external(p, pack(b'j1\n' if name == 'jobs.tsv' else b'j1\t1\n'))
 		monkeypatch.setattr(store, '_append', lambda *args: old.clear() or TSVZ._ServeStore._append(store, *args))  # (the lock asks the server)
 		monkeypatch.setattr(TSVZ, '_legacyDropKeys', lambda *args, drops=TSVZ._legacyDropKeys: old.clear() or drops(*args))
@@ -38908,6 +38920,139 @@ def test_a_codec_that_this_python_lacks_is_seen_on_nfs_though_the_client_keeps_a
 
 
 @_needs_ofd
+@pytest.mark.parametrize('name', ['s.tsvz', 's.tsvz.gz'])
+def test_a_store_on_nfs_to_which_another_host_has_added_is_read_once(tmp_path, monkeypatch, name):
+	# (what the client says of a file's name can be from before that row, until it opens the file: each `get` behind one read the whole store from the server twice, a `popitem` three times)
+	p, pack, real, old, read = str(tmp_path / name), gzip.compress if name.endswith('.gz') else bytes, os.stat, {}, []
+	_touch(p, pack(b'a\t1\n'))
+	old[p] = real(p)
+	_append_external(p, pack(b'b\t2\n'))
+	monkeypatch.setattr(os, 'stat', lambda path, *args, **how: old.get(path) or real(path, *args, **how))
+	opens = TSVZ._openToRead
+	monkeypatch.setattr(TSVZ, '_openToRead', lambda path, *args: (read.append(old.pop(path, None)), opens(path, *args))[1])
+	with _Share(p, page=1):
+		assert _run('get', p, 'b')[:2] == (0, 'b\t2\n')
+	assert len(read) == 1
+
+
+@_needs_ofd
+def test_a_read_on_nfs_asks_for_the_length_though_the_open_did_not(tmp_path):
+	# (where a program of this user has the file open, an NFSv4 client opens it from what it has: a row that another host added since was `missing`)
+	p = str(tmp_path / 's.tsvz')
+	_touch(p, b'a\t1\n')
+	with _Share(p, page=1) as share:
+		share.keep()
+		_append_external(p, b'b\t2\n')
+		assert _run('get', p, 'b')[:2] == (0, 'b\t2\n')
+
+
+@_needs_ofd
+def test_a_server_on_nfs_opens_the_last_part_alone_at_a_request(tmp_path, monkeypatch):
+	# (TSVZ writes no part before the last, and each was opened at each request: 30 parts, 30 opens for a `get`)
+	p, opened = str(tmp_path / 's.tsvz'), []
+	for part, row in (p, b'a\t1\n'), (p + '.1', b'b\t2\n'), (p + '.2', b'c\t3\n'):
+		_touch(part, row)
+	with _Share(p + '.2', page=1):
+		store = TSVZ._ServeStore(p)
+		store.sync(None)
+		opens = TSVZ.open
+		monkeypatch.setattr(TSVZ, 'open', lambda path, *args, **how: opened.append(str(path)) or opens(path, *args, **how))
+		store.sync(None)
+		monkeypatch.undo()
+	assert [path for path in opened if path.startswith(p)] == [p + '.2']
+
+
+def test_the_last_row_behind_many_deletions_is_looked_for_in_steps_of_a_read(tmp_path, monkeypatch):
+	# (on NFS each read is a call to the server: 20,000 deletions at the end of 10 MB, looked through 1 KiB at a time, were 235 calls and 28 MB)
+	p, reads, opens, real = str(tmp_path / 's.tsv'), [], TSVZ.openFileAsCompressed, os.fstat
+	_touch(p, b'a\t1\n' + b''.join(b'gone%07d\n' % i for i in range(20000)))
+
+	class Counted(object):
+		def __init__(self, f):
+			self.f = f
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *exc):
+			self.f.close()
+
+		def __getattr__(self, name):
+			return getattr(self.f, name)
+
+		def read(self, *args):
+			reads.append(args)
+			return self.f.read(*args)
+
+	def block(fd):
+		st = real(fd)
+		st = types.SimpleNamespace(**{name: getattr(st, name) for name in dir(st) if name.startswith('st_')})
+		st.st_blksize = 1 << 16
+		return st
+	monkeypatch.setattr(os, 'fstat', block)
+	monkeypatch.setattr(TSVZ, 'openFileAsCompressed', lambda *args, **how: Counted(opens(*args, **how)))
+	assert TSVZ.readTabularFile(p, header='', verbose=False, strict=False, lastLineOnly=True) == ['a', '1']
+	assert 0 < len(reads) < 10
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='lockf')
+def test_a_read_under_the_lock_of_a_compressed_list_of_no_byte_keeps_a_lockf_lock(tmp_path, monkeypatch):
+	# (it opened the list by its name too, and closing that let go of the lock: the write behind the read then went in without one)
+	p = str(tmp_path / 'jobs.tsv.gz')
+	_touch(p)
+	monkeypatch.setattr(TSVZ, '_LOCK_KIND', 'lockf')
+	monkeypatch.setattr(TSVZ, '_HELD', {})
+	store = TSVZ._ServeStore(p)
+	other = [sys.executable, '-c', 'import fcntl, sys; fcntl.lockf(open(sys.argv[1], "r+b"), fcntl.LOCK_EX | fcntl.LOCK_NB)', p]
+	with open(p, 'r+b') as f:
+		TSVZ._lockFile(f)
+		try:
+			store.reload(None, f)
+			assert subprocess.run(other, stderr=subprocess.PIPE).returncode != 0  # (refused: the lock is still this process's)
+		finally:
+			TSVZ._unlockFile(f)
+
+
+@pytest.mark.parametrize('name, text, now', [
+	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n'),
+	('jobs.tsv.gz', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n'),
+	('s.tsv', b'h\t0\na\t1\nb\t2\n', b'h\t0\nb\t2\nc\t3\n'),
+	('s.tsvz', b'a\t1\nb\t2\n', b'b\t2\nc\t3\n')])
+def test_a_scrub_where_the_files_times_are_in_whole_seconds_keeps_what_came_within_one(tmp_path, monkeypatch, name, text, now):
+	# (ext3: another host takes a row and adds one of the same length within the second in which the scrub has read, and inode, length and times are as they were. The new row was lost and
+	# the taken one was back)
+	p, pack, came = str(tmp_path / name), gzip.compress if name.endswith('.gz') else bytes, []
+	_touch(p, pack(text))
+	os.utime(p, (1700000000,) * 2)
+	assert len(pack(text)) == len(pack(now))
+	write = TSVZ._specRewriteInPlace
+
+	def after(*args, **how):  # (the scrub has read, and is to write)
+		if not came:
+			came.append(True)
+			_touch(p, pack(now))
+			os.utime(p, (1700000000,) * 2)
+		return write(*args, **how)
+	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))  # (the change time is in whole seconds there too: here it is not)
+	monkeypatch.setattr(TSVZ, '_specRewriteInPlace', after)
+	assert _run('scrub', p)[0] == 0
+	monkeypatch.undo()
+	want = str(tmp_path / ('want.' + name))
+	_touch(want, pack(now))
+	assert came and TSVZ.readTabularFile(p, header='', verbose=False, strict=False) == TSVZ.readTabularFile(want, header='', verbose=False, strict=False)
+
+
+@pytest.mark.parametrize('text, left', [(b'job1\njob2\njob3', b'job1\njob2\njob3\n'), (b'job1\njob2\x00\x00', b'job1\njob2\n')], ids=['no end', 'zero bytes'])
+def test_a_scrub_in_whole_seconds_of_a_list_whose_last_line_has_no_end_writes_it(tmp_path, monkeypatch, text, left):
+	# (what the read took has an end there that the file has not: to compare it said at each try that the file had changed, and the scrub wrote nothing)
+	p = str(tmp_path / 'jobs.tsv')
+	_touch(p, text)
+	os.utime(p, (1700000000,) * 2)
+	monkeypatch.setattr(TSVZ, '_specStamp', lambda st: (st.st_ino, st.st_size, st.st_mtime_ns))
+	assert _run('scrub', p)[:1] == (0,) and _bytes(p) == left
+
+
+@_needs_ofd
 def test_a_read_of_a_store_on_nfs_asks_the_server_for_its_length_and_times_once_it_has_read(tmp_path):
 	# (a read of a .tsvz store takes no lock: where another host rewrites the file meanwhile, the times that the client keeps for 3 to 60 s said that nothing had changed)
 	p = str(tmp_path / 's.tsvz')
@@ -38915,6 +39060,24 @@ def test_a_read_of_a_store_on_nfs_asks_the_server_for_its_length_and_times_once_
 	with _Share(p, page=0) as share:
 		assert _run('read', p)[:2] == (0, 'a\t1\n')
 	assert [call for call in share.calls if call != 'fstat'][-2:] == ['read', 'ask']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='the other program writes the file while the store has it')
+@pytest.mark.parametrize('name, text, now, does, left', [
+	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n', lambda t: t.popitem(last=False), b'job2\njob3\njob4\n'),
+	('jobs.tsv', b'job1\njob2\njob3\n', b'job2\njob3\njob4\n', lambda t: t.rewrite(force=True), b'job2\njob3\njob4\n'),
+	('s.tsv', b'h\t0\na\t1\nb\t2\n', b'h\t0\nb\t2\nc\t3\n', lambda t: t.rewrite(force=True), b'h\t0\nb\t2\nc\t3\n'),
+	('s.tsv', b'h\t0\na\t1\n', b'h\t0\na\t1\n', lambda t: (t['a'].__setitem__(1, '5'), t.rewrite(force=True)), b'h\t0\na\t1\na\t5\n')])  # (a row that was changed in place stays)
+def test_a_rewrite_where_the_files_time_is_in_whole_seconds_keeps_what_came_within_one(tmp_path, name, text, now, does, left):
+	# (ext3, and ext4 with inodes of 128 bytes: the server's too. The file has the length and the time that the store knows)
+	p = str(tmp_path / name)
+	_touch(p, text)
+	os.utime(p, (1700000000,) * 2)
+	with TSVZ.TSVZed(p, header='', verbose=False, strict=False) as t:
+		_touch(p, now)
+		os.utime(p, (1700000000,) * 2)
+		does(t)
+	assert _bytes(p) == left
 
 
 @_needs_ofd
@@ -39663,7 +39826,7 @@ def test_verify_beside_a_program_that_appends_a_lot_reads_no_more_than_it_checks
 	assert reads and set(reads) == {8}
 
 
-@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), MemoryError('Cannot allocate memory')], ids=['EIO', 'memory'])
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), MemoryError('Cannot allocate memory'), MemoryError()], ids=['EIO', 'memory', 'memory-no-words'])
 @pytest.mark.parametrize('name', ['q.tsv', 'q.tsv.gz'])
 def test_a_pop_whose_read_fails_behind_its_second_sync_names_its_job(tmp_path, monkeypatch, name, error):
 	# (the job is out of the list by then: the look whether the copy is still there, and those before the cut)
@@ -39690,6 +39853,7 @@ def test_a_pop_whose_read_fails_behind_its_second_sync_names_its_job(tmp_path, m
 		if len(reads) <= at:
 			break
 		assert (status, out) == (0, 'j2\n') or (status, out) == (1, '') and 'j2 was not given, but can be out of the file' in err, (at, status, out, err)
+		assert status == 0 or error.args or 'out of memory (j2 was not given' in err, err  # (Python's own MemoryError has no words, and nothing said what was wrong)
 	assert at and (status, out) == (0, 'j2\n')
 
 

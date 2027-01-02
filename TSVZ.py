@@ -1075,12 +1075,11 @@ def _byPages(fd, act):
 				raise
 
 
-def _onNfs(fd, device=None):
-	"""Whether the open file, on the device of that number (looked up where it is not given), is on an NFS mount of Linux."""
+def _onNfs(fd):
+	"""Whether the open file is on an NFS mount of Linux."""
 	if not _DIRECT:
 		return False
-	if device is None:
-		device = os.fstat(fd).st_dev
+	device = os.fstat(fd).st_dev
 	if os.major(device):  # (a disk: a network mount's is 0, as tmpfs's, btrfs's and an overlay's)
 		return False
 	if device not in _SERVED:
@@ -1088,14 +1087,16 @@ def _onNfs(fd, device=None):
 	return _SERVED[device] in _NFS
 
 
-def _openToRead(path, device=None):
+def _openToRead(path):
 	"""``path``, open to be read, as every read of a store opens it: on NFS past the client's pages, one of which can be wrong behind a right length and time (_readsPast), for as long as the client
-	likes. So what was read without the lock is right under it where the file's _specStamp, which the server gives there, is the same. ``device``: its number, where the caller knows it."""
+	likes. So what was read without the lock is right under it where the file's _specStamp, which the server gives there, is the same."""
 	f = open(path, 'rb')
-	if _onNfs(f.fileno(), device):
+	if _onNfs(f.fileno()):
 		_readsApart(f)
 		with _unlessStopped():
 			fcntl.fcntl(f, fcntl.F_SETFL, _DIRECT)
+			os.lseek(f.fileno(), 0, os.SEEK_END)  # (has the server asked for the length and times. An open() alone does not ask where another program of this user has the file open (NFSv4), nor with `nocto`:
+			os.lseek(f.fileno(), 0, os.SEEK_SET)  # the client goes by what it knew then)
 	return f
 
 
@@ -3489,7 +3490,9 @@ def read_last_valid_line(fileName, taskDic, correctColumnNum, verbose=False, tee
 			
 			# Keep the last (possibly incomplete) line in buffer for the next read
 			buffer = lines[0]
-			chunk_size = max(1024, len(buffer))  # (a long line: twice as much each time, some twenty at 1 GB; lines that hold no row: 1 KiB at a time)
+			# (no row yet: as much as one read brings, which on NFS is a call to the server, some 500 KiB of it. By 1 KiB, 20,000 deletions at a file's end were 235 calls and 28 MB there.
+			# A long line: twice as much each time, some twenty at 1 GB)
+			chunk_size = max(1024, getattr(os.fstat(file.fileno()), 'st_blksize', 0), len(buffer))
 
 	# Return empty list if no valid line found
 	if storeOffset:
@@ -6031,9 +6034,9 @@ def _iterPartLines(info, reporter, label=''):
 	is reported and skipped. ``label`` prefixes locations in reports.
 	"""
 	try:
-		st = os.stat(info.path)  # just before the open: a change while it is read shows
-		info.stamp = _specStamp(st)
-		f = _openToRead(info.path, st.st_dev)
+		f = _openToRead(info.path)
+		st = os.fstat(f.fileno())  # before it is read: a change meanwhile shows. (Not by its name: an NFS client asks its server as it opens a file, and what it says of a name before can be a minute
+		info.stamp = _specStamp(st)  # old: the whole file was read a second time for that)
 	except OSError as e:
 		info.unreadable = True
 		reporter.failure(e, 'skipped unreadable part {} ({})'.format(info.path, e), info.last)
@@ -6974,11 +6977,13 @@ def _specRewriteInPlace(path, content, expect=None, memberSize=None, build=None,
 				try:
 					st = os.fstat(f.fileno())
 					size, stamp, torn = st.st_size, _specStamp(st), 0
-					if expect is not None and stamp != expect:
+					if expect is not None and (stamp != expect or known and not st.st_mtime_ns % 10 ** 9 and (codec or known[1] <= size and _endsLine(f, known[1]))):
+						# (whole seconds say nothing of the rest of one, as in _writeFileStarted. Not where what was read ends within a line: ``known`` has an end there, which the file has not)
 						found = _readAfter(f, known)
 						if found is None:
 							return None
-						size, rest = found[1][1], found[0]
+						if stamp != expect:
+							size, rest = found[1][1], found[0]
 					if begun is not None and stamp != begun and (size <= begun[1] or rest and (
 							_decodeMembers(codec, rest)[1] if codec else not rest.endswith(b'\n'))):
 						# No append did that, or one that is not done: a copy over the file (`cp`, `scp`) is under way, which writes the bytes that are
@@ -9655,7 +9660,9 @@ memoryOnly:{self.memoryOnly}
 					size = seen.size
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(seen) else False  # (any other change is written over)
-					elif sync is not None and (self._damaged or (sync and self._changedSince(f))):
+					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not attempt and not os.fstat(f.fileno()).st_mtime_ns % 10 ** 9 and (
+							_readAfter(seen, self._known) or [True])[0]))):
+						# (A time of whole seconds, as ext3 keeps it, says nothing of the rest of that second: a job taken and one of the same length added within it, and the new one was lost)
 						self._syncFrom(seen, True)
 					if sync is False and not self._damaged and self._externalChange():
 						self.__teePrintOrNot(f"Warning: Overwriting external changes in {self._fileName}",'warning')
@@ -12079,7 +12086,8 @@ class _ServeStore(object):
 				codec = _fileCodec(self.path)
 				# A compressed file of no byte is no list to read (on a Python without its codec a read of it said that it tries it as it is). It is opened all the same: one that
 				# may not be read fails, as a plain one does.
-				empty = codec and self.stamps[self.path] and not self.stamps[self.path][1] and _fileHoldsNothing(self.path)  # (that opens it, for which an NFS client asks its server)
+				empty = codec and self.stamps[self.path] and not self.stamps[self.path][1] and (held or _fileHoldsNothing(self.path))  # (that opens it, for which an NFS client asks its server. Held, it is
+				# open: to close a second descriptor would let go of a lockf lock)
 				# The bytes are hashed as they are parsed: a writer that takes no lock may change them meanwhile.
 				with contextlib.suppress() if held else _readLock(self.path), contextlib.suppress() if held else _openToRead(self.path) as src, contextlib.closing(
 						io.BytesIO() if empty else _HashingReader(held or src) if not codec else _openStreams(codec, _HashingReader(held or src)) if _codecSupported(codec) else
@@ -12127,8 +12135,9 @@ class _ServeStore(object):
 		for path in self.parts:
 			try:
 				st = os.stat(path)
-				if f is None and _SERVED.get(st.st_dev) in _NFS:  # (what the client says of a name can be a minute old: as a file is opened it asks the server. Under the lock it has been asked)
-					with open(path, 'rb') as now:
+				if f is None and path == self.parts[-1] and _SERVED.get(st.st_dev) in _NFS:  # (what the client says of a name can be a minute old: _openToRead asks the server. Under the lock it has been asked.
+					# No part before the last is written to, and to open each was a call or more for every one of them)
+					with _openToRead(path) as now:
 						st = os.fstat(now.fileno())
 				stamp = _specStamp(st)
 			except OSError:
@@ -12555,7 +12564,7 @@ class _ServeStore(object):
 							# that is: nothing else does. An open that fails, which names the file, has taken none.)
 							note = ' ({} was not given, {} the file)'.format(answer[0], 'and is in' if getattr(e, 'unchanged', False) else 'but can be out of')
 							if isinstance(e, MemoryError):
-								e.args = (str(e) + note,)
+								e.args = ((str(e) or 'out of memory') + note,)
 							elif e.filename is None and e.strerror:
 								e.strerror += note
 							raise
