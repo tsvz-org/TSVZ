@@ -9662,7 +9662,7 @@ memoryOnly:{self.memoryOnly}
 					size = seen.size
 					if sync == 'appended' and not self._damaged:
 						sync = sync if not self._changedSince(f) or self._takeAppended(seen) else False  # (any other change is written over)
-					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not attempt and not os.fstat(f.fileno()).st_mtime_ns % 10 ** 9 and (
+					elif sync is not None and (self._damaged or (sync and (self._changedSince(f) or not os.fstat(f.fileno()).st_mtime_ns % 10 ** 9 and (
 							_readAfter(seen, self._known) or [True])[0]))):
 						# (A time of whole seconds, as ext3 keeps it, says nothing of the rest of that second: a job taken and one of the same length added within it, and the new one was lost)
 						self._syncFrom(seen, True)
@@ -12144,7 +12144,12 @@ class _ServeStore(object):
 				stamp = _specStamp(st)
 			except OSError:
 				return False
-			if stamp != self.stamps.get(path) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
+			# (Under the lock the bytes are compared where the time is a whole second, as in _writeFileStarted: a `popitem` gave a job that another host had taken and scrubbed away. Not where nothing is
+			# known of a .tsvz part, which ends within a member or a line)
+			whole = f is not None and path == self.parts[-1] and not st.st_mtime_ns % 10 ** 9 and (self.known or not self.spec)
+			if (whole or stamp != self.stamps.get(path)) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
+				if whole:
+					self.parts = None  # (the look without the lock goes by the stamp and reads nothing again: a pop of a .tsvz store with a lockf lock, and on Windows, looked without an end)
 				return False
 		return True
 
@@ -12158,7 +12163,7 @@ class _ServeStore(object):
 			return False
 		try:
 			if f is not None:
-				raw = self._rest(f, stamp)
+				raw = self._rest(f, stamp, not stamp[2] % 10 ** 9)  # (stamp[2]: the time, st_mtime_ns)
 			else:  # A loose file is read under the READ lock (a .tsvz part: its steadiness is checked on reload).
 				with (contextlib.suppress() if self.spec else _readLock(path)), _openToRead(path) as f:
 					raw = self._rest(f, stamp)
@@ -12201,15 +12206,16 @@ class _ServeStore(object):
 		self.parts = parts
 		return True
 
-	def _rest(self, f, stamp):
+	def _rest(self, f, stamp, whole=False):
 		"""What the active part, open as ``f``, holds after the bytes read so far; None when it does not begin with them, or is not
 		the file that ``stamp`` is of, its _specStamp by name (another was put in its place).
 
 		They are all compared, as neither its inode, its size and times nor its last bytes tell an append from a rewrite in place
-		that a row was appended to; but not where only this store's own appends came since (``mine``)."""
+		that a row was appended to; but not where only this store's own appends came since (``mine``), which an equal ``stamp`` says
+		only where its time is not ``whole`` seconds (asked so under the lock)."""
 		if os.fstat(f.fileno()).st_ino != stamp[0]:
 			return None
-		if stamp == self.mine:
+		if stamp == self.mine and not whole:
 			f.seek(self.known[1])
 			rest = f.read()
 			if _specStamp(os.fstat(f.fileno())) == stamp:
