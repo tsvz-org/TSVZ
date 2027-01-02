@@ -1299,7 +1299,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   - **Over NFS what another host appends with `>>` can be lost at any time,** whatever runs: its client writes where it last saw the end of the file, so two hosts write over each other. (Beside some 165 jobs a second that a script on the server added, a client that ran one `tsvz popitem` of 5.36 after another lost 98 jobs in 505, and 36 lines came that nobody wrote: two rounds of 45 s, NFSv4.1.) A `scrub` asks the
     server where the file ends before it writes there and before it cuts (5.35; not before the cut where its own host appends too, or after 2 s).
   - **On NFSv4.1 programs on a client can hang where several of them write to one store or take from one list,** for some minutes or until that machine restarts (then a Ctrl-C does not end them, and a shell's `>>` to it hangs too; its lock can stay at the server, and hold up the other hosts), or end with
-    `Bad file descriptor`. Seen with CentOS 7 (3.10.0-1160) and Rocky 8 (4.18.0-553), in every version, beside a writer on the file server and between two clients: the client's kernel gives a file back that the server had left to it (a delegation), and waits for a lock of its own (approved for CentOS 7 as the client, below; what is said of Rocky 8, of the server and of `fs.leases-enable` is proposed, not approved yet). The way out:
+    `Bad file descriptor`. Seen with CentOS 7 (3.10.0-1160) and Rocky 8 (4.18.0-553), in every version, beside a writer on the file server and between two clients: the client's kernel gives a file back that the server had left to it (a delegation), and waits for a lock of its own. The way out:
     mount it as NFSv3 (`vers=3`), on which none hung. Or `sysctl fs.leases-enable=0` on a Linux server, before the share is mounted: then it leaves no file to a client, and none hung in 123 runs of a minute, where 6 of 127 did with leases. But every program of that host goes without leases then: a rewrite by `tsvz` on its
     own disks cuts a file as on a share, and a file server that uses them (Samba) loses its oplocks.
   - **A block on a share.** Where `>>`, from any host, appends more than the rewrite has room for (some 12 KB, more for a large store) just as it begins to write, the rewrite fails, exit 1, and the old text stays (5.35):
@@ -1326,7 +1326,7 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
   writer stands still within it for 10 ms or more). Two entries up to 5.32. A whole `cp` while a scrub runs: chief's decision C1753, 2026-12-28, not the user's words. To undo, the user says:
   "the scrub compares the old text once more before it writes". Widened in 5.35 to 4,000 to 10,000 single rows a second: chief's decision C1814, 2026-12-29, not the user's words; to undo:
   "both wait for a cut that knows an even stream and cuts right behind a row there". The long block of this host on a share: chief's decision C1815, 2026-12-29, not the user's words; to undo:
-  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB). The moment of the cut: chief's decision C1838, 2026-12-30, not the user's words; to undo: "TSVZ: no lease, a cut goes by the pauses alone". Widened to several workers that take jobs from one list beside a shell's `>>`: chief's decision C1844, 2026-12-30, not the user's words; to undo: "TSVZ: a pop writes spaces over its job's line in place of the cut", in 5.37. Then the user, 2026-12-30: "Leave it, use tsvz append (Recommended)". The option as they saw it: "It stays as in 5.36, a known limitation; README and the notes tell scripts to add jobs with `tsvz append`. Nothing more is built." What an append's wait for a compressed block does not cover, and that this wait has no limit: chief's decision C1940, 2026-12-31, not the user's words; to undo: "take the wait out of 5.37", "a limit on that wait". A last line without its end in a job list: chief's decision C1974, 2027-01-01, not the user's words (it writes out the user's pick of 2026-12-30, above); to undo: "a popitem leaves a last line without its end to its program". NFSv4.1 with CentOS 7 as the client: chief's decision C1975, 2027-01-01, not the user's words; no undo is known. Of the wait for a compressed block: that there is none in a `.lzma` file, blocks whose end nothing shows, and the row that a `TSVZed` puts behind a cut block: chief's decision C1977, 2027-01-01, not the user's words; to undo as C1940's.
+  "5.35 waits for a form that looks once more behind its first write". The cut and its figures, and what NFS does: measured on 2026-12-28 and 12-29. In two short counts over NFS, with an earlier form of the cut, one scrub lost rows and none of 5.34 did: 1 of 100 beside 2 rows a second of another client, and 1 of 40 beside a `cat` of 20 MB (one write of it, 512 KB). The moment of the cut: chief's decision C1838, 2026-12-30, not the user's words; to undo: "TSVZ: no lease, a cut goes by the pauses alone". Widened to several workers that take jobs from one list beside a shell's `>>`: chief's decision C1844, 2026-12-30, not the user's words; to undo: "TSVZ: a pop writes spaces over its job's line in place of the cut", in 5.37. Then the user, 2026-12-30: "Leave it, use tsvz append (Recommended)". The option as they saw it: "It stays as in 5.36, a known limitation; README and the notes tell scripts to add jobs with `tsvz append`. Nothing more is built." What an append's wait for a compressed block does not cover, and that this wait has no limit: chief's decision C1940, 2026-12-31, not the user's words; to undo: "take the wait out of 5.37", "a limit on that wait". A last line without its end in a job list: chief's decision C1974, 2027-01-01, not the user's words (it writes out the user's pick of 2026-12-30, above); to undo: "a popitem leaves a last line without its end to its program". NFSv4.1 with CentOS 7 as the client: chief's decision C1975, 2027-01-01, not the user's words; no undo is known. What it says of Rocky 8, of the server, of two clients and of `fs.leases-enable`: chief's decision C2020, 2027-01-01, not the user's words; to undo: "only what was decided for CentOS 7". The bullet "A program that is within a line" in its words of 5.39 (the front of a line stays behind a scrub): chief's decision C2019, 2027-01-01, not the user's words; to undo: "a scrub drops a line without its end at once". Of the wait for a compressed block: that there is none in a `.lzma` file, blocks whose end nothing shows, and the row that a `TSVZed` puts behind a cut block: chief's decision C1977, 2027-01-01, not the user's words; to undo as C1940's.
 
 ### A line torn as it is appended to a .tsv file is read as a shorter row, or deletes its key
 - Kind: known limitation
@@ -1488,13 +1488,13 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Noted: 2026-12-28.
 
 ### On NFS a TSVZedLite on a .tsv file learns only at its close that there was no room
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: on an NFS share with no room left, or over a quota there, `lite['key'] = row` and `del lite['key']` on a `.tsv` file go through, and `close()` raises `No space left on device` or `Disk quota exceeded`. What was
   set or deleted since the room ran out is missing, and the front of a line can stand in the file. A program that ends without a `close()` gets the error on stderr alone, and its exit status does not show it.
 - The way out: `close()` the store, or use it in a `with` block, and take an error there for lost rows; or a `TSVZed`, `appendTabularFile()` or a `.tsvz` store, which ask the server at each write (and cut off what had no room).
 - Why: it holds the file open and takes no lock on it, so nothing but a sync would ask the server before the close: some 8 ms a row where a set takes 0.1 ms (CentOS 7, NFSv3 and v4.1).
 - Revisit when: somebody loses rows so.
-- Approved: not yet. To undo, the user says: "a TSVZedLite syncs each row on NFS".
+- Approved: chief's decision C2018, 2027-01-01, not the user's words. To undo, the user says: "a TSVZedLite syncs each row on NFS".
 - Noted: 2027-01-01, with 5.39.
 
 ### Where only the cut of a store's rewrite fails, a row that `>>` added meanwhile is lost
@@ -1528,16 +1528,16 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - Approved: 2026-12-29, chief's decision C1789 (not the user's words; the user is told). The user did not ask for it. Undo: "page by page on `sync` mounts too, with those seconds under the lock".
 
 ### A strict append looks at the header before it takes the lock
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: `tsvz append --x-header ... --x-strict`: where another program writes another header just then, the row goes under that one.
 - The way out: give every program that writes the store the same header.
 - Why: as old as that part (found by the last readings of 5.38). A second look under the lock was built for 5.39 and taken out again: 16 lines that read a compressed file's first block with the file locked, for a case that nobody has met.
 - Revisit when: somebody meets it.
-- Approved: not yet. To undo, the user says: "look at the header again under the lock".
+- Approved: chief's decision C2016, 2027-01-01, not the user's words. To undo, the user says: "look at the header again under the lock".
 - Noted: 2026-12-31, with 5.38.
 
 ### An append or a TSVZed's rewrite beside a program that writes in blocks breaks its line
-- Kind: known limitation (proposed, not approved yet)
+- Kind: known limitation
 - What the operator sees: a program writes to the store in blocks that end within a line (`prog >> store &`: most programs, where their output is no terminal), and pauses there for 10 ms or more. A `tsvz append`, `set`, `setdefault`, `delete`, `pop` or `popitem`, or a store's own
   append, that comes then cuts that front of a line off (`.tsvz`) or gives it an end (`.tsv`); so do a `TSVZed`'s `rewrite()` and a `clear` of a `.tsv` file. The rest becomes a line that nobody wrote, and the row is gone.
   Beside 1,000 bytes every 40 ms 188 of 381 sets in a `.tsvz` store did so, 80 of 81 in a `.tsv` file, and 78 of 91 rewrites. (A `scrub`, and a `clear` of a `.tsvz` store, leave such a line to its program from 5.39 on: not in a `.tsv` list of one column, nor a `.tsv` file with no line but that one.)
@@ -1546,5 +1546,5 @@ Approved known limitations and deferrals. Reviewers: read this first, and don't 
 - The way out: `prog | tsvz append store -`, or a program that writes line by line (`stdbuf -oL prog >> store`, `grep --line-buffered`, `print(..., flush=True)`).
 - Why: an append has no other place for its row than behind that front, and a `TSVZed` has taken the front for a row already, as every reader of a `.tsv` file does.
 - Revisit when: somebody loses a row so, or needs it otherwise.
-- Approved: not yet. To undo, the user says: "an append waits for that line's end".
+- Approved: chief's decision C2017, 2027-01-01, not the user's words. To undo, the user says: "an append waits for that line's end".
 - Noted: 2026-12-31, with 5.39.
