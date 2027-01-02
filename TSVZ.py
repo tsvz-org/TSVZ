@@ -1013,6 +1013,8 @@ def _readApart(fd, length):
 	try:
 		there = mmap.mmap(-1, length)
 	except OSError as e:  # (ENOMEM, or EAGAIN: it says nothing of the file, as os.read()'s MemoryError does. As an OSError it passed for damage: mapToFile() wrote over what others had appended)
+		if e.errno is None:  # (a signal handler's: _unlessStopped)
+			raise
 		raise MemoryError(str(e))
 	with there:
 		return there[:os.readv(fd, [there])]
