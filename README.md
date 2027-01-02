@@ -220,7 +220,8 @@ status stay the same.
 - **One appender.** The server batches the sets and deletes it receives into single appends.
   Other writers may still append to the files; the server reads what they add
   before it answers. It then compares all it has read of the last part, about 45 ms
-  for 100 MB, so let programs that write often go through the server.- **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
+  for 100 MB, so let programs that write often go through the server.
+- **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
   `memory`, the default), or after `fsync` (`#_write_ack_#` `disk`, or
   `TSVZClient(..., sync=True)`; where the file system cannot sync, once written).
   Reads always see acknowledged writes.
