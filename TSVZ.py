@@ -12126,7 +12126,11 @@ class _ServeStore(object):
 				self._noteDirMtime(dirMtime)
 		for path in self.parts:
 			try:
-				stamp = _specStamp(os.stat(path))
+				st = os.stat(path)
+				if f is None and _SERVED.get(st.st_dev) in _NFS:  # (what the client says of a name can be a minute old: as a file is opened it asks the server. Under the lock it has been asked)
+					with open(path, 'rb') as now:
+						st = os.fstat(now.fileno())
+				stamp = _specStamp(st)
 			except OSError:
 				return False
 			if stamp != self.stamps.get(path) and (path != self.parts[-1] or not self._follow(path, stamp, log, f)):
@@ -12545,12 +12549,15 @@ class _ServeStore(object):
 					if rows and drops:
 						try:
 							rows, first = self._dropKeys(rows, log, asNow, take)
-						except OSError as e:
+						except (OSError, MemoryError) as e:
 							# (An error of the rewrite that this is in a file of one column fails the pop, though the row can be out by then: it can have
 							# stopped half way through the other rows too, and a loop of pops went on over that, 5.32's reviews. So it says which row
 							# that is: nothing else does. An open that fails, which names the file, has taken none.)
-							if e.filename is None and e.strerror:
-								e.strerror += ' ({} was not given, {} the file)'.format(answer[0], 'and is in' if getattr(e, 'unchanged', False) else 'but can be out of')
+							note = ' ({} was not given, {} the file)'.format(answer[0], 'and is in' if getattr(e, 'unchanged', False) else 'but can be out of')
+							if isinstance(e, MemoryError):
+								e.args = (str(e) + note,)
+							elif e.filename is None and e.strerror:
+								e.strerror += note
 							raise
 					if rows:
 						made, text, durable = rows, self._payload(rows, log, first), self._durable(sync)

@@ -220,9 +220,7 @@ status stay the same.
 - **One appender.** The server batches the sets and deletes it receives into single appends.
   Other writers may still append to the files; the server reads what they add
   before it answers. It then compares all it has read of the last part, about 45 ms
-  for 100 MB, so let programs that write often go through the server. On NFS it sees what
-  another host adds once the mount asks for the file's times again (within 3 to 60 s).
-- **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
+  for 100 MB, so let programs that write often go through the server.- **Acknowledgement.** A write is acknowledged once it is queued (`#_write_ack_#`
   `memory`, the default), or after `fsync` (`#_write_ack_#` `disk`, or
   `TSVZClient(..., sync=True)`; where the file system cannot sync, once written).
   Reads always see acknowledged writes.
@@ -581,7 +579,7 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 **What a script would notice:**
 - **On NFS `tsvz` and the library read a store from the server each time,** not from what the client keeps of the file, which can lack rows that another host added. On a host where a program kept a `.tsvz` store open for writing (`exec 9>> store`, a `TSVZedLite`) a `popitem` of 5.39 gave one of 121 jobs that another host added in a minute and said for the rest that there was none (exit 3); now it gives them all (CentOS 7 and Rocky 8, NFSv3 and v4.1). `pop` and `get` said so that a key was missing, and a `scrub` of a compressed store left out such rows (the whole file was kept as `<file>.damaged-<time>`); now they stay. A `TSVZedLite`, which is made for one writer, asks the server as it is opened and at a `reload()`; a file from `get_file_obj()` is read as the client has it.
-- So on NFS each command and each open of a store reads the file over the network, also where nobody has changed it since the last one. Programs that read a large store often go through a server (`tsvz serve`) or keep a `TSVZClient` or a `TSVZed` open: these read it again only once it has changed.
+- So on NFS each command and each open of a store reads the file over the network, also where nobody has changed it since the last one. Programs that read a large store often go through a server (`tsvz serve`) or keep a `TSVZClient` or a `TSVZed` open: these read it again only once it has changed. A server and a `TSVZClient` now ask at each request whether it has: up to 5.39 they could go by an answer that was 3 to 60 s old (a `TSVZed` still does, and a part that another host has just begun can show as late).
 - **Still let no program add rows with `>>` to a store on NFS that other hosts write to:** what its shell writes can go over theirs, as before. `prog | tsvz append store -` does not.
 
 ## Upgrading to 5.39 from 5.38

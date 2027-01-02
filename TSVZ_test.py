@@ -38868,6 +38868,25 @@ def test_a_compressed_list_of_no_byte_is_opened_on_nfs_before_it_counts_as_empty
 
 
 @_needs_ofd
+@pytest.mark.parametrize('name', ['jobs.tsv', 's.tsvz', 's.tsvz.gz', 's.tsvz.1'])
+def test_a_handler_on_nfs_asks_the_server_whether_its_store_has_changed(tmp_path, monkeypatch, name):
+	# (by its name the file was as it had been for up to a minute, and a `popitem` through a server said that the list was empty)
+	p, real, old, pack = str(tmp_path / name), os.stat, {}, gzip.compress if name.endswith('.gz') else bytes
+	_touch(p, pack(b'j0\n' if name == 'jobs.tsv' else b'j0\t1\n'))
+	if name.endswith('.1'):
+		_touch(p[:-2], b'i\t1\ni\n')
+	monkeypatch.setattr(os, 'stat', lambda path, *args, **how: old.get(path) or real(path, *args, **how))
+	with _Share(p, page=1):
+		store = TSVZ._ServeStore(p.replace('.1', ''))
+		assert store.popitem(True, False, None)[0] == 'j0' and store.popitem(True, False, None) is None
+		old[p] = real(p)
+		_append_external(p, pack(b'j1\n' if name == 'jobs.tsv' else b'j1\t1\n'))
+		monkeypatch.setattr(store, '_append', lambda *args: old.clear() or TSVZ._ServeStore._append(store, *args))  # (the lock asks the server)
+		monkeypatch.setattr(TSVZ, '_legacyDropKeys', lambda *args, drops=TSVZ._legacyDropKeys: old.clear() or drops(*args))
+		assert store.popitem(True, False, None)[0] == 'j1'
+
+
+@_needs_ofd
 def test_a_compressed_list_that_was_empty_as_an_nfs_client_read_it_is_not_empty_for_good(tmp_path):
 	p, nothing = str(tmp_path / 's.tsv.gz'), gzip.compress(b'')
 	_touch(p, nothing + gzip.compress(b'a\t1\n'))
@@ -39644,8 +39663,9 @@ def test_verify_beside_a_program_that_appends_a_lot_reads_no_more_than_it_checks
 	assert reads and set(reads) == {8}
 
 
+@pytest.mark.parametrize('error', [OSError(errno.EIO, 'Input/output error'), MemoryError('Cannot allocate memory')], ids=['EIO', 'memory'])
 @pytest.mark.parametrize('name', ['q.tsv', 'q.tsv.gz'])
-def test_a_pop_whose_read_fails_behind_its_second_sync_names_its_job(tmp_path, monkeypatch, name):
+def test_a_pop_whose_read_fails_behind_its_second_sync_names_its_job(tmp_path, monkeypatch, name, error):
 	# (the job is out of the list by then: the look whether the copy is still there, and those before the cut)
 	p, real, sync = str(tmp_path / name), TSVZ._readAt, TSVZ._fsync
 	for at in itertools.count():
@@ -39660,7 +39680,7 @@ def test_a_pop_whose_read_fails_behind_its_second_sync_names_its_job(tmp_path, m
 			if len(syncs) == (3 if name.endswith('gz') else 2):  # (a compressed line 1 goes over alone, and is synced)
 				reads.append(args)
 				if len(reads) == at + 1:
-					raise OSError(errno.EIO, 'Input/output error')
+					raise type(error)(*error.args)
 			return real(*args)
 		with monkeypatch.context() as m:
 			m.setattr(TSVZ, '_writesInPlace', lambda fd: True)
