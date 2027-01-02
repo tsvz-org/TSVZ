@@ -582,6 +582,8 @@ compressed, and put it in the place of the older file: `mv jobs.tsvz.1 jobs.tsvz
 
 ## Upgrading to 5.40 from 5.39
 
+**Upgrade if programs on several hosts use a store on NFS.** The file formats are unchanged. Restart a running `tsvz serve`.
+
 **Worse than in 5.39:** on NFS each command and each open of a `.tsvz` store now reads the file over the network, also where nobody has changed it since the last one (a `.tsv` file was read so before); a `pop`, `popitem`, `setdefault` or `scrub` and a `TSVZed`'s `rewrite()` read it once more under the lock, as in 5.39 (8 workers that take from one list of 10 MB with `tsvz popitem`: as fast as 5.39 over NFSv3, some fifth slower over NFSv4.1). Programs that read a large store often go through a server (`tsvz serve`) or keep a `TSVZClient` or a `TSVZed` open, which read it again only once it has changed.
 
 Each request to a `tsvz serve` or a `TSVZClient` on NFS asks the file server, which takes 1 to 3 ms in place of under 1. One that finds rows of another host reads the store's last part again whole. 5.39 did that too, but looked only once in some 3 s, and gave old values until then. `get`s a second through one `TSVZClient` while another host adds rows (Rocky 8, NFSv4.1, a fast network):
@@ -594,12 +596,10 @@ Each request to a `tsvz serve` or a `TSVZClient` on NFS asks the file server, wh
 
 The file server then sends the store once for each row that comes (10 MB at 20 rows a second: 200 MB a second; 5.39: 11). So where many hosts write to a store all the time, keep it small (`scrub` it), or ask once for all: `client.items()`, not `client[key]` in a loop or `dict(client)`. A client that sets and gets in turn slows down too: 246 such turns a second became 32 with a store of 1 MB (20 rows a second from another host), 143 became 56 with 10 MB (one row a second).
 
-**Upgrade if programs on several hosts use a store on NFS.** The file formats are unchanged. Restart a running `tsvz serve`.
-
 **What a script would notice:**
 - **On NFS `tsvz` and the library read a store from the server each time,** not from what the client keeps of the file, which can lack rows that another host added. On a host where a program kept a `.tsvz` store open for writing (`exec 9>> store`, a `TSVZedLite`) a `popitem` of 5.39 gave one of 121 jobs that another host added in a minute and said for the rest that there was none (exit 3); now it gives them all (CentOS 7 and Rocky 8, NFSv3 and v4.1). `pop` and `get` said so that a key was missing, and a `scrub` of a compressed store left out such rows (the whole file was kept as `<file>.damaged-<time>`); now they stay. A `TSVZedLite`, which is made for one writer, asks the server as it is opened and at a `reload()`; a file from `get_file_obj()` is read as the client has it.
 - **A `tsvz serve` and a `TSVZClient` on NFS ask at each request whether the store has changed;** up to 5.39 they could go by an answer that was 3 to 60 s old (a `TSVZed` still does, and a part that another host has just begun can show as late).
-- **Where a file's times are in whole seconds** (ext3, ext4 with inodes of 128 bytes, on a local disk or a file server's) a `pop`, `popitem`, `setdefault` or `scrub` and a `TSVZed`'s `rewrite()` now read the store once more under the lock, each time, some 0.5 to 1 ms for each MB on a disk. Without that a job that another program added within the same second could be lost, or one that it had taken be given again (on a share of an ext3 server 5.39 gave 1 to 2 jobs in 100 to both hosts through a `tsvz serve` and a `TSVZClient`).
+- **Where a file's times are in whole seconds** (ext3, ext4 with inodes of 128 bytes, on a local disk or a file server's) a `pop`, `popitem`, `setdefault` or `scrub` and a `TSVZed`'s `rewrite()` now read the store once more under the lock, each time, some 0.5 to 1 ms for each MB on a disk. Without that a job that another program added within the same second could be lost, or one that it had taken be given again (on a share of an ext3 server 5.39 gave some 2 jobs in 100 to both hosts through a `tsvz serve` and a `TSVZClient`).
 - **Still let no program add rows with `>>` to a store on NFS that other hosts write to:** what its shell writes can go over theirs, as before. `prog | tsvz append store -` does not.
 
 ## Upgrading to 5.39 from 5.38
